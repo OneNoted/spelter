@@ -117,10 +117,6 @@ impl Deleting {
         }
     }
 
-    fn verb(&self) -> &'static str {
-        if self.itself { "deletes" } else { "updates" }
-    }
-
     /// Its own place.
     fn place(&self) -> Place {
         (self.place.clone(), self.own.clone())
@@ -416,7 +412,13 @@ fn decide(deleting: &[Deleting], kept: &BTreeMap<Place, Kept>) -> Decision {
         }
         // What it waits for must go in the same plan.
         for waited in &d.contents.waits {
-            if !going.contains(&location(waited, &d.place)) {
+            let at = location(waited, &d.place);
+            if !going.contains(&at)
+                && waited
+                    .with
+                    .iter()
+                    .all(|key| going.contains(&(at.0.clone(), key.clone())))
+            {
                 decision.refuse(index, Refusal::Waits(waited.clone()));
             }
         }
@@ -539,7 +541,7 @@ impl Engine<'_> {
         for (index, refusals) in decision.refusals {
             let d = &deleting[index];
             let change = &changes[d.change];
-            let errors = self.refused(&change.id, d, refusals);
+            let errors = self.refused(change, d, refusals);
             let mut reasons = Vec::new();
             let mut companions = Vec::new();
             if !d.itself {
@@ -734,18 +736,25 @@ impl Engine<'_> {
 
     /// The errors that say why the deletion `d`, of the resource `id`, may
     /// not go ahead.
-    fn refused(&self, id: &str, d: &Deleting, refusals: Vec<Refusal>) -> Vec<Error> {
+    fn refused(&self, change: &Change, d: &Deleting, refusals: Vec<Refusal>) -> Vec<Error> {
+        let id = change.id.as_str();
+        let verb = match change.action {
+            _ if d.itself => "deletes",
+            Action::Create => "creates",
+            Action::Adopt => "adopts",
+            _ => "updates",
+        };
         let mut errors = Vec::new();
         let mut data = Vec::new();
         let mut unseen = Vec::new();
-        let mut waits = Vec::new();
+        let mut waits = BTreeMap::new();
         for refusal in refusals {
             match refusal {
-                Refusal::Kept(at, keeper) => errors.push(self.keeps_inside(id, d, &at, &keeper)),
+                Refusal::Kept(at, keeper) => errors.push(self.keeps_inside(id, verb, d, &at, &keeper)),
                 Refusal::Held(object) => errors.push(
                     Error::conflict(format!(
                         "this plan {} {}, which takes {} with it, and that object is held by {}: Spelter deletes nothing another stack holds, with the program's word or without. Delete it from that stack first, or keep {id}",
-                        d.verb(),
+                        verb,
                         d.own,
                         address(&object),
                         object.held.as_deref().unwrap_or("another stack"),
@@ -754,21 +763,23 @@ impl Engine<'_> {
                 ),
                 Refusal::Data(object) => data.push(object),
                 Refusal::Unseen(what) => unseen.push(what),
-                Refusal::Waits(object) => waits.push(object),
+                Refusal::Waits(object) => {
+                    let blocked = object.with.first().unwrap_or(&d.own);
+                    waits.entry(blocked.clone()).or_insert_with(Vec::new).push(address(&object));
+                }
             }
         }
         if !data.is_empty() || !unseen.is_empty() {
-            errors.push(self.takes_without_word(id, d, &data, &unseen));
+            errors.push(self.takes_without_word(id, verb, d, &data, &unseen));
         }
-        if !waits.is_empty() {
-            let objects: Vec<String> = waits.iter().map(address).collect();
+        for (blocked, objects) in waits {
             errors.push(
                 Error::conflict(format!(
-                    "{} cannot be deleted while {} {} still there. Delete {} in the same plan, or keep {id}",
-                    d.own,
+                    "{blocked} cannot be deleted while {} {} still there. Delete {} in the same plan, or {}",
                     super::planning::list(&objects),
                     if objects.len() == 1 { "is" } else { "are" },
                     if objects.len() == 1 { "it" } else { "them" },
+                    if d.itself { format!("keep {id}") } else { format!("change {id} so it keeps {blocked}") },
                 ))
                 .context(id.to_owned()),
             );
@@ -778,7 +789,14 @@ impl Engine<'_> {
 
     /// The plan deletes `d`, of the resource `container`, which takes the
     /// object at `at` with it, and keeps that object as `keeper`.
-    fn keeps_inside(&self, container: &str, d: &Deleting, at: &Place, keeper: &Kept) -> Error {
+    fn keeps_inside(
+        &self,
+        container: &str,
+        verb: &str,
+        d: &Deleting,
+        at: &Place,
+        keeper: &Kept,
+    ) -> Error {
         let how = if keeper.declared { "declares" } else { "keeps" };
         let advice = (self.options.advise)(&Advice::KeepOrLetGo {
             container: container.to_owned(),
@@ -793,14 +811,14 @@ impl Engine<'_> {
         };
         if !d.itself && *at == d.place() {
             return Error::conflict(format!(
-                "updating {} would delete the object this plan {how} as {}. {advice}",
+                "this plan {verb} {} but would delete the object it {how} as {}. {advice}",
                 d.own, keeper.id
             ))
             .context(container.to_owned());
         }
         Error::conflict(format!(
             "this plan {} {}, which takes {address} with it, and the plan {how} that object as {}. {advice}",
-            d.verb(), d.own, keeper.id
+            verb, d.own, keeper.id
         ))
         .context(container.to_owned())
     }
@@ -811,6 +829,7 @@ impl Engine<'_> {
     fn takes_without_word(
         &self,
         id: &str,
+        verb: &str,
         d: &Deleting,
         data: &[Inside],
         unseen: &[Unseen],
@@ -851,7 +870,6 @@ impl Engine<'_> {
             id: id.to_owned(),
             deletion: d.deletion,
         });
-        let verb = d.verb();
         Error::conflict(format!(
             "this plan {verb} {}, which takes with it {}. {advice}",
             d.own,
@@ -875,6 +893,52 @@ fn deletions(change: &Change) -> impl Iterator<Item = &crate::Removal> {
         .filter(|removal| removal.disposition != Disposition::Retain)
 }
 
+fn planned<'a>(
+    claims: &Claims,
+    resource: &spelter_core::Resource,
+    decision: &'a Decided,
+    declared: bool,
+) -> Option<(Place, Kept, &'a Sealed)> {
+    let inputs = decision.expect.as_ref()?;
+    if resource.lookup || resource.kind == spelter_core::ACTION {
+        return None;
+    }
+    let key = claims
+        .planned
+        .get(&resource.id)
+        .cloned()
+        .unwrap_or_else(|| decision.instance.clone());
+    let place = claims.destination(&resource.kind, &resource.provider);
+    let kept = Kept {
+        id: resource.id.clone(),
+        declared,
+        retains: resource.on_removal.retains(),
+        protected: resource.protect,
+    };
+    Some(((place, key), kept, &inputs.props))
+}
+
+fn recorded(claims: &Claims, row: &Row, old: Option<&spelter_core::Retired>) -> (Place, Kept) {
+    let now = row.current();
+    let (instance, config, place) = match old {
+        Some(g) => (g.instance(), g.provider(), g.destination()),
+        None => (now.instance(), now.provider(), now.destination()),
+    };
+    let key = claims
+        .address(row, instance)
+        .unwrap_or_else(|| instance.to_owned());
+    let place = place
+        .map(str::to_owned)
+        .or_else(|| claims.destination(row.kind(), config));
+    let kept = Kept {
+        id: row.id().to_owned(),
+        declared: false,
+        retains: row.retain(),
+        protected: row.protect(),
+    };
+    ((place, key), kept)
+}
+
 /// Every address the plan keeps, with the resource that keeps it: what the
 /// program declares, and every recorded generation the plan does not
 /// delete, whether it retains it, forgets it or leaves it alone.
@@ -887,52 +951,18 @@ fn kept(
 ) -> BTreeMap<Place, Kept> {
     let mut kept = BTreeMap::new();
     for (resource, decision) in document.resources.iter().zip(decided) {
-        // Unresolved inputs have no address to keep yet.
-        if resource.lookup || resource.kind == spelter_core::ACTION || decision.expect.is_none() {
-            continue;
+        if let Some((place, holder, _)) = planned(claims, resource, decision, true) {
+            kept.insert(place, holder);
         }
-        let key = claims
-            .planned
-            .get(&resource.id)
-            .cloned()
-            .unwrap_or_else(|| decision.instance.clone());
-        let place = claims.destination(&resource.kind, &resource.provider);
-        kept.insert(
-            (place, key),
-            Kept {
-                id: resource.id.clone(),
-                declared: true,
-                retains: resource.on_removal.retains(),
-                protected: resource.protect,
-            },
-        );
     }
     for row in rows.values() {
-        let current = std::iter::once((
-            row.current().instance(),
-            row.current().provider(),
-            row.current().destination(),
-        ));
-        let retired = row
-            .retired()
-            .iter()
-            .map(|old| (old.instance(), old.provider(), old.destination()));
-        for (instance, config, place) in current.chain(retired) {
+        for old in std::iter::once(None).chain(row.retired().iter().map(Some)) {
+            let instance = old.map_or_else(|| row.current().instance(), |g| g.instance());
             if deleted.contains(&(row.id().to_owned(), instance.to_owned())) {
                 continue;
             }
-            let key = claims
-                .address(row, instance)
-                .unwrap_or_else(|| instance.to_owned());
-            let place = place
-                .map(str::to_owned)
-                .or_else(|| claims.destination(row.kind(), config));
-            kept.entry((place, key)).or_insert_with(|| Kept {
-                id: row.id().to_owned(),
-                declared: false,
-                retains: row.retain(),
-                protected: row.protect(),
-            });
+            let (place, holder) = recorded(claims, row, old);
+            kept.entry(place).or_insert(holder);
         }
     }
     kept
@@ -964,30 +994,16 @@ fn later(
 ) -> BTreeMap<Place, Later> {
     let mut later = BTreeMap::new();
     for (index, (resource, decision)) in document.resources.iter().zip(decided).enumerate() {
-        let Some(inputs) = decision.expect.as_ref() else {
+        let Some((place, kept, props)) = planned(claims, resource, decision, false) else {
             continue;
         };
-        if resource.lookup || resource.kind == spelter_core::ACTION {
-            continue;
-        }
-        let key = claims
-            .planned
-            .get(&resource.id)
-            .cloned()
-            .unwrap_or_else(|| decision.instance.clone());
-        let place = claims.destination(&resource.kind, &resource.provider);
         later.insert(
-            (place, key),
+            place,
             Later {
-                kept: Kept {
-                    id: resource.id.clone(),
-                    declared: false,
-                    retains: resource.on_removal.retains(),
-                    protected: resource.protect,
-                },
+                kept,
                 change: Some(index),
                 instance: decision.instance.clone(),
-                props: inputs.props.clone(),
+                props: props.clone(),
                 provider: resource.provider.clone(),
                 consent: resource.on_removal == OnRemoval::Destroy,
             },
@@ -997,26 +1013,14 @@ fn later(
     // with the stage by what state records.
     let planned: BTreeSet<&str> = changes.iter().map(|change| change.id.as_str()).collect();
     for row in rows.values().filter(|row| !planned.contains(row.id())) {
-        let instance = row.current().instance();
-        let key = claims
-            .address(row, instance)
-            .unwrap_or_else(|| instance.to_owned());
-        let place = row
-            .current()
-            .destination()
-            .map(str::to_owned)
-            .or_else(|| claims.destination(row.kind(), row.current().provider()));
-        later.entry((place, key)).or_insert_with(|| Later {
-            kept: Kept {
-                id: row.id().to_owned(),
-                declared: false,
-                retains: row.retain(),
-                protected: row.protect(),
-            },
+        let current = row.current();
+        let (place, kept) = recorded(claims, row, None);
+        later.entry(place).or_insert_with(|| Later {
+            kept,
             change: None,
-            instance: instance.to_owned(),
-            props: row.current().inputs().props.clone(),
-            provider: row.current().provider().clone(),
+            instance: current.instance().to_owned(),
+            props: current.inputs().props.clone(),
+            provider: current.provider().clone(),
             consent: row.on_removal() == OnRemoval::Destroy,
         });
     }
@@ -1103,6 +1107,20 @@ mod tests {
             &BTreeMap::new(),
         );
         assert!(together.refusals.is_empty());
+
+        let mut claim = widget("claim");
+        claim.with = vec!["a".into(), "b".into()];
+        let mut owner = deleting(0, "a", true, vec![claim]);
+        let mut mount = widget("reader");
+        mount.with.push("claim".into());
+        owner.contents.waits.push(mount);
+        let mut owners = vec![owner];
+        assert!(decide(&owners, &BTreeMap::new()).refusals.is_empty());
+        owners.push(deleting(1, "b", true, vec![]));
+        assert!(matches!(
+            decide(&owners, &BTreeMap::new()).refusals[&0].as_slice(),
+            [Refusal::Waits(_)]
+        ));
     }
 
     /// An update does not delete its own object: another deletion's

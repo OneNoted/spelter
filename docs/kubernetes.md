@@ -363,13 +363,11 @@ not automatically have a readiness or permissions model.
   decide these losses. A StatefulSet with `whenScaled: Delete` gives up
   claims when its size falls or its ordinals move. A HorizontalPodAutoscaler
   can force that scale-down by setting a lower maximum. A released volume
-  whose reclaim policy becomes `Delete` deletes itself. With `Delete`,
-  a reference to a missing claim UID can also release a volume, as can
-  a claim bound elsewhere for a dynamically provisioned volume. These
-  are the built-in cases the plan checks. A claim created during this
-  deploy held no data at review. The deploy checks again before these
-  writes and stops for a new plan if an earlier write made another loss
-  possible.
+  whose reclaim policy becomes `Delete` deletes itself. The plan refuses
+  to change a volume’s `claimRef` under `Delete` if either binding names
+  a claim UID. A claim created during this deploy held no data at review.
+  The deploy checks again before these writes and stops for a new plan
+  if an earlier write made another loss possible.
 - **Controller replacement.** A write or the cluster can replace Pods,
   ReplicaSets, ControllerRevisions, a CronJob's Jobs and a Job's Pods.
   What has only that machinery as owner goes with it. This includes a
@@ -424,8 +422,8 @@ deletes along with it:
   only if the cluster-scoped one goes first, so Spelter deletes that one
   first.
 - A claim that goes takes its volume when the volume's reclaim policy is
-  Delete, or Recycle, which scrubs it. The volume holds the data: its line
-  says the loss, and the claim's does not. A claim whose volume stays
+  Delete, or Recycle, which scrubs it. The volume’s line names the data lost,
+  except for generic ephemeral storage. A claim whose volume stays
   loses nothing.
 - A VolumeSnapshot takes its content when the content's deletion policy is
   Delete, and the content says the loss.
@@ -465,17 +463,15 @@ them. With both writes in one deploy, the later check sees what the first
 write changed. It can stop a partly applied deploy before a claim goes.
 Plan again to review the claims
 and bound volumes by name. A [released volume](https://github.com/kubernetes/kubernetes/blob/v1.36.4/pkg/controller/volume/persistentvolume/pv_controller.go#L664-L686)
-can be reclaimed even if an earlier attempt failed. The controller checks
-[claim UIDs](https://github.com/kubernetes/kubernetes/blob/v1.36.4/pkg/controller/volume/persistentvolume/pv_controller.go#L598-L664)
-and [provisioned volumes whose claims bound elsewhere](https://github.com/kubernetes/kubernetes/blob/v1.36.4/pkg/controller/volume/persistentvolume/pv_controller.go#L728-L748)
-before [running the reclaim policy](https://github.com/kubernetes/kubernetes/blob/v1.36.4/pkg/controller/volume/persistentvolume/pv_controller.go#L1181-L1215).
-A write that would delete the very volume it declares is refused.
+can be reclaimed even if an earlier attempt failed. The plan refuses a
+write that would delete the volume it declares. To change a binding,
+set `persistentVolumeReclaimPolicy` to `Retain`.
 
 Changing `podManagementPolicy` requires a new StatefulSet under the same
-name. The program keeps a StatefulSet on removal by default. To allow
-replacement, first put `.destroy()` on the set and deploy that change
-alone. Then change `podManagementPolicy`. Check the live `whenDeleted`
-policy first. `Retain` keeps the claims and `Delete` deletes them.
+name. The program keeps a StatefulSet on removal by default. To replace it, first put
+`.destroy()` on the set and deploy without replacing it. If `whenDeleted`
+is `Delete`, set it to `Retain` in that same deploy or the claims and
+their data go with the old set. Then change `podManagementPolicy`.
 
 For each object the plan finds, the first applicable tier decides.
 
@@ -484,11 +480,13 @@ For each object the plan finds, the first applicable tier decides.
 | 1 | The plan keeps, retains or forgets the object, or a partial deploy leaves it alone. | Refuse, naming both resources. |
 | 2 | The object holds data, including a volume that will be deleted or scrubbed, or snapshot content that will be deleted. | Refuse unless a deletion or write that takes it carries `.destroy()`. Say what would be lost. |
 | 3 | A kind could not be listed, discovery was stale or an undeclared dependent has an unfamiliar finalizer. | Refuse without the word. With it, say what could not be checked and why. |
-| 4 | Anything else the stack does not hold. | Name it once. Approval is consent. |
+| 4 | Anything else the stack does not hold. | Name it once. Approval is consent. A Pod’s generic ephemeral claim and the volume reclaimed with it are scratch space and need no word. |
 
 An object held by another stack or stage always stops the plan. A deletion
-blocked by an object that would stay also stops it. A declared object the
-plan deletes has its own change. Objects already being deleted go anyway.
+blocked by an object that would stay also stops it. If a Pod that stays
+mounts a claim, the plan refuses the deletion or write that would take
+that claim. A declared object the plan deletes has its own change.
+Objects already being deleted go anyway.
 The text counts objects beyond five of one kind, except those that hold
 data. JSON names each one.
 
@@ -595,18 +593,12 @@ The following counts are requests to the API server. The smaller stack
 had a namespace, three Deployments with Services, ServiceAccounts and
 ConfigMaps, a StatefulSet with a claim template, a Job, a Role and a
 RoleBinding. The larger one added 33 ConfigMaps. Only the four workload
-templates changed. Plans are medians of five runs. Deploy counts include
-readiness polling and vary with the cluster. Both deploys took 1.6 seconds
-in the last run. Three earlier runs of the same template changes took
-187 to 236 requests on the smaller stack and 243 to 311 on the larger one.
-Plan counts stayed at 26 and 59.
+templates changed. Each count is the median of five plans.
 
-| Stack | Operation | 4460260 | 4a289a2 | Now |
-| --- | --- | ---: | ---: | ---: |
-| 17 objects | Plan | 26 | 61 | 26 |
-| 17 objects | Deploy | 184 | 246 | 168 |
-| 50 objects | Plan | 59 | 94 | 59 |
-| 50 objects | Deploy | 229 | 276 | 212 |
+| Stack | 4460260 | 4a289a2 | Now |
+| --- | ---: | ---: | ---: |
+| 17 objects | 26 | 61 | 26 |
+| 50 objects | 59 | 94 | 59 |
 
 A template change alone needs no additional reads to forecast loss. A
 lower autoscaler bound reads the target set. Enabling deletion on scale-down

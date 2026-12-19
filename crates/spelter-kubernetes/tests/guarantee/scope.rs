@@ -1,23 +1,10 @@
-//! Scenarios for the scope of the guarantee: a scenario for each row of
-//! the table of machinery, that fails if the row is wrong; what other
-//! built-in controllers delete on a change to their own object's spec;
-//! and what the guide puts outside the guarantee, recorded as such.
-
 use serde_json::{Value, json};
 
 use super::{
-    ALPINE, Book, declared_map, deploy_one, deployment, kubectl, linger, meta, namespace, obj,
+    Book, declared_map, deploy_one, deployment, first_owner, kubectl, linger, map_owner, meta, obj,
     owner, revised, secret, stateful_set, write_one,
 };
 use crate::{Op, Pol, Step};
-
-fn daemon_set(tag: &str, name: &str) -> Value {
-    let l = json!({"app": name});
-    json!({"apiVersion":"apps/v1","kind":"DaemonSet","metadata": meta(tag, name, None, Value::Null),
-        "spec":{"revisionHistoryLimit":10,"selector":{"matchLabels":l},
-            "template":{"metadata":{"labels":l},"spec":{"terminationGracePeriodSeconds":0,
-                "containers":[{"name":"c","image":ALPINE,"command":["sh","-c","trap 'exit 0' TERM; while :; do sleep 0.1; done"]}]}}}})
-}
 
 fn lease(tag: &str, name: &str, ns: &str, own: Vec<Value>) -> Value {
     json!({"apiVersion":"coordination.k8s.io/v1","kind":"Lease",
@@ -26,16 +13,13 @@ fn lease(tag: &str, name: &str, ns: &str, own: Vec<Value>) -> Value {
 }
 
 pub(super) fn more(book: &mut Book) {
-    // A Service with a selector and what serves it: its Endpoints, its
-    // EndpointSlice and its cluster IP go with it, as the rows say.
     {
         let (t, a) = book.names();
         let svc = json!({"apiVersion":"v1","kind":"Service","metadata": meta(&t, "web", None, Value::Null),
             "spec":{"selector":{"app":"web"},"ports":[{"port":80,"targetPort":8080}]}});
-        book.add(
+        book.in_namespace(
             "remove a Service with a selector and its Deployment: Endpoints, EndpointSlice and IPAddress",
             vec![
-                Step::Create(namespace(&t, &a)),
                 Step::Deploy(vec![
                     obj("web", Some(&a), deployment(&t, "web", false, "x"), None),
                     obj("svc", Some(&a), svc, None),
@@ -57,15 +41,11 @@ pub(super) fn more(book: &mut Book) {
         linger(book, 5);
     }
 
-    // A Lease a declared ConfigMap controls, and one it only owns: the
-    // first is machinery by its controller owner reference, the second is
-    // named.
     {
         let (t, a) = book.names();
-        book.add(
+        book.in_namespace(
             "remove ConfigMap: a Lease it controls and a Lease it owns",
             vec![
-                Step::Create(namespace(&t, &a)),
                 Step::Deploy(vec![declared_map(&t, &a, "parent")]),
                 Step::Create(lease(
                     &t,
@@ -73,12 +53,7 @@ pub(super) fn more(book: &mut Book) {
                     &a,
                     vec![owner("v1", "ConfigMap", "configmaps", &a, "parent", true)],
                 )),
-                Step::Create(lease(
-                    &t,
-                    "owned",
-                    &a,
-                    vec![owner("v1", "ConfigMap", "configmaps", &a, "parent", false)],
-                )),
+                Step::Create(lease(&t, "owned", &a, vec![map_owner(&a, "parent")])),
             ],
             Op::Deploy(vec![]),
             "go",
@@ -86,116 +61,18 @@ pub(super) fn more(book: &mut Book) {
         linger(book, 5);
     }
 
-    // A StatefulSet's history: the controller deletes the revisions of
-    // its template beyond its limit, with what names them as owner.
+    book.next = 152;
     {
         let (t, a) = book.names();
-        let set = |revision: &str, limit: u32| {
-            let mut set = revised(stateful_set(&t, "db", 1, "Retain", "Retain"), revision);
-            set["spec"]["revisionHistoryLimit"] = json!(limit);
-            set
-        };
-        book.add(
-            "update: StatefulSet history limit to 0 after two template changes: the oldest revision owning a Secret",
-            vec![
-                Step::Create(namespace(&t, &a)),
-                Step::Deploy(vec![obj("db", Some(&a), set("1", 10), Some(Pol::Destroy))]),
-                Step::Deploy(vec![obj("db", Some(&a), set("2", 10), Some(Pol::Destroy))]),
-                Step::Deploy(vec![obj("db", Some(&a), set("3", 10), Some(Pol::Destroy))]),
-                Step::OwnedByOldest(
-                    a.clone(),
-                    "controllerrevisions".into(),
-                    "apps/v1".into(),
-                    "ControllerRevision".into(),
-                    secret(&t, "revision-note", &a, vec![]),
-                ),
-            ],
-            Op::Deploy(vec![obj("db", Some(&a), set("3", 0), Some(Pol::Destroy))]),
-            "go",
-        );
-        linger(book, 10);
-    }
-
-    // A DaemonSet's history, likewise.
-    {
-        let (t, a) = book.names();
-        let set = |revision: &str, limit: u32| {
-            let mut set = revised(daemon_set(&t, "agent"), revision);
-            set["spec"]["revisionHistoryLimit"] = json!(limit);
-            set
-        };
-        book.add(
-            "update: DaemonSet history limit to 0 after two template changes: the oldest revision owning a Secret",
-            vec![
-                Step::Create(namespace(&t, &a)),
-                deploy_one("agent", &a, set("1", 10)),
-                deploy_one("agent", &a, set("2", 10)),
-                deploy_one("agent", &a, set("3", 10)),
-                Step::OwnedByOldest(
-                    a.clone(),
-                    "controllerrevisions".into(),
-                    "apps/v1".into(),
-                    "ControllerRevision".into(),
-                    secret(&t, "revision-note", &a, vec![]),
-                ),
-            ],
-            write_one("agent", &a, set("3", 0)),
-            "go",
-        );
-        linger(book, 10);
-    }
-
-    // A Deployment at its history limit: a template change makes one more
-    // old ReplicaSet, and the oldest goes once the rollout is done.
-    {
-        let (t, a) = book.names();
-        let web = |revision: &str| {
-            let mut web = revised(deployment(&t, "web", false, "x"), revision);
-            web["spec"]["revisionHistoryLimit"] = json!(1);
-            web
-        };
-        book.add(
-            "update a Deployment's template at its history limit of 1: the oldest ReplicaSet owning a Secret",
-            vec![
-                Step::Create(namespace(&t, &a)),
-                deploy_one("web", &a, web("1")),
-                Step::OwnedByOldest(
-                    a.clone(),
-                    "rs".into(),
-                    "apps/v1".into(),
-                    "ReplicaSet".into(),
-                    secret(&t, "rs-note", &a, vec![]),
-                ),
-                deploy_one("web", &a, web("2")),
-            ],
-            write_one("web", &a, web("3")),
-            "go",
-        );
-        linger(book, 10);
-    }
-
-    // An autoscaler whose most is lowered below its StatefulSet's
-    // replicas, with the word on the autoscaler: the claim and its data go,
-    // named under the autoscaler.
-    {
-        let (t, a) = book.names();
-        let hpa = |most: u32| {
-            json!({"apiVersion":"autoscaling/v2","kind":"HorizontalPodAutoscaler",
-                "metadata": meta(&t, "db", None, Value::Null),
-                "spec":{"scaleTargetRef":{"apiVersion":"apps/v1","kind":"StatefulSet","name":"db"},
-                    "minReplicas":1,"maxReplicas":most,
-                    "metrics":[{"type":"Resource","resource":{"name":"cpu",
-                        "target":{"type":"Utilization","averageUtilization":50}}}]}})
-        };
+        let hpa = |most| super::hpa(&t, "db", "StatefulSet", "db", most);
         let mut set = stateful_set(&t, "db", 2, "Retain", "Delete");
         set["spec"].as_object_mut().unwrap().remove("replicas");
-        book.add(
+        book.in_namespace(
             "update HPA maxReplicas 2 to 1 on a StatefulSet of 2, whenScaled=Delete, with .destroy() on the HPA",
             vec![
-                Step::Create(namespace(&t, &a)),
                 deploy_one("db", &a, set.clone()),
-                kubectl(&["-n", &a, "scale", "statefulset/db", "--replicas=2"]),
-                kubectl(&["-n", &a, "rollout", "status", "statefulset/db", "--timeout=120s"]),
+                kubectl(&format!("-n {a} scale statefulset/db --replicas=2")),
+                kubectl(&format!("-n {a} rollout status statefulset/db --timeout=120s")),
                 Step::Deploy(vec![
                     obj("db", Some(&a), set.clone(), None),
                     obj("scaler", Some(&a), hpa(2), None),
@@ -210,60 +87,27 @@ pub(super) fn more(book: &mut Book) {
         linger(book, 45);
     }
 
-    // A finished Job given a time to live that ends later: its controller
-    // deletes the Job itself then, which the program declares.
+    book.next = 154;
     {
         let (t, a) = book.names();
-        let mut ttl = super::job(&t, "run", "x");
-        ttl["spec"]["ttlSecondsAfterFinished"] = json!(3600);
-        book.add(
-            "update: finished Job gains ttlSecondsAfterFinished 3600",
-            vec![
-                Step::Create(namespace(&t, &a)),
-                deploy_one("run", &a, super::job(&t, "run", "x")),
-                kubectl(&[
-                    "-n",
-                    &a,
-                    "wait",
-                    "--for=condition=complete",
-                    "job/run",
-                    "--timeout=120s",
-                ]),
-            ],
-            write_one("run", &a, ttl),
-            "ttl 3600",
-        );
-    }
-
-    {
-        let (t, a) = book.names();
-        book.add(
+        book.in_namespace(
             "roll out a Deployment while deleting a ConfigMap: contrast the Secret each owns",
             vec![
-                Step::Create(namespace(&t, &a)),
                 Step::Deploy(vec![
                     obj("web", Some(&a), deployment(&t, "web", false, "x"), None),
                     declared_map(&t, &a, "parent"),
                 ]),
-                Step::Create(secret(
+                secret(
                     &t,
                     "declared-route",
                     &a,
-                    vec![super::owner(
-                        "v1",
-                        "ConfigMap",
-                        "configmaps",
-                        &a,
-                        "parent",
-                        false,
-                    )],
-                )),
-                Step::OwnedByFirst(
-                    a.clone(),
-                    "pods".into(),
-                    "v1".into(),
-                    "Pod".into(),
-                    secret(&t, "pod-note", &a, vec![]),
+                    vec![super::map_owner(&a, "parent")],
+                ),
+                secret(
+                    &t,
+                    "pod-note",
+                    &a,
+                    vec![first_owner(&a, "pods", "v1", "Pod")],
                 ),
             ],
             write_one("web", &a, revised(deployment(&t, "web", false, "x"), "2")),

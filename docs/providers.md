@@ -221,6 +221,7 @@ the stack did not create.
   `Orphan`, reports that as `spared` instead, and must then delete just
   so.
 - If another object blocks deletion, report that object in `waits`.
+  A wait with addresses in `with` applies only when all those objects go at the wait's destination.
   Whether the service waits or rejects the request immediately, the
   plan must also delete that object.
 - Answer in the same order every time. The engine asks for every deletion

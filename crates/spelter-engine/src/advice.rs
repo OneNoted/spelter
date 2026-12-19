@@ -160,7 +160,7 @@ impl Advice {
                         "Deploy {container} saying it is kept on removal first"
                     )),
                     Deletion::Updated => {
-                        Some(format!("Change {container} so that its update keeps it"))
+                        Some(format!("Change {container} so that it leaves the object in place"))
                     }
                 };
                 let go = match (declared, retains) {
@@ -191,11 +191,11 @@ impl Advice {
                     "Deploy {id} saying on it that it may be deleted with whatever it holds, or that it is kept, before destroying the stage: a destroy reads that choice from state"
                 ),
                 Deletion::Updated => format!(
-                    "Say on {id} that its update may delete what goes with it, or change the update so that it keeps it"
+                    "Say on {id} that this write may delete what goes with it, or change the declaration to keep it"
                 ),
             },
             Advice::AllowReplacement { id } => format!(
-                "First allow deletion on removal for {id} and deploy that change alone. Then make the change that replaces it"
+                "First allow deletion on removal for {id} and deploy without replacing it. Then make the change that replaces it"
             ),
             Advice::Forget { id } => {
                 format!("To leave it and forget {id}, remove {id} from the stage's state")

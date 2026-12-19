@@ -4,7 +4,7 @@
 
 use super::*;
 use serde_json::Value;
-use spelter::{RemovalPolicy, ResourceExt};
+use spelter::RemovalPolicy;
 use spelter_kubernetes::{Manifest, Object};
 
 /// An owner reference to the object `kind/name` in `ns`, as a person
@@ -36,22 +36,12 @@ fn with_scratch(selector: &str) -> Value {
 
 /// The names of the claims in a namespace.
 fn claims(ns: &str) -> Vec<String> {
-    kubectl(&[
-        "-n",
-        ns,
-        "get",
-        "pvc",
-        "-o",
-        "jsonpath={.items[*].metadata.name}",
-    ])
-    .split_whitespace()
-    .map(str::to_owned)
-    .collect()
+    in_ns(ns, "get pvc -o jsonpath={.items[*].metadata.name}")
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect()
 }
 
-/// Finding 1. A Secret made by hand that names a declared ConfigMap as
-/// its owner goes with that ConfigMap: the plan names it, and nothing it
-/// does not name goes.
 #[tokio::test]
 #[ignore = "scripts/check kubernetes"]
 async fn what_names_a_declared_object_as_owner_is_named_with_it() -> Result<()> {
@@ -60,15 +50,11 @@ async fn what_names_a_declared_object_as_owner_is_named_with_it() -> Result<()> 
     let state = MemoryState::new();
     let options = Options::stage("test");
     let app = |with: bool| {
-        let name = ns.clone();
-        test_stack("owner", state.clone()).program(move |cx| {
-            let name = name.clone();
-            async move {
-                if with {
-                    Namespace::existing(&cx, name).config_map("parent", [("a", "b")])?;
-                }
-                Ok(())
+        namespaced("owner", state.clone(), &ns, move |cx, name| {
+            if with {
+                Namespace::existing(&cx, name).config_map("parent", [("a", "b")])?;
             }
+            Ok(())
         })
     };
     app(true).deploy(&options).await?;
@@ -96,42 +82,24 @@ async fn what_names_a_declared_object_as_owner_is_named_with_it() -> Result<()> 
     Ok(())
 }
 
-/// Findings 1 and 3. Destroying a stage whose dedicated namespace holds
-/// what someone made by hand, or what a cluster puts in every namespace,
-/// names each once, under what takes it most directly, and goes: a Secret
-/// a declared ConfigMap owns, a loose Secret, a long-lived token, and a
-/// mesh's certificate, a network policy, a quota, limits and a role
-/// binding. What Kubernetes makes by itself is not named.
 #[tokio::test]
 #[ignore = "scripts/check kubernetes"]
 async fn what_someone_put_in_a_namespace_is_named_once_and_goes_with_it() -> Result<()> {
     let ns = format!("injected-{}", std::process::id());
     let state = MemoryState::new();
     let options = Options::stage("test");
-    let name = ns.clone();
-    let app = test_stack("injected", state.clone()).program(move |cx| {
-        let name = name.clone();
-        async move {
-            let ns = Namespace::dedicated(&cx, name)?;
-            ns.config_map("parent", [("a", "b")])?;
-            Ok(())
-        }
+    let app = namespaced("injected", state.clone(), &ns, move |cx, name| {
+        let ns = Namespace::dedicated(&cx, name)?;
+        ns.config_map("parent", [("a", "b")])?;
+        Ok(())
     });
     app.deploy(&options).await?;
     create(&json!({"apiVersion":"v1","kind":"Secret",
         "metadata":{"name":"precious","namespace":ns,
             "ownerReferences":owned_by(&ns, "v1", "ConfigMap", "parent")},
         "stringData":{"password":"only-copy"}}));
-    kubectl(&[
-        "-n",
-        &ns,
-        "create",
-        "secret",
-        "generic",
-        "loose",
-        "--from-literal=a=b",
-    ]);
-    kubectl(&["-n", &ns, "create", "serviceaccount", "builder"]);
+    in_ns(&ns, "create secret generic loose --from-literal=a=b");
+    in_ns(&ns, "create serviceaccount builder");
     create(
         &json!({"apiVersion":"v1","kind":"Secret","type":"kubernetes.io/service-account-token",
         "metadata":{"name":"builder-token","namespace":ns,
@@ -205,13 +173,6 @@ async fn what_someone_put_in_a_namespace_is_named_once_and_goes_with_it() -> Res
     Ok(())
 }
 
-/// Finding 1, through any number of links. A Deployment's ReplicaSet owns
-/// its pod, a claim made by hand names the pod as owner, a Secret names the
-/// claim and a ConfigMap the Secret. Removing the Deployment takes them
-/// all: the claim holds data, so the removal is refused, with nothing
-/// deleted, until the program says `.destroy()` on the Deployment; then
-/// the plan names the claim, the Secret and the ConfigMap, and not the
-/// ReplicaSet or the pod, and they go.
 #[tokio::test]
 #[ignore = "scripts/check kubernetes"]
 async fn an_owner_chain_is_followed_through_every_link() -> Result<()> {
@@ -220,40 +181,30 @@ async fn an_owner_chain_is_followed_through_every_link() -> Result<()> {
     let state = MemoryState::new();
     let options = Options::stage("test");
     let app = |web: Option<bool>| {
-        let name = ns.clone();
-        test_stack("chain", state.clone()).program(move |cx| {
-            let name = name.clone();
-            async move {
-                let ns = Namespace::existing(&cx, name);
-                let labels = json!({"app": "web"});
-                let web_object = json!({"apiVersion":"apps/v1","kind":"Deployment",
+        namespaced("chain", state.clone(), &ns, move |cx, name| {
+            let ns = Namespace::existing(&cx, name);
+            let labels = json!({"app": "web"});
+            let web_object = json!({"apiVersion":"apps/v1","kind":"Deployment",
                         "metadata":{"name":"web"},
                         "spec":{"replicas":1,"selector":{"matchLabels":labels},
                             "template":{"metadata":{"labels":labels},"spec":{
                                 "terminationGracePeriodSeconds":1,
                                 "containers":[{"name":"web","image":ALPINE,
                                     "command":["sh","-c",IDLE]}]}}}});
-                match web {
-                    Some(true) => drop(ns.apply_with("web", web_object, RemovalPolicy::Destroy)?),
-                    Some(false) => drop(ns.apply("web", web_object)?),
-                    None => {}
-                }
-                Ok(())
+            match web {
+                Some(true) => drop(ns.apply_with("web", web_object, RemovalPolicy::Destroy)?),
+                Some(false) => drop(ns.apply("web", web_object)?),
+                None => {}
             }
+            Ok(())
         })
     };
     app(Some(false)).deploy(&options).await?;
     let pod = || {
-        kubectl(&[
-            "-n",
+        in_ns(
             &ns,
-            "get",
-            "pod",
-            "-l",
-            "app=web",
-            "-o",
-            "jsonpath={.items[*].metadata.name}",
-        ])
+            "get pod -l app=web -o jsonpath={.items[*].metadata.name}",
+        )
     };
     wait_for("the pod", || pod().split_whitespace().count() == 1);
     let pod = pod();
@@ -315,10 +266,6 @@ async fn an_owner_chain_is_followed_through_every_link() -> Result<()> {
     Ok(())
 }
 
-/// Finding 2. A namespace's `.destroy()` is its own word: a StatefulSet
-/// declared in it without one is kept on removal as before, so removing
-/// it alone deletes no claim, and a destroy of the stage with it declared
-/// is refused, naming both, with advice that the next plan accepts.
 #[tokio::test]
 #[ignore = "scripts/check kubernetes"]
 async fn a_namespaces_word_is_not_handed_to_what_is_in_it() -> Result<()> {
@@ -326,42 +273,21 @@ async fn a_namespaces_word_is_not_handed_to_what_is_in_it() -> Result<()> {
     let state = MemoryState::new();
     let options = Options::stage("test");
     let app = |db: bool| {
-        let name = ns.clone();
-        test_stack("ownword", state.clone())
-            .program(move |cx| {
-                let name = name.clone();
-                async move {
-                    let ns = Namespace::dedicated(&cx, name)?.destroy();
-                    ns.config_map("page", [("a", "b")])?;
-                    if db {
-                        let labels = json!({"app":"db"});
-                        ns.apply("db", json!({"apiVersion":"apps/v1","kind":"StatefulSet",
-                            "metadata":{"name":"db"},
-                            "spec":{"replicas":1,"serviceName":"db","selector":{"matchLabels":labels},
-                                "persistentVolumeClaimRetentionPolicy":{"whenDeleted":"Delete","whenScaled":"Retain"},
-                                "template":{"metadata":{"labels":labels},"spec":{
-                                    "terminationGracePeriodSeconds":1,"containers":[
-                                    {"name":"db","image":ALPINE,"command":["sh","-c",IDLE],
-                                        "volumeMounts":[{"name":"files","mountPath":"/files"}]}]}},
-                                "volumeClaimTemplates":[{"metadata":{"name":"files"},"spec":{
-                                    "accessModes":["ReadWriteOnce"],"resources":{"requests":{"storage":"1Mi"}}}}]}}))?;
-                    }
-                    Ok(())
-                }
-            })
+        namespaced("ownword", state.clone(), &ns, move |cx, name| {
+            let ns = Namespace::dedicated(&cx, name)?.destroy();
+            ns.config_map("page", [("a", "b")])?;
+            if db {
+                ns.apply("db", cascade::stateful_set(Some("Delete")))?;
+            }
+            Ok(())
+        })
     };
     app(true).deploy(&options).await?;
     wait_for("the claim", || {
-        kubectl(&[
-            "-n",
+        in_ns(
             &ns,
-            "get",
-            "pvc",
-            "files-db-0",
-            "--ignore-not-found",
-            "-o",
-            "jsonpath={.status.phase}",
-        ]) == "Bound"
+            "get pvc files-db-0 --ignore-not-found -o jsonpath={.status.phase}",
+        ) == "Bound"
     });
     let error =
         refused_and_nothing_goes(&app(true), &ns, &["pvc/files-db-0", "statefulset/db"]).await;
@@ -382,15 +308,7 @@ async fn a_namespaces_word_is_not_handed_to_what_is_in_it() -> Result<()> {
     // Now it is the stack's no longer, and the namespace's word takes it,
     // named, with the claim the StatefulSet owns and its volume.
     let shown = app(false).plan_destroy(&options).await?.render(false);
-    let volume = kubectl(&[
-        "-n",
-        &ns,
-        "get",
-        "pvc",
-        "files-db-0",
-        "-o",
-        "jsonpath={.spec.volumeName}",
-    ]);
+    let volume = in_ns(&ns, "get pvc files-db-0 -o jsonpath={.spec.volumeName}");
     for address in [
         format!("apps/StatefulSet/{ns}/db, not declared by this stack"),
         format!("core/PersistentVolumeClaim/{ns}/files-db-0, not declared by this stack\n"),
@@ -415,17 +333,13 @@ async fn deleting_a_deployment_names_its_pods_ephemeral_claim_and_volume() -> Re
     let state = MemoryState::new();
     let options = Options::stage("test");
     let app = |web: Option<&'static str>| {
-        let name = ns.clone();
-        test_stack("scratch", state.clone()).program(move |cx| {
-            let name = name.clone();
-            async move {
-                let ns = Namespace::dedicated(&cx, name)?.destroy();
-                ns.config_map("page", [("a", "b")])?;
-                if let Some(selector) = web {
-                    ns.apply_with("web", with_scratch(selector), RemovalPolicy::Destroy)?;
-                }
-                Ok(())
+        namespaced("scratch", state.clone(), &ns, move |cx, name| {
+            let ns = Namespace::dedicated(&cx, name)?.destroy();
+            ns.config_map("page", [("a", "b")])?;
+            if let Some(selector) = web {
+                ns.apply_with("web", with_scratch(selector), RemovalPolicy::Destroy)?;
             }
+            Ok(())
         })
     };
     app(Some("one")).deploy(&options).await?;
@@ -454,9 +368,6 @@ async fn deleting_a_deployment_names_its_pods_ephemeral_claim_and_volume() -> Re
     Ok(())
 }
 
-/// Finding 3. A dev session on a cluster it reuses deploys into it and
-/// destroys what it deployed when it ends, whatever someone put in its
-/// namespace meanwhile, and the next session starts.
 #[tokio::test]
 #[ignore = "scripts/check kubernetes"]
 async fn a_dev_session_on_a_reused_cluster_cleans_up_and_starts_again() -> Result<()> {
@@ -479,15 +390,7 @@ async fn a_dev_session_on_a_reused_cluster_cleans_up_and_starts_again() -> Resul
     app.deploy_dev("dev", Kubernetes::context(context()), &session)
         .await?;
     wait_for("the claim", || claims(&ns).len() == 1);
-    kubectl(&[
-        "-n",
-        &ns,
-        "create",
-        "secret",
-        "generic",
-        "scratch",
-        "--from-literal=a=b",
-    ]);
+    in_ns(&ns, "create secret generic scratch --from-literal=a=b");
     app.destroy_dev_document("dev", Kubernetes::context(context()), &session)
         .await?;
     wait_for("the namespace to go", || {
@@ -504,11 +407,6 @@ async fn a_dev_session_on_a_reused_cluster_cleans_up_and_starts_again() -> Resul
     Ok(())
 }
 
-/// Deleting a cluster-scoped object other than a namespace or a definition
-/// takes nothing with it: what names it as owner can be in any namespace,
-/// so Spelter deletes it with `propagationPolicy: Orphan`, and a plan
-/// names nothing. A ConfigMap made by hand that names a declared
-/// ClusterRole as owner stays.
 #[tokio::test]
 #[ignore = "scripts/check kubernetes"]
 async fn a_cluster_scoped_object_takes_nothing_with_it() -> Result<()> {
@@ -547,15 +445,10 @@ async fn a_cluster_scoped_object_takes_nothing_with_it() -> Result<()> {
     app(false).deploy(&options).await?;
     assert!(kubectl(&["get", "clusterrole", &role, "--ignore-not-found"]).is_empty());
     wait_for("the owner reference to be dropped", || {
-        kubectl(&[
-            "-n",
+        in_ns(
             &ns,
-            "get",
-            "cm",
-            "follower",
-            "-o",
-            "jsonpath={.metadata.ownerReferences}",
-        ])
+            "get cm follower -o jsonpath={.metadata.ownerReferences}",
+        )
         .is_empty()
     });
     assert_eq!(uid(&ns, "cm/follower"), follower);
@@ -563,10 +456,6 @@ async fn a_cluster_scoped_object_takes_nothing_with_it() -> Result<()> {
     Ok(())
 }
 
-/// One read of a namespace serves every deletion in it that a plan asks
-/// about: destroying a stage of twelve ConfigMaps costs about the same
-/// requests to the API server as a stage of one, beyond what each
-/// deletion costs itself. Prints what a plan costs, for the docs.
 #[tokio::test]
 #[ignore = "scripts/check kubernetes"]
 async fn one_read_of_a_namespace_serves_every_deletion_in_it() -> Result<()> {
@@ -590,6 +479,15 @@ async fn one_read_of_a_namespace_serves_every_deletion_in_it() -> Result<()> {
             });
         let options = Options::stage("test");
         app.deploy(&options).await?;
+        assert_eq!(
+            <Kubernetes as spelter::Provider<Object>>::exists(
+                &kubernetes,
+                Some("another cluster"),
+                &[format!("core/ConfigMap/{ns}/absent")]
+            )
+            .await?,
+            [true]
+        );
         // Warm: the session and the discovery of the kinds declared.
         app.plan_destroy(&options).await?;
         let mut requests = Vec::new();
@@ -625,9 +523,6 @@ async fn one_read_of_a_namespace_serves_every_deletion_in_it() -> Result<()> {
     Ok(())
 }
 
-/// Finding 8, the other way: what the API server fills in by default is
-/// not a change after admission, but what an admission policy changes
-/// still is, though it sets a field the program never declared.
 #[tokio::test]
 #[ignore = "scripts/check kubernetes"]
 async fn a_change_by_admission_is_refused_where_a_default_is_not() -> Result<()> {
@@ -649,13 +544,9 @@ async fn a_change_by_admission_is_refused_where_a_default_is_not() -> Result<()>
         "metadata":{"name":policy},
         "spec":{"policyName":policy,"matchResources":{"namespaceSelector":{"matchLabels":{"spelter-test":ns}}}}}),
     );
-    let name = ns.clone();
-    let app = test_stack("mutated", MemoryState::new()).program(move |cx| {
-        let name = name.clone();
-        async move {
-            Namespace::existing(&cx, name).apply("web", with_scratch("one"))?;
-            Ok(())
-        }
+    let app = namespaced("mutated", MemoryState::new(), &ns, move |cx, name| {
+        Namespace::existing(&cx, name).apply("web", with_scratch("one"))?;
+        Ok(())
     });
     let options = Options::stage("test");
     // The policy takes a moment to reach admission.
@@ -686,144 +577,6 @@ async fn a_change_by_admission_is_refused_where_a_default_is_not() -> Result<()>
     Ok(())
 }
 
-/// Finding 2 of the guarantee review. A namespace takes what is in it,
-/// and nothing that names it as owner outside it: Spelter deletes it with
-/// `Orphan`, with the word or without. A ClusterRoleBinding, a ConfigMap
-/// in another namespace and a volume that name it as owner stay, and the
-/// plan names none of them.
-#[tokio::test]
-#[ignore = "scripts/check kubernetes"]
-async fn a_namespace_takes_only_what_is_in_it() -> Result<()> {
-    for word in [false, true] {
-        let ns = format!("alone{}-{}", u8::from(word), std::process::id());
-        let other = format!("{ns}-other");
-        kubectl(&["create", "namespace", &other]);
-        let state = MemoryState::new();
-        let options = Options::stage("test");
-        let name = ns.clone();
-        let app = Stack::new(format!("alone{}", u8::from(word)))
-            .provide(Kubernetes::context(context()))
-            .state(state.clone())
-            .program(move |cx| {
-                let name = name.clone();
-                async move {
-                    let ns = Namespace::dedicated(&cx, name)?;
-                    let ns = if word { ns.destroy() } else { ns };
-                    ns.config_map("page", [("a", "b")])?;
-                    Ok(())
-                }
-            });
-        app.deploy(&options).await?;
-        let owner = owned_by_cluster("v1", "Namespace", "namespace", &ns);
-        create(
-            &json!({"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRoleBinding",
-            "metadata":{"name":format!("{ns}-tenant"),"ownerReferences":owner},
-            "roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"ClusterRole","name":"view"},
-            "subjects":[{"kind":"Group","name":"tenant","apiGroup":"rbac.authorization.k8s.io"}]}),
-        );
-        create(&json!({"apiVersion":"v1","kind":"ConfigMap",
-            "metadata":{"name":"copied","namespace":other,"ownerReferences":owner},"data":{"a":"b"}}));
-        create(&json!({"apiVersion":"v1","kind":"PersistentVolume",
-            "metadata":{"name":format!("{ns}-volume"),"ownerReferences":owner},
-            "spec":{"capacity":{"storage":"1Mi"},"accessModes":["ReadWriteOnce"],
-                "persistentVolumeReclaimPolicy":"Retain","hostPath":{"path":format!("/tmp/{ns}")}}}));
-        let shown = app_destroy_plan(&app).await?;
-        assert!(
-            !shown.contains("tenant") && !shown.contains("copied") && !shown.contains("volume"),
-            "{shown}"
-        );
-        app.destroy(&options).await?;
-        wait_for("the namespace to go", || {
-            kubectl(&["get", "namespace", &ns, "--ignore-not-found"]).is_empty()
-        });
-        std::thread::sleep(std::time::Duration::from_secs(5));
-        assert!(
-            !kubectl(&[
-                "get",
-                "clusterrolebinding",
-                &format!("{ns}-tenant"),
-                "--ignore-not-found"
-            ])
-            .is_empty()
-        );
-        assert!(present(&other, "cm/copied"));
-        assert!(!kubectl(&["get", "pv", &format!("{ns}-volume"), "--ignore-not-found"]).is_empty());
-        kubectl(&["delete", "clusterrolebinding", &format!("{ns}-tenant")]);
-        kubectl(&["delete", "pv", &format!("{ns}-volume"), "--wait=false"]);
-        kubectl(&["delete", "namespace", &other, "--wait=false"]);
-    }
-    Ok(())
-}
-
-async fn app_destroy_plan(app: &spelter::App) -> Result<String> {
-    Ok(app
-        .plan_destroy(&Options::stage("test"))
-        .await?
-        .render(false))
-}
-
-/// Finding 4 of the guarantee review. A definition takes its custom
-/// resources, and nothing that names the definition itself as owner: the
-/// API server does not honour `Orphan` on a definition's deletion, so
-/// Spelter sets the `orphan` finalizer on it first. A ClusterRole that
-/// names the definition as owner stays.
-#[tokio::test]
-#[ignore = "scripts/check kubernetes"]
-async fn a_definition_leaves_what_names_it_as_owner() -> Result<()> {
-    let group = format!("leaves{}.spelter.test", std::process::id());
-    let crd = format!("widgets.{group}");
-    let role = format!("{group}-editor");
-    let state = MemoryState::new();
-    let options = Options::stage("test");
-    let app = |with: bool| {
-        let group = group.clone();
-        test_stack("leaves", state.clone())
-            .program(move |cx| {
-                let group = group.clone();
-                async move {
-                    if with {
-                        cx.add(
-                            Object::new(
-                                "widgets",
-                                Manifest::new(json!({"apiVersion":"apiextensions.k8s.io/v1",
-                                    "kind":"CustomResourceDefinition",
-                                    "metadata":{"name":format!("widgets.{group}")},
-                                    "spec":{"group":group,"scope":"Namespaced",
-                                        "names":{"plural":"widgets","singular":"widget","kind":"Widget"},
-                                        "versions":[{"name":"v1","served":true,"storage":true,
-                                            "schema":{"openAPIV3Schema":{"type":"object",
-                                                "x-kubernetes-preserve-unknown-fields":true}}}]}}))?,
-                            )
-                            .destroy(),
-                        );
-                    }
-                    Ok(())
-                }
-            })
-    };
-    app(true).deploy(&options).await?;
-    create(
-        &json!({"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRole",
-        "metadata":{"name":role,
-            "ownerReferences":owned_by_cluster("apiextensions.k8s.io/v1", "CustomResourceDefinition", "crd", &crd)},
-        "rules":[]}),
-    );
-    let shown = app(false).plan(&options).await?.render(false);
-    assert!(!shown.contains(&role), "{shown}");
-    app(false).deploy(&options).await?;
-    assert!(kubectl(&["get", "crd", &crd, "--ignore-not-found"]).is_empty());
-    std::thread::sleep(std::time::Duration::from_secs(5));
-    assert!(!kubectl(&["get", "clusterrole", &role, "--ignore-not-found"]).is_empty());
-    kubectl(&["delete", "clusterrole", &role]);
-    Ok(())
-}
-
-/// Finding 3 of the guarantee review. An admission policy that loosens a
-/// field the API server also defaults, and the program does not declare,
-/// is refused, as one that changes a declared field is: the defaults
-/// Spelter knows stay authoritative, and only fields with no known
-/// default are learned from the server's dry run, which went through the
-/// same admission.
 #[tokio::test]
 #[ignore = "scripts/check kubernetes"]
 async fn a_policy_that_changes_a_known_default_is_refused() -> Result<()> {
@@ -841,13 +594,9 @@ async fn a_policy_that_changes_a_known_default_is_refused() -> Result<()> {
     };
     let state = MemoryState::new();
     let app = |mode: &'static str| {
-        let name = ns.clone();
-        test_stack("loosened", state.clone()).program(move |cx| {
-            let name = name.clone();
-            async move {
-                Namespace::existing(&cx, name).apply("web", web(mode))?;
-                Ok(())
-            }
+        namespaced("loosened", state.clone(), &ns, move |cx, name| {
+            Namespace::existing(&cx, name).apply("web", web(mode))?;
+            Ok(())
         })
     };
     let options = Options::stage("test");

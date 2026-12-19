@@ -22,7 +22,7 @@ fn widget(name: &str, ns: &str, group: &str) -> Value {
 
 /// A StatefulSet with one claim template, `files`, whose claims go with
 /// it when `when_deleted` says Delete.
-fn stateful_set(when_deleted: Option<&str>) -> Value {
+pub(super) fn stateful_set(when_deleted: Option<&str>) -> Value {
     let labels = json!({"app":"db"});
     let mut value = json!({"apiVersion":"apps/v1","kind":"StatefulSet",
         "metadata":{"name":"db"},
@@ -43,10 +43,6 @@ fn gone(ns: &str, object: &str) -> bool {
     !present(ns, object)
 }
 
-/// Finding 1, a definition. Deleting a CustomResourceDefinition deletes
-/// every custom resource of it. One the plan keeps refuses the deletion,
-/// naming both, and nothing goes. One the stack does not declare goes only
-/// with the program's word on the definition, and the plan names it.
 #[tokio::test]
 #[ignore = "scripts/check kubernetes"]
 async fn a_definition_takes_its_custom_resources_and_refuses_one_it_keeps() -> Result<()> {
@@ -114,10 +110,6 @@ async fn a_definition_takes_its_custom_resources_and_refuses_one_it_keeps() -> R
     Ok(())
 }
 
-/// Finding 1, a StatefulSet that deletes its claims. One the program keeps
-/// refuses the deletion, naming both; once forgotten, it goes only with the
-/// program's word on the StatefulSet, named with the data and the volume
-/// it takes.
 #[tokio::test]
 #[ignore = "scripts/check kubernetes"]
 async fn a_stateful_set_that_deletes_its_claims_refuses_one_it_keeps() -> Result<()> {
@@ -126,17 +118,13 @@ async fn a_stateful_set_that_deletes_its_claims_refuses_one_it_keeps() -> Result
     let state = MemoryState::new();
     let options = Options::stage("test");
     let app = |declared: bool| {
-        let name = ns.clone();
-        test_stack("stsclaims", state.clone()).program(move |cx| {
-            let name = name.clone();
-            async move {
-                let ns = Namespace::existing(&cx, name);
-                if declared {
-                    ns.apply("files", claim("files-db-0"))?;
-                }
-                ns.apply_with("db", stateful_set(Some("Delete")), RemovalPolicy::Destroy)?;
-                Ok(())
+        namespaced("stsclaims", state.clone(), &ns, move |cx, name| {
+            let ns = Namespace::existing(&cx, name);
+            if declared {
+                ns.apply("files", claim("files-db-0"))?;
             }
+            ns.apply_with("db", stateful_set(Some("Delete")), RemovalPolicy::Destroy)?;
+            Ok(())
         })
     };
     app(true).deploy(&options).await?;
@@ -181,15 +169,7 @@ async fn a_stateful_set_that_deletes_its_claims_refuses_one_it_keeps() -> Result
         )),
         "{shown}"
     );
-    let volume = kubectl(&[
-        "-n",
-        &ns,
-        "get",
-        "pvc",
-        "files-db-0",
-        "-o",
-        "jsonpath={.spec.volumeName}",
-    ]);
+    let volume = in_ns(&ns, "get pvc files-db-0 -o jsonpath={.spec.volumeName}");
     // One disk is one loss, said where the data is: on the volume's line,
     // and not on the claim's.
     assert!(
@@ -207,10 +187,6 @@ async fn a_stateful_set_that_deletes_its_claims_refuses_one_it_keeps() -> Result
     Ok(())
 }
 
-/// Finding 1, a claim an object owns, as an operator's database owns its
-/// claim. Removing the object would have Kubernetes collect the claim: the
-/// plan is refused, naming it, until the program says on the object that it
-/// may go with what it holds; then the plan names the claim, and it goes.
 #[tokio::test]
 #[ignore = "scripts/check kubernetes"]
 async fn a_claim_an_object_owns_goes_with_it_only_with_the_programs_word() -> Result<()> {
@@ -281,10 +257,6 @@ async fn a_claim_an_object_owns_goes_with_it_only_with_the_programs_word() -> Re
     Ok(())
 }
 
-/// Finding 2. Taking back a namespace this stage kept is one write: when
-/// the cluster refuses it, the namespace is as it was, and once the cluster
-/// allows it, `--adopt` takes it back. A policy that refuses the dry run
-/// too refuses the plan, before anything is written.
 #[tokio::test]
 #[ignore = "scripts/check kubernetes"]
 async fn a_take_back_the_cluster_refuses_leaves_the_object_as_it_was() -> Result<()> {
@@ -404,10 +376,6 @@ async fn a_take_back_the_cluster_refuses_leaves_the_object_as_it_was() -> Result
     Ok(())
 }
 
-/// Finding 3. Another stack's object that someone recreated by hand keeps
-/// its annotations and loses the record of who set them. The annotations
-/// still say whose it is: it is refused while planning, with `--adopt` and
-/// without, and nothing else of the deploy is written.
 #[tokio::test]
 #[ignore = "scripts/check kubernetes"]
 async fn another_stacks_object_recreated_by_hand_is_refused_while_planning() -> Result<()> {
@@ -419,22 +387,17 @@ async fn another_stacks_object_recreated_by_hand_is_refused_while_planning() -> 
         ..Options::stage("test")
     };
     let stack = |name: &'static str, side: bool| {
-        let namespace = ns.clone();
-        test_stack(name, MemoryState::new()).program(move |cx| {
-            let namespace = namespace.clone();
-            async move {
-                let ns = Namespace::existing(&cx, namespace);
-                if side {
-                    ns.config_map("side", [("a", "b")])?;
-                }
-                ns.config_map("shared", [("a", "b")])?;
-                Ok(())
+        namespaced(name, MemoryState::new(), &ns, move |cx, namespace| {
+            let ns = Namespace::existing(&cx, namespace);
+            if side {
+                ns.config_map("side", [("a", "b")])?;
             }
+            ns.config_map("shared", [("a", "b")])?;
+            Ok(())
         })
     };
     stack("first", false).deploy(&options).await?;
-    let mut exported: Value =
-        serde_json::from_str(&kubectl(&["-n", &ns, "get", "cm", "shared", "-o", "json"]))?;
+    let mut exported: Value = serde_json::from_str(&in_ns(&ns, "get cm shared -o json"))?;
     for field in [
         "uid",
         "resourceVersion",
@@ -443,7 +406,7 @@ async fn another_stacks_object_recreated_by_hand_is_refused_while_planning() -> 
     ] {
         exported["metadata"].as_object_mut().unwrap().remove(field);
     }
-    kubectl(&["-n", &ns, "delete", "cm", "shared"]);
+    in_ns(&ns, "delete cm shared");
     create(&exported);
     let second = stack("second", true);
     for options in [&options, &adopting] {
@@ -456,12 +419,6 @@ async fn another_stacks_object_recreated_by_hand_is_refused_while_planning() -> 
     Ok(())
 }
 
-/// What someone made in a namespace goes with it, named, and what holds
-/// data goes only with the program's word on the namespace: a Secret, a
-/// StatefulSet and a custom resource made by hand are named and go; the
-/// StatefulSet's claim holds data, so without the word the destroy is
-/// refused, saying so, and a plan that turns retention off says so first.
-/// What Kubernetes makes by itself is not named.
 #[tokio::test]
 #[ignore = "scripts/check kubernetes"]
 async fn what_someone_made_in_a_namespace_is_named_and_data_needs_the_word() -> Result<()> {
@@ -470,20 +427,16 @@ async fn what_someone_made_in_a_namespace_is_named_and_data_needs_the_word() -> 
     let state = MemoryState::new();
     let options = Options::stage("test");
     let app = |removal: Option<RemovalPolicy>| {
-        let name = ns.clone();
-        test_stack("undeclared", state.clone()).program(move |cx| {
-            let name = name.clone();
-            async move {
-                let ns = Namespace::dedicated(&cx, name)?;
-                let ns = match removal {
-                    Some(RemovalPolicy::Destroy) => ns.destroy(),
-                    Some(RemovalPolicy::Retain) => ns.retain(),
-                    Some(RemovalPolicy::Protect) => ns.protect(),
-                    None => ns,
-                };
-                ns.config_map("page", [("greeting", "hello")])?;
-                Ok(())
-            }
+        namespaced("undeclared", state.clone(), &ns, move |cx, name| {
+            let ns = Namespace::dedicated(&cx, name)?;
+            let ns = match removal {
+                Some(RemovalPolicy::Destroy) => ns.destroy(),
+                Some(RemovalPolicy::Retain) => ns.retain(),
+                Some(RemovalPolicy::Protect) => ns.protect(),
+                None => ns,
+            };
+            ns.config_map("page", [("greeting", "hello")])?;
+            Ok(())
         })
     };
     app(Some(RemovalPolicy::Retain)).deploy(&options).await?;
@@ -497,41 +450,19 @@ async fn what_someone_made_in_a_namespace_is_named_and_data_needs_the_word() -> 
         "--timeout=120s",
     ]);
     create(&widget("theirs", &ns, &group));
-    kubectl(&[
-        "-n",
-        &ns,
-        "create",
-        "secret",
-        "generic",
-        "token",
-        "--from-literal=a=b",
-    ]);
+    in_ns(&ns, "create secret generic token --from-literal=a=b");
     let mut set = stateful_set(None);
     set["metadata"]["namespace"] = json!(ns);
     create(&set);
     wait_for("the StatefulSet's claim to be bound", || {
-        kubectl(&[
-            "-n",
+        in_ns(
             &ns,
-            "get",
-            "pvc",
-            "files-db-0",
-            "--ignore-not-found",
-            "-o",
-            "jsonpath={.status.phase}",
-        ]) == "Bound"
+            "get pvc files-db-0 --ignore-not-found -o jsonpath={.status.phase}",
+        ) == "Bound"
     });
     let volume = format!(
         "core/PersistentVolume/-/{}",
-        kubectl(&[
-            "-n",
-            &ns,
-            "get",
-            "pvc",
-            "files-db-0",
-            "-o",
-            "jsonpath={.spec.volumeName}",
-        ])
+        in_ns(&ns, "get pvc files-db-0 -o jsonpath={.spec.volumeName}")
     );
     let named = [
         format!("core/Secret/{ns}/token"),
@@ -621,10 +552,6 @@ async fn what_someone_made_in_a_namespace_is_named_and_data_needs_the_word() -> 
     Ok(())
 }
 
-/// Finding 9. Deleting a claim deletes the volume bound to it when the
-/// volume's reclaim policy is Delete. A volume the plan keeps refuses the
-/// claim's deletion, naming both; one the stack does not declare goes with
-/// the claim the program let go, and the plan names it.
 #[tokio::test]
 #[ignore = "scripts/check kubernetes"]
 async fn a_volume_a_claim_deletes_is_kept_or_named() -> Result<()> {
@@ -662,15 +589,10 @@ async fn a_volume_a_claim_deletes_is_kept_or_named() -> Result<()> {
     };
     app(true, true).deploy(&options).await?;
     let phase = |claim: &str| {
-        kubectl(&[
-            "-n",
+        in_ns(
             &ns,
-            "get",
-            "pvc",
-            claim,
-            "-o",
-            "jsonpath={.status.phase}",
-        ])
+            &format!("get pvc {claim} -o jsonpath={{.status.phase}}"),
+        )
     };
     wait_for("the claim to bind its volume", || phase("bound") == "Bound");
     let error = app(false, true)
@@ -702,16 +624,8 @@ async fn a_volume_a_claim_deletes_is_kept_or_named() -> Result<()> {
         &format!("--overrides={overrides}"),
     ]);
     wait_for("the claim to be bound", || phase("later") == "Bound");
-    kubectl(&["-n", &ns, "delete", "pod", "binder", "--wait=false"]);
-    let made = kubectl(&[
-        "-n",
-        &ns,
-        "get",
-        "pvc",
-        "later",
-        "-o",
-        "jsonpath={.spec.volumeName}",
-    ]);
+    in_ns(&ns, "delete pod binder --wait=false");
+    let made = in_ns(&ns, "get pvc later -o jsonpath={.spec.volumeName}");
     let plan = app(true, false).plan(&options).await?;
     let shown = plan.render(false);
     // The volume holds the data, and says it; the claim does not.
@@ -731,11 +645,6 @@ async fn a_volume_a_claim_deletes_is_kept_or_named() -> Result<()> {
     Ok(())
 }
 
-/// Finding 7. A deployer that may not list one kind of object cannot see
-/// all that a namespace would take: the plan does not fail on it, it is
-/// refused, saying what could not be read, unless the program said the
-/// namespace may go with whatever it holds; then the plan says that what
-/// could not be read goes too.
 #[tokio::test]
 #[ignore = "scripts/check kubernetes"]
 async fn what_the_deployer_may_not_list_needs_the_programs_word() -> Result<()> {
@@ -767,7 +676,7 @@ async fn what_the_deployer_may_not_list_needs_the_programs_word() -> Result<()> 
         &json!({"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRole",
         "metadata":{"name":deployer},"rules":rules}),
     );
-    kubectl(&["-n", "default", "create", "serviceaccount", &deployer]);
+    in_ns("default", &format!("create serviceaccount {deployer}"));
     kubectl(&[
         "create",
         "clusterrolebinding",
@@ -777,14 +686,7 @@ async fn what_the_deployer_may_not_list_needs_the_programs_word() -> Result<()> 
         "--serviceaccount",
         &format!("default:{deployer}"),
     ]);
-    let token = kubectl(&[
-        "-n",
-        "default",
-        "create",
-        "token",
-        &deployer,
-        "--duration=1h",
-    ]);
+    let token = in_ns("default", &format!("create token {deployer} --duration=1h"));
     let cluster: Value = serde_json::from_str(&kubectl(&[
         "config", "view", "--raw", "--minify", "-o", "json",
     ]))?;
@@ -904,27 +806,20 @@ async fn what_the_deployer_may_not_list_needs_the_programs_word() -> Result<()> 
     });
     kubectl(&["delete", "clusterrolebinding", &deployer]);
     kubectl(&["delete", "clusterrole", &deployer]);
-    kubectl(&["-n", "default", "delete", "serviceaccount", &deployer]);
+    in_ns("default", &format!("delete serviceaccount {deployer}"));
     kubectl(&["delete", "crd", &format!("widgets.{group}"), "--wait=false"]);
     Ok(())
 }
 
-/// A namespace that Spelter did not write takes everything in it with it,
-/// so it is never taken over, with `--adopt` or without, and nothing of the
-/// deploy is written.
 #[tokio::test]
 #[ignore = "scripts/check kubernetes"]
 async fn a_namespace_spelter_did_not_write_is_never_taken() -> Result<()> {
     let ns = format!("notmine-{}", std::process::id());
     kubectl(&["create", "namespace", &ns]);
-    let name = ns.clone();
-    let app = test_stack("notmine", MemoryState::new()).program(move |cx| {
-        let name = name.clone();
-        async move {
-            let ns = Namespace::dedicated(&cx, name)?;
-            ns.config_map("page", [("greeting", "hello")])?;
-            Ok(())
-        }
+    let app = namespaced("notmine", MemoryState::new(), &ns, move |cx, name| {
+        let ns = Namespace::dedicated(&cx, name)?;
+        ns.config_map("page", [("greeting", "hello")])?;
+        Ok(())
     });
     let adopting = Options {
         adopt: true,
@@ -943,34 +838,18 @@ async fn a_namespace_spelter_did_not_write_is_never_taken() -> Result<()> {
     Ok(())
 }
 
-/// What goes with an object is read only for the object of the generation
-/// a plan deletes. A namespace whose owner annotation someone changed is
-/// no longer this stage's: the plan says so, and does not list what is in
-/// it as if its deletion would take it.
 #[tokio::test]
 #[ignore = "scripts/check kubernetes"]
 async fn a_namespace_no_longer_ours_is_refused_for_that_not_for_what_it_holds() -> Result<()> {
     let ns = format!("changed-{}", std::process::id());
-    let name = ns.clone();
-    let app = test_stack("changed", MemoryState::new()).program(move |cx| {
-        let name = name.clone();
-        async move {
-            let ns = Namespace::dedicated(&cx, name)?;
-            ns.config_map("page", [("greeting", "hello")])?;
-            Ok(())
-        }
+    let app = namespaced("changed", MemoryState::new(), &ns, move |cx, name| {
+        let ns = Namespace::dedicated(&cx, name)?;
+        ns.config_map("page", [("greeting", "hello")])?;
+        Ok(())
     });
     let options = Options::stage("test");
     app.deploy(&options).await?;
-    kubectl(&[
-        "-n",
-        &ns,
-        "create",
-        "secret",
-        "generic",
-        "token",
-        "--from-literal=a=b",
-    ]);
+    in_ns(&ns, "create secret generic token --from-literal=a=b");
     kubectl(&[
         "annotate",
         "namespace",
@@ -985,54 +864,25 @@ async fn a_namespace_no_longer_ours_is_refused_for_that_not_for_what_it_holds() 
     Ok(())
 }
 
-/// A saved plan that deletes a namespace applies as it was reviewed. What
-/// is in the namespace is read again when the plan is applied, in another
-/// process or later, and is said in the same order every time, whatever
-/// order the cluster's kinds are discovered in.
 #[tokio::test]
 #[ignore = "scripts/check kubernetes"]
 async fn a_saved_plan_that_deletes_a_namespace_applies_as_reviewed() -> Result<()> {
     let ns = format!("saved-{}", std::process::id());
-    let name = ns.clone();
-    let app = test_stack("saved", MemoryState::new()).program(move |cx| {
-        let name = name.clone();
-        async move {
-            let ns = Namespace::dedicated(&cx, name)?.destroy();
-            ns.config_map("page", [("greeting", "hello")])?;
-            Ok(())
-        }
+    let app = namespaced("saved", MemoryState::new(), &ns, move |cx, name| {
+        let ns = Namespace::dedicated(&cx, name)?.destroy();
+        ns.config_map("page", [("greeting", "hello")])?;
+        Ok(())
     });
     let options = Options::stage("test");
     app.deploy(&options).await?;
     // Objects of several API groups, made by hand.
-    kubectl(&[
-        "-n",
+    in_ns(&ns, "create secret generic token --from-literal=a=b");
+    in_ns(&ns, "create role reader --verb=get --resource=pods");
+    in_ns(
         &ns,
-        "create",
-        "secret",
-        "generic",
-        "token",
-        "--from-literal=a=b",
-    ]);
-    kubectl(&[
-        "-n",
-        &ns,
-        "create",
-        "role",
-        "reader",
-        "--verb=get",
-        "--resource=pods",
-    ]);
-    kubectl(&[
-        "-n",
-        &ns,
-        "create",
-        "poddisruptionbudget",
-        "budget",
-        "--selector=app=x",
-        "--min-available=1",
-    ]);
-    kubectl(&["-n", &ns, "create", "serviceaccount", "builder"]);
+        "create poddisruptionbudget budget --selector=app=x --min-available=1",
+    );
+    in_ns(&ns, "create serviceaccount builder");
     create(
         &json!({"apiVersion":"networking.k8s.io/v1","kind":"NetworkPolicy",
         "metadata":{"name":"quiet","namespace":ns},"spec":{"podSelector":{}}}),

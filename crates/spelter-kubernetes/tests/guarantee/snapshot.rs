@@ -26,11 +26,11 @@ pub struct Obj {
     pub kind: String,
     /// The plural resource name, for kubectl.
     pub resource: String,
-    pub version: String,
     pub ns: Option<String>,
     pub name: String,
     pub owners: Vec<Owner>,
     pub deleting: bool,
+    pub reclaiming: bool,
     pub finalizers: Vec<String>,
     pub labels: BTreeMap<String, String>,
     /// The `spelter.run/stack` annotation.
@@ -55,50 +55,6 @@ impl Obj {
             self.ns.as_deref().unwrap_or("-"),
             self.name
         )
-    }
-
-    pub async fn record_adoption(&mut self, client: Client) {
-        use futures_util::{TryStreamExt, pin_mut};
-        use kube::api::{WatchEvent, WatchParams};
-        let resource = match (self.group.as_str(), self.kind.as_str()) {
-            ("", "Pod") => ApiResource::erase::<k8s_openapi::api::core::v1::Pod>(&()),
-            ("apps", "ReplicaSet") => {
-                ApiResource::erase::<k8s_openapi::api::apps::v1::ReplicaSet>(&())
-            }
-            _ => return,
-        };
-        let Some(ns) = &self.ns else { return };
-        let api = Api::<DynamicObject>::namespaced_with(client, ns, &resource);
-        let params = WatchParams::default()
-            .fields(&format!("metadata.name={}", self.name))
-            .timeout(5);
-        let Ok(stream) = api.watch(&params, &self.version).await else {
-            return;
-        };
-        pin_mut!(stream);
-        while let Ok(Some(event)) = stream.try_next().await {
-            let item = match event {
-                WatchEvent::Modified(item) | WatchEvent::Deleted(item) => item,
-                _ => continue,
-            };
-            if item.metadata.uid.as_deref() != Some(&self.uid) {
-                break;
-            }
-            if let Some(owner) = item
-                .metadata
-                .owner_references
-                .into_iter()
-                .flatten()
-                .find(|r| r.controller == Some(true))
-            {
-                self.owners.push(Owner {
-                    uid: owner.uid,
-                    kind: owner.kind,
-                    controller: true,
-                });
-                break;
-            }
-        }
     }
 
     pub fn label(&self, key: &str) -> Option<&str> {
@@ -211,6 +167,7 @@ pub async fn take(client: &Client) -> Snapshot {
     }))
     .await;
     let mut claims: BTreeMap<String, (String, String)> = BTreeMap::new();
+    let mut reclaiming = BTreeSet::new();
     if let Ok(volumes) = Api::<PersistentVolume>::all(client.clone())
         .list(&ListParams::default())
         .await
@@ -220,6 +177,14 @@ pub async fn take(client: &Client) -> Snapshot {
                 v.metadata.uid.clone(),
                 v.spec.as_ref().and_then(|s| s.claim_ref.clone()),
             ) {
+                if v.status.as_ref().and_then(|s| s.phase.as_deref()) == Some("Released")
+                    && v.spec
+                        .as_ref()
+                        .and_then(|s| s.persistent_volume_reclaim_policy.as_deref())
+                        == Some("Delete")
+                {
+                    reclaiming.insert(uid.clone());
+                }
                 claims.insert(
                     uid,
                     (
@@ -260,7 +225,6 @@ pub async fn take(client: &Client) -> Snapshot {
                 uid.clone(),
                 Obj {
                     uid: uid.clone(),
-                    version: meta.resource_version.clone().unwrap_or_default(),
                     group: resource.group.clone(),
                     kind: resource.kind.clone(),
                     resource: if resource.group.is_empty() {
@@ -288,6 +252,7 @@ pub async fn take(client: &Client) -> Snapshot {
                         .as_ref()
                         .and_then(|a| a.get("spelter.run/stack").cloned()),
                     claim: claims.get(&uid).cloned(),
+                    reclaiming: reclaiming.contains(&uid),
                     parent: parents.get(&uid).cloned(),
                 },
             );
@@ -416,12 +381,6 @@ impl Watcher {
         }
     }
 
-    /// A snapshot once what `belongs` selects has settled: the same
-    /// objects for `quiet`, over three reads at least, and none being
-    /// deleted, and `done` holds of them, or they have stayed the same for
-    /// twenty seconds whatever `done` says. What else the cluster does
-    /// meanwhile does not matter: the garbage collector and a volume's
-    /// provisioner take their time when many scenarios run at once.
     pub async fn settled(
         &self,
         limit: u64,
@@ -442,15 +401,11 @@ impl Watcher {
                 .filter(|o| o.kind != "Lease")
                 .map(|o| o.uid.clone())
                 .collect();
-            let deleting = mine.clone().any(|o| o.deleting);
+            let deleting = mine.clone().any(|o| o.deleting || o.reclaiming);
             match &last {
                 Some((before, from)) if *before == ids && !deleting => {
                     same += 1;
-                    let still = from.elapsed();
-                    if same >= 2
-                        && still >= quiet
-                        && (done(&taken.objects) || still >= Duration::from_secs(20))
-                    {
+                    if same >= 2 && from.elapsed() >= quiet && done(&taken.objects) {
                         return taken;
                     }
                 }
@@ -461,7 +416,7 @@ impl Watcher {
             }
             if start.elapsed() > Duration::from_secs(limit) {
                 let stuck: Vec<String> = mine
-                    .filter(|o| o.deleting)
+                    .filter(|o| o.deleting || o.reclaiming)
                     .map(|o| o.address())
                     .take(5)
                     .collect();

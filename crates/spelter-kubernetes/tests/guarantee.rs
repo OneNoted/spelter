@@ -109,6 +109,21 @@ pub fn kubectl_stdin(args: &[&str], input: &str) -> (bool, String, String) {
 /// Replace `$uid:<resource>:<namespace or ->:<name>` with that object's UID.
 pub fn resolve(value: &mut Value) {
     match value {
+        Value::String(s) if s.starts_with("$first:") => {
+            let parts: Vec<_> = s.split(':').collect();
+            let path = format!("jsonpath={{.items[0].metadata.{}}}", parts[3]);
+            let (ok, out, err) = kubectl(&[
+                "-n",
+                parts[2],
+                "get",
+                parts[1],
+                "--sort-by=.metadata.name",
+                "-o",
+                &path,
+            ]);
+            assert!(ok && !out.is_empty(), "resolving {s}: {err}");
+            *s = out.trim().into();
+        }
         Value::String(s) if s.starts_with("$uid:") => {
             let parts: Vec<&str> = s.trim_start_matches("$uid:").splitn(3, ':').collect();
             let (resource, ns, name) = (parts[0], parts[1], parts[2]);
@@ -359,10 +374,6 @@ pub enum Step {
     /// Make a claim bound: a pod mounts it until it is, then goes.
     Bind(String, String),
     Kubectl(Vec<String>),
-    /// Wait until a definition is established, and no longer: the garbage
-    /// collector may not watch its kind yet, and what a plan does must
-    /// hold all the same.
-    Established(String),
     /// Deploy as another stack, with a state of its own.
     DeployAs(String, Vec<Decl>),
     DeployStage(String, Vec<Decl>),
@@ -376,10 +387,6 @@ pub enum Step {
     /// A controller: once `resource/name` in `ns` is being deleted, delete
     /// `victim/victim_name` in `victim_ns`, then remove the finalizers.
     Controller(String, String, String, String, String, String),
-    /// Create the object owned by the first `resource` in `ns`.
-    OwnedByFirst(String, String, String, String, Value),
-    /// Create the object owned by the oldest `resource` in `ns`.
-    OwnedByOldest(String, String, String, String, Value),
 }
 
 #[derive(Clone, Debug)]
@@ -401,7 +408,7 @@ pub struct Scenario {
     pub name: String,
     pub tag: String,
     pub bound: Option<(usize, bool)>,
-    pub check_files: bool,
+    pub check_files: Option<bool>,
     pub setup: Vec<Step>,
     pub op: Op,
     pub expect: &'static str,
@@ -478,13 +485,29 @@ impl spelter::Approver for Recorder {
 /// tag: it runs on a thread of its own.
 static CONTROLLERS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 
+fn field(ns: &str, resource: &str, path: &str) -> (bool, String, String) {
+    kubectl(&[
+        "-n",
+        ns,
+        "get",
+        resource,
+        "-o",
+        &format!("jsonpath={{{path}}}"),
+    ])
+}
+
 pub async fn run_step(stack: &str, state: &MemoryState, step: &Step, log: &mut String) {
     match step {
-        Step::Deploy(decls) => {
-            let result = app(stack, state, decls.clone())
-                .deploy(&Options::stage(STAGE))
-                .await;
-            if let Err(error) = result {
+        Step::Deploy(decls) | Step::DeployAs(_, decls) | Step::DeployStage(_, decls) => {
+            let (app, stage) = match step {
+                Step::DeployAs(other, _) => (app(other, &MemoryState::new(), decls.clone()), STAGE),
+                Step::DeployStage(stage, _) => (
+                    app(stack, &MemoryState::new(), decls.clone()),
+                    stage.as_str(),
+                ),
+                _ => (app(stack, state, decls.clone()), STAGE),
+            };
+            if let Err(error) = app.deploy(&Options::stage(stage)).await {
                 log.push_str(&format!("SETUP DEPLOY FAILED: {error}\n"));
             }
         }
@@ -545,15 +568,7 @@ pub async fn run_step(stack: &str, state: &MemoryState, step: &Step, log: &mut S
             }
             let start = Instant::now();
             loop {
-                let (_, phase, _) = kubectl(&[
-                    "-n",
-                    ns,
-                    "get",
-                    "pvc",
-                    claim,
-                    "-o",
-                    "jsonpath={.status.phase}",
-                ]);
+                let (_, phase, _) = field(ns, &format!("pvc/{claim}"), ".status.phase");
                 if phase == "Bound" {
                     break;
                 }
@@ -573,43 +588,6 @@ pub async fn run_step(stack: &str, state: &MemoryState, step: &Step, log: &mut S
             let (ok, _, err) = kubectl(&args);
             if !ok {
                 log.push_str(&format!("SETUP KUBECTL FAILED {args:?}: {err}\n"));
-            }
-        }
-        Step::Established(definition) => {
-            let start = Instant::now();
-            loop {
-                let (ok, status, err) = kubectl(&[
-                    "get",
-                    &format!("crd/{definition}"),
-                    "-o",
-                    r#"jsonpath={.status.conditions[?(@.type=="Established")].status}"#,
-                ]);
-                if ok && status == "True" {
-                    break;
-                }
-                if start.elapsed() >= Duration::from_secs(60) {
-                    log.push_str(&format!(
-                        "SETUP WAIT FAILED for {definition}: {status} {err}\n"
-                    ));
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            }
-        }
-        Step::DeployAs(other, decls) => {
-            let result = app(other, &MemoryState::new(), decls.clone())
-                .deploy(&Options::stage(STAGE))
-                .await;
-            if let Err(error) = result {
-                log.push_str(&format!("SETUP DEPLOY FAILED: {error}\n"));
-            }
-        }
-        Step::DeployStage(stage, decls) => {
-            let result = app(stack, &MemoryState::new(), decls.clone())
-                .deploy(&Options::stage(stage.clone()))
-                .await;
-            if let Err(error) = result {
-                log.push_str(&format!("SETUP DEPLOY FAILED: {error}\n"));
             }
         }
         Step::DeployInterrupted(decls, millis) => {
@@ -653,15 +631,11 @@ pub async fn run_step(stack: &str, state: &MemoryState, step: &Step, log: &mut S
             std::thread::spawn(move || {
                 let start = Instant::now();
                 while start.elapsed() < Duration::from_secs(600) {
-                    let (ok, out, _) = kubectl(&[
-                        "-n",
+                    let (ok, out, _) = field(
                         &ns,
-                        "get",
-                        &resource,
-                        &name,
-                        "-o",
-                        "jsonpath={.metadata.deletionTimestamp}",
-                    ]);
+                        &format!("{resource}/{name}"),
+                        ".metadata.deletionTimestamp",
+                    );
                     if !ok {
                         return;
                     }
@@ -698,44 +672,6 @@ pub async fn run_step(stack: &str, state: &MemoryState, step: &Step, log: &mut S
                     std::thread::sleep(Duration::from_millis(300));
                 }
             });
-        }
-        Step::OwnedByFirst(ns, resource, api_version, kind, value)
-        | Step::OwnedByOldest(ns, resource, api_version, kind, value) => {
-            let sort = if matches!(step, Step::OwnedByOldest(..)) {
-                "--sort-by=.metadata.creationTimestamp"
-            } else {
-                "--sort-by=.metadata.name"
-            };
-            let (_, name, _) = kubectl(&[
-                "-n",
-                ns,
-                "get",
-                resource,
-                sort,
-                "-o",
-                "jsonpath={.items[0].metadata.name}",
-            ]);
-            let (_, uid, _) = kubectl(&[
-                "-n",
-                ns,
-                "get",
-                resource,
-                sort,
-                "-o",
-                "jsonpath={.items[0].metadata.uid}",
-            ]);
-            if name.is_empty() || uid.is_empty() {
-                log.push_str(&format!(
-                    "SETUP OWNER NOT FOUND: the first {resource} in {ns}\n"
-                ));
-            }
-            let mut value = value.clone();
-            value["metadata"]["ownerReferences"] =
-                json!([{"apiVersion": api_version, "kind": kind, "name": name, "uid": uid}]);
-            let (ok, _, err) = kubectl_stdin(&["create", "-f", "-"], &value.to_string());
-            if !ok {
-                log.push_str(&format!("SETUP CREATE FAILED: {err}\n"));
-            }
         }
     }
 }
@@ -1460,6 +1396,8 @@ pub async fn run(watcher: &Watcher, scenario: &Scenario) -> Verdict {
                                 terminating.insert(claim.uid.clone());
                             }
                         }
+                        let saved = spelter::SavedPlan::read(serde_json::to_value(&saved).unwrap())
+                            .unwrap();
                         let result = reviewer
                             .apply_saved(&saved, saved.digest(), false)
                             .await
@@ -1479,7 +1417,7 @@ pub async fn run(watcher: &Watcher, scenario: &Scenario) -> Verdict {
             ),
         };
     let applied = outcome == "applied";
-    if applied && scenario.linger > 0 {
+    if !outcome.starts_with("refused:") && scenario.linger > 0 {
         tokio::time::sleep(Duration::from_secs(scenario.linger)).await;
     }
     // Until what the plan named has gone, if it applied.
@@ -1510,16 +1448,6 @@ pub async fn run(watcher: &Watcher, scenario: &Scenario) -> Verdict {
         judged.insert(uid.clone(), object.clone());
     }
     judged.retain(|uid, _| !replaced.contains(uid));
-    for (uid, object) in &mut judged {
-        if before.objects.contains_key(uid)
-            && !after.objects.contains_key(uid)
-            && matches!(object.kind.as_str(), "Pod" | "ReplicaSet")
-            && !controlled(object)
-            && object.stack.is_none()
-        {
-            object.record_adoption(client(&context()).await).await;
-        }
-    }
     let victims = victims(scenario, &judged);
     let mut verdict = compare(
         &tag,
@@ -1605,16 +1533,9 @@ pub async fn run(watcher: &Watcher, scenario: &Scenario) -> Verdict {
             }
         }
     }
-    if scenario.check_files {
+    if let Some(kept) = scenario.check_files {
         let ns = format!("{tag}-a");
-        let policy = kubectl(&[
-            "-n",
-            &ns,
-            "get",
-            "statefulset/db",
-            "-o",
-            "jsonpath={.spec.podManagementPolicy}",
-        ]);
+        let policy = field(&ns, "statefulset/db", ".spec.podManagementPolicy");
         if !policy.0 || policy.1 != "Parallel" {
             verdict
                 .unexpected
@@ -1622,19 +1543,17 @@ pub async fn run(watcher: &Watcher, scenario: &Scenario) -> Verdict {
         }
         for (index, value) in ["first", "second"].into_iter().enumerate() {
             let claim = format!("pvc/files-db-{index}");
-            let bound = kubectl(&["-n", &ns, "get", &claim, "-o", "jsonpath={.status.phase}"]);
-            let file = kubectl(&[
-                "-n",
-                &ns,
-                "exec",
-                &format!("db-{index}"),
-                "--",
-                "cat",
-                "/files/value",
-            ]);
-            if !bound.0 || bound.1 != "Bound" || !file.0 || file.1.trim() != value {
+            let bound = field(&ns, &claim, ".status.phase");
+            let check = if kept {
+                format!(r#"test "$(cat /files/value)" = {value}"#)
+            } else {
+                "test ! -e /files/value".into()
+            };
+            let pod = format!("db-{index}");
+            let file = kubectl(&["-n", &ns, "exec", &pod, "--", "sh", "-c", &check]);
+            if !bound.0 || bound.1 != "Bound" || !file.0 {
                 verdict.unexpected.push(format!(
-                    "{claim} lost its binding or contents: {bound:?} {file:?}"
+                    "{claim} expected Bound and {check}: {bound:?} {file:?}"
                 ));
             }
         }
@@ -1666,15 +1585,11 @@ pub async fn run(watcher: &Watcher, scenario: &Scenario) -> Verdict {
             .objects
             .values()
             .any(|o| o.ns.as_ref() == Some(&ns) && o.kind == "HorizontalPodAutoscaler");
-        let policy = kubectl(&[
-            "-n",
+        let policy = field(
             &ns,
-            "get",
-            "statefulset",
-            "db",
-            "-o",
-            "jsonpath={.spec.persistentVolumeClaimRetentionPolicy.whenScaled}",
-        ]);
+            "statefulset/db",
+            ".spec.persistentVolumeClaimRetentionPolicy.whenScaled",
+        );
         if present != scaler_first
             || !policy.0
             || policy.1 != if scaler_first { "Retain" } else { "Delete" }
@@ -1698,57 +1613,6 @@ pub async fn run(watcher: &Watcher, scenario: &Scenario) -> Verdict {
                 verdict
                     .unexpected
                     .push(format!("next plan must refuse {expected:?}"));
-            }
-            if !scaler_first && !verdict.broken() {
-                let mut consent = decls.clone();
-                for decl in &mut consent {
-                    if let Decl::Obj { json, pol, .. } = decl
-                        && json["kind"] == "HorizontalPodAutoscaler"
-                    {
-                        *pol = Some(Pol::Destroy);
-                    }
-                }
-                let recorder = Recorder::default();
-                let result = app(&stack, &state, consent)
-                    .deploy_with(&options, &recorder, &recorder)
-                    .await;
-                let final_plan = recorder.plans.lock().unwrap().first().cloned();
-                let gone = |snapshot: &Snapshot| {
-                    !snapshot.values().any(|o| expected.contains(&o.address()))
-                };
-                let end = watcher
-                    .settled(120, Duration::from_secs(4), mine, gone)
-                    .await;
-                let mut retry_objects = watcher.seen_between(after.at, end.at, mine);
-                retry_objects.extend(
-                    after
-                        .objects
-                        .iter()
-                        .map(|(uid, o)| (uid.clone(), o.clone())),
-                );
-                let second = compare(
-                    &tag,
-                    &after.objects,
-                    &retry_objects,
-                    &end.objects,
-                    final_plan.as_ref().map(|p| &p.0),
-                    result.is_ok(),
-                    &[],
-                );
-                if !final_plan.as_ref().is_some_and(|(json, _)| {
-                    said(json).named.into_keys().collect::<BTreeSet<_>>() == expected
-                }) || result.is_err()
-                    || second.broken()
-                {
-                    verdict.unexpected.push(format!(
-                        "consented retry: {:?} {}",
-                        result.err(),
-                        report(&second)
-                    ));
-                }
-                if let Some((_, text)) = final_plan {
-                    verdict.log.push_str(&text);
-                }
             }
         }
     }

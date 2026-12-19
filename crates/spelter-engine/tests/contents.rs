@@ -544,7 +544,7 @@ fn an_update_that_deletes_is_decided_as_a_deletion() {
                 .lines()
                 .find(|line| line.contains("would delete the object")),
             Some(
-                "Set: updating set would delete the object this plan declares as Set. Change Set so that its update keeps it, or stop declaring Set, so that it goes too"
+                "Set: this plan updates set but would delete the object it declares as Set. Change Set so that it leaves the object in place, or stop declaring Set, so that it goes too"
             ),
             "{refused}"
         );
@@ -556,7 +556,7 @@ fn an_update_that_deletes_is_decided_as_a_deletion() {
         .insert("set".into(), vec!["set-claim-1".into()]);
     assert_eq!(
         said(world.plan(&set(1, None))),
-        "Set: this plan updates set, which takes with it set-claim-1 (the data in its volume), which this stack does not declare. Say on Set that its update may delete what goes with it, or change the update so that it keeps it"
+        "Set: this plan updates set, which takes with it set-claim-1 (the data in its volume), which this stack does not declare. Say on Set that this write may delete what goes with it, or change the declaration to keep it"
     );
     assert!(world.cloud.get("set-claim-1").is_some());
     let plan = said(world.plan(&set(1, Some("destroy"))));
@@ -1194,6 +1194,21 @@ fn less_than_the_plan_showed_is_refused_unless_gone() {
         ),
         "{error}"
     );
+    world
+        .cloud
+        .state()
+        .extra
+        .insert("box".into(), vec!["loose".into()]);
+    let short = destroy_plan(&world).unwrap();
+    world.cloud.state().extra.clear();
+    world.cloud.state().short_answer = true;
+    let error = block_on(world.engine().apply(short, &ApproveAll))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("could not check every object the plan showed going"),
+        "{error}"
+    );
     assert!(world.cloud.get("box").is_some() && world.cloud.get("loose").is_some());
 }
 
@@ -1304,7 +1319,7 @@ fn an_update_that_takes_only_what_could_not_be_looked_into_needs_the_word() {
         .insert("set".into(), vec!["the widgets in set/locked".into()]);
     assert_eq!(
         said(world.plan(&set(1, None))),
-        "Set: this plan updates set, which takes with it what could not be looked into: the widgets in set/locked (this identity may not list them). Say on Set that its update may delete what goes with it, or change the update so that it keeps it"
+        "Set: this plan updates set, which takes with it what could not be looked into: the widgets in set/locked (this identity may not list them). Say on Set that this write may delete what goes with it, or change the declaration to keep it"
     );
     let plan = said(world.plan(&set(1, Some("destroy"))));
     assert!(
@@ -1355,7 +1370,7 @@ fn a_create_that_takes_is_decided_as_an_update() {
     let refused = said(world.plan(&document(json!([scaler.clone()]))));
     assert!(
         refused.starts_with(
-            "Scaler: this plan updates scaler, which takes with it set-claim-1 (the data in it)"
+            "Scaler: this plan creates scaler, which takes with it set-claim-1 (the data in it)"
         ),
         "{refused}"
     );
@@ -1422,27 +1437,32 @@ fn notes_survive_creation_and_adoption() {
 
 #[test]
 fn a_create_can_request_a_second_look_even_if_nothing_went_at_review() {
-    let world = World::new();
-    let plan = world
-        .plan(&document(json!([widget(
-            "Bound",
-            json!({"name":"bound","recheck":true})
-        )])))
-        .unwrap();
-    stray(&world, "disk", None);
-    world
-        .cloud
-        .state()
-        .takes
-        .insert("bound".into(), vec!["disk".into()]);
-    let error = block_on(world.engine().apply(plan, &ApproveAll))
-        .unwrap_err()
-        .to_string();
-    assert!(
-        error.contains("writing bound would now also delete disk"),
-        "{error}"
-    );
-    assert!(world.cloud.get("bound").is_none() && world.cloud.get("disk").is_some());
+    for unknown in [false, true] {
+        let world = World::new();
+        let plan = world
+            .plan(&document(json!([
+                widget("Base", json!({"name":"base","unknown":unknown})),
+                widget(
+                    "Bound",
+                    json!({"name":"bound","recheck":true,"label":common::reference("Base","name")})
+                )
+            ])))
+            .unwrap();
+        stray(&world, "disk", None);
+        world
+            .cloud
+            .state()
+            .takes
+            .insert("bound".into(), vec!["disk".into()]);
+        let error = block_on(world.engine().apply(plan, &ApproveAll))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("writing bound would now also delete disk"),
+            "{error}"
+        );
+        assert!(world.cloud.get("bound").is_none() && world.cloud.get("disk").is_some());
+    }
 }
 
 #[test]
