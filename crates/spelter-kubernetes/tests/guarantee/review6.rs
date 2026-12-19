@@ -780,6 +780,30 @@ pub(super) fn more(book: &mut Book) {
         "cannot list Pods",
     );
     restricted(book, "=pods");
+    book.next = 233;
+    let (t, a) = book.names();
+    let mut reader = reader(&t, &a);
+    reader["metadata"]["ownerReferences"] = json!([
+        owner("v1", "ConfigMap", "configmaps", &a, "gone", true),
+        map_owner(&a, "stay")
+    ]);
+    book.in_namespace(
+        "a kept second owner keeps the Pod mounting a claim",
+        vec![
+            Step::Deploy(vec![obj(
+                "gone",
+                Some(&a),
+                cm(&t, "gone", None, vec![]),
+                Some(Pol::Destroy),
+            )]),
+            Step::Create(cm(&t, "stay", Some(&a), vec![])),
+            Step::Create(pvc(&t, "data", Some(&a), vec![map_owner(&a, "gone")])),
+            Step::Create(reader),
+            ready(&a),
+        ],
+        Op::Deploy(vec![]),
+        "data cannot be deleted while core/ConfigMap/",
+    );
 }
 
 fn replace_set(book: &mut Book, initial: &str, policy: &str) {

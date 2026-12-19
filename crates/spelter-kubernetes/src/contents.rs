@@ -809,7 +809,12 @@ async fn read(client: Client, namespace: String) -> Result<Namespaced> {
 }
 
 impl Namespaced {
-    fn mounting(&self, claim: &str, going: &BTreeSet<String>) -> Result<Vec<Inside>> {
+    async fn mounting(
+        &self,
+        claim: &str,
+        going: &BTreeSet<String>,
+        taken: &mut Going,
+    ) -> Result<Vec<Inside>> {
         if self.unseen_owner("", "Pod") {
             return Err(Error::conflict(format!(
                 "cannot list Pods in namespace {} to check which mount claim {claim}. Grant list on pods before deleting it",
@@ -827,23 +832,12 @@ impl Namespaced {
             {
                 continue;
             }
-            let mut keeper = pod;
-            for _ in 0..self.objects.len() {
-                if !keeper.unnamed {
-                    break;
-                }
-                let Some(parent) = keeper
-                    .owners
-                    .iter()
-                    .find(|owner| owner.controller)
-                    .and_then(|owner| self.by_uid(&owner.uid))
-                else {
-                    keeper = pod;
-                    break;
-                };
-                keeper = parent;
+            if passes(pod) {
+                let outside = taken.outside(self, &[pod]).await;
+                keepers.extend(conditions(self, pod, &outside, going));
+            } else {
+                keepers.insert(pod.address.clone());
             }
-            keepers.insert(keeper.address.clone());
         }
         Ok(keepers.into_iter().map(Inside::at).collect())
     }
@@ -1070,7 +1064,7 @@ impl Going {
                 acts,
             });
             if !freely && object.group.is_empty() && object.kind == "PersistentVolumeClaim" {
-                for mut wait in read.mounting(&object.name, going)? {
+                for mut wait in read.mounting(&object.name, going, self).await? {
                     wait.with.push(object.address.clone());
                     self.waits.push(wait);
                 }
@@ -1468,7 +1462,7 @@ impl Kubernetes {
         &self,
         manifest: &crate::Manifest,
         live: &DynamicObject,
-        read: Option<&Namespaced>,
+        read: Option<(&Namespaced, &mut Going)>,
     ) -> Result<Vec<Inside>> {
         let client = self.session().await?.client.clone();
         match (manifest.group_version().0, manifest.kind()) {
@@ -1498,10 +1492,13 @@ impl Kubernetes {
                     _ => Vec::new(),
                 })
             }
-            ("", "PersistentVolumeClaim") => read.map_or_else(
-                || Ok(Vec::new()),
-                |r| r.mounting(manifest.name(), &BTreeSet::new()),
-            ),
+            ("", "PersistentVolumeClaim") => match read {
+                Some((read, taken)) => {
+                    read.mounting(manifest.name(), &BTreeSet::new(), taken)
+                        .await
+                }
+                None => Ok(Vec::new()),
+            },
             _ => Ok(Vec::new()),
         }
     }
@@ -1609,9 +1606,10 @@ impl Kubernetes {
                 // What could not be looked into in the namespace does not
                 // follow it: it is deleted so that only what is named goes.
                 spared = read.unseen.clone();
-                going
-                    .waits
-                    .extend(self.waits(manifest, &live, Some(read)).await?);
+                let waits = self
+                    .waits(manifest, &live, Some((read, &mut going)))
+                    .await?;
+                going.waits.extend(waits);
             }
         } else {
             going.waits = self.waits(manifest, &live, None).await?;
