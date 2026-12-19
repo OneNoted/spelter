@@ -291,7 +291,7 @@ pub(super) fn more(book: &mut Book) {
                 established(&t, "widgets"),
                 Step::Deploy(vec![
                     obj("db", Some(&a), stateful_set(&t, "db", 1, "Delete", "Retain"), Some(Pol::Destroy)),
-                    obj("web", Some(&a), deployment(&t, "web", true, "x"), Some(Pol::Destroy)),
+                    obj("web", Some(&a), deployment(&t, "web", true, "x"), None),
                     obj("run", Some(&a), super::job(&t, "run", "x"), None),
                 ]),
             ],

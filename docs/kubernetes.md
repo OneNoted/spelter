@@ -424,8 +424,8 @@ deletes along with it:
   only if the cluster-scoped one goes first, so Spelter deletes that one
   first.
 - A claim that goes takes its volume when the volume's reclaim policy is
-  Delete, or Recycle, which scrubs it. The volume holds the data: its line
-  says the loss, and the claim's does not. A claim whose volume stays
+  Delete, or Recycle, which scrubs it. The volume’s line names the data lost,
+  except for generic ephemeral storage. A claim whose volume stays
   loses nothing.
 - A VolumeSnapshot takes its content when the content's deletion policy is
   Delete, and the content says the loss.
@@ -484,7 +484,7 @@ For each object the plan finds, the first applicable tier decides.
 | 1 | The plan keeps, retains or forgets the object, or a partial deploy leaves it alone. | Refuse, naming both resources. |
 | 2 | The object holds data, including a volume that will be deleted or scrubbed, or snapshot content that will be deleted. | Refuse unless a deletion or write that takes it carries `.destroy()`. Say what would be lost. |
 | 3 | A kind could not be listed, discovery was stale or an undeclared dependent has an unfamiliar finalizer. | Refuse without the word. With it, say what could not be checked and why. |
-| 4 | Anything else the stack does not hold. | Name it once. Approval is consent. |
+| 4 | Anything else the stack does not hold. | Name it once. Approval is consent. A Pod’s generic ephemeral claim and the volume reclaimed with it are scratch space and need no word. |
 
 An object held by another stack or stage always stops the plan. A deletion
 blocked by an object that would stay also stops it. A declared object the

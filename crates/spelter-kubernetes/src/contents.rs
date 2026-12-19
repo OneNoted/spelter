@@ -442,6 +442,7 @@ fn refused(error: kube::Error, what: String) -> std::result::Result<Unseen, Erro
 /// An owner reference, as an object names its owner.
 #[derive(Clone, Debug)]
 struct OwnerRef {
+    controller: bool,
     uid: String,
     group: String,
     kind: String,
@@ -764,6 +765,7 @@ async fn read(client: Client, namespace: String) -> Result<Namespaced> {
                     .iter()
                     .flatten()
                     .map(|owner| OwnerRef {
+                        controller: owner.controller == Some(true),
                         uid: owner.uid.clone(),
                         group: group_of(&owner.api_version),
                         kind: owner.kind.clone(),
@@ -1065,10 +1067,23 @@ impl Going {
                 }
             }
             if let Some(volume) = &object.volume {
-                volumes.push((volume.clone(), object.address.clone()));
+                let scratch = object.owners.iter().any(|owner| {
+                    owner.controller
+                        && owner.kind == "Pod"
+                        && owner.group.is_empty()
+                        && read.by_uid(&owner.uid).is_some_and(|pod| {
+                            pod.mounts.iter().any(|v| {
+                                v["ephemeral"].is_object()
+                                    && v["name"].as_str().is_some_and(|name| {
+                                        object.name == format!("{}-{name}", pod.name)
+                                    })
+                            })
+                        })
+                });
+                volumes.push((volume.clone(), object.address.clone(), scratch));
             }
             if let Some(content) = &object.content {
-                contents.push((content.clone(), object.address.clone()));
+                contents.push((content.clone(), object.address.clone(), false));
             }
         }
         self.volumes(volumes).await?;
@@ -1098,12 +1113,12 @@ impl Going {
         }
     }
 
-    async fn volumes(&mut self, volumes: Vec<(String, String)>) -> Result<()> {
+    async fn volumes(&mut self, volumes: Vec<(String, String, bool)>) -> Result<()> {
         self.storage(ApiResource::erase::<PersistentVolume>(&()), volumes)
             .await
     }
 
-    async fn contents(&mut self, contents: Vec<(String, String)>) -> Result<()> {
+    async fn contents(&mut self, contents: Vec<(String, String, bool)>) -> Result<()> {
         let resource = ApiResource {
             group: SNAPSHOTS.into(),
             version: "v1".into(),
@@ -1117,12 +1132,12 @@ impl Going {
     async fn storage(
         &mut self,
         resource: ApiResource,
-        bindings: Vec<(String, String)>,
+        bindings: Vec<(String, String, bool)>,
     ) -> Result<()> {
         let api = Api::<DynamicObject>::all_with(self.client.clone(), &resource);
-        let reads = bindings.iter().map(|(name, _)| api.get_opt(name));
+        let reads = bindings.iter().map(|(name, ..)| api.get_opt(name));
         let volume = resource.group.is_empty();
-        for ((name, owner), found) in bindings.iter().zip(join_all(reads).await) {
+        for ((name, owner, scratch), found) in bindings.iter().zip(join_all(reads).await) {
             match found {
                 Ok(Some(found)) => {
                     let spec = &found.data["spec"];
@@ -1133,7 +1148,7 @@ impl Going {
                     };
                     if let Some(loses) = loses {
                         self.add(Inside {
-                            loses: Some(loses.into()),
+                            loses: (!scratch).then(|| loses.into()),
                             with: vec![owner.clone()],
                             ..self.object(&resource.group, &resource.kind, &found.metadata)
                         });
@@ -1587,7 +1602,7 @@ impl Kubernetes {
                     && let Some(volume) = live.data["spec"]["volumeName"].as_str()
                 {
                     going
-                        .volumes(vec![(volume.to_owned(), own.clone())])
+                        .volumes(vec![(volume.to_owned(), own.clone(), false)])
                         .await?;
                 }
                 if (group, kind) == (SNAPSHOTS, "VolumeSnapshot")
@@ -1595,7 +1610,7 @@ impl Kubernetes {
                         live.data["status"]["boundVolumeSnapshotContentName"].as_str()
                 {
                     going
-                        .contents(vec![(content.to_owned(), own.clone())])
+                        .contents(vec![(content.to_owned(), own.clone(), false)])
                         .await?;
                 }
                 // What could not be looked into in the namespace does not
@@ -2468,6 +2483,7 @@ mod tests {
             owners: owners
                 .iter()
                 .map(|owner| OwnerRef {
+                    controller: false,
                     uid: format!("{owner}-uid"),
                     group: String::new(),
                     kind: "Thing".into(),

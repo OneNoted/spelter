@@ -323,11 +323,7 @@ pub fn all() -> Vec<Scenario> {
             ),
             vec![Step::Deploy(v1)],
             Op::Destroy,
-            if ns_pol.is_some() {
-                "go"
-            } else {
-                "(the data in it)"
-            },
+            "go",
         );
         // 1d. a ClusterRoleBinding made by hand, owned by the namespace.
         let (t, a) = book.names();
@@ -618,12 +614,7 @@ pub fn all() -> Vec<Scenario> {
             "remove Pod with ephemeral volume",
             vec![
                 Step::Create(namespace(&t, &a)),
-                Step::Deploy(vec![obj(
-                    "runner",
-                    Some(&a),
-                    pod(&t, "runner", true),
-                    Some(Pol::Destroy),
-                )]),
+                Step::Deploy(vec![obj("runner", Some(&a), pod(&t, "runner", true), None)]),
             ],
             Op::Deploy(vec![]),
             "go",
@@ -1094,7 +1085,7 @@ pub fn all() -> Vec<Scenario> {
                 }]),
             ],
             Op::Deploy(vec![]),
-            "(the data in it)",
+            "go",
         );
         let (t, a) = book.names();
         let mut keep = cm(&t, "kept", None, vec![]);
@@ -1223,7 +1214,7 @@ pub fn all() -> Vec<Scenario> {
                     deployment(&t, "web", true, "green"),
                     pol,
                 )]),
-                if pol.is_some() { "go" } else { "(the data in it)" },
+            "go",
             );
         }
         let (t, a) = book.names();
@@ -1279,7 +1270,7 @@ pub fn all() -> Vec<Scenario> {
                 )),
             ],
             write_one("work", &a, job(&t, "work", "x")),
-            "(the data in it)",
+            "go",
         );
     }
 
@@ -1438,7 +1429,7 @@ pub fn all() -> Vec<Scenario> {
                     "metadata": meta(&t, &format!("{t}-sidecar"), None, Value::Null),
                     "spec":{"policyName":format!("{t}-sidecar"),"matchResources":{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":a}}}}})),
                 Step::Sleep(2),
-                Step::Deploy(vec![obj("web", Some(&a), deployment(&t, "web", true, "x"), Some(Pol::Destroy)), obj("runner", Some(&a), pod(&t, "runner", false), None)]),
+                Step::Deploy(vec![obj("web", Some(&a), deployment(&t, "web", true, "x"), None), obj("runner", Some(&a), pod(&t, "runner", false), None)]),
             ],
             Op::Deploy(vec![]),
             "go",
