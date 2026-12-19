@@ -11,7 +11,6 @@ use crate::aws::Aws;
 /// What a log group reports.
 #[spelter::attrs]
 pub struct GroupAttrs {
-    /// The group's name.
     pub name: String,
     /// The group's ARN, without the `:*` that names its streams.
     pub arn: String,
@@ -60,14 +59,6 @@ pub struct Group {
     pub function: Option<String>,
 }
 
-/// The tag a Lambda function's deploy puts on the log group it makes for
-/// the function, naming the function. A companion is applied after the
-/// resource it goes with, and the group's name comes from the function's,
-/// so the function's deploy makes the group before any version can run.
-/// The group resource then creates it, as its plan said, by taking it
-/// over, which adds its instance tag. Until then the function answers for
-/// the group: deleting the function deletes it. It goes once the SDK can
-/// order a companion before its parent.
 #[cfg(not(spelter_function))]
 pub(crate) const MADE_FOR: &str = "spelter:made-for-function";
 
