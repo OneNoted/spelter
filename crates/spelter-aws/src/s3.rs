@@ -22,11 +22,8 @@ use crate::lambda::{self, Function};
 /// What a deployed bucket reports.
 #[spelter::attrs]
 pub struct BucketAttrs {
-    /// The bucket's name.
     pub name: String,
-    /// The bucket's ARN.
     pub arn: String,
-    /// The region the bucket is in.
     pub region: String,
     /// User tags, excluding the ownership tags.
     #[serde(default)]
@@ -64,9 +61,6 @@ pub struct Bucket {
 #[cfg(not(spelter_function))]
 mod deploy;
 
-/// What every bucket capability asks for: `actions` on the bucket's
-/// objects, `s3:ListBucket` on the bucket if `list_bucket`, and the
-/// bucket's name passed to the running code.
 fn grant<B>(
     cx: &Scope,
     capability: &str,
@@ -91,8 +85,6 @@ where
     Ok(grant)
 }
 
-/// Where a capability's objects are: S3, or with the `testing` feature a
-/// bucket in memory.
 #[derive(Clone)]
 enum Backend {
     Live(aws_sdk_s3::Client),
@@ -100,8 +92,6 @@ enum Backend {
     Memory(Memory),
 }
 
-/// Define a capability on a bucket: a type that is both the permission and
-/// the client.
 macro_rules! bucket_capability {
     ($(#[$meta:meta])* $name:ident, may = $may:literal, actions = $actions:expr, list_bucket = $list:expr) => {
         $(#[$meta])*
@@ -133,7 +123,6 @@ macro_rules! bucket_capability {
         }
 
         impl<B> $name<B> {
-            /// The name of the bucket.
             pub fn bucket(&self) -> &str {
                 &self.bucket
             }
@@ -154,7 +143,6 @@ macro_rules! bucket_capability {
         where
             B: Declare<Resource = Bucket> + Default + 'static,
         {
-            /// The running code needs the bucket's name.
             type Wiring = String;
 
             fn grant(cx: &Scope) -> Result<Grant<Function, String>> {
@@ -358,9 +346,8 @@ impl<B> GetObjectVersion<B> {
     }
 }
 
-/// Refuse a key S3 cannot be asked about: an empty one. The SDK refuses
-/// it too, before sending, with a message about its own request builder;
-/// S3's keys are 1 to 1,024 bytes
+/// The SDK refuses an empty key before sending, with a message about its
+/// own request builder; S3's keys are 1 to 1,024 bytes
 /// (<https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutObject.html>).
 fn check_key(key: &str) -> Result<()> {
     if key.is_empty() {
@@ -369,8 +356,7 @@ fn check_key(key: &str) -> Result<()> {
     Ok(())
 }
 
-/// What a read whose `If-None-Match` matched the object is told. S3
-/// answers `304 Not Modified` with no code of its own.
+/// S3 answers `304 Not Modified` with no code of its own.
 fn not_modified() -> Error {
     Error::msg("NotModified: The object's ETag matches If-None-Match")
 }
@@ -430,7 +416,6 @@ pub struct Put<'a> {
 
 enum PutRequest {
     Live(Box<PutObjectFluentBuilder>),
-    /// A bucket in memory keeps the bytes; the headers have nowhere to go.
     #[cfg(all(feature = "testing", not(spelter_function)))]
     Memory(Memory, Vec<u8>),
 }
@@ -518,8 +503,6 @@ impl<B> DeleteObject<B> {
     }
 }
 
-/// A key as a listing asked for with `encoding-type=url` gives it.
-///
 /// XML 1.0 cannot carry most control characters, so a listing that holds a
 /// key such as `a\u{1}b` cannot be parsed unless S3 encodes its keys, as
 /// <https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-keys.html>
