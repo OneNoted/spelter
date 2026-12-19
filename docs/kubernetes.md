@@ -447,6 +447,9 @@ was. Spelter believes it wrote an object only where the API server's
 record of who set each field says Spelter's field manager for that
 generation set the annotations. Annotations copied onto another object by
 hand are set under the tool that copied them, and that object is foreign.
+This tells a copy from the original. It does not stop a forger: whoever
+may update an object may also
+[write that record](https://kubernetes.io/docs/reference/using-api/server-side-apply/#field-management).
 Annotations that name another stack or stage are enough to refuse an
 object, whoever set them. An adoption runs while planning the same
 server-side apply that the deploy will run, so a field another manager
