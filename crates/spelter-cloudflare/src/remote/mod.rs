@@ -367,6 +367,44 @@ impl Service {
         Ok(())
     }
 
+    /// An upload keeps every secret of the version before it, whatever its
+    /// `keep_bindings` says, so each secret `bindings` does not list is
+    /// [deleted by name](https://developers.cloudflare.com/api/resources/workers/subresources/scripts/subresources/secrets/methods/delete/).
+    /// A deletion makes a version without the upload's annotations.
+    async fn forget_secrets(&self, api: &Api, bindings: &Value) -> Result<bool> {
+        #[derive(Deserialize)]
+        struct Secret {
+            name: String,
+        }
+        let path = format!("{}/secrets", self.path());
+        let bound: Vec<Secret> = api.get(&path).await?;
+        let declared = |name: &str| {
+            bindings.as_array().is_some_and(|all| {
+                all.iter()
+                    .any(|b| b["name"] == name && b["type"] == crate::values::SECRET_TEXT)
+            })
+        };
+        let mut forgot = false;
+        for secret in bound.iter().filter(|secret| !declared(&secret.name)) {
+            let name: String = secret
+                .name
+                .bytes()
+                .map(|b| match b {
+                    b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                        char::from(b).to_string()
+                    }
+                    other => format!("%{other:02X}"),
+                })
+                .collect();
+            let request = api
+                .request(Method::DELETE, &format!("{path}/{name}"))
+                .query(&[("url_encoded", "true")]);
+            let _: Value = api.send(request).await?;
+            forgot = true;
+        }
+        Ok(forgot)
+    }
+
     async fn managed(&self, api: &Api) -> Result<Option<ScriptAttrs>> {
         match self.observe(api).await? {
             Some(found) if found.holder == Holder::Ours => Ok(Some(found.attrs)),

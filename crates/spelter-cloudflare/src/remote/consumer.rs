@@ -32,7 +32,10 @@ struct ConsumerRecord {
     consumer_id: String,
     #[serde(default, rename = "type")]
     kind: Option<String>,
-    #[serde(default)]
+    /// Cloudflare answers `script`, though
+    /// [its reference](https://developers.cloudflare.com/api/resources/queues/subresources/consumers/methods/list/)
+    /// names the field `script_name`.
+    #[serde(default, alias = "script")]
     script_name: Option<String>,
 }
 

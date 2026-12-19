@@ -336,7 +336,10 @@ impl Api {
             return Ok((result, info));
         }
         let code = envelope["errors"][0]["code"].as_u64().unwrap_or_default();
-        let message = format!("Cloudflare {path} returned {status} (code {code})");
+        let message = match code {
+            10042 => "R2 is not enabled for this Cloudflare account. Enable R2 in the Cloudflare dashboard, then run this again".to_owned(),
+            _ => format!("Cloudflare {path} returned {status} (code {code})"),
+        };
         Err(match (status, code) {
             (StatusCode::NOT_FOUND, 10007) => Error::not_found(message),
             (StatusCode::TOO_MANY_REQUESTS, _) => Error::not_ready(message),
@@ -364,6 +367,22 @@ fn cache_prefix(path: &str) -> Option<(&str, bool)> {
         let sub = tail.starts_with(kind) && tail.as_bytes().get(kind.len()) == Some(&b'/');
         (exact || sub).then(|| (&path[..base + kind.len()], exact))
     })
+}
+
+#[tokio::test]
+async fn an_account_without_r2_is_told_to_enable_it() {
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::any())
+        .respond_with(
+            wiremock::ResponseTemplate::new(403)
+                .set_body_json(serde_json::json!({"success": false, "errors": [{"code": 10042}]})),
+        )
+        .mount(&server)
+        .await;
+    let api = Api::new(server.uri(), "t".to_owned()).unwrap();
+    let error = api.get::<Value>("/accounts/a/r2/buckets").await;
+    let error = error.unwrap_err().to_string();
+    assert!(error.starts_with("R2 is not enabled"), "{error}");
 }
 
 #[test]

@@ -224,7 +224,7 @@ impl Account {
         let consumer = self.consumers.get(queue)?;
         Some(json!({
             "consumer_id": consumer.id,
-            "script_name": consumer.script,
+            "script": consumer.script,
             "type": "worker",
             "queue_name": self.queues.get(queue).map(|q| q.name.clone()),
             "settings": consumer.settings,
@@ -646,10 +646,42 @@ impl Account {
                     .map(str::to_owned)
                     .collect();
                 let script = self.scripts.entry(name.to_string()).or_default();
+                let kept: Vec<Value> = script.metadata["bindings"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|old| old["type"] == "secret_text")
+                    .filter(|old| !secrets.contains_key(old["name"].as_str().unwrap()))
+                    .cloned()
+                    .collect();
+                script.secrets.extend(secrets);
+                if !kept.is_empty() {
+                    let bindings = metadata["bindings"].as_array_mut();
+                    bindings.expect("bindings").extend(kept);
+                }
                 script.metadata = metadata;
-                script.secrets = secrets;
                 script.modules = modules;
                 ok(json!({}))
+            }
+            ("GET", ["workers", "scripts", name, "secrets"]) => match self.scripts.get(*name) {
+                Some(script) => ok(script
+                    .secrets
+                    .keys()
+                    .map(|name| json!({"name": name, "type": "secret_text"}))
+                    .collect()),
+                None => fail(404, 10007),
+            },
+            ("DELETE", ["workers", "scripts", name, "secrets", secret]) => {
+                assert_eq!(query(req, "url_encoded").as_deref(), Some("true"));
+                let Some(script) = self.scripts.get_mut(*name) else {
+                    return fail(404, 10007);
+                };
+                script.secrets.remove(*secret);
+                if let Some(bindings) = script.metadata["bindings"].as_array_mut() {
+                    bindings.retain(|binding| binding["name"] != *secret);
+                }
+                script.metadata["annotations"] = json!({"workers/triggered_by": "secret"});
+                ok(Value::Null)
             }
             ("GET", ["workers", "scripts", name, "deployments"]) => match self.scripts.get(*name) {
                 Some(_) => ok(json!({"deployments": [{"versions": [{"percentage": 100, "version_id": "ab12"}]}]})),

@@ -105,8 +105,10 @@ run, before anything is planned, also when a scope binds another Worker.
 Variables are public `plain_text`. Anyone with settings access can read
 them. Secrets travel as `secret_text` in the upload. The plan, permissions,
 state and upload annotation identify the binding without the value.
-Rotation triggers an upload. Spelter omits Wrangler's `keep_bindings`.
-Removal of undeclared secrets still needs live verification.
+Rotation triggers an upload. Cloudflare keeps a Worker's earlier secrets
+across uploads, so after each one Spelter deletes every secret the program
+does not declare. A `WorkerScript` declares none and keeps the secrets set
+outside Spelter.
 
 - In local development the secret is in a `.dev.vars` file beside the
   Worker's generated configuration, where
@@ -267,14 +269,21 @@ invocation logging off. Keep secrets and personal data out of log messages.
 Remote provisioning of KV, R2, D1, queues and Vectorize, Worker uploads,
 domains and consumers has [simulator coverage](../crates/spelter-cloudflare/src/remote/simulator.rs).
 Earlier live Website deployments do not validate these paths. Use a
-dedicated account and narrowly scoped token for live tests. The following still need verification.
+dedicated account and narrowly scoped token for live tests.
 
-- Edge Notes service calls, queue delivery, empty replan and teardown.
-- KV and queue pagination, R2 cursors, D1 replication on list versus get,
-  empty delete responses, second consumers and nonempty R2 deletion.
-- Deletion of Workers in use by domains, queues or service bindings,
-  forced deletion, old endpoint annotations and certificate timing.
-- Secret installation, redaction, rotation, removal and unauthorized writes.
+On 2026-12-19 [Edge Notes](../examples/edge/src/lib.rs) without its bucket
+ran on a real account: service calls, queue delivery into D1, an empty
+replan, clean drift and teardown; a secret installed, redacted, rotated
+and refused when wrong; a secret and a `workers.dev` route added outside
+reported by `drift` and removed by `deploy --force`; a destroy refused
+while an outside queue delivered to the Worker. The following still need
+verification.
+
+- R2 in any form, Vectorize, domains and certificate timing.
+- KV and queue pagination, D1 replication on list versus get, empty
+  delete responses and second consumers.
+- Deletion of Workers in use by domains or service bindings, forced
+  deletion and old endpoint annotations.
 - Persisted application versus invocation logs, AI decisions, Search response
   shapes, Vectorize mutations and delayed metadata indexing.
 

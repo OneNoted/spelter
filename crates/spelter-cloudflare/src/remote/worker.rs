@@ -125,9 +125,6 @@ pub(crate) fn digest(metadata: &Value, props: &WorkerProps) -> String {
 /// A secret binding carries its text, as `wrangler deploy --secrets-file`
 /// sends it and the upload reference lists it,
 /// <https://developers.cloudflare.com/api/resources/workers/subresources/scripts/methods/update/>.
-/// There, `keep_bindings` lists the kinds of binding kept from the previous
-/// upload, and Wrangler sends it for secrets so that a deploy never removes
-/// one.
 fn with_secrets(mut metadata: Value, secrets: &Secrets) -> Value {
     if let Some(bindings) = metadata["bindings"].as_array_mut() {
         for binding in bindings {
@@ -209,21 +206,26 @@ impl Cloudflare {
         let mut metadata = metadata(identity, props, allow, secrets)?;
         let digest = digest(&metadata, props);
         let current = service.managed(api).await?;
+        metadata["tags"] = json!([service.owner]);
+        metadata["annotations"] = json!({"workers/message": format!("spelter:{digest}")});
+        let upload = async || {
+            let form = modules(&props.module)?.part(
+                "metadata",
+                Part::text(with_secrets(metadata.clone(), secrets).to_string())
+                    .mime_str("application/json")?,
+            );
+            api.send::<Value>(api.request(Method::PUT, &service.path()).multipart(form))
+                .await
+        };
         if current
             .as_ref()
             .is_none_or(|a| a.digest.as_ref() != Some(&digest))
             || (given_changed && !secrets.is_empty())
         {
-            metadata["tags"] = json!([service.owner]);
-            metadata["annotations"] = json!({"workers/message": format!("spelter:{digest}")});
-            let form = modules(&props.module)?.part(
-                "metadata",
-                Part::text(with_secrets(metadata, secrets).to_string())
-                    .mime_str("application/json")?,
-            );
-            let _: Value = api
-                .send(api.request(Method::PUT, &service.path()).multipart(form))
-                .await?;
+            upload().await?;
+        }
+        if service.forget_secrets(api, &metadata["bindings"]).await? {
+            upload().await?;
         }
         let deployed = service
             .managed(api)
