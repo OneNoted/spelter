@@ -2186,6 +2186,32 @@ async fn untagged_group() -> Result<()> {
     let client = aws_sdk_cloudwatchlogs::Client::new(&config);
     let options = Options::stage("test");
 
+    let refuse = async |stack: String, id: &'static str, group: String, function: String| {
+        let refused = Stack::new(stack.as_str())
+            .state(MemoryState::new())
+            .provide(spelter_aws::Aws::from_config(config.clone()))
+            .program(move |cx| {
+                let (group, function) = (group.clone(), function.clone());
+                async move {
+                    cx.add(
+                        logs::Group::new(id, group)
+                            .function(function)
+                            .retention(1u32),
+                    );
+                    Ok(outputs! {})
+                }
+            })
+            .deploy(&options)
+            .await
+            .map(drop)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains("already exists") && refused.contains("--adopt"),
+            "{refused}"
+        );
+    };
+
     let stack = unique("notes-untagged");
     let nobody = format!("{stack}-nobody");
     let group = format!("/aws/lambda/{nobody}");
@@ -2194,26 +2220,7 @@ async fn untagged_group() -> Result<()> {
         .log_group_name(&group)
         .send()
         .await?;
-    let claimed = group.clone();
-    let refused = Stack::new(stack.as_str())
-        .state(MemoryState::new())
-        .provide(spelter_aws::Aws::from_config(config.clone()))
-        .program(move |cx| {
-            let (group, function) = (claimed.clone(), nobody.clone());
-            async move {
-                cx.add(logs::Group::new("Taken", group).function(function));
-                Ok(outputs! {})
-            }
-        })
-        .deploy(&options)
-        .await
-        .map(drop)
-        .unwrap_err()
-        .to_string();
-    assert!(
-        refused.contains("already exists") && refused.contains("--adopt"),
-        "{refused}"
-    );
+    refuse(stack, "Taken", group.clone(), nobody).await;
     client
         .delete_log_group()
         .log_group_name(&group)
@@ -2256,6 +2263,20 @@ async fn untagged_group() -> Result<()> {
         .set_tag_keys(Some(keys))
         .send()
         .await?;
+    refuse(
+        unique("notes-untagged-other"),
+        "ApiLogs",
+        group.clone(),
+        function.clone(),
+    )
+    .await;
+    assert_eq!(tags_of().await?, [arn]);
+    let found = client
+        .describe_log_groups()
+        .log_group_name_prefix(&group)
+        .send()
+        .await?;
+    assert_eq!(found.log_groups()[0].retention_in_days(), Some(7));
     app().forget_state(&options, "ApiLogs").await?;
     let plan = app().plan(&options).await?;
     assert_eq!(

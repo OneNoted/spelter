@@ -131,7 +131,11 @@ fn evidence(
 
 /// Lambda leaves a function's tags out when the caller may not list them
 /// (<https://docs.aws.amazon.com/lambda/latest/api/API_GetFunction.html>).
-async fn deployed_by_spelter(config: &aws_config::SdkConfig, function: &str) -> Result<bool> {
+async fn this_stacks_function(
+    config: &aws_config::SdkConfig,
+    identity: Identity<'_>,
+    function: &str,
+) -> Result<bool> {
     let lambda = aws_sdk_lambda::Client::new(config);
     match lambda.get_function().function_name(function).send().await {
         Ok(found) => {
@@ -141,9 +145,20 @@ async fn deployed_by_spelter(config: &aws_config::SdkConfig, function: &str) -> 
                     error.message()
                 )));
             }
-            Ok(found
-                .tags()
-                .is_some_and(|tags| tags.contains_key(ownership::INSTANCE)))
+            let instance = found.tags().and_then(|tags| tags.get(ownership::INSTANCE));
+            let id = identity
+                .naming_id
+                .unwrap_or(identity.id)
+                .strip_suffix("Logs");
+            Ok(instance.zip(id).is_some_and(|(instance, id)| {
+                let named = Identity {
+                    id,
+                    instance,
+                    naming_id: None,
+                    ..identity
+                };
+                crate::lambda::function_name(&named) == function
+            }))
         }
         Err(error) if is_missing(&error) => Ok(false),
         Err(error) => Err(describe(&error).context(format!("looking up function {function}"))),
@@ -166,7 +181,7 @@ async fn owner(
         Evidence::Is(Owner::Other) => false,
         Evidence::Is(Owner::Made) => return Ok(None),
         Evidence::MadeByLambda => {
-            deployed_by_spelter(aws.config().await, function.unwrap_or_default()).await?
+            this_stacks_function(aws.config().await, identity, function.unwrap_or_default()).await?
         }
     };
     Ok(Some(if ours { Holder::Ours } else { Holder::Foreign }))

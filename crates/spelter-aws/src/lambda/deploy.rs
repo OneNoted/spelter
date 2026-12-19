@@ -670,7 +670,7 @@ async fn sync_url(
     Ok(Some(url))
 }
 
-fn function_name(identity: &Identity<'_>) -> String {
+pub(crate) fn function_name(identity: &Identity<'_>) -> String {
     identity.physical_name_with(&NameOptions::default().max_length(64))
 }
 
