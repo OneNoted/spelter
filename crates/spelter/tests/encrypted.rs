@@ -1207,6 +1207,16 @@ async fn relabelled_records_fail_even_when_the_original_row_is_gone() -> Result<
             }]);
         }
         let archive: spelter::StateArchive = from_value(snapshot)?;
+        if !retired {
+            assert!(
+                archive
+                    .check("vault", "unit")
+                    .unwrap_err()
+                    .to_string()
+                    .contains("Consumer and First")
+            );
+            continue;
+        }
         assert!(
             spelter::StateArchive::refusals(&archive.rows, |_| false)
                 .values()
@@ -1633,7 +1643,27 @@ async fn recover_consumer(yes: bool) -> Result<()> {
         error.contains("state delete Consumer") && error.contains("deploy --adopt"),
         "{error}"
     );
-    app.forget_state(&opts, "Consumer").await?;
+    let consumer = root.path().join("vault/unit/resources/Consumer.json");
+    let mut row: Value = from_slice(&fs::read(&consumer)?)?;
+    row["protect"] = json!(true);
+    fs::write(&consumer, to_vec(&row)?)?;
+    let inspect = Stack::new("vault")
+        .state(LocalState::new(root.path()))
+        .state_key(Secret::new([7; 32]))
+        .provide(cloud.clone())
+        .program(|_| -> std::future::Ready<Result<()>> {
+            panic!("inspection ran the declaration")
+        });
+    assert_eq!(inspect.resources(&opts).await?.len(), 1);
+    let prompt = inspect
+        .export_state(&opts)
+        .await?
+        .forget_question("Consumer", false, false)?;
+    assert!(
+        prompt.contains("missing row First") && prompt.contains("deploy --adopt"),
+        "{prompt}"
+    );
+    inspect.forget_state(&opts, "Consumer").await?;
     assert!(app.resources(&opts).await?.is_empty());
     let adopt = spelter::Options {
         adopt: true,

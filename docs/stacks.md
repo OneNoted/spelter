@@ -705,30 +705,26 @@ records and `state show ID` to inspect one. `state delete ID --yes`
 forgets an unprotected resource with no dependents or unfinished work.
 It leaves the object and stack outputs in place.
 
-A refused row is the one exception. Its record cannot be used to finish a
-deploy safely. Run `cargo spelter state list --stage prod` and save a copy
-with `cargo spelter state export --stage prod > recovery.json`. Both report
-refused rows on standard error. Prefer a trusted backup. If you choose to
-give up management instead, run `cargo spelter state delete ID --stage prod`
-for the refused row. Check every current and retired object. Revoke any
-old credential that is still live. The command leaves the objects alone,
-even if protected, unfinished or in use. The next plan shows a create
-for a resource that is still declared.
+A refused row or one that refers to a missing row can be forgotten even
+if protected, unfinished or in use. Those rows can block the deploy that
+would normally make them safe to forget. Inspection never runs the program.
+Run `cargo spelter state list --stage prod` and save a copy with
+`cargo spelter state export --stage prod > recovery.json`. Both report
+refused rows on standard error. Prefer a trusted backup. To give up
+management, run `cargo spelter state delete ID --stage prod`. Check every
+current and retired object and revoke any old credential still live.
+If the resource is still declared and its object exists, the next plan
+asks you to take it back with `deploy --adopt`.
 
-If a consumer refers to a missing generator, the plan refuses the consumer
-too. Forget each named consumer with `cargo spelter state delete ID --stage prod`,
-then run `cargo spelter deploy --adopt --stage prod`. Check every proposed
-transfer. The plan shows the new secret. A consumer's create may turn out
-to be taking back its existing object only after the generator exists.
-Deploy asks before taking it back. With `--yes` it stops there. Review
-the adoption in the next plan and run the deploy once more.
+A missing generator blocks its consumers. Forget each named consumer,
+then run `cargo spelter deploy --adopt --stage prod`. If creating the
+generator reveals an existing consumer, deploy asks to take it back
+and send the new secret. A deploy with `--yes` stops before adoption.
+Review the next plan and run the deploy again.
 
-A damaged or unauthenticated archive needs a complete trusted backup.
-Deleting rows cannot repair it. With a configured source, protection
-inspection also authenticates the archive. For a protected stage with
-missing dependencies, inspection consults the declaration to identify
-missing generators. If the declaration fails, inspection reports that
-it could not check those references.
+A damaged or unauthenticated archive, including two rows claiming the
+same instance, needs a complete trusted backup. With a configured source,
+protection inspection also authenticates the archive.
 
 ### Read application logs
 

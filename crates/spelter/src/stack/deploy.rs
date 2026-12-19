@@ -615,7 +615,7 @@ impl App {
         crate::StateArchive::read(store, &self.name, stage).await
     }
 
-    async fn inspect_state(
+    fn inspect_state(
         &self,
         options: &Options,
         archive: &crate::StateArchive,
@@ -629,23 +629,7 @@ impl App {
             .collect(Vec::new())
             .map(|c| c.providers)
             .unwrap_or_default();
-        let mut problems = providers.refusals(&archive.rows, &archive.stage);
-        if archive.key.is_some()
-            && rows
-                .iter()
-                .any(|row| row.references().any(|id| !archive.rows.contains_key(id)))
-        {
-            match self.declaration(&Options::stage(&archive.stage)).await {
-                Ok(collected) => problems.extend(
-                    collected
-                        .providers
-                        .missing_generators(&collected.document, &archive.rows),
-                ),
-                Err(error) => {
-                    eprintln!("Could not check missing generators against the declaration. {error}")
-                }
-            }
-        }
+        let problems = providers.refusals(&archive.rows, &archive.stage);
         for reason in problems.values() {
             eprintln!("Refused row {reason}");
         }
@@ -658,7 +642,7 @@ impl App {
         if archive.key.is_none() || self.deploy.runtime.has_source() {
             self.deploy.runtime.verify_archive(&archive).await?;
         }
-        self.inspect_state(options, &archive).await;
+        self.inspect_state(options, &archive);
         Ok(archive.key.map(|k| (k.source, k.wrapped_at)))
     }
 
@@ -737,7 +721,7 @@ impl App {
         lock.run(async |_| {
             let archive = self.snapshot(state.as_ref(), &stage).await?;
             self.deploy.runtime.verify_archive(&archive).await?;
-            self.inspect_state(options, &archive).await;
+            self.inspect_state(options, &archive);
             Ok(archive)
         })
         .await
@@ -825,7 +809,7 @@ impl App {
         lock.run(async |writer| {
             let archive = self.snapshot(state.as_ref(), &stage).await?;
             self.deploy.runtime.verify_archive(&archive).await?;
-            let (providers, refused) = self.inspect_state(options, &archive).await;
+            let (providers, refused) = self.inspect_state(options, &archive);
             let Some(row) = archive.rows.get(id) else {
                 return Ok(true);
             };
@@ -844,7 +828,7 @@ impl App {
         let stage = self.stage(options)?;
         let archive = self.snapshot(self.deploy.state.as_ref(), &stage).await?;
         self.deploy.runtime.verify_archive(&archive).await?;
-        self.inspect_state(options, &archive).await;
+        self.inspect_state(options, &archive);
         let mut rows: Vec<_> = archive.rows.into_values().collect();
         if options.filtered() {
             let ids = spelter_engine::Selection::matching_with(

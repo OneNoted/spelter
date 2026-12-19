@@ -437,6 +437,10 @@ impl Row {
             .map(String::as_str)
     }
 
+    fn instances(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.current.instance()).chain(self.retired.iter().map(Retired::instance))
+    }
+
     fn confirmed_reference(&self, id: &str) -> bool {
         (self.current.attrs.is_some() && self.current.upstream.iter().any(|name| name == id))
             || self.links.iter().any(|link| link.source.resource == id)
@@ -1053,20 +1057,16 @@ impl StateArchive {
         generates: impl Fn(&Row) -> bool,
     ) -> BTreeMap<String, String> {
         let mut problems = BTreeMap::new();
-        let mut instances = BTreeMap::new();
         for (id, row) in rows {
-            for instance in std::iter::once(row.current.instance())
-                .chain(row.retired.iter().map(Retired::instance))
-            {
+            let mut seen = BTreeSet::new();
+            for instance in row.instances() {
                 if instance.is_empty() {
                     problems.insert(id.clone(), "a generation has no instance ID".to_owned());
-                } else if let Some(other) = instances.insert(instance, id) {
-                    for name in [other, id] {
-                        problems.insert(
-                            name.clone(),
-                            format!("repeated generation instance in {other} and {id}"),
-                        );
-                    }
+                } else if !seen.insert(instance) {
+                    problems.insert(
+                        id.clone(),
+                        "repeated generation instance in this row".to_owned(),
+                    );
                 }
             }
             if let Some(error) = std::iter::once(row.current.provider())
@@ -1114,6 +1114,11 @@ impl StateArchive {
             .get(id)
             .ok_or_else(|| Error::invalid("no such resource in state"))?;
         let stage = &self.stage;
+        let missing: BTreeSet<_> = row
+            .references()
+            .filter(|name| !self.rows.contains_key(*name))
+            .collect();
+        let refused = refused || !missing.is_empty();
         if !refused && (row.protect() || row.status() != Status::Live || !row.retired().is_empty())
         {
             return Err(Error::conflict(format!(
@@ -1124,6 +1129,9 @@ impl StateArchive {
             "Forget {id} ({}) in stage {stage}? Its current and retired objects, if any, stay in place and will no longer be managed.",
             row.kind()
         );
+        for name in missing {
+            question.push_str(&format!(" {id} refers to missing row {name}."));
+        }
         if generator {
             question.push_str(" Its credential stays live until you revoke it.");
         }
@@ -1141,15 +1149,27 @@ impl StateArchive {
             if generator {
                 question.push_str(&format!(" {name} refers to {id}. If still declared, the missing generator will block planning. Run cargo spelter state delete {name} --stage {stage} and then cargo spelter deploy --adopt --stage {stage} to reconnect it."));
             } else {
-                question.push_str(&format!(" {name} refers to {id}. If still declared, the plan will show a create for {id} and any change to {name}."));
+                question.push_str(&format!(
+                    " {name} refers to {id}. Check the next plan for changes to {name}."
+                ));
             }
         }
-        question.push_str(" Continue?");
+        question.push_str(" If the resource is still declared and its object exists, the next plan asks you to take it back with deploy --adopt. Continue?");
         Ok(question)
     }
 
     pub fn check_rows(rows: &BTreeMap<String, Row>) -> Result<()> {
+        let mut instances = BTreeMap::new();
         for (id, row) in rows {
+            for instance in row.instances().filter(|name| !name.is_empty()) {
+                if let Some(other) = instances.insert(instance, id)
+                    && other != id
+                {
+                    return Err(Error::invalid(format!(
+                        "repeated generation instance in {other} and {id}. Restore a complete stage backup before continuing"
+                    )));
+                }
+            }
             if id != &row.id || crate::invalid_id(id).is_some() {
                 return Err(Error::invalid(format!(
                     "cannot identify archive row {id:?}. Restore the complete stage from a trusted backup"

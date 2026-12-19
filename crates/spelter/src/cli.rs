@@ -107,7 +107,7 @@ impl Console {
 fn ask(question: &str) -> bool {
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         diagnostic(format_args!(
-            "There is no terminal to ask on. Pass --yes to go ahead without asking."
+            "{question} There is no terminal to ask on. Pass --yes to go ahead without asking."
         ));
         return false;
     }
@@ -811,7 +811,14 @@ async fn execute(app: &mut App, cli: Cli, color: bool) -> Result<ExitCode> {
             }
             StateCommand::Delete { id, yes } => {
                 if !app
-                    .confirm_forget(&options, &id, |question| yes || ask(question))
+                    .confirm_forget(&options, &id, |question| {
+                        if yes {
+                            diagnostic(format_args!("{question}"));
+                            true
+                        } else {
+                            ask(question)
+                        }
+                    })
                     .await?
                 {
                     return Ok(ExitCode::FAILURE);

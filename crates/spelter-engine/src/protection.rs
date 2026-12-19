@@ -358,21 +358,24 @@ impl crate::Providers {
         let mut problems = StateArchive::refusals(rows, |row| self.generator(row));
         for (id, reason) in &mut problems {
             *reason = format!(
-                "{id}: {reason}. Restore the complete stage from a trusted backup or run cargo spelter state delete {id} --stage {stage} to leave its objects unmanaged"
+                "{id}: {reason}. Restore the complete stage from a trusted backup or run cargo spelter state delete {id} --stage {stage} to leave its objects unmanaged. If the resource is still declared and its object exists, the next plan asks you to take it back with deploy --adopt"
             );
         }
         problems
     }
+}
 
-    pub fn missing_generators(
+impl Engine<'_> {
+    pub(crate) fn check_missing_generators(
         &self,
         document: &spelter_core::Document,
         rows: &BTreeMap<String, Row>,
-    ) -> BTreeMap<String, String> {
-        let mut problems = BTreeMap::new();
+    ) -> Result<()> {
+        let mut problems = Vec::new();
         for resource in &document.resources {
             if rows.contains_key(&resource.id)
                 || !self
+                    .providers
                     .select(&resource.kind, &resource.provider)
                     .is_some_and(|p| p.generates_secrets())
             {
@@ -388,34 +391,21 @@ impl crate::Providers {
                 {
                     let name = consumer.id();
                     let stage = &document.stage;
-                    problems.insert(name.to_owned(), format!(
-                        "{name} refers to missing generator {id}. Restore a trusted backup or run cargo spelter state delete {name} --stage {stage} for this consumer. After forgetting all affected consumers, run cargo spelter deploy --adopt --stage {stage} to take them back and send the new secret. Once the generator exists, a planned create may need to take back an existing object. Deploy asks before doing that. With --yes it stops there. Review the adoption and run the deploy once more"
+                    problems.push(format!(
+                        "{name} refers to missing generator {id}. Restore a trusted backup or run cargo spelter state delete {name} --stage {stage} and then cargo spelter deploy --adopt --stage {stage}. If creating {id} reveals an existing object for {name}, deploy asks to take it back, and --yes stops before adoption so you can review the plan and run deploy again"
                     ));
                 }
             }
         }
-        problems
-    }
-}
-
-impl Engine<'_> {
-    pub(crate) fn check_records(&self, rows: &BTreeMap<String, Row>, stage: &str) -> Result<()> {
-        let problems = self.providers.refusals(rows, stage);
         if problems.is_empty() {
             Ok(())
         } else {
-            Err(Error::invalid(
-                problems.into_values().collect::<Vec<_>>().join("\n"),
-            ))
+            Err(Error::invalid(problems.join("\n")))
         }
     }
 
-    pub(crate) fn check_missing_generators(
-        &self,
-        document: &spelter_core::Document,
-        rows: &BTreeMap<String, Row>,
-    ) -> Result<()> {
-        let problems = self.providers.missing_generators(document, rows);
+    pub(crate) fn check_records(&self, rows: &BTreeMap<String, Row>, stage: &str) -> Result<()> {
+        let problems = self.providers.refusals(rows, stage);
         if problems.is_empty() {
             Ok(())
         } else {

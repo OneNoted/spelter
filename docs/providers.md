@@ -260,14 +260,8 @@ observes before changes, on drift checks and during a forced review.
 Choose `Observation::Always` to check every ordinary plan too. A mandatory
 read of the recorded object can run concurrently with builds for the new
 declaration. Use the previous generation’s props and public attributes.
-Choose `Observation::StateOnly` only when the entire resource lives in state,
-such as a locally generated password with no service object. This promises
-that creating it again on the same instance replaces the only record
-the provider keeps. An interrupted removal or create can then resume in
-place. The plan says “Generate a new secret.” If a service can still
-accept an earlier credential until you revoke it, use `OnChange` or
-`Always` and implement observation and deletion for each instance.
-Spelter can then retire the previous instance and show its deletion.
+Choose `Observation::StateOnly` only if recreating the resource replaces
+the only copy, since an external credential would stay live and untracked.
 
 For a service that returns an initial password once, declare the result
 as an ordinary attribute struct.
@@ -404,7 +398,7 @@ public JSON. `cargo spelter providers` lists linked types and extensions.
   `Attrs::Public` to the original struct. If you implement `Attrs` by
   hand, supply this associated type yourself. For private fields use the
   [public view](#observe-objects-that-produce-a-credential) in `observe`
-  and `list`. Choose `Observation::StateOnly` for a local generator.
+  and `list`.
 - Implement `physical_key` and `describe` before saving approvals and
   using a permission policy. Add `destination` if a client can select a
   different account, region or cluster at the same address.
