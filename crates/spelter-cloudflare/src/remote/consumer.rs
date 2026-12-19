@@ -182,7 +182,7 @@ fn ends_delivery(attrs: &ConsumerAttrs) -> Contents {
 }
 
 impl Cloudflare {
-    pub(crate) async fn worker_contents(&self, script: &str) -> Result<Contents> {
+    pub(crate) async fn worker_contents(&self, script: Option<&str>) -> Result<Contents> {
         #[derive(Deserialize)]
         struct Queue {
             queue_name: String,
@@ -195,12 +195,14 @@ impl Cloudflare {
         let mut contents = Contents::default();
         for queue in queues {
             for consumer in queue.consumers {
-                if consumer.script_name.as_deref() == Some(script) {
+                if let Some(name) = consumer.script_name.as_deref()
+                    && script.is_none_or(|script| script == name)
+                {
                     contents.waits.push(delivery(
                         &account,
                         &queue.queue_name,
                         &consumer.consumer_id,
-                        script,
+                        name,
                     ));
                 }
             }

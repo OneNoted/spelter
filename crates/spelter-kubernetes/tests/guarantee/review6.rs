@@ -804,6 +804,39 @@ pub(super) fn more(book: &mut Book) {
         Op::Deploy(vec![]),
         "data cannot be deleted while core/ConfigMap/",
     );
+    book.next = 231;
+    let generated = |ns: &str| Decl::Generated {
+        name: "creds".into(),
+        ns: ns.into(),
+    };
+    let (t, a) = book.names();
+    book.add(
+        "destroy a namespace holding another stack's generated Secret",
+        vec![
+            Step::Deploy(vec![dedicated(&a, Some(Pol::Destroy))]),
+            Step::DeployAs(format!("{t}b"), vec![generated(&a)]),
+        ],
+        Op::Destroy,
+        "held by stack",
+    );
+    let (t, a) = book.names();
+    book.in_namespace(
+        "a generated Secret's child disappears before saved removal",
+        vec![
+            Step::Deploy(vec![generated(&a)]),
+            secret(
+                &t,
+                "child",
+                &a,
+                vec![owner("v1", "Secret", "secrets", &a, "creds", false)],
+            ),
+        ],
+        Op::Saved(
+            vec![],
+            vec![kubectl(&format!("-n {a} delete secret child"))],
+        ),
+        "go",
+    );
 }
 
 fn replace_set(book: &mut Book, initial: &str, policy: &str) {

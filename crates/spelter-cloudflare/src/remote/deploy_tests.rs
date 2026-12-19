@@ -351,6 +351,38 @@ mod consumers {
     use std::future::Future;
 
     #[tokio::test]
+    async fn saved_destroy_allows_a_delivery_that_already_ended() {
+        let (server, account) = simulator::account().await;
+        let app = app(&server, &MemoryState::new(), |cx| {
+            cx.add(Worker::new("Api").handler(jobs));
+        });
+        let options = Options::stage("prod");
+        prebuilt(app.deploy(&options)).await.unwrap();
+        let (plan, saved) = prebuilt(app.review_destroy(&options)).await.unwrap();
+        assert!(plan.render(false).contains("delivery from queue"));
+        let cloud = Cloudflare::mock(server.uri()).account(ACCOUNT);
+        let script = account
+            .lock()
+            .unwrap()
+            .scripts
+            .keys()
+            .next()
+            .unwrap()
+            .clone();
+        let waits = cloud.worker_contents(Some(&script)).await.unwrap().waits;
+        let addresses = [waits[0].address.clone()];
+        let exists =
+            || <Cloudflare as spelter::Provider<Worker<()>>>::exists(&cloud, None, &addresses);
+        assert_eq!(exists().await.unwrap(), [true]);
+        account.lock().unwrap().consumers.clear();
+        assert_eq!(exists().await.unwrap(), [false]);
+        prebuilt(app.apply_saved(&saved, saved.digest(), false))
+            .await
+            .unwrap();
+        assert!(account.lock().unwrap().scripts.is_empty());
+    }
+
+    #[tokio::test]
     async fn one_worker_consumes_two_queues_each_with_its_own_settings() {
         let (server, account) = simulator::account().await;
         let state = MemoryState::new();
