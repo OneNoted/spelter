@@ -727,62 +727,46 @@ impl<B> CronJob<B> {
     }
 }
 
+macro_rules! resource_items {
+    () => {
+        const TYPE: &'static str = Object::TYPE;
+        const ORIGIN: &'static str = Object::ORIGIN;
+        type Props = ObjectProps;
+        type Secrets = ();
+        type Attrs = ObjectAttrs;
+        type Provider = Kubernetes;
+        fn declaration(&self) -> &Declaration {
+            &self.parts.declaration
+        }
+        fn declaration_mut(&mut self) -> &mut Declaration {
+            &mut self.parts.declaration
+        }
+        fn secrets(_: Data) -> Result<()> {
+            Ok(())
+        }
+        fn given(&self, _: &Scope) -> Result<Given> {
+            self.parts.given()
+        }
+        fn companions(&self, cx: &Scope, this: &Handle<Self>) {
+            companions(self, cx, this);
+        }
+    };
+}
+
 /// A workload is one Kubernetes object, managed like any other. Its
 /// ServiceAccount, its Role and RoleBinding when it reads ConfigMaps
 /// through the API, and its Service when it has a port, go with it.
 macro_rules! resources {
     ($($kind:ident),+) => {$(
         impl<B: Bindings<Pod>> Resource for $kind<B> {
-            const TYPE: &'static str = Object::TYPE;
-            const ORIGIN: &'static str = Object::ORIGIN;
-            type Props = ObjectProps;
-            type Secrets = ();
-            type Attrs = ObjectAttrs;
-            type Provider = Kubernetes;
-
-            fn declaration(&self) -> &Declaration {
-                &self.parts.declaration
-            }
-            fn declaration_mut(&mut self) -> &mut Declaration {
-                &mut self.parts.declaration
-            }
-            fn secrets(_: Data) -> Result<()> {
-                Ok(())
-            }
-            fn given(&self, _: &Scope) -> Result<Given> {
-                self.parts.given()
-            }
-            fn companions(&self, cx: &Scope, this: &Handle<Self>) {
-                companions(self, cx, this);
-            }
+            resource_items!();
             fn run(self) -> Option<Run> {
                 self.code()
             }
         }
 
         impl Resource for $kind<Image> {
-            const TYPE: &'static str = Object::TYPE;
-            const ORIGIN: &'static str = Object::ORIGIN;
-            type Props = ObjectProps;
-            type Secrets = ();
-            type Attrs = ObjectAttrs;
-            type Provider = Kubernetes;
-
-            fn declaration(&self) -> &Declaration {
-                &self.parts.declaration
-            }
-            fn declaration_mut(&mut self) -> &mut Declaration {
-                &mut self.parts.declaration
-            }
-            fn secrets(_: Data) -> Result<()> {
-                Ok(())
-            }
-            fn given(&self, _: &Scope) -> Result<Given> {
-                self.parts.given()
-            }
-            fn companions(&self, cx: &Scope, this: &Handle<Self>) {
-                companions(self, cx, this);
-            }
+            resource_items!();
         }
 
         impl<B: Bindings<Pod>> ObjectKind for $kind<B> {}
