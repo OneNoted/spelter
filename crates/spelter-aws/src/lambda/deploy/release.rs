@@ -32,14 +32,16 @@ pub(crate) fn drain(timeout: u64, full: bool) -> u64 {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Draining {
     pub version: String,
-    pub until: u64,
+    pub until: SystemTime,
 }
 
 impl Draining {
-    pub fn remaining(&self, full: bool) -> u64 {
+    pub fn remaining(&self, full: bool) -> Duration {
+        let longest = Duration::from_secs(drain(LONGEST_TIMEOUT, full));
         self.until
-            .saturating_sub(now())
-            .min(drain(LONGEST_TIMEOUT, full))
+            .duration_since(SystemTime::now())
+            .unwrap_or_default()
+            .min(longest)
     }
 }
 
@@ -49,17 +51,14 @@ pub(super) struct Alias {
     pub draining: Option<Draining>,
 }
 
-pub(super) fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_secs())
-        .unwrap_or_default()
-}
-
 fn description(draining: Option<&Draining>) -> String {
     match draining {
         None => DESCRIPTION.to_owned(),
         Some(Draining { version, until }) => {
+            let until = until
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
             format!("{DESCRIPTION} Version {version} may run until {until} (seconds since 1970).")
         }
     }
@@ -74,7 +73,7 @@ fn draining(description: &str) -> Option<Draining> {
     version.parse::<u64>().ok()?;
     Some(Draining {
         version: version.to_owned(),
-        until,
+        until: UNIX_EPOCH + Duration::from_secs(until),
     })
 }
 
@@ -272,13 +271,14 @@ pub(super) async fn prune(
 
 pub(super) async fn wait(draining: &Draining, full: bool, local: bool) {
     if !local {
-        tokio::time::sleep(Duration::from_secs(draining.remaining(full))).await;
+        tokio::time::sleep(draining.remaining(full)).await;
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{DESCRIPTION, Draining, description, drain, draining, now};
+    use super::{DESCRIPTION, Draining, description, drain, draining};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     #[test]
     fn a_deploy_waits_at_most_a_minute_unless_asked_to_wait_out_the_whole_timeout() {
@@ -293,7 +293,7 @@ mod tests {
     fn the_alias_says_which_version_drains_until_when_and_nothing_else_reads_as_that() {
         let marked = Draining {
             version: "7".into(),
-            until: 1_766_052_000,
+            until: UNIX_EPOCH + Duration::from_secs(1_766_052_000),
         };
         let text = description(Some(&marked));
         assert!(text.len() <= 256, "{text}");
@@ -310,21 +310,19 @@ mod tests {
 
     #[test]
     fn what_remains_of_a_wait_is_never_more_than_one_whole_wait() {
-        let far = Draining {
+        let at = |until| Draining {
             version: "3".into(),
-            until: now() + 100_000,
+            until,
         };
-        assert_eq!(far.remaining(false), 60);
-        assert_eq!(far.remaining(true), 1800);
-        let past = Draining {
-            version: "3".into(),
-            until: now().saturating_sub(5),
-        };
-        assert_eq!(past.remaining(true), 0);
-        let soon = Draining {
-            version: "3".into(),
-            until: now() + 30,
-        };
-        assert!((28..=30).contains(&soon.remaining(false)));
+        let now = SystemTime::now();
+        let far = at(now + Duration::from_secs(100_000));
+        assert_eq!(far.remaining(false), Duration::from_secs(60));
+        assert_eq!(far.remaining(true), Duration::from_secs(1800));
+        assert_eq!(
+            at(now - Duration::from_secs(5)).remaining(true),
+            Duration::ZERO
+        );
+        let soon = at(now + Duration::from_secs(30)).remaining(false);
+        assert!((Duration::from_secs(28)..=Duration::from_secs(30)).contains(&soon));
     }
 }

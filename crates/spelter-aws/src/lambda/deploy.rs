@@ -9,6 +9,7 @@ use crate::ownership::INSTANCE;
 use components::Components;
 use release::{Draining, LONGEST_TIMEOUT};
 use std::collections::{BTreeMap, HashMap};
+use std::time::{Duration, SystemTime};
 
 use aws_sdk_lambda::primitives::Blob;
 use aws_sdk_lambda::types::{
@@ -633,7 +634,7 @@ impl Aws {
     fn draining(&self, version: &str, timeout: u64, full: bool) -> Option<Draining> {
         (!self.local).then(|| Draining {
             version: version.to_owned(),
-            until: release::now() + release::drain(timeout, full),
+            until: SystemTime::now() + Duration::from_secs(release::drain(timeout, full)),
         })
     }
 }
@@ -1244,7 +1245,7 @@ impl<'a> Deploy<'a> {
         let drained = alias
             .draining
             .as_ref()
-            .is_none_or(|draining| self.aws.local || draining.remaining(full) == 0);
+            .is_none_or(|draining| self.aws.local || draining.remaining(full).is_zero());
         if !(shrink || unneeded || drained) {
             return Ok(());
         }
