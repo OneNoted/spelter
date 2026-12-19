@@ -544,7 +544,7 @@ fn an_update_that_deletes_is_decided_as_a_deletion() {
                 .lines()
                 .find(|line| line.contains("would delete the object")),
             Some(
-                "Set: updating set would delete the object this plan declares as Set. Change Set so that its update keeps it, or stop declaring Set, so that it goes too"
+                "Set: updating set would delete the object this plan declares as Set. Change Set so that it leaves the object in place, or stop declaring Set, so that it goes too"
             ),
             "{refused}"
         );
@@ -556,7 +556,7 @@ fn an_update_that_deletes_is_decided_as_a_deletion() {
         .insert("set".into(), vec!["set-claim-1".into()]);
     assert_eq!(
         said(world.plan(&set(1, None))),
-        "Set: this plan updates set, which takes with it set-claim-1 (the data in its volume), which this stack does not declare. Say on Set that its update may delete what goes with it, or change the update so that it keeps it"
+        "Set: this plan updates set, which takes with it set-claim-1 (the data in its volume), which this stack does not declare. Say on Set that this write may delete what goes with it, or change the declaration to keep it"
     );
     assert!(world.cloud.get("set-claim-1").is_some());
     let plan = said(world.plan(&set(1, Some("destroy"))));
@@ -1319,7 +1319,7 @@ fn an_update_that_takes_only_what_could_not_be_looked_into_needs_the_word() {
         .insert("set".into(), vec!["the widgets in set/locked".into()]);
     assert_eq!(
         said(world.plan(&set(1, None))),
-        "Set: this plan updates set, which takes with it what could not be looked into: the widgets in set/locked (this identity may not list them). Say on Set that its update may delete what goes with it, or change the update so that it keeps it"
+        "Set: this plan updates set, which takes with it what could not be looked into: the widgets in set/locked (this identity may not list them). Say on Set that this write may delete what goes with it, or change the declaration to keep it"
     );
     let plan = said(world.plan(&set(1, Some("destroy"))));
     assert!(

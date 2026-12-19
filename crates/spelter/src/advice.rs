@@ -26,7 +26,7 @@ pub(crate) fn rust(advice: &Advice) -> String {
                     "Declare {container} again with .retain() and deploy that first"
                 )),
                 Deletion::Destroyed => Some(format!("Deploy {container} with .retain() first")),
-                Deletion::Updated => Some(format!("Change {container} so that its update keeps it")),
+                Deletion::Updated => Some(format!("Change {container} so that it leaves the object in place")),
             };
             let go = match (declared, retains) {
                 (true, false) => format!("stop declaring {contained}, so that it goes too"),
@@ -56,7 +56,7 @@ pub(crate) fn rust(advice: &Advice) -> String {
                 "Deploy {id} with .destroy() to delete it with whatever it holds, or with .retain() to keep it, before destroying the stage: a destroy reads that choice from state"
             ),
             Deletion::Updated => format!(
-                "Write .destroy() on {id} to let its update delete what goes with it, or change the update so that it keeps it"
+                "Write .destroy() on {id} to let this write delete what goes with it, or change the declaration to keep it"
             ),
         },
         Advice::AllowReplacement { id } => format!(
