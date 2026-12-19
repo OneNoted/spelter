@@ -363,10 +363,9 @@ not automatically have a readiness or permissions model.
   decide these losses. A StatefulSet with `whenScaled: Delete` gives up
   claims when its size falls or its ordinals move. A HorizontalPodAutoscaler
   can force that scale-down by setting a lower maximum. A released volume
-  whose reclaim policy becomes `Delete` deletes itself. With `Delete`,
-  a reference to a missing claim UID can also release a volume, as can
-  a claim bound elsewhere for a dynamically provisioned volume. These
-  are the built-in cases the plan checks. A claim created during this
+  whose reclaim policy becomes `Delete` deletes itself. The plan refuses
+  to change a volume’s `claimRef` under `Delete` if either binding names
+  a claim UID. A claim created during this
   deploy held no data at review. The deploy checks again before these
   writes and stops for a new plan if an earlier write made another loss
   possible.
@@ -465,11 +464,9 @@ them. With both writes in one deploy, the later check sees what the first
 write changed. It can stop a partly applied deploy before a claim goes.
 Plan again to review the claims
 and bound volumes by name. A [released volume](https://github.com/kubernetes/kubernetes/blob/v1.36.4/pkg/controller/volume/persistentvolume/pv_controller.go#L664-L686)
-can be reclaimed even if an earlier attempt failed. The controller checks
-[claim UIDs](https://github.com/kubernetes/kubernetes/blob/v1.36.4/pkg/controller/volume/persistentvolume/pv_controller.go#L598-L664)
-and [provisioned volumes whose claims bound elsewhere](https://github.com/kubernetes/kubernetes/blob/v1.36.4/pkg/controller/volume/persistentvolume/pv_controller.go#L728-L748)
-before [running the reclaim policy](https://github.com/kubernetes/kubernetes/blob/v1.36.4/pkg/controller/volume/persistentvolume/pv_controller.go#L1181-L1215).
-A write that would delete the very volume it declares is refused.
+can be reclaimed even if an earlier attempt failed. The plan refuses a
+write that would delete the volume it declares. To change a binding,
+set `persistentVolumeReclaimPolicy` to `Retain`.
 
 Changing `podManagementPolicy` requires a new StatefulSet under the same
 name. The program keeps a StatefulSet on removal by default. To replace it, first put

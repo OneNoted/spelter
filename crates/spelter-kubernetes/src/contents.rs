@@ -1666,61 +1666,29 @@ impl Kubernetes {
             let Some(live) = live else {
                 return Ok(none());
             };
-            let before = &live.data["spec"];
-            let claim = &spec["claimRef"];
-            let provisioner = "pv.kubernetes.io/provisioned-by";
-            let provisioned = manifest.as_json()["metadata"]["annotations"][provisioner]
-                .is_string()
-                || live
-                    .metadata
-                    .annotations
-                    .as_ref()
-                    .is_some_and(|a| a.contains_key(provisioner));
-            let (Some(ns), Some(name), Some(uid)) = (
-                claim["namespace"].as_str(),
-                claim["name"].as_str(),
-                claim["uid"].as_str().filter(|s| !s.is_empty()),
-            ) else {
+            let before = &live.data["spec"]["claimRef"];
+            let after = &spec["claimRef"];
+            if before != after
+                && [before, after]
+                    .iter()
+                    .any(|r| r["uid"].as_str().is_some_and(|uid| !uid.is_empty()))
+            {
+                return Err(Error::conflict(format!(
+                    "changing claimRef on {} under Delete can delete the volume and its data. Keep claimRef unchanged or set persistentVolumeReclaimPolicy to Retain",
+                    manifest.key()
+                )));
+            }
+            if !released_volume(&live.data, spec) {
                 return Ok(none());
-            };
-            let cause = if released_volume(&live.data, spec) && before["claimRef"] == *claim {
-                "the released volume's reclaim policy changes to Delete".to_owned()
-            } else {
-                let api = Api::<PersistentVolumeClaim>::namespaced(
-                    self.session().await?.client.clone(),
-                    ns,
-                );
-                match api.get_opt(name).await {
-                    Err(err) => {
-                        contents.unseen.push(refused(
-                            err,
-                            format!("the claim {ns}/{name} referenced by {}", manifest.key()),
-                        )?);
-                        return Ok((contents, None));
-                    }
-                    Ok(Some(found)) if found.metadata.uid.as_deref() == Some(uid) => {
-                        if !provisioned
-                            || !found
-                                .spec
-                                .and_then(|s| s.volume_name)
-                                .is_some_and(|v| !v.is_empty() && v != manifest.name())
-                        {
-                            return Ok(none());
-                        }
-                        format!(
-                            "claim {ns}/{name} is bound to another volume, so Kubernetes reclaims this provisioned volume under Delete"
-                        )
-                    }
-                    Ok(_) => format!(
-                        "claim {ns}/{name} with UID {uid} is gone, so Kubernetes reclaims this volume under Delete"
-                    ),
-                }
-            };
+            }
             contents.objects.push(Inside {
                 loses: Some("the data in it".into()),
                 ..Inside::at(manifest.key())
             });
-            return Ok((contents, Some(cause)));
+            return Ok((
+                contents,
+                Some("the released volume's reclaim policy changes to Delete".into()),
+            ));
         }
         let Some(namespace) = manifest.namespace() else {
             return Ok(none());

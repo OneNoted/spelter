@@ -997,7 +997,7 @@ pub(super) fn more(book: &mut Book) {
             if released {
                 "the released volume's reclaim policy changes to Delete"
             } else {
-                "is gone, so Kubernetes reclaims this volume under Delete"
+                "under Delete can delete the volume and its data"
             },
         );
     }
