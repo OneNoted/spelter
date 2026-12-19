@@ -13,13 +13,10 @@ use super::{Action, ApprovePlanned, Change, Deployment, Engine, Plan, naming_id}
 use crate::{
     Disposition, Permissions,
     inspection::{self, AccessReport, Details, Graph, Sources},
+    runtime::hex,
 };
 
 const FORMAT: &str = "spelter.approval.v1";
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
 
 fn fingerprint<T: Serialize + ?Sized>(value: &T) -> Result<String> {
     let mut json = serde_json::to_value(value)?;
