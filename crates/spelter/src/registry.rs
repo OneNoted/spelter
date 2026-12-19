@@ -523,10 +523,15 @@ impl Registry {
         Ok(())
     }
 
-    pub(crate) fn for_state(&mut self, rows: &[spelter_core::Row]) -> Result<()> {
+    pub(crate) fn for_state<'a>(
+        &mut self,
+        rows: impl IntoIterator<Item = &'a spelter_core::Row>,
+        existing: Option<&spelter_engine::Providers>,
+    ) -> Result<()> {
         for row in rows {
             if !row.default_provider()
                 || self.by_kind.contains(row.kind())
+                || existing.is_some_and(|p| p.contains(row.kind()))
                 || row.kind() == spelter_core::ACTION
                 || (row.current().provider() != &Default::default()
                     && row
@@ -551,4 +556,13 @@ impl Registry {
         }
         Ok(())
     }
+}
+
+pub(crate) fn recover_for_state(
+    rows: &std::collections::BTreeMap<String, spelter_core::Row>,
+    existing: &spelter_engine::Providers,
+) -> Result<spelter_engine::Providers> {
+    let mut registry = Registry::default();
+    registry.for_state(rows.values(), Some(existing))?;
+    Ok(registry.by_kind)
 }

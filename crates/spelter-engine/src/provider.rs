@@ -1,11 +1,13 @@
 //! The providers of a deploy, and a program that answers nothing.
 
-use std::collections::{BTreeSet, HashMap};
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, OnceLock};
 
 use futures_util::future::BoxFuture;
 use serde_json::Value;
-use spelter_core::{Data, Error, Program, Provider, ProviderConfig, Result, SecretRef};
+use spelter_core::{Data, Error, Program, Provider, ProviderConfig, Result, Row, SecretRef};
+
+type Recover = fn(&BTreeMap<String, Row>, &Providers) -> Result<Providers>;
 
 struct Registered {
     provider: Arc<dyn Provider>,
@@ -18,6 +20,8 @@ pub struct Providers {
     by_kind: HashMap<String, Arc<Registered>>,
     defaults: BTreeSet<String>,
     configurations: HashMap<ProviderConfig, HashMap<String, Arc<Registered>>>,
+    recover: Option<Recover>,
+    recovered: Arc<OnceLock<HashMap<String, Arc<Registered>>>>,
 }
 
 impl Providers {
@@ -52,7 +56,26 @@ impl Providers {
     }
 
     pub(crate) fn is_default(&self, kind: &str) -> bool {
-        self.defaults.contains(kind)
+        self.defaults.contains(kind) || self.recovered.get().is_some_and(|m| m.contains_key(kind))
+    }
+
+    pub fn set_recover(&mut self, recover: Recover) {
+        self.recover = Some(recover);
+        self.recovered = Arc::default();
+    }
+
+    pub(crate) fn recover(&self, rows: &BTreeMap<String, Row>) -> Result<()> {
+        if let Some(recover) = self.recover
+            && !rows.is_empty()
+            && self.recovered.get().is_none()
+        {
+            let mut extra = recover(rows, self)?;
+            extra.by_kind.retain(|k, _| !self.by_kind.contains_key(k));
+            if !extra.by_kind.is_empty() {
+                let _ = self.recovered.set(extra.by_kind);
+            }
+        }
+        Ok(())
     }
 
     /// Install a full set of resource implementations for an explicit target.
@@ -92,12 +115,26 @@ impl Providers {
         }
     }
 
+    fn extra(&self, config: &ProviderConfig) -> Option<&HashMap<String, Arc<Registered>>> {
+        (!config.local && config.name.is_none())
+            .then(|| self.recovered.get())
+            .flatten()
+    }
+
+    fn lookup(&self, kind: &str, config: &ProviderConfig) -> Option<&Registered> {
+        self.entries(config)?
+            .get(kind)
+            .or_else(|| self.extra(config)?.get(kind))
+            .map(Arc::as_ref)
+    }
+
     pub(crate) fn select(&self, kind: &str, config: &ProviderConfig) -> Option<&dyn Provider> {
-        self.entries(config)?.get(kind).map(|p| &*p.provider)
+        self.lookup(kind, config).map(|p| &*p.provider)
     }
 
     pub(crate) fn aliases_for(&self, kinds: &BTreeSet<&str>) -> BTreeSet<&'static str> {
         std::iter::once(&self.by_kind)
+            .chain(self.recovered.get())
             .chain(self.configurations.values())
             .flatten()
             .filter(|(kind, _)| kinds.contains(kind.as_str()))
@@ -115,6 +152,7 @@ impl Providers {
         };
         let mut aliases = entries
             .iter()
+            .chain(self.extra(config).into_iter().flatten())
             .filter(|(name, p)| name.as_str() == kind || p.provider.aliases().contains(&kind));
         let result = aliases.next().map(|(name, _)| name.as_str());
         if aliases.next().is_some() {
@@ -142,10 +180,11 @@ impl Providers {
     /// True if this resource type has a provider.
     pub fn contains(&self, kind: &str) -> bool {
         self.by_kind.contains_key(kind)
+            || self.recovered.get().is_some_and(|m| m.contains_key(kind))
     }
 
     pub(crate) fn origin(&self, kind: &str, config: &ProviderConfig) -> Option<&str> {
-        self.entries(config)?.get(kind)?.origin.as_deref()
+        self.lookup(kind, config)?.origin.as_deref()
     }
 }
 

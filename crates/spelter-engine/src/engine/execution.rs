@@ -651,7 +651,7 @@ impl Engine<'_> {
                 let mut archive = spelter_core::StateArchive::empty(&stack, &stage);
                 archive.set_key(key);
                 archive.rows = initial.clone();
-                archive.outputs = self.state.outputs(&stack, &stage).await?;
+                archive.outputs = work.outputs.clone();
                 writer.replace_stage(&archive).await?;
             } else {
                 writer.put_key(&key).await?;
@@ -900,15 +900,14 @@ impl Engine<'_> {
         // An output may be a secret. The record of it is sealed like
         // everything else in state; the caller still gets the value.
         if selection.is_none() && !work.repair {
-            let recorded: Option<Sealed> = settled(&seal(&known(&outputs), self.runtime)?);
-            writer
-                .put_outputs(
-                    recorded
-                        .as_ref()
-                        .filter(|_| !document.resources.is_empty() || !document.outputs.is_empty()),
-                )
-                .await
-                .context("saving the stack outputs")?;
+            let recorded: Option<Sealed> = settled(&seal(&known(&outputs), self.runtime)?)
+                .filter(|_| !document.resources.is_empty() || !document.outputs.is_empty());
+            if recorded != work.outputs {
+                writer
+                    .put_outputs(recorded.as_ref())
+                    .await
+                    .context("saving the stack outputs")?;
+            }
         }
 
         Ok(Deployment {
