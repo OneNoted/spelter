@@ -338,6 +338,10 @@ with secret attributes. Without a source, Spelter refuses those declarations
 before calling a provider or writing state. A stage without secrets can
 use plain state. Dev sessions use their own scratch key.
 
+If the stage holds secret data but has no key record, stop. If an earlier
+build wrote it without a key, use that build to destroy the stage or to
+remove its secrets first. Otherwise restore a complete protected backup.
+
 Code reads a declared secret through a `spelter::SecretValue<S>` field of
 the struct its handler is given, on every host. It dereferences to a
 `Secret`; a test builds one with `SecretValue::new("value")`. Each host

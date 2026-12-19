@@ -908,6 +908,19 @@ async fn first_protection_is_atomic_and_missing_records_stop_all_writes() -> Res
     }
     assert!(cloud.log().is_empty());
 
+    let mut earlier: spelter::serde_json::Value = spelter::serde_json::from_slice(&new)?;
+    earlier["current"]["inputs"]["props"]["token"] =
+        spelter::serde_json::json!({"$sealed":"v1:opaque"});
+    fs::write(&row, spelter::serde_json::to_vec(&earlier)?)?;
+    for error in [
+        keyed.plan(&opts).await.unwrap_err(),
+        plain.export_state(&opts).await.unwrap_err(),
+        keyed.protect_state(&opts).await.unwrap_err(),
+    ] {
+        assert!(error.to_string().contains("If an earlier build wrote it without a key, use that build to destroy the stage or to remove its secrets first. Otherwise restore a complete protected backup."), "{error}");
+    }
+    assert!(!dir.join("key.json").exists());
+
     // A surviving v3 attribute is sufficient even with no seals left.
     let generated = program(root.path(), &cloud, Some(7), "First");
     generated.deploy(&opts).await?;

@@ -32,10 +32,7 @@ impl Written for Seal {
 
     fn read(key: &str, value: &Value) -> Result<Self> {
         match (key, value.as_str()) {
-            ("$sealed", Some(seal)) if seal.starts_with("v3:") => Ok(Seal(seal.to_string())),
-            ("$sealed", Some(_)) => Err(Error::invalid(
-                "invalid fingerprint. Restore a complete protected backup",
-            )),
+            ("$sealed", Some(seal)) => Ok(Seal(seal.to_string())),
             ("$sealed", None) => Err(Error::invalid("a sealed secret holds text")),
             _ => Err(Error::invalid(format!("unknown expression `{key}`"))),
         }
