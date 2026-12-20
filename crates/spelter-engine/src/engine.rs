@@ -445,7 +445,12 @@ impl crate::Providers {
             return Ok(false);
         };
         let Some(provider) = self.select(&holding.kind, &holding.config) else {
-            return Ok(false);
+            return Err(Error::conflict(format!(
+                "cannot check whether {} belongs to this stage: {} is recorded through {}, which is not linked",
+                parent.address,
+                holding.id,
+                configuration(&holding.config)
+            )));
         };
         let identity = Identity {
             id: &holding.id,

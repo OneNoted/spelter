@@ -181,6 +181,30 @@ impl Engine<'_> {
         })
     }
 
+    /// Whether the object state records for `id` is no longer this
+    /// stack's: what drift reports as unowned. It reads that one object
+    /// through the row's recorded provider configuration and writes
+    /// nothing.
+    pub async fn no_longer_ours(
+        &self,
+        (stack, stage): (&str, &str),
+        rows: &BTreeMap<String, Row>,
+        id: &str,
+    ) -> Result<bool> {
+        let row = rows
+            .get(id)
+            .ok_or_else(|| Error::invalid("no such resource in state"))?;
+        let observation = self
+            .provider_of(row, row.current().provider())?
+            .observation();
+        if row.kind() == ACTION || observation == spelter_core::Observation::StateOnly {
+            return Ok(false);
+        }
+        let generations = generations(rows.values(), None);
+        let checked = crate::in_pass(self.current_drift((stack, stage), row, &generations));
+        Ok(checked.await?.drift == Drift::Unowned)
+    }
+
     /// Check only resources recorded in this stage. No provider writes.
     pub async fn drift(&self, stack: &str, stage: &str) -> Result<DriftReport> {
         let runtime = self.existing_runtime(stack, stage).await?;
