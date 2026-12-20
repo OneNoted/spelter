@@ -76,8 +76,22 @@ async fn fork_stage(stack: &str, stage: &str, configs: &[String], root: &Path) -
 
 // On Linux and macOS, fs.watch can keep watching the old inode after a rename.
 // https://nodejs.org/api/fs.html#inodes
+struct WatchedConfig(NamedTempFile);
+
+impl WatchedConfig {
+    fn overwrite_without_truncating(&mut self, mut bytes: Vec<u8>) -> Result<()> {
+        let previous = std::fs::read(self.0.path())?;
+        if previous.trim_ascii_end() == bytes.trim_ascii_end() {
+            return Ok(());
+        }
+        bytes.resize(bytes.len().max(previous.len()), b' ');
+        self.0.rewind()?;
+        Ok(self.0.write_all(&bytes)?)
+    }
+}
+
 struct Session {
-    files: Vec<NamedTempFile>,
+    files: Vec<WatchedConfig>,
     server: Child,
 }
 
@@ -93,12 +107,12 @@ impl Session {
                     .suffix(".json")
                     .tempfile_in(path.parent().unwrap())?;
                 file.write_all(&std::fs::read(config)?)?;
-                Ok(file)
+                Ok(WatchedConfig(file))
             })
             .collect::<Result<Vec<_>>>()?;
         let paths: Vec<_> = files
             .iter()
-            .map(|file| file.path().to_string_lossy().into_owned())
+            .map(|file| file.0.path().to_string_lossy().into_owned())
             .collect();
         let mut server = local_server(&paths, port, home)?;
         drop(super::relay::relay(
@@ -111,7 +125,7 @@ impl Session {
     fn same_workers(&self, configs: &[String]) -> bool {
         self.files
             .iter()
-            .map(|f| worker_name(f.path()))
+            .map(|f| worker_name(f.0.path()))
             .eq(configs.iter().map(|p| worker_name(Path::new(p))))
     }
 
@@ -120,14 +134,8 @@ impl Session {
             .iter()
             .map(std::fs::read)
             .collect::<std::io::Result<Vec<_>>>()?;
-        for (file, mut bytes) in self.files.iter_mut().zip(updates).rev() {
-            let previous = std::fs::read(file.path())?;
-            if previous.trim_ascii_end() == bytes.trim_ascii_end() {
-                continue;
-            }
-            bytes.resize(bytes.len().max(previous.len()), b' ');
-            file.rewind()?;
-            file.write_all(&bytes)?;
+        for (file, bytes) in self.files.iter_mut().zip(updates).rev() {
+            file.overwrite_without_truncating(bytes)?;
         }
         Ok(())
     }
