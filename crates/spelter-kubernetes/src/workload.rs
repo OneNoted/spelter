@@ -5,8 +5,8 @@ use axum::Router;
 use serde_json::{Value, json};
 use spelter::futures::future::LocalBoxFuture;
 use spelter::{
-    Bindings, Data, Declaration, Declare, Error, Given, Handle, Input, Output, Resource,
-    ResourceExt, Result, Run, Scope, bail,
+    Bindings, Data, Declaration, Declare, Error, Given, Handle, Input, Output, Resource, Result,
+    Run, Scope, bail,
 };
 
 use crate::{
@@ -842,10 +842,9 @@ impl Namespace {
     }
 
     #[track_caller]
-    fn place<W: Workload>(&self, workload: W, added: &str) -> Result<Deployed> {
+    fn place<W: Workload>(&self, mut workload: W, added: &str) -> Result<Deployed> {
         let id = workload.parts().id().to_owned();
         let name = crate::namespace::named("workload", &id)?;
-        let mut workload = workload.renamed_from(format!("{id}/Workload"));
         let scope = at_caller(&self.cx);
         self.note(&workload);
         let (rust, port, ready) = (workload.rust(), workload.port(), workload.reports_ready());

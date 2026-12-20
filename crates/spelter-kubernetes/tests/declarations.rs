@@ -1147,21 +1147,3 @@ async fn two_workloads_with_one_name_name_both_places() {
         "{error}"
     );
 }
-
-#[tokio::test]
-async fn a_workload_claims_the_id_it_had_before_it_was_built_from_a_handler() -> Result<()> {
-    let app = Stack::new("web").program(|cx| async move {
-        let ns = Namespace::stage(&cx.scope("app"))?;
-        ns.add(Deployment::new("web").image("web").port(80));
-        ns.add(Job::new("migrate").handler(idle::<()>));
-        Ok(())
-    });
-    let document = app.document(&Options::stage("dev")).await?;
-    for (id, former) in [
-        ("app/web", "app/web/Workload"),
-        ("app/migrate", "app/migrate/Workload"),
-    ] {
-        assert_eq!(document.resource(id).unwrap().former, [former], "{id}");
-    }
-    Ok(())
-}
