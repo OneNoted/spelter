@@ -1,8 +1,8 @@
 mod common;
 
-use common::{Meanwhile, World, document, document_with, widget};
+use common::{Meanwhile, World, document, document_with, reference, widget};
 use futures::executor::block_on;
-use serde_json::json;
+use serde_json::{Value, json};
 use spelter_core::{
     Apply, BoxFuture, Data, Delete, Document, Observe, Observed, PlanRequest, Planned, Result,
     StateStore, Tree,
@@ -151,12 +151,79 @@ fn a_partial_deploy_does_not_take_a_protected_resource_it_leaves_out() {
     );
 }
 
+fn stored(world: &World) -> Value {
+    let outputs = block_on(world.state.outputs("test", "unit")).unwrap();
+    outputs.unwrap().as_plain().unwrap()
+}
+
+fn applied(world: &World, saved: &SavedPlan) -> Result<()> {
+    block_on(world.engine().apply_saved(saved, saved.digest(), false)).map(|_| ())
+}
+
+fn saved(world: &World, document: &Value) -> SavedPlan {
+    block_on(world.engine().save(&Document::read(document).unwrap()))
+        .unwrap()
+        .1
+}
+
 #[test]
-fn an_output_that_changes_only_its_sign_is_saved() {
+fn an_output_that_changes_only_its_sign_is_saved_and_stops_an_older_saved_plan() {
     let w = World::new();
     let app = |n: f64| document_with(json!([]), json!({"value": n}));
     w.deploy(&app(0.0)).unwrap();
+    let older = saved(&w, &app(7.0));
     w.deploy(&app(-0.0)).unwrap();
-    let stored = block_on(w.state.outputs("test", "unit")).unwrap().unwrap();
-    assert_eq!(stored.as_plain().unwrap()["value"].to_string(), "-0.0");
+    assert_eq!(stored(&w)["value"].to_string(), "-0.0");
+    let error = applied(&w, &older).unwrap_err();
+    assert!(error.to_string().contains("Plan again"), "{error}");
+    assert_eq!(stored(&w)["value"].to_string(), "-0.0");
+}
+
+#[test]
+fn a_saved_plan_made_before_another_deploy_does_not_write_its_older_outputs() {
+    let w = World::new();
+    let app = |name: &str| document_with(json!([]), json!({"name": name}));
+    w.deploy(&app("initial")).unwrap();
+    let older = saved(&w, &app("old"));
+    w.deploy(&app("new")).unwrap();
+    let error = applied(&w, &older).unwrap_err();
+    assert!(error.to_string().contains("Plan again"), "{error}");
+    assert_eq!(stored(&w)["name"], "new");
+}
+
+#[test]
+fn a_finished_saved_plan_applied_again_leaves_newer_outputs() {
+    let w = World::new();
+    let app = |name: &str| document_with(json!([]), json!({"name": name}));
+    let older = saved(&w, &app("old"));
+    applied(&w, &older).unwrap();
+    applied(&w, &older).unwrap();
+    w.deploy(&app("new")).unwrap();
+    let error = applied(&w, &older).unwrap_err();
+    assert!(error.to_string().contains("Plan again"), "{error}");
+    assert_eq!(stored(&w)["name"], "new");
+}
+
+#[test]
+fn a_saved_plan_whose_outputs_turn_out_different_keeps_outputs_written_since_review() {
+    let w = World::new();
+    let app = |size: u32, outputs: Value| {
+        document_with(
+            json!([widget("Box", json!({"name": "box", "size": size}))]),
+            outputs,
+        )
+    };
+    w.deploy(&app(1, json!({"size": "none"}))).unwrap();
+    w.cloud.state().forecasts_stale = true;
+    let older = saved(&w, &app(2, json!({"size": reference("Box", "size")})));
+    w.deploy(&app(1, json!({"size": 1}))).unwrap();
+    let error = applied(&w, &older).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("the stack outputs changed since review. Plan again"),
+        "{error}"
+    );
+    assert_eq!(w.cloud.get("box").unwrap().size, 2);
+    assert_eq!(stored(&w)["size"], 1);
 }

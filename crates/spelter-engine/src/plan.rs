@@ -851,6 +851,7 @@ pub(crate) struct Work {
     pub(crate) migration: Option<crate::rename::Migration>,
     pub(crate) rows: BTreeMap<String, spelter_core::Row>,
     pub(crate) outputs: Option<spelter_core::Sealed>,
+    pub(crate) leaves: Option<Option<spelter_core::Sealed>>,
     pub(crate) decided: Vec<Decided>,
     pub(crate) secret_pins: BTreeMap<String, Sealed>,
 }

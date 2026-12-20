@@ -250,6 +250,7 @@ struct Review {
     destroy: bool,
     sources: Sources,
     base: BTreeMap<String, Baseline>,
+    outputs: String,
     imports: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     key: Option<spelter_core::WrappedKey>,
@@ -588,6 +589,7 @@ impl Engine<'_> {
             destroy: self.options.destroying,
             sources: Sources::new(),
             base,
+            outputs: fingerprint(&work.outputs)?,
             imports: fingerprint(&work.imports.iter().collect::<Vec<_>>())?,
             key: work.key.clone(),
             first_key: plan.first_key,
@@ -692,6 +694,14 @@ impl Engine<'_> {
             return Err(Error::conflict("deployment context changed since review"));
         }
         let (previous, untouched) = saved.check_base(&work.rows)?;
+        if !saved.is_partial() {
+            let stored = fingerprint(&work.outputs)?;
+            if stored != review.outputs
+                && work.leaves.as_ref().map(fingerprint).transpose()? != Some(stored)
+            {
+                return Err(outputs_changed());
+            }
+        }
         if untouched && plan.changes.len() != review.changes.len() {
             return Err(Error::conflict(
                 "the locked plan has a different set of changes",
@@ -743,6 +753,7 @@ impl Engine<'_> {
                 digest: saved.sha256.clone(),
                 previous,
                 requested,
+                outputs: review.outputs.clone(),
             }),
             completed: RefCell::default(),
         })
@@ -844,6 +855,11 @@ struct Approval {
     digest: String,
     previous: Vec<AuthorizedEffect>,
     requested: Vec<AuthorizedEffect>,
+    outputs: String,
+}
+
+fn outputs_changed() -> Error {
+    Error::conflict("the stack outputs changed since review. Plan again")
 }
 
 #[derive(Default)]
@@ -884,6 +900,12 @@ impl Ledger {
         Ok(())
     }
 
+    pub(super) fn may_replace_outputs(&self, stored: &Option<Sealed>) -> Result<()> {
+        match &self.approval {
+            Some(approval) if fingerprint(stored)? != approval.outputs => Err(outputs_changed()),
+            _ => Ok(()),
+        }
+    }
     pub(super) fn record(&self, operation: AuthorizedEffect) {
         self.completed.borrow_mut().push(operation);
     }
@@ -893,6 +915,7 @@ impl Ledger {
             digest,
             previous,
             requested,
+            ..
         } = self.approval.unwrap_or_default();
         Receipt {
             approval: digest,

@@ -866,6 +866,7 @@ impl Engine<'_> {
             let recorded = crate::seal::recorded(document, &known(&outputs), self.runtime)?
                 .ok_or_else(|| Error::msg("spelter bug: a stack output is still unknown"))?;
             if serde_json::to_string(&recorded)? != serde_json::to_string(&work.outputs)? {
+                ledger.may_replace_outputs(&work.outputs)?;
                 writer
                     .put_outputs(recorded.as_ref())
                     .await

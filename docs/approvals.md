@@ -115,7 +115,8 @@ a replacement that would take over an existing target. Saved plans refuse
 that transfer. Ordinary plans can still show conditional work.
 
 `plan --out` saves the closed document, deployment executable digest, state
-address, base row digests and removal policies, imported values' digest, secret fingerprints,
+address, base row digests and removal policies, the stack outputs' digest,
+imported values' digest, secret fingerprints,
 sealed inputs and source locations. Each authorized operation binds the
 resource, generation, action, provider, destination, physical target,
 input and access digests, and replacement ordering. Provider-reported
@@ -133,7 +134,8 @@ provider must verify that the bytes it uses actually match.
 stage and works out each reviewed step again at its reviewed identity,
 observing the targets again. A step that would now do more, such as
 another action, another target or other inputs, stops the deployment
-before any write. Before the first checkpoint, it also compares the
+before any write. Stack outputs written by someone else since review
+stop the apply. Before the first checkpoint, it also compares the
 displayed changes, including changes to protection and retention. It
 checks all remaining operations before starting writes and checks
 individual effects again at dispatch.
