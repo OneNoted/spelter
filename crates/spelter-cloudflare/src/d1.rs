@@ -41,10 +41,8 @@ pub struct DatabaseAttrs {
     pub id: String,
     pub name: String,
     /// The account it is in. `None` in local Wrangler.
-    #[serde(default)]
     pub account_id: Option<String>,
     /// Whether Cloudflare places [read replicas](https://developers.cloudflare.com/d1/configuration/data-location/#read-replica-locations) around the world.
-    #[serde(default)]
     pub read_replication: Option<bool>,
 }
 

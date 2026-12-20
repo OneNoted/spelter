@@ -76,16 +76,12 @@ pub struct QueueAttrs {
     pub name: String,
     /// Its ID on Cloudflare. `None` in local Wrangler, where a queue is
     /// known by name.
-    #[serde(default)]
     pub id: Option<String>,
     /// The account it is in. `None` in local Wrangler.
-    #[serde(default)]
     pub account_id: Option<String>,
     /// Seconds every message waits before delivery.
-    #[serde(default)]
     pub delivery_delay: Option<u32>,
     /// Seconds an unconsumed message is kept.
-    #[serde(default)]
     pub message_retention_period: Option<u32>,
 }
 
@@ -102,15 +98,12 @@ pub struct Queue<T> {
 #[derive(Clone, Debug, serde::Deserialize, Serialize)]
 pub struct QueueProps {
     /// Omit for a name generated from the stack, stage and ID.
-    #[serde(default)]
     pub name: Option<String>,
     /// Seconds every message waits before delivery. [Cloudflare's default](https://developers.cloudflare.com/queues/configuration/configure-queues/#queue-configuration)
     /// if omitted.
-    #[serde(default)]
     pub delivery_delay: Option<u32>,
     /// Seconds an unconsumed message is kept. [Cloudflare's default](https://developers.cloudflare.com/queues/configuration/configure-queues/#queue-configuration) if
     /// omitted.
-    #[serde(default)]
     pub message_retention_period: Option<u32>,
 }
 
@@ -369,13 +362,10 @@ pub struct ConsumerAttrs {
     /// The Worker script it delivers to.
     pub script: String,
     /// Its ID on Cloudflare. `None` in local Wrangler.
-    #[serde(default)]
     pub consumer_id: Option<String>,
     /// The queue's ID on Cloudflare. `None` in local Wrangler.
-    #[serde(default)]
     pub queue_id: Option<String>,
     /// The account it is in. `None` in local Wrangler.
-    #[serde(default)]
     pub account_id: Option<String>,
 }
 

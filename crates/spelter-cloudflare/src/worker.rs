@@ -482,10 +482,8 @@ pub struct DomainAttrs {
     /// `https://` and the hostname.
     pub url: String,
     /// The zone the hostname is in. `None` in local Wrangler.
-    #[serde(default)]
     pub zone_id: Option<String>,
     /// The account it is in. `None` in local Wrangler.
-    #[serde(default)]
     pub account_id: Option<String>,
     /// The script it routes to.
     pub worker: String,
@@ -584,23 +582,18 @@ pub struct WorkerAttrs {
     pub owner: String,
     /// The name a service binding calls it by: its name when it has an
     /// HTTP handler, `None` when it has none.
-    #[serde(default)]
     pub service: Option<String>,
     /// The version Cloudflare serves. `None` in local Wrangler.
-    #[serde(default)]
     pub version: Option<String>,
     /// The account it is in. `None` in local Wrangler.
-    #[serde(default)]
     pub account_id: Option<String>,
     /// The generated Wrangler configuration, in local development.
-    #[serde(default)]
     pub config: Option<String>,
     /// Served on the internet at its `workers.dev` address.
     #[serde(default)]
     pub public: bool,
     /// In local development, the digest of the recorded AI calls the
     /// Worker answers from, so that editing them reloads it.
-    #[serde(default)]
     pub fixtures: Option<String>,
 }
 
@@ -620,11 +613,8 @@ pub struct WorkerProps {
     /// Served at its `workers.dev` address.
     #[serde(default)]
     pub public: bool,
-    #[serde(default)]
     pub logs: Option<bool>,
-    #[serde(default)]
     pub cpu_ms: Option<u32>,
-    #[serde(default)]
     pub subrequests: Option<u32>,
 }
 
