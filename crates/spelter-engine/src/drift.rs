@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Serialize;
 use serde_json::Value;
 use spelter_core::{
-    ACTION, Document, Error, Expr, Hole, Identity, InputLink, Inputs, Observe, Resource, Result,
-    ResultExt, Row, Seal, Status, Verdict,
+    ACTION, Document, Error, Exemption, Expr, Hole, Identity, InputLink, Inputs, Observe, Resource,
+    Result, ResultExt, Row, Seal, Status, Verdict,
 };
 
 use crate::Engine;
@@ -189,16 +189,16 @@ impl Engine<'_> {
         Ok(Checked { drift, verdict })
     }
 
-    /// Whether the object state records for `id` is no longer this
-    /// stack's: what drift reports as unowned. It reads that one object
-    /// through the row's recorded provider configuration and writes
-    /// nothing.
-    pub async fn no_longer_ours(
+    /// Why the object state records for `id` may be forgotten past the
+    /// checks that keep it: drift reports it unowned, or replaced. It
+    /// reads that one object through the row's recorded provider
+    /// configuration and writes nothing.
+    pub async fn exemption(
         &self,
         (stack, stage): (&str, &str),
         rows: &BTreeMap<String, Row>,
         id: &str,
-    ) -> Result<bool> {
+    ) -> Result<Option<Exemption>> {
         let row = rows
             .get(id)
             .ok_or_else(|| Error::invalid("no such resource in state"))?;
@@ -207,11 +207,15 @@ impl Engine<'_> {
             .provider_of(row, row.current().provider())?
             .observation();
         if row.kind() == ACTION || observation == spelter_core::Observation::StateOnly {
-            return Ok(false);
+            return Ok(None);
         }
         let generations = generations(rows.values(), None);
         let checked = crate::in_pass(self.current_drift((stack, stage), row, &generations));
-        Ok(checked.await?.drift == Drift::Unowned)
+        Ok(match checked.await?.drift {
+            Drift::Unowned => Some(Exemption::NoLongerOurs),
+            Drift::Replaced => Some(Exemption::Replaced),
+            _ => None,
+        })
     }
 
     /// Check only resources recorded in this stage. No provider writes.

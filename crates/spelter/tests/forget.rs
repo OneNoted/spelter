@@ -161,6 +161,45 @@ async fn a_protected_row_whose_object_changed_hands_stays() {
 }
 
 #[tokio::test]
+async fn a_protected_row_whose_object_was_replaced_can_be_adopted_or_forgotten() {
+    for adopt in [true, false] {
+        let (cloud, state) = (Cloud::default(), MemoryState::new());
+        let app = site(&cloud, &state, true);
+        app.deploy(&options()).await.unwrap();
+        let name = data_name(&app).await;
+        {
+            let mut cloud = cloud.0.lock().unwrap();
+            cloud.widgets.get_mut(&name).unwrap().owner = None;
+            cloud.replaced.insert(name.clone());
+        }
+        if adopt {
+            let adopting = spelter::Options {
+                adopt: true,
+                force: true,
+                ..options()
+            };
+            app.deploy(&adopting).await.unwrap();
+            let rows = app.resources(&options()).await.unwrap();
+            assert!(rows.iter().any(|row| row.id() == "Data" && row.protect()));
+            assert!(cloud.get(&name).unwrap().owner.is_some());
+            assert!(app.plan(&options()).await.unwrap().is_noop());
+            continue;
+        }
+        let (result, asked) = forget(&app).await;
+        assert!(result.unwrap());
+        let asked = asked.unwrap();
+        assert!(
+            asked.contains(
+                "Its recorded object is gone and another stands in its place; that one stays."
+            ) && asked.contains("Api depends on Data"),
+            "{asked}"
+        );
+        assert_eq!(app.resources(&options()).await.unwrap().len(), 1);
+        assert_eq!(cloud.get(&name).unwrap().owner, None);
+    }
+}
+
+#[tokio::test]
 async fn a_row_whose_object_cannot_be_read_stays_and_says_why() {
     let (cloud, state) = (Cloud::default(), MemoryState::new());
     let app = site(&cloud, &state, false);

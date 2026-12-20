@@ -864,6 +864,22 @@ pub enum Exemption {
     /// Its object is no longer this stack's: it may be forgotten while
     /// other rows depend on it, which the next deploy updates.
     NoLongerOurs,
+    /// Its recorded object is gone and another stands in its place. Nothing
+    /// can be given back to it, so it may be forgotten even when protected,
+    /// and while other rows depend on it.
+    Replaced,
+}
+
+impl Exemption {
+    /// It may be forgotten while protected.
+    fn passes_protection(self) -> bool {
+        matches!(self, Self::Unreadable | Self::Replaced)
+    }
+
+    /// It may be forgotten while a deploy of it is unfinished.
+    fn passes_unfinished(self) -> bool {
+        self == Self::Unreadable
+    }
 }
 
 /// A portable copy of a single stage. Only restore trusted snapshots, as
@@ -1000,12 +1016,12 @@ impl StateArchive {
             .map(Row::id)
     }
 
-    /// Whether only the rows that depend on `id` keep it from being
-    /// forgotten.
-    pub fn kept_by_dependents(&self, id: &str) -> bool {
+    /// Whether `id` is kept only by checks that an object no longer this
+    /// stack's lifts: its protection, or the rows that depend on it.
+    pub fn exemptable(&self, id: &str) -> bool {
         self.forget_question(id, None, false).is_err()
             && self
-                .forget_question(id, Some(Exemption::NoLongerOurs), false)
+                .forget_question(id, Some(Exemption::Replaced), false)
                 .is_ok()
     }
 
@@ -1031,8 +1047,9 @@ impl StateArchive {
         } else {
             Some(Exemption::Unreadable)
         };
-        if exemption != Some(Exemption::Unreadable)
-            && (row.protect() || row.status() != Status::Live || !row.retired().is_empty())
+        let unfinished = row.status() != Status::Live || !row.retired().is_empty();
+        if row.protect() && !exemption.is_some_and(Exemption::passes_protection)
+            || unfinished && !exemption.is_some_and(Exemption::passes_unfinished)
         {
             return Err(Error::conflict(format!(
                 "cannot forget protected or unfinished resource {id}. Lift protection in the program and run cargo spelter deploy --stage {stage} to finish outstanding work"
@@ -1048,6 +1065,11 @@ impl StateArchive {
         if generator {
             question.push_str(" Its credential stays live until you revoke it.");
         }
+        if exemption == Some(Exemption::Replaced) {
+            question.push_str(
+                " Its recorded object is gone and another stands in its place; that one stays.",
+            );
+        }
         for name in self.dependents(id) {
             match exemption {
                 None => {
@@ -1059,7 +1081,7 @@ impl StateArchive {
                 Some(Exemption::Unreadable) => question.push_str(&format!(
                     " {name} refers to {id}. Check the next plan for changes to {name}."
                 )),
-                Some(Exemption::NoLongerOurs) => question.push_str(&format!(
+                Some(Exemption::NoLongerOurs | Exemption::Replaced) => question.push_str(&format!(
                     " {name} depends on {id}: if {id} is still declared, the next deploy makes it again and updates {name} to it."
                 )),
             }

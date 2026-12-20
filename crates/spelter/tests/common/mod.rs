@@ -35,6 +35,9 @@ pub struct CloudState {
     pub fail: Vec<String>,
     pub unreachable: bool,
     pub parents: BTreeMap<String, spelter::Parent>,
+    /// Names whose widget was deleted and made again by hand, as a service
+    /// that gives each object its own ID tells.
+    pub replaced: std::collections::BTreeSet<String>,
 }
 
 #[derive(Clone, Default)]
@@ -178,6 +181,11 @@ impl Provider<Widget> for Cloud {
         }
         cloud.observations.push(name.clone());
         let parent = cloud.parents.get(&name).cloned();
+        let recorded = if request.attrs.is_some() && cloud.replaced.contains(&name) {
+            spelter::AsRecorded::Different
+        } else {
+            spelter::AsRecorded::Unknown
+        };
         Ok(cloud.widgets.get(&name).map(|live| {
             if let Some(parent) = parent {
                 let evidence = spelter::Evidence {
@@ -199,6 +207,7 @@ impl Provider<Widget> for Cloud {
                     instance: true,
                     ..spelter::Marks::NONE
                 },
+                recorded,
                 ..spelter::Evidence::default()
             };
             Found::new(attrs(&name, live.size), evidence)
@@ -276,6 +285,7 @@ impl Provider<Widget> for Cloud {
             Some(live) if *live != desired => cloud.log.push(format!("update {id}")),
             Some(_) => cloud.log.push(format!("observe {id}")),
         }
+        cloud.replaced.remove(&name);
         cloud.widgets.insert(name.clone(), desired);
         Ok(attrs(&name, size))
     }
