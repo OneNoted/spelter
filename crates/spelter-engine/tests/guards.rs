@@ -190,3 +190,30 @@ fn a_reviewed_row_that_disappears_stops_the_saved_apply() {
     assert_eq!(world.cloud.get("kept").unwrap().size, 1);
     assert!(world.row("Kept").is_none());
 }
+
+#[test]
+fn an_unconfirmed_generation_another_holds_is_left_alone_by_every_run() {
+    for saved in [false, true] {
+        let world = World::new();
+        world.cloud.fail(&["X"]);
+        assert!(
+            world
+                .deploy(&document(json!([widget("X", json!({"name": "x"}))])))
+                .is_err()
+        );
+        world.cloud.fail(&[]);
+        world.cloud.insert_foreign("x");
+        let empty = document(json!([]));
+        if saved {
+            let review = block_on(world.engine().save(&Document::read(&empty).unwrap()));
+            let (_, plan) = review.unwrap();
+            let engine = world.engine();
+            let (_, receipt) = block_on(engine.apply_saved(&plan, plan.digest(), false)).unwrap();
+            assert!(receipt.requested.is_empty() && receipt.effects.is_empty());
+        } else {
+            world.deploy(&empty).unwrap();
+        }
+        assert!(world.row("X").is_none(), "saved {saved}");
+        assert!(world.cloud.get("x").is_some(), "saved {saved}");
+    }
+}
