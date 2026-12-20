@@ -130,6 +130,11 @@ pub enum Verdict {
 /// `confirmed` says that state holds a confirmed deploy of `me`, and
 /// `parent_ours` whether the evidence's parent is a generation of this
 /// stage, where that is known.
+///
+/// An object without an instance mark, where Spelter writes one and the
+/// resource ID mark too, is the confirmed generation's when its other marks
+/// still name it or it is the object state recorded ([`AsRecorded::Same`]),
+/// and [`Verdict::Foreign`] otherwise.
 pub fn judge(
     evidence: &Evidence,
     me: Identity<'_>,
@@ -222,7 +227,8 @@ fn by_marks(evidence: &Evidence, me: Identity<'_>, confirmed: bool) -> Verdict {
         }
         Some(_) => Verdict::Foreign,
         None if writes.instance => {
-            if confirmed && writes.id && agrees(mark, me, *writes) {
+            let recorded = evidence.recorded == AsRecorded::Same;
+            if confirmed && writes.id && (agrees(mark, me, *writes) || recorded) {
                 Verdict::Ours
             } else {
                 Verdict::Foreign
@@ -424,6 +430,22 @@ mod tests {
             verdict(aws("notes", "", "Data", "i1"), ME, true, None),
             held("stack notes")
         );
+        let stripped = |recorded| Evidence {
+            recorded,
+            ..aws("", "", "", "")
+        };
+        assert_eq!(verdict(stripped(Same), ME, true, None), Ours);
+        assert_eq!(verdict(stripped(Same), ME, false, None), Foreign);
+        assert_eq!(verdict(stripped(Unknown), ME, true, None), Foreign);
+        assert_eq!(verdict(stripped(Different), ME, true, None), Replaced);
+        let elsewhere = Evidence {
+            recorded: Same,
+            ..aws("shop", "prod", "", "")
+        };
+        assert_eq!(
+            verdict(elsewhere, ME, true, None),
+            held("stack shop, stage prod")
+        );
     }
 
     #[test]
@@ -476,6 +498,10 @@ mod tests {
         );
         assert_eq!(
             verdict(k8s("", "", "i1", true, Unknown), ME, false, None),
+            Foreign
+        );
+        assert_eq!(
+            verdict(k8s("notes", "test", "", true, Same), ME, true, None),
             Foreign
         );
     }
