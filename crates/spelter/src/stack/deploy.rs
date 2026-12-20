@@ -762,7 +762,9 @@ impl App {
         self.confirm_forget(options, id, |_| true).await.map(drop)
     }
 
-    pub(crate) async fn confirm_forget(
+    /// Forget `id`, as `cargo spelter state delete` does, once `confirm`
+    /// agrees to the question that says what that leaves behind.
+    pub async fn confirm_forget(
         &self,
         options: &Options,
         id: &str,
@@ -781,8 +783,21 @@ impl App {
             let Some(row) = archive.rows.get(id) else {
                 return Ok(true);
             };
-            let question =
-                archive.forget_question(id, refused.contains_key(id), providers.generator(row))?;
+            let exemption = if refused.contains_key(id) {
+                Some(spelter_core::Exemption::Unreadable)
+            } else if archive.kept_by_dependents(id) {
+                self.no_longer_ours(options, &archive, id)
+                    .await
+                    .map_err(|error| {
+                        Error::conflict(format!(
+                            "could not check whether {id} is still this stack's: {error}"
+                        ))
+                    })?
+                    .then_some(spelter_core::Exemption::NoLongerOurs)
+            } else {
+                None
+            };
+            let question = archive.forget_question(id, exemption, providers.generator(row))?;
             if !confirm(&question) {
                 return Ok(false);
             }
@@ -790,6 +805,21 @@ impl App {
             Ok(true)
         })
         .await
+    }
+
+    async fn no_longer_ours(
+        &self,
+        options: &Options,
+        archive: &crate::StateArchive,
+        id: &str,
+    ) -> Result<bool> {
+        let scope = self.configured_scope(&archive.stage, options, Phase::Plan);
+        let rows: Vec<_> = archive.rows.values().cloned().collect();
+        scope.recover_providers(&rows)?;
+        let collected = scope.collect(Vec::new())?;
+        let engine = self.engine(&collected, options, &Silent);
+        let place = (self.name.as_str(), archive.stage.as_str());
+        engine.no_longer_ours(place, &archive.rows, id).await
     }
 
     pub async fn resources(&self, options: &Options) -> Result<Vec<Row>> {

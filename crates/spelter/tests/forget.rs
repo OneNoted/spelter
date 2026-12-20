@@ -1,0 +1,259 @@
+mod common;
+
+use std::cell::RefCell;
+use std::collections::BTreeSet;
+use std::sync::Mutex;
+
+use common::{Cloud, Widget, app, options};
+use spelter::prelude::*;
+use spelter::{
+    Action, Apply, Delete, Evidence, Found, Identity, Mark, Marks, MemoryState, Observe, Parent,
+    Provider,
+};
+
+static HOSTS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+#[derive(Clone, Default)]
+struct Hosts;
+
+#[spelter::attrs]
+struct HostAttrs {
+    name: String,
+}
+
+#[spelter::resource("Test.Host", attrs = HostAttrs, provider = Hosts)]
+struct Host {}
+
+spelter::manages!(Hosts: Host);
+
+impl Provider<Host> for Hosts {
+    fn physical_key(&self, identity: Identity<'_>, _: &HostProps) -> Result<String> {
+        Ok(identity.physical_name())
+    }
+
+    async fn observe(&self, request: Observe<'_, Host>) -> Result<Option<Found<HostAttrs>>> {
+        let name = request.identity.physical_name();
+        let found = HOSTS.lock().unwrap().contains(&name);
+        let evidence = Evidence {
+            mark: Mark {
+                instance: Some(request.identity.instance.to_owned()),
+                ..Mark::default()
+            },
+            writes: Marks {
+                instance: true,
+                ..Marks::NONE
+            },
+            ..Evidence::default()
+        };
+        Ok(found.then(|| Found::new(HostAttrs { name }, evidence)))
+    }
+
+    async fn apply(&self, request: Apply<'_, Host>) -> Result<HostAttrs> {
+        let name = request.identity.physical_name();
+        HOSTS.lock().unwrap().insert(name.clone());
+        Ok(HostAttrs { name })
+    }
+
+    async fn delete(&self, request: Delete<'_, Host>) -> Result<()> {
+        HOSTS
+            .lock()
+            .unwrap()
+            .remove(&request.identity.physical_name());
+        Ok(())
+    }
+}
+
+fn site(cloud: &Cloud, state: &MemoryState, protect: bool) -> spelter::App {
+    app(cloud, state, move |cx| async move {
+        let data = cx.add(Widget::new("Data").size(1u32).protect_if(protect));
+        cx.add(Widget::new("Api").name("server").label(&data.name));
+        Ok(outputs! {})
+    })
+}
+
+async fn data_name(app: &spelter::App) -> String {
+    let rows = app.resources(&options()).await.unwrap();
+    let data = rows.iter().find(|row| row.id() == "Data").unwrap();
+    data.current().attrs().unwrap()["name"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+fn taken(cloud: &Cloud, name: &str) {
+    let mut cloud = cloud.0.lock().unwrap();
+    cloud.widgets.get_mut(name).unwrap().owner = Some("someone-else".into());
+}
+
+async fn forget(app: &spelter::App) -> (spelter::Result<bool>, Option<String>) {
+    let asked = RefCell::new(None);
+    let result = app
+        .confirm_forget(&options(), "Data", |question| {
+            *asked.borrow_mut() = Some(question.to_owned());
+            true
+        })
+        .await;
+    (result, asked.into_inner())
+}
+
+#[tokio::test]
+async fn a_row_others_depend_on_stays_while_its_object_is_this_stacks() {
+    let (cloud, state) = (Cloud::default(), MemoryState::new());
+    let app = site(&cloud, &state, false);
+    app.deploy(&options()).await.unwrap();
+    let name = data_name(&app).await;
+    cloud.0.lock().unwrap().observations.clear();
+    let (result, asked) = forget(&app).await;
+    let refused = result.unwrap_err().to_string();
+    assert!(refused.contains("Api still depends on Data"), "{refused}");
+    assert_eq!(asked, None);
+    assert_eq!(cloud.0.lock().unwrap().observations, [name]);
+    assert_eq!(app.resources(&options()).await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_row_whose_object_changed_hands_is_forgotten_and_its_dependent_follows_the_next_deploy() {
+    let (cloud, state) = (Cloud::default(), MemoryState::new());
+    let app = site(&cloud, &state, false);
+    app.deploy(&options()).await.unwrap();
+    let old = data_name(&app).await;
+    taken(&cloud, &old);
+    let (result, asked) = forget(&app).await;
+    assert!(result.unwrap());
+    let asked = asked.unwrap();
+    assert!(
+        asked.contains(
+            "Api depends on Data: if Data is still declared, the next deploy makes it again and updates Api to it"
+        ),
+        "{asked}"
+    );
+    assert_eq!(app.resources(&options()).await.unwrap().len(), 1);
+    let plan = app.plan(&options()).await.unwrap();
+    assert_eq!(
+        plan.change("Data").unwrap().action,
+        Action::Create,
+        "{plan}"
+    );
+    assert_eq!(plan.change("Api").unwrap().action, Action::Update, "{plan}");
+    app.deploy(&options()).await.unwrap();
+    let made = data_name(&app).await;
+    assert_ne!(made, old);
+    assert_eq!(cloud.get("server").unwrap().label, made);
+    let left = cloud.get(&old).unwrap();
+    assert_eq!(left.owner.as_deref(), Some("someone-else"));
+    assert!(app.plan(&options()).await.unwrap().is_noop());
+}
+
+#[tokio::test]
+async fn a_protected_row_whose_object_changed_hands_stays() {
+    let (cloud, state) = (Cloud::default(), MemoryState::new());
+    let app = site(&cloud, &state, true);
+    app.deploy(&options()).await.unwrap();
+    taken(&cloud, &data_name(&app).await);
+    let (result, asked) = forget(&app).await;
+    let refused = result.unwrap_err().to_string();
+    assert!(
+        refused.contains("cannot forget protected or unfinished resource Data"),
+        "{refused}"
+    );
+    assert_eq!(asked, None);
+    assert_eq!(app.resources(&options()).await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_row_whose_object_cannot_be_read_stays_and_says_why() {
+    let (cloud, state) = (Cloud::default(), MemoryState::new());
+    let app = site(&cloud, &state, false);
+    app.deploy(&options()).await.unwrap();
+    cloud.0.lock().unwrap().unreachable = true;
+    let (result, asked) = forget(&app).await;
+    let refused = result.unwrap_err().to_string();
+    assert!(
+        refused.contains("could not check whether Data is still this stack's")
+            && refused.contains("the test cloud does not answer"),
+        "{refused}"
+    );
+    assert_eq!(asked, None);
+    assert_eq!(app.resources(&options()).await.unwrap().len(), 2);
+}
+
+fn hosted(cloud: &Cloud, state: &MemoryState, west: bool) -> spelter::App {
+    let stack = Stack::new("test")
+        .provide(cloud.clone())
+        .state(state.clone());
+    let stack = if west {
+        stack.provide_as("west", Hosts)
+    } else {
+        stack
+    };
+    stack.program(move |cx| async move {
+        let host = if west {
+            Host::new("Host").provider("west")
+        } else {
+            Host::new("Host")
+        };
+        cx.add(host);
+        let data = cx.add(Widget::new("Data").size(1u32));
+        cx.add(Widget::new("Api").name("server").label(&data.name));
+        Ok(outputs! {})
+    })
+}
+
+async fn owned_through_host(app: &spelter::App, cloud: &Cloud) {
+    let rows = app.resources(&options()).await.unwrap();
+    let host = rows.iter().find(|row| row.id() == "Host").unwrap();
+    let parent = Parent {
+        kind: "Test.Host".into(),
+        address: host.current().attrs().unwrap()["name"]
+            .as_str()
+            .unwrap()
+            .to_owned(),
+        mark: Mark {
+            instance: Some(host.current().instance().to_owned()),
+            ..Mark::default()
+        },
+    };
+    let data = data_name(app).await;
+    cloud.0.lock().unwrap().parents.insert(data, parent);
+}
+
+#[tokio::test]
+async fn a_row_owned_through_its_parent_stays_while_the_parent_is_this_stacks() {
+    let (cloud, state) = (Cloud::default(), MemoryState::new());
+    let app = hosted(&cloud, &state, false);
+    app.deploy(&options()).await.unwrap();
+    owned_through_host(&app, &cloud).await;
+    let checker = common::app(&cloud, &state, |_| async { Ok(outputs! {}) });
+    let asked = RefCell::new(None);
+    let result = checker
+        .confirm_forget(&options(), "Data", |question| {
+            *asked.borrow_mut() = Some(question.to_owned());
+            true
+        })
+        .await;
+    let refused = result.unwrap_err().to_string();
+    assert!(refused.contains("Api still depends on Data"), "{refused}");
+    assert_eq!(asked.into_inner(), None);
+    assert_eq!(app.resources(&options()).await.unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn a_row_whose_parent_cannot_be_checked_stays_and_says_why() {
+    let (cloud, state) = (Cloud::default(), MemoryState::new());
+    let app = hosted(&cloud, &state, true);
+    app.deploy(&options()).await.unwrap();
+    owned_through_host(&app, &cloud).await;
+    let checker = common::app(&cloud, &state, |_| async { Ok(outputs! {}) });
+    let refused = checker
+        .confirm_forget(&options(), "Data", |_| true)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refused.contains("could not check whether Data is still this stack's")
+            && refused.contains("cannot check whether")
+            && refused.contains("west"),
+        "{refused}"
+    );
+    assert_eq!(app.resources(&options()).await.unwrap().len(), 3);
+}

@@ -79,11 +79,10 @@ pub enum AsRecorded {
 }
 
 /// The object another one belongs to, when it is the one the declaration
-/// names: the function a log group was made for, the Worker a domain
-/// routes to.
+/// names: the Worker a custom domain routes to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Parent {
-    /// Its resource type, such as `AWS.Lambda.Function`.
+    /// Its resource type, such as `Cloudflare.Worker`.
     pub kind: String,
     /// Its address, as its own provider's `physical_key` gives it.
     pub address: String,
@@ -130,6 +129,11 @@ pub enum Verdict {
 /// `confirmed` says that state holds a confirmed deploy of `me`, and
 /// `parent_ours` whether the evidence's parent is a generation of this
 /// stage, where that is known.
+///
+/// An object without an instance mark, where Spelter writes one and the
+/// resource ID mark too, is the confirmed generation's when its other marks
+/// still name it or it is the object state recorded ([`AsRecorded::Same`]),
+/// and [`Verdict::Foreign`] otherwise.
 pub fn judge(
     evidence: &Evidence,
     me: Identity<'_>,
@@ -222,7 +226,8 @@ fn by_marks(evidence: &Evidence, me: Identity<'_>, confirmed: bool) -> Verdict {
         }
         Some(_) => Verdict::Foreign,
         None if writes.instance => {
-            if confirmed && writes.id && agrees(mark, me, *writes) {
+            let recorded = evidence.recorded == AsRecorded::Same;
+            if confirmed && writes.id && (agrees(mark, me, *writes) || recorded) {
                 Verdict::Ours
             } else {
                 Verdict::Foreign
@@ -310,13 +315,6 @@ mod tests {
             address: "parent".into(),
             mark: mark("", "", "", instance),
         })
-    }
-
-    fn function(group: Evidence) -> Evidence {
-        Evidence {
-            parent: parent("AWS.Lambda.Function", "f1"),
-            ..group
-        }
     }
 
     fn domain(recorded: AsRecorded) -> Evidence {
@@ -424,18 +422,22 @@ mod tests {
             verdict(aws("notes", "", "Data", "i1"), ME, true, None),
             held("stack notes")
         );
-    }
-
-    #[test]
-    fn a_log_group_and_its_function() {
-        let group = |instance| function(tagged(mark("notes", "test", "Data", instance)));
-        let made = || function(tagged(Mark::default()));
-        assert_eq!(verdict(made(), ME, false, Some(true)), Made);
-        assert_eq!(verdict(made(), ME, true, Some(true)), Ours);
-        assert_eq!(verdict(made(), ME, false, Some(false)), Foreign);
-        assert_eq!(verdict(group("i1"), ME, true, Some(false)), Ours);
-        assert_eq!(verdict(group("i2"), ME, false, Some(true)), Foreign);
-        assert_eq!(verdict(group(""), ME, true, Some(false)), Ours);
+        let stripped = |recorded| Evidence {
+            recorded,
+            ..aws("", "", "", "")
+        };
+        assert_eq!(verdict(stripped(Same), ME, true, None), Ours);
+        assert_eq!(verdict(stripped(Same), ME, false, None), Foreign);
+        assert_eq!(verdict(stripped(Unknown), ME, true, None), Foreign);
+        assert_eq!(verdict(stripped(Different), ME, true, None), Replaced);
+        let elsewhere = Evidence {
+            recorded: Same,
+            ..aws("shop", "prod", "", "")
+        };
+        assert_eq!(
+            verdict(elsewhere, ME, true, None),
+            held("stack shop, stage prod")
+        );
     }
 
     #[test]
@@ -476,6 +478,10 @@ mod tests {
         );
         assert_eq!(
             verdict(k8s("", "", "i1", true, Unknown), ME, false, None),
+            Foreign
+        );
+        assert_eq!(
+            verdict(k8s("notes", "test", "", true, Same), ME, true, None),
             Foreign
         );
     }
@@ -588,8 +594,5 @@ mod tests {
             true,
             Some(true)
         ));
-        let free = function(tagged(Mark::default()));
-        assert!(!may_write(&free, None, ME, false, None));
-        assert!(may_write(&free, Some(&free), ME, false, None));
     }
 }

@@ -119,8 +119,8 @@ impl Engine<'_> {
                 self.recheck_contents(rows, row, request).await?;
             }
             None => {}
-            Some(_) if before_replacement || old.attrs().is_some() => {
-                return Err(self.lost(row, reason == DeleteReason::Removed));
+            Some(verdict) if before_replacement || old.attrs().is_some() => {
+                return Err(self.lost(row, reason == DeleteReason::Removed, Some(verdict)));
             }
             Some(_) => return Ok(()),
         }

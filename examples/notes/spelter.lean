@@ -20,9 +20,15 @@ theorem only_the_api_reads_its_parameter :
 theorem only_the_api_is_public : stack.public = ["Api"] := by decide
 
 theorem each_function_writes_only_its_own_log_group :
-    ∀ p ∈ stack.principals, ∀ a ∈ [Action.createLogGroup, .createLogStream, .putLogEvents],
-      ∀ group, stack.mayDo p a (.logGroup group) → group = p :=
-  fun p hp a ha _ may =>
-    confinedLogs (List.all_eq_true.mp (List.all_eq_true.mp (by decide :
-      stack.principals.all fun p =>
-        [Action.createLogGroup, .createLogStream, .putLogEvents].all (stack.confined p)) p hp) a ha) may
+    ∀ p ∈ stack.principals, ∀ group,
+      (∀ a ∈ [Action.createLogStream, .putLogEvents],
+        stack.mayDo p a (.logGroup group) → group = p ++ "Logs") ∧
+      ¬ stack.mayDo p .createLogGroup (.logGroup group) := by
+  intro p hp group
+  have writes := List.all_eq_true.mp (by decide : stack.principals.all fun p =>
+    [Action.createLogStream, .putLogEvents].all (stack.confined p · (some (p ++ "Logs")))) p hp
+  have creates := List.all_eq_true.mp (by decide : stack.principals.all fun p =>
+    stack.confined p .createLogGroup none) p hp
+  refine ⟨fun a ha may => ?_, fun may => ?_⟩
+  · exact (Option.some.inj (confinedLogs (List.all_eq_true.mp writes a ha) may)).symm
+  · exact absurd (confinedLogs creates may) (by simp)

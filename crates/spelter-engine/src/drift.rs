@@ -149,13 +149,21 @@ pub(crate) fn rewire(
     Inputs::read(&inputs)
 }
 
+/// What checking one recorded resource found: its drift, and the verdict
+/// on its object when there is one.
+#[derive(Clone, Debug)]
+pub(crate) struct Checked {
+    pub(crate) drift: Drift,
+    pub(crate) verdict: Option<Verdict>,
+}
+
 impl Engine<'_> {
     pub(crate) async fn current_drift(
         &self,
         (stack, stage): (&str, &str),
         row: &Row,
         generations: &Generations,
-    ) -> Result<Drift> {
+    ) -> Result<Checked> {
         let provider = self.provider_of(row, row.current().provider())?;
         let request = Observe {
             identity: identity(stack, stage, row),
@@ -167,7 +175,34 @@ impl Engine<'_> {
             .await
             .with_context(|| format!("checking {}", row.id()))?;
         let found = self.providers.judged(observed, request, generations)?;
-        Ok(classify(row, found.as_ref()))
+        Ok(Checked {
+            drift: classify(row, found.as_ref()),
+            verdict: found.map(|found| found.verdict),
+        })
+    }
+
+    /// Whether the object state records for `id` is no longer this
+    /// stack's: what drift reports as unowned. It reads that one object
+    /// through the row's recorded provider configuration and writes
+    /// nothing.
+    pub async fn no_longer_ours(
+        &self,
+        (stack, stage): (&str, &str),
+        rows: &BTreeMap<String, Row>,
+        id: &str,
+    ) -> Result<bool> {
+        let row = rows
+            .get(id)
+            .ok_or_else(|| Error::invalid("no such resource in state"))?;
+        let observation = self
+            .provider_of(row, row.current().provider())?
+            .observation();
+        if row.kind() == ACTION || observation == spelter_core::Observation::StateOnly {
+            return Ok(false);
+        }
+        let generations = generations(rows.values(), None);
+        let checked = crate::in_pass(self.current_drift((stack, stage), row, &generations));
+        Ok(checked.await?.drift == Drift::Unowned)
     }
 
     /// Check only resources recorded in this stage. No provider writes.
@@ -198,6 +233,7 @@ impl Engine<'_> {
             } else {
                 self.current_drift((stack, stage), row, &generations)
                     .await?
+                    .drift
             };
             resources.insert(row.id().to_owned(), status);
         }

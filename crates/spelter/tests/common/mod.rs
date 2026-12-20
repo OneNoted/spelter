@@ -33,6 +33,8 @@ pub struct CloudState {
     pub widgets: BTreeMap<String, Stored>,
     pub log: Vec<String>,
     pub fail: Vec<String>,
+    pub unreachable: bool,
+    pub parents: BTreeMap<String, spelter::Parent>,
 }
 
 #[derive(Clone, Default)]
@@ -171,8 +173,23 @@ impl Provider<Widget> for Cloud {
     async fn observe(&self, request: Observe<'_, Widget>) -> Result<Option<Found<WidgetAttrs>>> {
         let name = name_of(request.props, &request.identity);
         let mut cloud = self.0.lock().unwrap();
+        if cloud.unreachable {
+            return Err(spelter::Error::msg("the test cloud does not answer"));
+        }
         cloud.observations.push(name.clone());
+        let parent = cloud.parents.get(&name).cloned();
         Ok(cloud.widgets.get(&name).map(|live| {
+            if let Some(parent) = parent {
+                let evidence = spelter::Evidence {
+                    writes: spelter::Marks {
+                        parent: true,
+                        ..spelter::Marks::NONE
+                    },
+                    parent: Some(parent),
+                    ..spelter::Evidence::default()
+                };
+                return Found::new(attrs(&name, live.size), evidence);
+            }
             let evidence = spelter::Evidence {
                 mark: spelter::Mark {
                     instance: live.owner.clone(),

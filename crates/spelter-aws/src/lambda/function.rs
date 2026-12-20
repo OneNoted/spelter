@@ -10,6 +10,7 @@ use spelter::futures::future::LocalBoxFuture;
 use spelter::prelude::*;
 use spelter::{
     Data, Declaration, Error, Given, Grant, Host, Run, SecretSource, SecretValue, Var, Variable,
+    interpolate,
 };
 
 use super::build::{Build, CodeArtifact};
@@ -57,6 +58,9 @@ pub struct FunctionAttrs {
     /// The name of the parameter that holds the function's secrets, if it
     /// has any.
     pub secrets_parameter: Option<String>,
+    /// The CloudWatch Logs group its logs go to.
+    #[serde(default)]
+    pub log_group: Option<String>,
 }
 
 pub(crate) const WIRING_ENV: &str = "SPELTER_WIRING";
@@ -196,6 +200,26 @@ pub struct NoReply(());
 
 const EVENT_FIELD: &str = "@event";
 const HANDLER_FIELD: &str = "@handler";
+pub(crate) const LOGS_FIELD: &str = "@logs";
+pub(crate) const LOGS: &str = "AWS.Logs.PutLogEvents";
+
+/// A function may write to its own log group and no other. Of the three
+/// permissions Lambda lists for sending logs, `logs:CreateLogGroup`,
+/// `logs:CreateLogStream` and `logs:PutLogEvents`
+/// (<https://docs.aws.amazon.com/lambda/latest/dg/monitoring-cloudwatchlogs.html>),
+/// its role gets the last two, on the group's streams: the group is made
+/// before the function.
+fn logs(cx: &Scope, id: &str) -> Result<Given> {
+    let group = cx.reference::<crate::logs::Group>(&format!("{id}Logs"));
+    let streams = interpolate!("{}:*", group.arn);
+    let grant = Grant::<Function, String>::new(LOGS, &group.name)
+        .may("write logs to", &group)
+        .allow(Statement::allow(
+            ["logs:CreateLogStream", "logs:PutLogEvents"],
+            [streams],
+        ));
+    Given::grant(cx, grant)?.nest(LOGS_FIELD)
+}
 
 /// A Lambda function whose code is this program.
 ///
@@ -381,8 +405,8 @@ impl<B, E: Trigger<R>, R> Function<B, E, R> {
     /// Without it they are kept for ever.
     ///
     /// The log group is a resource declared with the function, with the
-    /// function's ID followed by `Logs`. It goes, with its history, when
-    /// the function goes.
+    /// function's ID followed by `Logs`; see [`logs::Group`](crate::logs::Group).
+    /// It goes, with its history, when the function goes.
     pub fn log_retention(mut self, days: impl Into<Input<u32>>) -> Self {
         self.log_retention = Some(days.into());
         self
@@ -495,17 +519,16 @@ where
 
     fn given(&self, cx: &Scope) -> Result<Given> {
         let handler = Given::of::<Function, B>(cx)?;
-        let trigger = E::grant(cx)?;
-        let given = if trigger.is_empty() {
-            handler
+        let handler = if handler.is_single() {
+            handler.nest(HANDLER_FIELD)?
         } else {
-            let handler = if handler.is_single() {
-                handler.nest(HANDLER_FIELD)?
-            } else {
-                handler
-            };
-            handler.join(trigger.nest(EVENT_FIELD)?)?
+            handler
         };
+        let mut given = handler.join(logs(cx, self.declaration.id())?)?;
+        let trigger = E::grant(cx)?;
+        if !trigger.is_empty() {
+            given = given.join(trigger.nest(EVENT_FIELD)?)?;
+        }
         check_environment(&given.known_allow(), &self.env_names)?;
         Ok(given)
     }
@@ -513,11 +536,7 @@ where
     fn companions(&self, cx: &Scope, this: &Handle<Self>) {
         E::companions(cx, this, &self.options);
         let id = this.id().rsplit('/').next().unwrap_or_default();
-        let mut group = crate::logs::Group::new(
-            format!("{id}Logs"),
-            spelter::interpolate!("/aws/lambda/{}", this.name),
-        )
-        .function(&this.name);
+        let mut group = crate::logs::Group::new(format!("{id}Logs"));
         if let Some(days) = &self.log_retention {
             group = group.retention(days.clone());
         }
@@ -542,8 +561,7 @@ where
 }
 
 pub(crate) fn handler_wiring(mut wiring: BTreeMap<String, Data>) -> BTreeMap<String, Data> {
-    let event = format!("{EVENT_FIELD}.");
-    wiring.retain(|path, _| path != EVENT_FIELD && !path.starts_with(&event));
+    wiring.retain(|path, _| path == HANDLER_FIELD || !path.starts_with('@'));
     if let Some(single) = wiring.remove(HANDLER_FIELD) {
         wiring.insert(String::new(), single);
     }

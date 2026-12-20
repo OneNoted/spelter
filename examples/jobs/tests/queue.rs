@@ -1256,7 +1256,7 @@ async fn adoption_respects_the_stack_and_stage_on_aws_resources() -> spelter::Re
                 async move {
                     cx.add(s3::Bucket::new("Bucket").name(name.clone()));
                     cx.add(sqs::Queue::<String>::new("Queue").name(name.clone()));
-                    cx.add(logs::Group::new("Group", name).destroy());
+                    cx.add(logs::Group::new("Group").name(name).destroy());
                     Ok(())
                 }
             })

@@ -295,7 +295,11 @@ async fn inspect(d: &Durable, lock_probe: bool) -> StateArchive {
                 .any(|r| r.id() != id && r.references().any(|name| name == id));
         assert_eq!(
             archive
-                .forget_question(id, refused, row.kind() == "Sim.Db")
+                .forget_question(
+                    id,
+                    refused.then_some(spelter_core::Exemption::Unreadable),
+                    row.kind() == "Sim.Db"
+                )
                 .is_err(),
             !refused && guarded
         );
@@ -477,7 +481,7 @@ fn single_field_edits_disclose_provider_work_or_leave_a_readable_refusal() -> Re
                             && msg.contains("cargo spelter deploy --stage sim"),
                         "{msg}"
                     );
-                    assert!(before.forget_question("Item", false, true).is_err());
+                    assert!(before.forget_question("Item", None, true).is_err());
                     let mut revoked = state.clone();
                     revoked
                         .cloud

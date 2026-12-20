@@ -853,6 +853,19 @@ pub enum ArchiveFormat {
     Plain(u32),
 }
 
+/// Why a row may be forgotten past the checks that keep a protected,
+/// unfinished or depended-on resource in state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Exemption {
+    /// Spelter cannot read the row, or it refers to a row state no longer
+    /// has: it may be forgotten even when protected, unfinished or depended
+    /// on.
+    Unreadable,
+    /// Its object is no longer this stack's: it may be forgotten while
+    /// other rows depend on it, which the next deploy updates.
+    NoLongerOurs,
+}
+
 /// A portable copy of a single stage. Only restore trusted snapshots, as
 /// the rows tell the next deploy which cloud resources it owns.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -979,7 +992,31 @@ impl StateArchive {
         problems
     }
 
-    pub fn forget_question(&self, id: &str, refused: bool, generator: bool) -> Result<String> {
+    /// The rows that depend on `id`.
+    pub fn dependents<'a>(&'a self, id: &'a str) -> impl Iterator<Item = &'a str> {
+        self.rows
+            .values()
+            .filter(move |r| r.id() != id && r.references().any(|name| name == id))
+            .map(Row::id)
+    }
+
+    /// Whether only the rows that depend on `id` keep it from being
+    /// forgotten.
+    pub fn kept_by_dependents(&self, id: &str) -> bool {
+        self.forget_question(id, None, false).is_err()
+            && self
+                .forget_question(id, Some(Exemption::NoLongerOurs), false)
+                .is_ok()
+    }
+
+    /// What to ask before forgetting `id`, or why it may not be forgotten.
+    /// `exemption` says why it may be forgotten past the usual checks.
+    pub fn forget_question(
+        &self,
+        id: &str,
+        exemption: Option<Exemption>,
+        generator: bool,
+    ) -> Result<String> {
         let row = self
             .rows
             .get(id)
@@ -989,8 +1026,13 @@ impl StateArchive {
             .references()
             .filter(|name| !self.rows.contains_key(*name))
             .collect();
-        let refused = refused || !missing.is_empty();
-        if !refused && (row.protect() || row.status() != Status::Live || !row.retired().is_empty())
+        let exemption = if missing.is_empty() {
+            exemption
+        } else {
+            Some(Exemption::Unreadable)
+        };
+        if exemption != Some(Exemption::Unreadable)
+            && (row.protect() || row.status() != Status::Live || !row.retired().is_empty())
         {
             return Err(Error::conflict(format!(
                 "cannot forget protected or unfinished resource {id}. Lift protection in the program and run cargo spelter deploy --stage {stage} to finish outstanding work"
@@ -1006,23 +1048,20 @@ impl StateArchive {
         if generator {
             question.push_str(" Its credential stays live until you revoke it.");
         }
-        for other in self
-            .rows
-            .values()
-            .filter(|r| r.id() != id && r.references().any(|name| name == id))
-        {
-            let name = other.id();
-            if !refused {
-                return Err(Error::conflict(format!(
-                    "{name} still depends on {id}. Remove the dependency and run cargo spelter deploy --stage {stage} first"
-                )));
-            }
-            if generator {
-                question.push_str(&format!(" {name} refers to {id}. If still declared, the missing generator will block planning. Run cargo spelter state delete {name} --stage {stage} and then cargo spelter deploy --adopt --stage {stage} to reconnect it."));
-            } else {
-                question.push_str(&format!(
+        for name in self.dependents(id) {
+            match exemption {
+                None => {
+                    return Err(Error::conflict(format!(
+                        "{name} still depends on {id}. Remove the dependency and run cargo spelter deploy --stage {stage} first"
+                    )));
+                }
+                Some(_) if generator => question.push_str(&format!(" {name} refers to {id}. If still declared, the missing generator will block planning. Run cargo spelter state delete {name} --stage {stage} and then cargo spelter deploy --adopt --stage {stage} to reconnect it.")),
+                Some(Exemption::Unreadable) => question.push_str(&format!(
                     " {name} refers to {id}. Check the next plan for changes to {name}."
-                ));
+                )),
+                Some(Exemption::NoLongerOurs) => question.push_str(&format!(
+                    " {name} depends on {id}: if {id} is still declared, the next deploy makes it again and updates {name} to it."
+                )),
             }
         }
         question.push_str(" If the resource is still declared and its object exists, the next plan or deploy asks you to take it back with deploy --adopt. Continue?");

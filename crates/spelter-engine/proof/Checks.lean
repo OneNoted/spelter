@@ -107,13 +107,20 @@ def global := iam r#"[{"actions":["sqs:*Message"],"effect":"Allow","resources":[
 #guard global.mayDo "App" .deleteMessage (.resource "Any")
 #guard !(global.mayDo "App" .getQueueAttributes (.resource "Any"))
 
-def basic := provider lambda.kind r#"{"logs":{"actions":["logs:CreateLogStream","logs:PutLogEvents"],"effect":"Allow","resources":["arn:{partition}:logs:{region}:{account}:log-group:/aws/lambda/{function}:*"]},"publicUrl":{"principal":"*","actions":["lambda:InvokeFunctionUrl","lambda:InvokeFunction"],"viaFunctionUrl":true}}"#
-#guard basic.mayDo "App" .putLogEvents (.logGroup "App")
-#guard basic.mayDo "App" .createLogStream (.logGroup "App")
-#guard !(basic.mayDo "App" .putLogEvents (.logGroup "unrelated"))
-#guard !(basic.mayDo "App" .createLogGroup (.logGroup "App"))
-#guard [.createLogGroup, .createLogStream, .putLogEvents].all (basic.confined "App")
-#guard !((provider lambda.kind r#"{"managedPolicy":"arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"}"#).confined "App" .putLogEvents)
+def logs := iam r#"[{"actions":["logs:CreateLogStream","logs:PutLogEvents"],"effect":"Allow","resources":[{"$concat":[{"$ref":["AppLogs","arn"]},":*"]}]}]"#
+#guard known logs
+#guard logs.mayDo "App" .putLogEvents (.logGroup "AppLogs")
+#guard logs.mayDo "App" .createLogStream (.logGroup "AppLogs")
+#guard !(logs.mayDo "App" .putLogEvents (.logGroup "Other"))
+#guard !(logs.mayDo "App" .createLogGroup (.logGroup "AppLogs"))
+#guard [.createLogStream, .putLogEvents].all (logs.confined "App" · (some "AppLogs"))
+#guard logs.confined "App" .createLogGroup none
+#guard !(logs.confined "App" .putLogEvents (some "Other"))
+#guard !((provider lambda.kind r#"{"managedPolicy":"arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"}"#).confined "App" .putLogEvents (some "AppLogs"))
+
+def basic := provider lambda.kind r#"{"publicUrl":{"principal":"*","actions":["lambda:InvokeFunctionUrl","lambda:InvokeFunction"],"viaFunctionUrl":true}}"#
+#guard known basic
+#guard !(basic.mayDo "App" .putLogEvents (.logGroup "AppLogs"))
 #guard !(basic.mayDo "App" .deleteMessage (.resource "Queue"))
 #guard basic.mayDo "stranger" .invokeFunctionUrl (.resource "App")
 #guard basic.mayDo "stranger" .invokeFunction (.resource "App")
@@ -130,7 +137,8 @@ def basic := provider lambda.kind r#"{"logs":{"actions":["logs:CreateLogStream",
   provider lambda.kind r#"{"logs":{"actions":["logs:CreateLogStream","logs:PutLogEvents"],"effect":"Allow","resources":["arn:{partition}:logs:{region}:{account}:log-group:/aws/lambda/{function}:*"]},"extra":{}}"#,
   provider lambda.kind r#"{"logs":{"actions":["logs:CreateLogStream","logs:PutLogEvents"],"effect":"Allow","resources":["*"]}}"#,
   provider lambda.kind r#"{"logs":{"actions":["logs:*"],"effect":"Allow","resources":["arn:{partition}:logs:{region}:{account}:log-group:/aws/lambda/{function}:*"]}}"#,
-  provider lambda.kind r#"{"publicUrl":{"principal":"*","actions":["lambda:InvokeFunctionUrl","lambda:InvokeFunction"],"viaFunctionUrl":true}}"#,
+  iam r#"[{"actions":["s3:GetObject"],"effect":"Allow","resources":[{"$concat":[{"$ref":["Data","arn"]},":*"]}]}]"#,
+  iam r#"[{"actions":["logs:PutLogEvents"],"effect":"Allow","resources":[{"$concat":[{"$ref":["AppLogs","arn"]},":log-stream:*"]}]}]"#,
   stackFor {lambda with additional := none}
 ].all fun s => s.mayDo "App" .deleteMessage (.resource "Queue") &&
                s.mayDo "App" .deleteObject (.objects "Elsewhere")
@@ -139,14 +147,17 @@ def basic := provider lambda.kind r#"{"logs":{"actions":["logs:CreateLogStream",
 
 def resolved : Policy :=
   let bucket := {lambda with id := "Data", kind := "AWS.S3.Bucket", target := some "physical"}
+  let group := {lambda with id := "AppLogs", kind := "AWS.Logs.LogGroup", target := some "/aws/lambda/demo-applogs"}
   let app := {lambda with
     target := some "demo-app"
     destination := some "aws:123:west"
-    additional := some r#"{"logs":{"actions":["logs:CreateLogStream","logs:PutLogEvents"],"effect":"Allow","resources":["arn:aws:logs:west:123:log-group:/aws/lambda/demo-app:*"]},"parameter":{"actions":["ssm:GetParameter"],"effect":"Allow","resources":["arn:aws:ssm:west:123:parameter/spelter/demo-app/secrets"]}}"#}
+    additional := some r#"{"parameter":{"actions":["ssm:GetParameter"],"effect":"Allow","resources":["arn:aws:ssm:west:123:parameter/spelter/demo-app/secrets"]}}"#}
   let get : Binding := ⟨"read", r#"[{"actions":["s3:GetObject"],"effect":"Allow","resources":["arn:aws:s3:::physical/*"]}]"#⟩
+  let logs : Binding := ⟨"@logs", r#"[{"actions":["logs:CreateLogStream","logs:PutLogEvents"],"effect":"Allow","resources":["arn:aws:logs:west:123:log-group:/aws/lambda/demo-applogs:*"]}]"#⟩
   ⟨"spelter.permissions.v1", "test", "dev", true, [
-    ⟨app, [get], [], []⟩, ⟨bucket, [], [], []⟩,
-    ⟨{bucket with id := "Other", target := some "other"}, [], [], []⟩], [], []⟩
+    ⟨app, [get, logs], [], []⟩, ⟨bucket, [], [], []⟩,
+    ⟨{bucket with id := "Other", target := some "other"}, [], [], []⟩,
+    ⟨group, [], [], []⟩, ⟨{group with id := "OtherLogs", target := some "/aws/lambda/demo-other"}, [], [], []⟩], [], []⟩
 
 def invoker : Policy :=
   let target := {lambda with id := "Target", target := some "demo-target"}
@@ -163,8 +174,12 @@ def invoker : Policy :=
 #guard !((resolved.interpret decode).mayDo "App" .getObject (.resource "Data"))
 #guard !((resolved.interpret decode).mayDo "App" .getObject (.objects "Other"))
 #guard (resolved.interpret decode).mayDo "App" .getParameter (.parameter "App")
-#guard (resolved.interpret decode).mayDo "App" .putLogEvents (.logGroup "App")
-#guard (resolved.interpret decode).confined "App" .putLogEvents
+#guard (resolved.interpret decode).mayDo "App" .putLogEvents (.logGroup "AppLogs")
+#guard !((resolved.interpret decode).mayDo "App" .putLogEvents (.logGroup "OtherLogs"))
+#guard !((resolved.interpret decode).mayDo "App" .createLogGroup (.logGroup "AppLogs"))
+#guard (resolved.interpret decode).confined "App" .putLogEvents (some "AppLogs")
+#guard (resolved.interpret decode).confined "App" .createLogGroup none
+#guard !((resolved.interpret decode).confined "App" .putLogEvents (some "OtherLogs"))
 #guard !((resolved.interpret decode).mayDo "App" .getParameter (.parameter "Other"))
 
 def role := provider "Kubernetes.Object" r#"{"rules":[{"verbs":["get"],"apiGroups":[""],"resources":["secrets"],"resourceNames":["db"]}]}"#

@@ -60,24 +60,23 @@ async fn everything_recorded(app: &spelter::App, options: &Options) -> String {
     )
 }
 
-async fn check_log_reader(app: &spelter::App, function: &str, config: &aws_config::SdkConfig) {
+async fn check_log_reader(app: &spelter::App, group: &str, config: &aws_config::SdkConfig) {
     use aws_sdk_cloudwatchlogs::{Client, types::InputLogEvent};
     use spelter::{LogQuery, futures::TryStreamExt};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     let client = Client::new(config);
-    let group = format!("/aws/lambda/{function}");
     let options = Options::stage("test").include("Api");
     let groups = client
         .describe_log_groups()
-        .log_group_name_prefix(&group)
+        .log_group_name_prefix(group)
         .send()
         .await
         .unwrap();
     let made = groups
         .log_groups()
         .iter()
-        .find(|g| g.log_group_name() == Some(group.as_str()))
+        .find(|g| g.log_group_name() == Some(group))
         .expect("the deploy made the function's log group");
     assert_eq!(made.retention_in_days(), None);
     let tags = client
@@ -89,7 +88,7 @@ async fn check_log_reader(app: &spelter::App, function: &str, config: &aws_confi
     assert!(tags.tags().unwrap().contains_key("spelter:instance"));
     client
         .create_log_stream()
-        .log_group_name(&group)
+        .log_group_name(group)
         .log_stream_name("example")
         .send()
         .await
@@ -107,7 +106,7 @@ async fn check_log_reader(app: &spelter::App, function: &str, config: &aws_confi
     };
     client
         .put_log_events()
-        .log_group_name(&group)
+        .log_group_name(group)
         .log_stream_name("example")
         .log_events(message(now - 3000, "earlier"))
         .log_events(message(now - 2000, "latest"))
@@ -217,7 +216,11 @@ async fn binding_lifecycle() {
     let bucket: String = deployment.output("bucket").unwrap();
     let bucket_arn: String = deployment.output("bucket_arn").unwrap();
     let function: String = deployment.output("function").unwrap();
-    check_log_reader(&app, &function, &config).await;
+    let group = deployment.resources["ApiLogs"]["name"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    check_log_reader(&app, &group, &config).await;
     let role: String = deployment.output("role").unwrap();
     let parameter: String = deployment.output("secrets").unwrap();
     let url: Option<String> = deployment.output("url").unwrap();
@@ -257,6 +260,8 @@ async fn binding_lifecycle() {
         .expect("the bucket exists");
 
     let grants = &plan.change("Api").unwrap().grants;
+    assert_eq!(grants[0].to_string(), "may write logs to ApiLogs");
+    let grants = &grants[1..];
     assert_eq!(
         grants.iter().map(ToString::to_string).collect::<Vec<_>>(),
         [
@@ -333,7 +338,7 @@ async fn binding_lifecycle() {
         .unwrap()
         .to_owned();
     let pairs = granted(&iam, &role).await;
-    let group = format!("arn:aws:logs:us-east-1:{account}:log-group:/aws/lambda/{function}:*");
+    let group = format!("arn:aws:logs:us-east-1:{account}:log-group:{group}:*");
     assert_eq!(pairs.len(), 6, "{pairs:?}");
     assert_eq!(
         pairs[0],
@@ -407,7 +412,7 @@ async fn binding_lifecycle() {
     let logs = aws_sdk_cloudwatchlogs::Client::new(&config);
     let left = logs
         .describe_log_groups()
-        .log_group_name_prefix(format!("/aws/lambda/{function}"))
+        .log_group_name_prefix(deployment.resources["ApiLogs"]["name"].as_str().unwrap())
         .send()
         .await
         .unwrap();
@@ -1092,17 +1097,24 @@ async fn check_component_ownership() -> Result<()> {
                 }
             }
             if instance != owner {
-                assert!(
-                    change
-                        .apply_saved(&review, review.digest(), false)
-                        .await
-                        .is_err(),
-                    "lost {component} ownership"
-                );
-                assert!(
-                    change.plan(&options).await.is_err(),
-                    "unowned {component} in plan"
-                );
+                let held = match component {
+                    "parameter" => format!("It is held by the owner of parameter {parameter}."),
+                    _ => format!("It is held by the owner of {component} {function}."),
+                };
+                let refused = change
+                    .apply_saved(&review, review.digest(), false)
+                    .await
+                    .err()
+                    .unwrap_or_else(|| panic!("lost {component} ownership"))
+                    .to_string();
+                assert!(refused.contains(&held), "{refused}");
+                let refused = change
+                    .plan(&options)
+                    .await
+                    .err()
+                    .unwrap_or_else(|| panic!("unowned {component} in plan"))
+                    .to_string();
+                assert!(refused.contains(&held), "{refused}");
                 assert_eq!(change.resources(&options).await?, before);
             } else {
                 assert_eq!(change.plan(&options).await?.count(Action::Update), 1);
@@ -1129,11 +1141,134 @@ async fn check_component_ownership() -> Result<()> {
             .send()
     };
     tag("different".into()).await.unwrap();
+    let found_out = async |what: String| {
+        for refused in [
+            app(1024_u32).plan(&options).await.map(drop),
+            change.drift(&options).await.map(drop),
+        ] {
+            let refused = refused
+                .err()
+                .unwrap_or_else(|| panic!("{what} of another instance found out only at apply"))
+                .to_string();
+            assert!(
+                refused.contains(&format!("cannot confirm ownership of {what}"))
+                    && refused.contains("different"),
+                "{refused}"
+            );
+        }
+    };
+    found_out(format!("role {function}")).await;
     assert!(change.destroy(&options).await.is_err());
     iam.get_role().role_name(&function).send().await.unwrap();
     ssm.get_parameter().name(&parameter).send().await.unwrap();
-    tag(owner).await.unwrap();
+    tag(owner.clone()).await.unwrap();
+    ssm.add_tags_to_resource()
+        .resource_type(ResourceTypeForTagging::Parameter)
+        .resource_id(&parameter)
+        .tags(
+            aws_sdk_ssm::types::Tag::builder()
+                .key(MARKER)
+                .value("different")
+                .build()?,
+        )
+        .send()
+        .await
+        .unwrap();
+    found_out(format!("parameter {parameter}")).await;
+    ssm.add_tags_to_resource()
+        .resource_type(ResourceTypeForTagging::Parameter)
+        .resource_id(&parameter)
+        .tags(
+            aws_sdk_ssm::types::Tag::builder()
+                .key(MARKER)
+                .value(&owner)
+                .build()?,
+        )
+        .send()
+        .await
+        .unwrap();
     change.destroy(&options).await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "scripts/aws-local --test"]
+async fn a_function_someone_else_now_holds_is_reported_as_theirs() -> Result<()> {
+    with_local_bootstrap(someone_elses_function()).await?
+}
+
+async fn someone_elses_function() -> Result<()> {
+    let config = spelter_aws::emulator::config().await?;
+    let lambda = aws_sdk_lambda::Client::new(&config);
+    let iam = aws_sdk_iam::Client::new(&config);
+    let options = Options::stage("test");
+    let stack = unique("notes-taken");
+    let state = MemoryState::new();
+    let app = || logged(&stack, &state, config.clone(), true);
+    let function: String = app().deploy(&options).await?.output("function")?;
+    let trust = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"lambda.amazonaws.com"},"Action":"sts:AssumeRole"}]}"#;
+    let other = iam
+        .create_role()
+        .role_name(format!("{stack}-other"))
+        .assume_role_policy_document(trust)
+        .send()
+        .await?;
+    let other = other.role().unwrap().arn().to_owned();
+    lambda
+        .update_function_configuration()
+        .function_name(&function)
+        .role(&other)
+        .send()
+        .await?;
+    let mut version = None;
+    for _ in 0..30 {
+        match lambda
+            .publish_version()
+            .function_name(&function)
+            .send()
+            .await
+        {
+            Ok(published) => {
+                version = published.version().map(str::to_owned);
+                break;
+            }
+            Err(_) => tokio::time::sleep(Duration::from_secs(1)).await,
+        }
+    }
+    let version = version.expect("Lambda published the version under the other role");
+    lambda
+        .update_alias()
+        .function_name(&function)
+        .name("live")
+        .function_version(&version)
+        .send()
+        .await?;
+    let arn = kill::behind_alias(&lambda, &function)
+        .await?
+        .unwrap()
+        .function_arn()
+        .unwrap()
+        .rsplit_once(':')
+        .unwrap()
+        .0
+        .to_owned();
+    lambda
+        .tag_resource()
+        .resource(&arn)
+        .tags("spelter:instance", "someone-else")
+        .send()
+        .await?;
+    let report = app().drift(&options).await?;
+    assert_eq!(report.resources["Api"], spelter::Drift::Unowned);
+    let forced = Options {
+        force: true,
+        ..Options::stage("test")
+    };
+    let refused = app().plan(&forced).await.map(drop).unwrap_err().to_string();
+    assert!(
+        refused.contains(&format!("It is held by the owner of function {function}")),
+        "{refused}"
+    );
     Ok(())
 }
 
@@ -1332,7 +1467,8 @@ impl Rewired {
         let account = live.function_arn().unwrap().split(':').nth(4).unwrap();
         let wiring: Value = spelter::serde_json::from_str(&environment["SPELTER_WIRING"]).unwrap();
         let bucket = wiring["read"].as_str().unwrap();
-        let needs = self.needs(code, account, &function, bucket);
+        let group = logs_to(&live);
+        let needs = self.needs(code, (account, &function, &group), bucket);
         let granted = kill::granted(&iam, &function).await;
         let missing: Vec<_> = needs.difference(&granted).collect();
         assert!(
@@ -1340,7 +1476,7 @@ impl Rewired {
             "the {code:?} code callers reach may not {missing:?}"
         );
         assert!(
-            kill::log_group(&logs, &function).await?.is_some(),
+            kill::log_group(&logs, &group).await?.is_some(),
             "callers reach {function}, which has no log group"
         );
         Ok(Some(code))
@@ -1349,8 +1485,7 @@ impl Rewired {
     fn needs(
         &self,
         code: Code,
-        account: &str,
-        function: &str,
+        (account, function, group): (&str, &str, &str),
         bucket: &str,
     ) -> std::collections::BTreeSet<(String, String)> {
         let objects = format!("arn:aws:s3:::{bucket}/*");
@@ -1365,7 +1500,7 @@ impl Rewired {
                 format!("arn:aws:ssm:us-east-1:{account}:parameter/spelter/{function}/secrets"),
             ));
         }
-        kill::needs(account, function, extra)
+        kill::needs(account, group, extra)
     }
 
     async fn settled(&self, target: Target, when: &str) -> Result<()> {
@@ -1388,10 +1523,10 @@ impl Rewired {
             &live.environment().unwrap().variables().unwrap()["SPELTER_WIRING"],
         )
         .unwrap();
+        let group = logs_to(&live);
         let needs = self.needs(
             target.code,
-            account,
-            &function,
+            (account, &function, &group),
             wiring["read"].as_str().unwrap(),
         );
         assert_eq!(kill::granted(&iam, &function).await, needs, "{when}");
@@ -1404,7 +1539,7 @@ impl Rewired {
         let versions = kill::published(&lambda, &function).await?;
         assert!(versions.len() <= 3, "{when}: versions {versions:?}");
         assert_eq!(
-            kill::log_group(&logs, &function).await?,
+            kill::log_group(&logs, &group).await?,
             Some(Some(7)),
             "{when}"
         );
@@ -1423,6 +1558,16 @@ impl Rewired {
         assert!(unqualified.is_err(), "{when}: $LATEST has a URL");
         Ok(())
     }
+}
+
+fn logs_to(
+    version: &aws_sdk_lambda::operation::get_function_configuration::GetFunctionConfigurationOutput,
+) -> String {
+    let config = version.logging_config();
+    let group = config.and_then(|config| config.log_group());
+    group
+        .expect("Lambda reports where a version logs")
+        .to_owned()
 }
 
 #[tokio::test]
@@ -1795,18 +1940,19 @@ async fn log_group_drift() -> Result<()> {
                             .log_retention(7u32),
                     );
                     if adopt {
-                        cx.add(logs::Group::new("Audit", audit).retention(30u32));
+                        cx.add(logs::Group::new("Audit").name(audit).retention(30u32));
                     }
                     Ok(outputs! { function: api.name })
                 }
             })
     };
     let deployed = app(false).deploy(&options).await?;
-    let function: String = deployed.output("function")?;
-    let group = format!("/aws/lambda/{function}");
-    let retention = async || -> Result<Option<i32>> {
-        Ok(kill::log_group(&client, &function).await?.flatten())
-    };
+    let group = deployed.resources["ApiLogs"]["name"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let retention =
+        async || -> Result<Option<i32>> { Ok(kill::log_group(&client, &group).await?.flatten()) };
     assert_eq!(retention().await?, Some(7));
 
     client
@@ -1875,19 +2021,6 @@ async fn log_group_drift() -> Result<()> {
     Ok(())
 }
 
-async fn deployed_role_arn_prefix(iam: &aws_sdk_iam::Client, role: &str) -> Result<String> {
-    let role = iam.get_role().role_name(role).send().await?;
-    let account = role
-        .role()
-        .unwrap()
-        .arn()
-        .split(':')
-        .nth(4)
-        .unwrap()
-        .to_owned();
-    Ok(format!("arn:aws:logs:us-east-1:{account}"))
-}
-
 fn logged(
     stack: &str,
     state: &MemoryState,
@@ -1925,7 +2058,7 @@ async fn groups_named(logs: &aws_sdk_cloudwatchlogs::Client, prefix: &str) -> Re
 
 #[tokio::test]
 #[ignore = "scripts/aws-local --test"]
-async fn a_log_group_made_before_its_resource_applied_goes_with_the_function() -> Result<()> {
+async fn a_group_made_before_its_function_goes_when_the_program_drops_the_function() -> Result<()> {
     with_local_bootstrap(group_made_early()).await?
 }
 
@@ -1937,7 +2070,7 @@ async fn group_made_early() -> Result<()> {
     for removal in ["leaving the program", "destroying the stage"] {
         let stack = unique("notes-early-group");
         let state = MemoryState::new();
-        let prefix = format!("/aws/lambda/{stack}-Api-");
+        let prefix = format!("/aws/lambda/{stack}-ApiLogs-");
         let kill = kill::after_operation("CreateLogGroup", &config);
         let app = logged(&stack, &state, kill.config.clone(), true);
         tokio::select! {
@@ -1949,7 +2082,8 @@ async fn group_made_early() -> Result<()> {
         assert!(
             kill::function_named(&lambda, &format!("{stack}-Api-"))
                 .await?
-                .is_some()
+                .is_none(),
+            "the function was made before its log group"
         );
         match removal {
             "leaving the program" => {
@@ -1984,7 +2118,6 @@ async fn group_of_another_instance() -> Result<()> {
     let config = spelter_aws::emulator::config().await?;
     let logs = aws_sdk_cloudwatchlogs::Client::new(&config);
     let lambda = aws_sdk_lambda::Client::new(&config);
-    let iam = aws_sdk_iam::Client::new(&config);
     let options = Options::stage("test");
     for way_out in ["given back", "forgotten"] {
         let stack = unique("notes-other-group");
@@ -1992,11 +2125,9 @@ async fn group_of_another_instance() -> Result<()> {
         let app = || logged(&stack, &state, config.clone(), true);
         let deployed = app().deploy(&options).await?;
         let function: String = deployed.output("function")?;
-        let group = format!("/aws/lambda/{function}");
-        let arn = format!(
-            "{}:log-group:{group}",
-            deployed_role_arn_prefix(&iam, &function).await?
-        );
+        let attrs = &deployed.resources["ApiLogs"];
+        let group = attrs["name"].as_str().unwrap().to_owned();
+        let arn = attrs["arn"].as_str().unwrap().to_owned();
         logs.tag_resource()
             .resource_arn(&arn)
             .tags("spelter:instance", "someone-else")
@@ -2066,18 +2197,14 @@ async fn untagged_group() -> Result<()> {
     let client = aws_sdk_cloudwatchlogs::Client::new(&config);
     let options = Options::stage("test");
 
-    let refuse = async |stack: String, id: &'static str, group: String, function: String| {
+    let refuse = async |stack: String, id: &'static str, group: String| {
         let refused = Stack::new(stack.as_str())
             .state(MemoryState::new())
             .provide(spelter_aws::Aws::from_config(config.clone()))
             .program(move |cx| {
-                let (group, function) = (group.clone(), function.clone());
+                let group = group.clone();
                 async move {
-                    cx.add(
-                        logs::Group::new(id, group)
-                            .function(function)
-                            .retention(1u32),
-                    );
+                    cx.add(logs::Group::new(id).name(group).retention(1u32));
                     Ok(outputs! {})
                 }
             })
@@ -2093,30 +2220,23 @@ async fn untagged_group() -> Result<()> {
     };
 
     let stack = unique("notes-untagged");
-    let nobody = format!("{stack}-nobody");
-    let group = format!("/aws/lambda/{nobody}");
+    let group = format!("/aws/lambda/{stack}-nobody");
     client
         .create_log_group()
         .log_group_name(&group)
         .send()
         .await?;
-    refuse(stack, "Taken", group.clone(), nobody).await;
+    refuse(stack, "Taken", group.clone()).await;
     client
         .delete_log_group()
         .log_group_name(&group)
         .send()
         .await?;
 
-    let stack = unique("notes-untagged-own");
-    let state = MemoryState::new();
-    let app = || logged(&stack, &state, config.clone(), true);
-    let deployed = app().deploy(&options).await?;
-    let function: String = deployed.output("function")?;
-    let group = format!("/aws/lambda/{function}");
-    let tags_of = async || -> Result<Vec<String>> {
+    let tags_of = async |group: &str| -> Result<Vec<String>> {
         let found = client
             .describe_log_groups()
-            .log_group_name_prefix(&group)
+            .log_group_name_prefix(group)
             .send()
             .await?;
         let arn = found.log_groups()[0].log_group_arn().unwrap().to_owned();
@@ -2135,37 +2255,70 @@ async fn untagged_group() -> Result<()> {
         keys.push(arn);
         Ok(keys)
     };
-    let mut keys = tags_of().await?;
-    let arn = keys.pop().unwrap();
-    client
-        .untag_resource()
-        .resource_arn(&arn)
-        .set_tag_keys(Some(keys))
-        .send()
-        .await?;
-    let made_for = "spelter:made-for-function".to_owned();
-    for left in [vec![made_for.clone()], vec![]] {
-        if left.is_empty() {
-            let untag = client.untag_resource().tag_keys(&made_for);
-            untag.resource_arn(&arn).send().await?;
-        } else {
-            let tag = client.tag_resource().tags(&made_for, &function);
-            tag.resource_arn(&arn).send().await?;
-        }
-        if let Err(error) = app().plan(&options).await {
-            panic!("a group applied before stopped being this stack's: {error}");
-        }
-        let other = unique("notes-untagged-other");
-        refuse(other, "ApiLogs", group.clone(), function.clone()).await;
-        assert_eq!(tags_of().await?, [left, vec![arn.clone()]].concat());
-        let found = client
-            .describe_log_groups()
-            .log_group_name_prefix(&group)
+    let strip = async |group: &str| -> Result<String> {
+        let mut keys = tags_of(group).await?;
+        let arn = keys.pop().unwrap();
+        client
+            .untag_resource()
+            .resource_arn(&arn)
+            .set_tag_keys(Some(keys))
             .send()
             .await?;
-        assert_eq!(found.log_groups()[0].retention_in_days(), Some(7));
+        Ok(arn)
+    };
+
+    let stack = unique("notes-untagged-own");
+    let state = MemoryState::new();
+    let app = || logged(&stack, &state, config.clone(), true);
+    let deployed = app().deploy(&options).await?;
+    let group = deployed.resources["ApiLogs"]["name"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let arn = strip(&group).await?;
+    if let Err(error) = app().plan(&options).await {
+        panic!("a group applied before stopped being this stack's: {error}");
     }
-    app().forget_state(&options, "ApiLogs").await?;
+    refuse(unique("notes-untagged-other"), "ApiLogs", group.clone()).await;
+    assert_eq!(tags_of(&group).await?, std::slice::from_ref(&arn));
+    assert_eq!(kill::log_group(&client, &group).await?, Some(Some(7)));
+    let refused = app()
+        .forget_state(&options, "ApiLogs")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refused.contains("Api still depends on ApiLogs"),
+        "{refused}"
+    );
+    app().destroy(&options).await?;
+    assert!(
+        groups_named(&client, &group).await?.is_empty(),
+        "the destroy left the function's untagged group"
+    );
+
+    let stack = unique("notes-untagged-fixed");
+    let name = format!("/spelter-tests/{stack}/audit");
+    let state = MemoryState::new();
+    let app = || {
+        let name = name.clone();
+        Stack::new(stack.as_str())
+            .state(state.clone())
+            .provide(spelter_aws::Aws::from_config(config.clone()))
+            .program(move |cx| {
+                let name = name.clone();
+                async move {
+                    cx.add(logs::Group::new("Audit").name(name));
+                    Ok(outputs! {})
+                }
+            })
+    };
+    app().deploy(&options).await?;
+    strip(&name).await?;
+    if let Err(error) = app().plan(&options).await {
+        panic!("a group applied before stopped being this stack's: {error}");
+    }
+    app().forget_state(&options, "Audit").await?;
     let refused = app().deploy(&options).await.map(drop).unwrap_err();
     assert!(refused.to_string().contains("--adopt"), "{refused}");
     app()
@@ -2174,14 +2327,265 @@ async fn untagged_group() -> Result<()> {
             ..Options::stage("test")
         })
         .await?;
-    let mut keys = tags_of().await?;
+    let mut keys = tags_of(&name).await?;
     keys.pop();
     assert!(
         keys.iter().any(|key| key == "spelter:instance"),
         "the group was not tagged as this stack's: {keys:?}"
     );
     app().destroy(&options).await?;
-    assert!(groups_named(&client, &group).await?.is_empty());
+    assert!(groups_named(&client, &name).await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "scripts/aws-local --test"]
+async fn a_function_writes_to_the_group_its_plan_names() -> Result<()> {
+    with_local_bootstrap(writes_to_its_group()).await?
+}
+
+async fn writes_to_its_group() -> Result<()> {
+    let config = spelter_aws::emulator::config().await?;
+    let lambda = aws_sdk_lambda::Client::new(&config);
+    let iam = aws_sdk_iam::Client::new(&config);
+    let options = Options::stage("test");
+    let stack = unique("notes-logging");
+    let app = logged(&stack, &MemoryState::new(), config.clone(), true);
+    let (plan, review) = app.save_plan(&options).await?;
+    let planned = plan.change("ApiLogs").unwrap().target.clone().unwrap();
+    let (deployed, _) = app.apply_saved(&review, review.digest(), false).await?;
+    let group = &deployed.resources["ApiLogs"];
+    assert_eq!(group["name"], planned);
+    assert_eq!(deployed.resources["Api"]["log_group"], planned);
+    let function: String = deployed.output("function")?;
+    let live = kill::behind_alias(&lambda, &function).await?.unwrap();
+    assert_eq!(logs_to(&live), planned);
+    let streams = format!("{}:*", group["arn"].as_str().unwrap());
+    assert_eq!(
+        granted(&iam, &function).await,
+        [
+            ("logs:CreateLogStream".to_owned(), streams.clone()),
+            ("logs:PutLogEvents".to_owned(), streams)
+        ]
+    );
+    assert!(app.plan(&options).await?.is_noop());
+    app.destroy(&options).await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "scripts/aws-local --test"]
+async fn a_replaced_function_takes_its_log_history_with_it() -> Result<()> {
+    with_local_bootstrap(replaced_with_its_history()).await?
+}
+
+async fn replaced_with_its_history() -> Result<()> {
+    use spelter::ResourceExt;
+    let config = spelter_aws::emulator::config().await?;
+    let client = aws_sdk_cloudwatchlogs::Client::new(&config);
+    let lambda = aws_sdk_lambda::Client::new(&config);
+    let options = Options::stage("test");
+    let stack = unique("notes-replaced");
+    let state = MemoryState::new();
+    let app = |west: bool| {
+        Stack::new(stack.as_str())
+            .state(state.clone())
+            .provide(spelter_aws::Aws::from_config(config.clone()))
+            .provide_as("west", spelter_aws::Aws::from_config(config.clone()))
+            .program(move |cx| async move {
+                let mut api = Function::new("Api")
+                    .handler(ignore::<()>)
+                    .log_retention(7u32);
+                if west {
+                    api = api.provider("west");
+                }
+                let api = cx.add(api);
+                Ok(outputs! { function: api.name })
+            })
+    };
+    let first = app(false).deploy(&options).await?;
+    let before = first.resources["ApiLogs"]["name"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let plan = app(true).plan(&options).await?;
+    for id in ["Api", "ApiLogs"] {
+        assert_eq!(plan.change(id).unwrap().action, Action::Replace, "{plan}");
+    }
+    let logs = plan.change("ApiLogs").unwrap();
+    let lines: Vec<String> = logs.lines.iter().map(|l| l.text(logs.action)).collect();
+    assert!(
+        lines.iter().any(|line| line
+            == "this also deletes the log history in it; none of it is copied to the replacement"),
+        "{lines:?}"
+    );
+    let second = app(true).deploy(&options).await?;
+    let after = second.resources["ApiLogs"]["name"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(after, before);
+    assert!(
+        groups_named(&client, &before).await?.is_empty(),
+        "the replaced function's log history outlived it"
+    );
+    assert_eq!(kill::log_group(&client, &after).await?, Some(Some(7)));
+    let function: String = second.output("function")?;
+    let live = kill::behind_alias(&lambda, &function).await?.unwrap();
+    assert_eq!(logs_to(&live), after);
+    app(true).destroy(&options).await?;
+    assert!(
+        groups_named(&client, &format!("/aws/lambda/{stack}-"))
+            .await?
+            .is_empty()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "scripts/aws-local --test"]
+async fn a_stage_written_with_a_separate_log_group_row_deploys_and_destroys() -> Result<()> {
+    with_local_bootstrap(stage_with_a_group_row()).await?
+}
+
+async fn as_1084a95_left_it(
+    app: &spelter::App,
+    config: &aws_config::SdkConfig,
+    function: &str,
+) -> Result<spelter::StateArchive> {
+    let options = Options::stage("test");
+    let client = aws_sdk_cloudwatchlogs::Client::new(config);
+    let lambda = aws_sdk_lambda::Client::new(config);
+    let iam = aws_sdk_iam::Client::new(config);
+    let mut archive = spelter::serde_json::to_value(app.export_state(&options).await?)?;
+    let made = archive["rows"]["ApiLogs"]["current"]["attrs"]["arn"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let group = format!("/aws/lambda/{function}");
+    let tags = client
+        .list_tags_for_resource()
+        .resource_arn(&made)
+        .send()
+        .await?;
+    client
+        .create_log_group()
+        .log_group_name(&group)
+        .set_tags(tags.tags().cloned())
+        .send()
+        .await?;
+    client
+        .put_retention_policy()
+        .log_group_name(&group)
+        .retention_in_days(7)
+        .send()
+        .await?;
+    let made_name = archive["rows"]["ApiLogs"]["current"]["attrs"]["name"].clone();
+    client
+        .delete_log_group()
+        .log_group_name(made_name.as_str().unwrap())
+        .send()
+        .await?;
+    let arn = made.replace(made_name.as_str().unwrap(), &group);
+    lambda
+        .update_function_configuration()
+        .function_name(function)
+        .logging_config(
+            aws_sdk_lambda::types::LoggingConfig::builder()
+                .log_group(&group)
+                .build(),
+        )
+        .send()
+        .await?;
+    let statement = json!({
+        "Effect": "Allow",
+        "Action": ["logs:CreateLogStream", "logs:PutLogEvents"],
+        "Resource": [format!("{arn}:*")],
+    });
+    iam.put_role_policy()
+        .role_name(function)
+        .policy_name("spelter-bindings")
+        .policy_document(json!({"Version": "2012-10-17", "Statement": [statement]}).to_string())
+        .send()
+        .await?;
+    let logs = &mut archive["rows"]["ApiLogs"];
+    logs["links"] = json!([
+        {"pointer": "/props/name", "source": {"resource": "Api", "path": ["name"]}, "computed": true},
+        {"pointer": "/props/function", "source": {"resource": "Api", "path": ["name"]}, "computed": false},
+    ]);
+    let current = &mut logs["current"];
+    current["inputs"]["props"] = json!({"name": group, "retention": 7, "function": function});
+    current["attrs"] = json!({"name": group, "arn": arn, "retention": 7});
+    current["upstream"] = json!(["Api"]);
+    let api = &mut archive["rows"]["Api"];
+    if let Some(links) = api["links"].as_array_mut() {
+        links.retain(|link| link["source"]["resource"] != "ApiLogs");
+    }
+    let current = &mut api["current"];
+    current["upstream"] = json!([]);
+    current["attrs"]
+        .as_object_mut()
+        .unwrap()
+        .remove("log_group");
+    current["inputs"]["given"]
+        .as_object_mut()
+        .unwrap()
+        .remove("@logs");
+    current["access"]["logs"] = json!({
+        "effect": "Allow",
+        "actions": ["logs:CreateLogStream", "logs:PutLogEvents"],
+        "resources": [format!("{arn}:*")],
+    });
+    Ok(spelter::serde_json::from_value(archive)?)
+}
+
+async fn stage_with_a_group_row() -> Result<()> {
+    let config = spelter_aws::emulator::config().await?;
+    let client = aws_sdk_cloudwatchlogs::Client::new(&config);
+    let lambda = aws_sdk_lambda::Client::new(&config);
+    let options = Options::stage("test");
+    let stack = unique("notes-legacy");
+    let built = logged(&stack, &MemoryState::new(), config.clone(), true);
+    let function: String = built.deploy(&options).await?.output("function")?;
+    let archive = as_1084a95_left_it(&built, &config, &function).await?;
+    let old = format!("/aws/lambda/{function}");
+    let state = MemoryState::new();
+    let app = || logged(&stack, &state, config.clone(), true);
+    app().import_state(&options, &archive).await?;
+    let ours = format!("/aws/lambda/{stack}-");
+    assert_eq!(
+        groups_named(&client, &ours).await?,
+        std::slice::from_ref(&old)
+    );
+
+    let plan = app().plan(&options).await?;
+    let logs = plan.change("ApiLogs").unwrap();
+    assert_eq!(logs.action, Action::Replace, "{plan}");
+    let lines: Vec<String> = logs.lines.iter().map(|l| l.text(logs.action)).collect();
+    assert!(
+        lines.iter().any(|line| line
+            == "this also deletes the log history in it; none of it is copied to the replacement"),
+        "{lines:?}"
+    );
+    assert_eq!(plan.change("Api").unwrap().action, Action::Update, "{plan}");
+
+    let deployed = app().deploy(&options).await?;
+    let group = deployed.resources["ApiLogs"]["name"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(group, old);
+    assert_eq!(
+        groups_named(&client, &ours).await?,
+        std::slice::from_ref(&group)
+    );
+    let live = kill::behind_alias(&lambda, &function).await?.unwrap();
+    assert_eq!(logs_to(&live), group);
+    assert!(app().plan(&options).await?.is_noop());
+
+    app().destroy(&options).await?;
+    assert!(groups_named(&client, &ours).await?.is_empty());
+    assert!(app().resources(&options).await?.is_empty());
     Ok(())
 }
 

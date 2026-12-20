@@ -35,11 +35,15 @@ Within one Allow, action and resource must both match. Case-insensitive
 wildcards range over modeled actions. An unmatched pattern or a literal ARN
 in a symbolic report is unknown. A prefix can reach some object.
 `.resource "Notes"` means the bucket and `.objects "Notes"` its objects.
+`.logGroup "ApiLogs"` means the streams of the log group `ApiLogs`, the
+one declared with the function `Api`.
 Resolved names can include namesakes in other accounts and regions.
 Read includes version reads. Delete is separate from write. Ask `mayDo`
 about a specific action. Delivery to Lambda grants no receive permission.
-`confined` checks other log groups. The broad AWS managed logging policy
-decodes as unknown.
+`stack.confined p a (some g)` says that every grant of `p` for `a`
+reaches no log group but `g`, by ID or by physical name; with `none` it
+reaches none, and `confinedLogs` turns that into a statement about every
+group. The broad AWS managed logging policy decodes as unknown.
 
 ### Kubernetes and Cloudflare
 

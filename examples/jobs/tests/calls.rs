@@ -11,9 +11,16 @@ async fn the_http_entry_can_only_invoke_the_publisher() {
         .expect("the queue needs an HTTP entry point");
     assert_eq!(
         submit.upstream().into_iter().collect::<Vec<_>>(),
-        ["Publish"]
+        ["Publish", "SubmitLogs"]
     );
-    assert_eq!(submit.inputs.given.len(), 1);
+    let handler: Vec<_> = submit
+        .inputs
+        .given
+        .keys()
+        .filter(|f| !f.starts_with('@'))
+        .collect();
+    assert_eq!(handler, ["publish"]);
+    assert_eq!(submit.inputs.given.len(), 2);
     let grant = &submit.inputs.given["publish"];
     assert_eq!(grant.capability, "AWS.Lambda.InvokeFunction");
     assert_eq!(grant.on, ["Publish"]);
@@ -47,7 +54,10 @@ async fn the_same_handler_can_send_directly_with_only_the_queue_grant() {
     assert!(doc.resource("Publish").is_none());
     assert!(doc.resource("Jobs").is_some());
     let submit = doc.resource("Submit").unwrap();
-    assert_eq!(submit.upstream().into_iter().collect::<Vec<_>>(), ["Jobs"]);
+    assert_eq!(
+        submit.upstream().into_iter().collect::<Vec<_>>(),
+        ["Jobs", "SubmitLogs"]
+    );
     let grant = &submit.inputs.given["jobs"];
     assert_eq!(grant.on, ["Jobs"]);
     assert_eq!(
@@ -62,7 +72,7 @@ async fn a_consumer_is_granted_its_queue_beside_its_bindings_and_declares_its_ma
     let doc = app.document(&Options::stage("test")).await.unwrap();
     let consume = doc.resource("Consume").unwrap();
     let grants = &consume.inputs.given;
-    assert_eq!(grants.len(), 2);
+    assert_eq!(grants.len(), 3);
     assert_eq!(grants["@event"].capability, "AWS.SQS.QueueEventSource");
     assert_eq!(grants["@event"].on, ["Jobs"]);
     assert_eq!(
@@ -98,7 +108,29 @@ async fn a_consumer_is_granted_its_queue_beside_its_bindings_and_declares_its_ma
     );
     let logs = doc.resource("ConsumeLogs").unwrap();
     assert_eq!(logs.kind, "AWS.Logs.LogGroup");
-    assert_eq!(logs.upstream().into_iter().collect::<Vec<_>>(), ["Consume"]);
+}
+
+#[tokio::test]
+async fn a_function_depends_on_its_log_group() {
+    let app = Stack::new("jobs").program(jobs::stack);
+    let doc = app.document(&Options::stage("test")).await.unwrap();
+    let consume = doc.resource("Consume").unwrap();
+    assert_eq!(
+        consume.upstream().into_iter().collect::<Vec<_>>(),
+        ["Archive", "ConsumeLogs", "Jobs"]
+    );
+    assert!(doc.resource("ConsumeLogs").unwrap().upstream().is_empty());
+    let logs = &consume.inputs.given["@logs"];
+    assert_eq!(logs.capability, "AWS.Logs.PutLogEvents");
+    assert_eq!(logs.on, ["ConsumeLogs"]);
+    assert_eq!(
+        serde_json::to_value(&logs.allow).unwrap(),
+        json!([{
+            "effect": "Allow",
+            "actions": ["logs:CreateLogStream", "logs:PutLogEvents"],
+            "resources": [{"$concat": [{"$ref": ["ConsumeLogs", "arn"]}, ":*"]}]
+        }])
+    );
 }
 
 #[tokio::test]
@@ -122,7 +154,7 @@ async fn a_consumer_given_one_capability_keeps_it_beside_its_queue() {
     });
     let doc = app.document(&Options::stage("test")).await.unwrap();
     let grants = &doc.resource("Forward").unwrap().inputs.given;
-    assert_eq!(grants.len(), 2);
+    assert_eq!(grants.len(), 3);
     assert_eq!(grants["@event"].on, ["Jobs"]);
     assert_eq!(grants["@handler"].capability, "AWS.SQS.SendMessage");
     assert_eq!(grants["@handler"].on, ["Forwarded"]);

@@ -345,7 +345,15 @@ checks the default client without evaluating the declaration. An env file
 cannot select a profile. Provider listings include unmanaged objects.
 Use `state ls` for managed records. `state delete ID` forgets an unprotected
 resource with no dependents or unfinished work. It leaves objects and
-outputs in place.
+outputs in place. A resource that others depend on is forgotten only when
+its object is no longer this stack's, which drift reports as `unowned`:
+Spelter reads that one object through its recorded provider, without
+running the program, and the question names each dependent. If the
+program still declares ID, the next deploy makes it again and updates
+each dependent to it; the old object stays where it is. If the object
+cannot be read, nothing is forgotten and the refusal gives the provider's
+reason. A resource others depend on whose object is still this stack's
+stays.
 
 A refused row or one that refers to a missing row can be forgotten even
 if protected, unfinished or in use. Those rows can block the deploy that

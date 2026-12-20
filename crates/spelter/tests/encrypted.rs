@@ -1571,7 +1571,7 @@ async fn recover_consumer(yes: bool) -> Result<()> {
     assert_eq!(app.resources(&opts).await?.len(), 2);
     assert!(app.state_protection(&opts).await?.is_some());
     let archive = app.export_state(&opts).await?;
-    let prompt = archive.forget_question("First", true, true)?;
+    let prompt = archive.forget_question("First", Some(spelter::Exemption::Unreadable), true)?;
     for words in [
         "Test.Password",
         "no longer be managed",
@@ -1603,7 +1603,7 @@ async fn recover_consumer(yes: bool) -> Result<()> {
     let prompt = inspect
         .export_state(&opts)
         .await?
-        .forget_question("Consumer", false, false)?;
+        .forget_question("Consumer", None, false)?;
     assert!(
         prompt.contains("missing row First") && prompt.contains("deploy --adopt"),
         "{prompt}"

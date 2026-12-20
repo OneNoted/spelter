@@ -537,15 +537,6 @@ impl Declared {
                 grant.on.retain(|id| seen.insert(id.clone()));
             }
         }
-        for id in std::mem::take(&mut self.implicit) {
-            let Some(at) = self.resources.iter().position(|r| r.id == id) else {
-                continue;
-            };
-            if let Some(user) = self.resources[..at].iter().position(|r| uses(r, &id)) {
-                let resource = self.resources.remove(at);
-                self.resources.insert(user, resource);
-            }
-        }
         let references = std::mem::take(&mut self.references);
         let report = !self.settle_failed;
         for (id, kind) in references.into_iter().filter(|_| report) {
@@ -556,6 +547,15 @@ impl Declared {
             {
                 self.errors
                     .push(format!("reference to {id:?} requires a declared {kind}"));
+            }
+        }
+        for id in std::mem::take(&mut self.implicit) {
+            let Some(at) = self.resources.iter().position(|r| r.id == id) else {
+                continue;
+            };
+            if let Some(user) = self.resources[..at].iter().position(|r| uses(r, &id)) {
+                let resource = self.resources.remove(at);
+                self.resources.insert(user, resource);
             }
         }
         if !self.errors.is_empty() {

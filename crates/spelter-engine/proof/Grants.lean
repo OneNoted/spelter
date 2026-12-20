@@ -30,7 +30,7 @@ inductive Target where
   | key (source key : String)
   | api (group resource name : String)
   | worker (binding kind : String) (target : List String)
-  deriving BEq, Lean.ToExpr
+  deriving DecidableEq, Lean.ToExpr
 
 inductive Pattern where
   | any
@@ -87,7 +87,7 @@ def Grant.allows (g : Grant) (who : String) (a : Action) (t : Target) : Bool :=
 private def Subject.physical (s : Subject) (t : Target) : Option Target := do
   let name ← s.target
   match t with
-  | .resource id => if id == s.id then some (.physical s.kind name false) else none
+  | .resource id | .logGroup id => if id == s.id then some (.physical s.kind name false) else none
   | .objects id => if id == s.id then some (.physical s.kind name true) else none
   | _ => none
 
@@ -110,30 +110,56 @@ def Stack.readersOfSecret (s : Stack) (name : String) : List String :=
 def Stack.public (s : Stack) : List String :=
   s.grants.filterMap fun g => if g.statement.exposes then some g.id else none
 
-def Stack.confined (s : Stack) (who : String) (a : Action) : Bool :=
+/-- Whether every grant of `who` for action `a` reaches no log group but
+`own`, by its ID or, in a resolved report, by its physical name. `none`
+allows no log group at all. -/
+def Stack.confined (s : Stack) (who : String) (a : Action) (own : Option String) : Bool :=
   s.grants.all fun g => !(decide (g.id = who)) || match g.statement with
     | .allow actions resources => !(actions.contains a) || resources.all fun
       | .any => false
-      | .exact (.logGroup name) => name == who
+      | .exact (.logGroup name) => own == some name
+      | .exact (.physical kind name objects) => s.report.resources.all fun r =>
+        r.subject.physical (.logGroup r.subject.id) != some (.physical kind name objects) ||
+          own == some r.subject.id
       | .exact _ => true
     | .unknown .. => false
     | .publicUrl | .rule .. | .mount .. => true
 
-private theorem physicalLogGroup (r : Subject) (g : String) : r.physical (.logGroup g) = none := by
-  unfold Subject.physical
-  cases r.target <;> rfl
+private theorem physicalLogGroup {r : Subject} {group : String} {t : Target}
+    (h : r.physical (.logGroup group) = some t) :
+    ∃ name, group = r.id ∧ t = .physical r.kind name false ∧
+      r.physical (.logGroup r.id) = some t := by
+  unfold Subject.physical at h ⊢
+  cases target : r.target with
+  | none => simp [target] at h
+  | some name =>
+    by_cases same : group = r.id
+    · subst same
+      simp [target] at h ⊢
+      exact ⟨⟨name, h.symm⟩, h⟩
+    · simp [target, same] at h
 
-private theorem anyFalse {α} (l : List α) : (l.any fun _ => false) = false := by
-  induction l <;> simp_all [List.any]
-
-theorem confinedLogs {s : Stack} {who : String} {a : Action} (h : s.confined who a = true)
-    {group : String} (may : s.mayDo who a (.logGroup group)) : group = who := by
-  obtain ⟨g, mem, yes⟩ := List.any_eq_true.mp may
-  have checked := List.all_eq_true.mp h g mem
-  have nope : (Target.logGroup group == Target.resource g.id) = false := rfl
-  simp only [physicalLogGroup, Option.any_none, anyFalse, Grant.allows, nope, Bool.and_false,
-    Bool.false_and, Bool.or_false, Bool.and_eq_true, decide_eq_true_eq] at yes
-  obtain ⟨same, allowed⟩ := yes
+private theorem confinedGrant {s : Stack} {who : String} {a : Action} {own : Option String}
+    {g : Grant} (checked : (!(decide (g.id = who)) || match g.statement with
+      | .allow actions resources => !(actions.contains a) || resources.all fun
+        | .any => false
+        | .exact (.logGroup name) => own == some name
+        | .exact (.physical kind name objects) => s.report.resources.all fun r =>
+          r.subject.physical (.logGroup r.subject.id) != some (.physical kind name objects) ||
+            own == some r.subject.id
+        | .exact _ => true
+      | .unknown .. => false
+      | .publicUrl | .rule .. | .mount .. => true) = true)
+    {t : Target} (allowed : g.allows who a t = true)
+    (shape : (∃ group, t = .logGroup group) ∨ ∃ kind name, t = .physical kind name false) :
+    (∀ group, t = .logGroup group → own = some group) ∧
+    (∀ kind name, t = .physical kind name false → ∀ r ∈ s.report.resources,
+      r.subject.physical (.logGroup r.subject.id) = some t → own = some r.subject.id) := by
+  have notResource : (t == Target.resource g.id) = false := by
+    rcases shape with ⟨_, rfl⟩ | ⟨_, _, rfl⟩ <;> simp
+  simp only [Grant.allows, notResource, Bool.and_false, Bool.false_and, Bool.or_false,
+    Bool.and_eq_true, decide_eq_true_eq] at allowed
+  obtain ⟨same, allowed⟩ := allowed
   simp only [same, decide_true, Bool.not_true, Bool.false_or] at checked
   generalize g.statement = st at checked allowed
   cases st with
@@ -144,19 +170,39 @@ theorem confinedLogs {s : Stack} {who : String} {a : Action} (h : s.confined who
     have one := checked p pmem
     cases p with
     | any => exact absurd one Bool.false_ne_true
-    | exact t =>
-      cases t with
-      | logGroup name =>
-        have e : (name == group) = true := hit
-        have o : (name == who) = true := one
-        rw [beq_iff_eq] at e o
-        rw [← e, o]
-      | _ => exact absurd hit Bool.false_ne_true
+    | exact target =>
+      simp only [beq_iff_eq] at hit
+      subst hit
+      constructor
+      · intro group e
+        subst e
+        simpa using one
+      · intro kind name e r rmem phys
+        subst e
+        have each := List.all_eq_true.mp one r rmem
+        simpa [phys] using each
   | unknown field why => exact absurd checked Bool.false_ne_true
   | publicUrl => exact absurd allowed Bool.false_ne_true
   | rule verbs groups resources names =>
-    cases a <;> exact absurd allowed Bool.false_ne_true
-  | mount action source key => exact absurd allowed Bool.false_ne_true
+    rcases shape with ⟨_, rfl⟩ | ⟨_, _, rfl⟩ <;> cases a <;> exact absurd allowed Bool.false_ne_true
+  | mount action source key =>
+    rcases shape with ⟨_, rfl⟩ | ⟨_, _, rfl⟩ <;> exact absurd allowed Bool.false_ne_true
+
+theorem confinedLogs {s : Stack} {who : String} {a : Action} {own : Option String}
+    (h : s.confined who a own = true) {group : String}
+    (may : s.mayDo who a (.logGroup group)) : own = some group := by
+  obtain ⟨g, mem, yes⟩ := List.any_eq_true.mp may
+  have checked := List.all_eq_true.mp h g mem
+  simp only [Bool.or_eq_true, Bool.and_eq_true, List.any_eq_true] at yes
+  rcases yes with direct | ⟨_, r, rmem, phys⟩
+  · exact (confinedGrant checked direct (.inl ⟨group, rfl⟩)).1 group rfl
+  · cases hp : r.subject.physical (.logGroup group) with
+    | none => simp [hp] at phys
+    | some t =>
+      simp only [hp, Option.any_some] at phys
+      obtain ⟨name, e, shape, own⟩ := physicalLogGroup hp
+      have := (confinedGrant checked phys (.inr ⟨_, _, shape⟩)).2 _ _ shape r rmem own
+      rw [this, e]
 
 def Stack.holders (s : Stack) (a : Action) (t : Target) : List String :=
   s.principals.filter fun p => s.mayDo p a t

@@ -389,11 +389,12 @@ impl Engine<'_> {
         ))
     }
 
-    pub(crate) fn lost(&self, row: &Row, removed: bool) -> Error {
+    pub(crate) fn lost(&self, row: &Row, removed: bool, verdict: Option<&Verdict>) -> Error {
         let id = row.id();
         let advice = self.lost_advice(row, removed);
+        let held = held_by(verdict);
         Error::conflict(format!(
-            "{id} no longer owns its object: something else holds it now, so it is not deleted. {advice}"
+            "{id} no longer owns its object: something else holds it now, so it is not deleted. {held}{advice}"
         ))
     }
 
@@ -444,7 +445,12 @@ impl crate::Providers {
             return Ok(false);
         };
         let Some(provider) = self.select(&holding.kind, &holding.config) else {
-            return Ok(false);
+            return Err(Error::conflict(format!(
+                "cannot check whether {} belongs to this stage: {} is recorded through {}, which is not linked",
+                parent.address,
+                holding.id,
+                configuration(&holding.config)
+            )));
         };
         let identity = Identity {
             id: &holding.id,
@@ -467,6 +473,14 @@ struct Holding {
     config: spelter_core::ProviderConfig,
     naming_id: Option<String>,
     props: Sealed,
+}
+
+/// Who holds an object, as a sentence, when its verdict names them.
+pub(crate) fn held_by(verdict: Option<&Verdict>) -> String {
+    match verdict {
+        Some(Verdict::Claimed(by)) => format!("It is held by {by}. "),
+        _ => String::new(),
+    }
 }
 
 pub(crate) fn generations<'a>(
@@ -799,7 +813,10 @@ impl<'e> Engine<'e> {
                 (identity, provider),
                 row,
                 (inputs, resource),
-                Some(observed),
+                Some(crate::drift::Checked {
+                    drift: observed,
+                    verdict: None,
+                }),
                 generations,
             )
             .await?;
@@ -817,7 +834,7 @@ impl<'e> Engine<'e> {
         (identity, provider): (Identity<'_>, &dyn Provider),
         row: &Row,
         (veiled, resource): (&Inputs<Veil>, &Resource),
-        checked: Option<Drift>,
+        checked: Option<crate::drift::Checked>,
         generations: &Generations,
     ) -> Result<Settled> {
         let diff = diff(row.current().inputs(), veiled);
@@ -851,14 +868,14 @@ impl<'e> Engine<'e> {
                 || !provider.recreate_missing()
                 || observation == spelter_core::Observation::Always)
         {
-            let drift = match checked {
-                Some(drift) => drift,
+            let checked = match checked {
+                Some(checked) => checked,
                 None => {
                     self.current_drift((identity.stack, identity.stage), row, generations)
                         .await?
                 }
             };
-            match drift {
+            match checked.drift {
                 Drift::Missing if !provider.recreate_missing() => {
                     return Err(missing(identity.id));
                 }
@@ -868,7 +885,8 @@ impl<'e> Engine<'e> {
                 }
                 Drift::Unowned => {
                     return Err(Error::conflict(format!(
-                        "something else holds its object now, so it is not updated. {}",
+                        "something else holds its object now, so it is not updated. {}{}",
+                        held_by(checked.verdict.as_ref()),
                         self.lost_advice(row, true)
                     )));
                 }
