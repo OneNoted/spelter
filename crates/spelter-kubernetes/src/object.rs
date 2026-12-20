@@ -345,6 +345,17 @@ pub(crate) fn classify(error: kube::Error) -> Error {
     }
 }
 
+pub(crate) fn withheld(error: kube::Error) -> Error {
+    let kube::Error::Api(mut status) = error else {
+        return classify(error);
+    };
+    status.message.clear();
+    if let Some(details) = &mut status.details {
+        details.causes.clear();
+    }
+    classify(kube::Error::Api(status))
+}
+
 fn in_place(manifest: &Manifest, status: &Status, advice: &str) -> Error {
     let fields = status
         .details
@@ -955,9 +966,6 @@ async fn status_only(
     refusal: Box<Status>,
     pinned: &str,
 ) -> Result<Option<String>> {
-    if seen.data.is_null() {
-        return Err(classify(kube::Error::Api(refusal)));
-    }
     let Some(fresh) = existing(api, &seen.name_any()).await? else {
         return Ok(None);
     };
@@ -1039,9 +1047,14 @@ pub(crate) async fn delete_revision(
                 DeleteParams::foreground()
             }
         };
+        let secret = object
+            .types
+            .as_ref()
+            .is_some_and(|t| (t.api_version.as_str(), t.kind.as_str()) == ("v1", "Secret"));
         match api.delete(&object.name_any(), &params).await {
             Ok(_) => return Ok(()),
             Err(kube::Error::Api(status)) if status.code == 404 => return Ok(()),
+            Err(error @ kube::Error::Api(_)) if secret => return Err(withheld(error)),
             Err(kube::Error::Api(status)) => {
                 match status_only(api, object, status, &version).await? {
                     Some(next) => version = next,
@@ -1551,6 +1564,25 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
 #[cfg(test)]
 mod admission {
     use super::*;
+
+    #[test]
+    fn a_refusal_about_a_secret_never_repeats_what_the_server_said() {
+        let status: Status = serde_json::from_value(json!({
+            "status": "Failure", "code": 422, "reason": "Invalid",
+            "message": "ValidatingAdmissionPolicy 'no-weak' denied request: token hunter2 is weak",
+            "details": {"name": "token", "kind": "secrets", "causes": [{
+                "reason": "FieldValueTooLong", "field": "data[token]",
+                "message": "Too long: hunter2 must be no more than 8 bytes"}]}
+        }))
+        .unwrap();
+        let shown = classify(kube::Error::Api(Box::new(status.clone()))).to_string();
+        assert!(shown.contains("hunter2"), "{shown}");
+        let error = withheld(kube::Error::Api(Box::new(status)));
+        let shown = error.to_string();
+        assert!(!shown.contains("hunter2"), "{shown}");
+        assert!(shown.contains("secrets token (422 Invalid)"), "{shown}");
+        assert_eq!(error.kind(), spelter::ErrorKind::Invalid);
+    }
 
     #[tokio::test]
     async fn writes_retry_only_if_the_controller_updated_status() -> Result<()> {

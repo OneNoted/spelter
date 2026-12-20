@@ -280,7 +280,9 @@ impl Provider<RandomSecret> for Kubernetes {
             .await?
             .create(&PostParams::default(), &secret)
             .await
-            .map_err(|_| Error::msg(format!("could not create immutable Secret {name}")))?;
+            .map_err(|error| {
+                crate::object::withheld(error).context(format!("creating immutable Secret {name}"))
+            })?;
         Ok(RandomSecretAttrs {
             name: name.clone(),
             uid: result

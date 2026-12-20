@@ -910,6 +910,7 @@ impl Deletion {
             match api.delete(&node.name, &params).await {
                 Ok(_) => {}
                 Err(kube::Error::Api(status)) if matches!(status.code, 404 | 409) => {}
+                Err(error) if node.is("", "Secret") => return Err(crate::object::withheld(error)),
                 Err(error) => return Err(classify(error)),
             }
         }
