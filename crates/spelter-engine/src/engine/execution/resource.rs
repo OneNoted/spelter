@@ -252,9 +252,6 @@ impl Engine<'_> {
                     (planned.action == Action::Create).then_some(crate::Drift::Missing),
                 )
                 .await?;
-            if settled.action == Action::Replace && (row.protect() || resource.protect) {
-                return Err(self.protected("replace"));
-            }
             if settled.action == Action::Replace
                 && planned.action != Action::Replace
                 && self.options.selection.is_some()

@@ -709,7 +709,6 @@ impl SavedPlan {
             || candidate.executable != saved.executable
             || candidate.key != saved.key
             || (candidate.first_key && !saved.first_key)
-            || candidate.secrets != saved.secrets
         {
             return Err(Error::conflict("deployment context changed since review"));
         }

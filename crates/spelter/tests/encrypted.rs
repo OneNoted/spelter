@@ -800,6 +800,24 @@ async fn a_damaged_restore_journal_names_the_file_and_recovery() -> Result<()> {
 }
 
 #[tokio::test]
+async fn a_saved_plan_does_not_install_a_key_over_state_written_after_review() -> Result<()> {
+    let state = spelter::MemoryState::new();
+    let stack = || Stack::new("app").state(state.clone());
+    let program = |_| async { Ok(outputs! { me: "hello" }) };
+    let keyed = stack().state_key(Secret::new([2; 32])).program(program);
+    let (_, saved) = keyed.save_plan(&options()).await?;
+    stack().program(program).deploy(&options()).await?;
+    let error = keyed.apply_saved(&saved, saved.digest(), false).await;
+    assert!(
+        error
+            .unwrap_err()
+            .to_string()
+            .contains("changed since review")
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn first_protection_is_atomic_and_missing_records_stop_all_writes() -> Result<()> {
     let root = tempfile::tempdir()?;
     let cloud = Cloud::default();

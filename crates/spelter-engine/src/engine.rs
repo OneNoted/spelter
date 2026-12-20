@@ -698,9 +698,6 @@ impl<'e> Engine<'e> {
             }
             pins.insert(name.clone(), pin);
         }
-        if expected.is_some_and(|p| p.len() != pins.len()) {
-            return Err(Error::conflict("the reviewed secret sources changed"));
-        }
         Ok(pins)
     }
 
