@@ -558,10 +558,15 @@ fn without_delivery(mut config: Value) -> Value {
     config
 }
 
+fn as_spelter_writes_it(config: &[u8]) -> Option<Value> {
+    let document: Value = serde_json::from_slice(config).ok()?;
+    (serde_json::to_vec_pretty(&document).ok()? == config).then_some(document)
+}
+
 fn digest(config: &[u8], entry: Option<&[u8]>, secrets: Option<&[u8]>) -> String {
-    let mut all = match serde_json::from_slice(config) {
-        Ok(document) => serde_json::to_vec(&without_delivery(document)).unwrap_or_default(),
-        Err(_) => config.to_vec(),
+    let mut all = match as_spelter_writes_it(config) {
+        Some(document) => serde_json::to_vec(&without_delivery(document)).unwrap_or_default(),
+        None => config.to_vec(),
     };
     if let Some(entry) = entry {
         all.push(0);
