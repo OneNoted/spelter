@@ -801,7 +801,10 @@ impl Engine<'_> {
             for (removal, (effect, _)) in deleting(change).zip(deletions) {
                 let old = removal.generation(row)?;
                 if old.attrs().is_some()
-                    || !self.held(&work.document, row, &old, &generations).await?
+                    || self
+                        .held(&work.document, row, &old, &generations)
+                        .await?
+                        .is_none()
                 {
                     effects.push(effect);
                 }

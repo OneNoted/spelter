@@ -253,7 +253,10 @@ impl Engine<'_> {
                     (identity(row.current().instance()), provider),
                     row,
                     (&veiled, resource),
-                    (planned.action == Action::Create).then_some(crate::Drift::Missing),
+                    (planned.action == Action::Create).then_some(crate::drift::Checked {
+                        drift: crate::Drift::Missing,
+                        verdict: None,
+                    }),
                     &generations,
                 )
                 .await?;

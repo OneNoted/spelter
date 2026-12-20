@@ -148,15 +148,17 @@ impl Rows<'_> {
                 attrs: Some(previous.attrs),
             };
             let generations = super::generations(self.rows.borrow().values(), None);
-            current = self
-                .engine
-                .providers
-                .judged(provider.observe(target).await?, target, &generations)?
-                .filter(|found| found.verdict == Verdict::Ours);
+            let found = self.engine.providers.judged(
+                provider.observe(target).await?,
+                target,
+                &generations,
+            )?;
+            let held = super::held_by(found.as_ref().map(|found| &found.verdict));
+            current = found.filter(|found| found.verdict == Verdict::Ours);
             if current.is_none() {
-                return Err(Error::conflict(
-                    "the update lost its target or ownership. Plan again",
-                ));
+                return Err(Error::conflict(format!(
+                    "the update lost its target or ownership. {held}Plan again"
+                )));
             }
         }
         let expected = current.as_ref().map(|found| &found.evidence);

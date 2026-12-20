@@ -51,8 +51,11 @@ impl Engine<'_> {
                     .get(&change.id)
                     .ok_or_else(|| Error::invalid("no such resource for cleanup"))?;
                 let old = removal.generation(row)?;
-                if old.attrs().is_some() && self.held(document, row, &old, &generations).await? {
-                    return Err(self.lost(row, change.action == Action::Delete));
+                if old.attrs().is_none() {
+                    continue;
+                }
+                if let Some(verdict) = self.held(document, row, &old, &generations).await? {
+                    return Err(self.lost(row, change.action == Action::Delete, Some(&verdict)));
                 }
             }
         }
@@ -65,7 +68,7 @@ impl Engine<'_> {
         row: &Row,
         old: &spelter_core::Retired,
         generations: &Generations,
-    ) -> Result<bool> {
+    ) -> Result<Option<Verdict>> {
         let provider = self.provider_of(row, old.provider())?;
         let request = spelter_core::Observe {
             identity: Identity {
@@ -82,7 +85,8 @@ impl Engine<'_> {
             .patiently(row.id(), || provider.observe(request))
             .await?;
         let found = self.providers.judged(live, request, generations)?;
-        Ok(found.is_some_and(|found| !matches!(found.verdict, Verdict::Ours | Verdict::Made)))
+        let verdict = found.map(|found| found.verdict);
+        Ok(verdict.filter(|verdict| !matches!(verdict, Verdict::Ours | Verdict::Made)))
     }
 
     fn observe_early(&self, row: &Row, resource: &Resource) -> Result<bool> {

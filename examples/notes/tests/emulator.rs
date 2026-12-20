@@ -1092,17 +1092,24 @@ async fn check_component_ownership() -> Result<()> {
                 }
             }
             if instance != owner {
-                assert!(
-                    change
-                        .apply_saved(&review, review.digest(), false)
-                        .await
-                        .is_err(),
-                    "lost {component} ownership"
-                );
-                assert!(
-                    change.plan(&options).await.is_err(),
-                    "unowned {component} in plan"
-                );
+                let held = match component {
+                    "parameter" => format!("It is held by the owner of parameter {parameter}."),
+                    _ => format!("It is held by the owner of {component} {function}."),
+                };
+                let refused = change
+                    .apply_saved(&review, review.digest(), false)
+                    .await
+                    .err()
+                    .unwrap_or_else(|| panic!("lost {component} ownership"))
+                    .to_string();
+                assert!(refused.contains(&held), "{refused}");
+                let refused = change
+                    .plan(&options)
+                    .await
+                    .err()
+                    .unwrap_or_else(|| panic!("unowned {component} in plan"))
+                    .to_string();
+                assert!(refused.contains(&held), "{refused}");
                 assert_eq!(change.resources(&options).await?, before);
             } else {
                 assert_eq!(change.plan(&options).await?.count(Action::Update), 1);
