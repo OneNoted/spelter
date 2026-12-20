@@ -580,8 +580,7 @@ impl<'g> Going<'g> {
         if except.is_some() {
             self.owners(listing, &found);
         }
-        let mut volumes = Vec::new();
-        let mut contents = Vec::new();
+        let mut bound = Vec::new();
         for node in found {
             let inside = self.inside(node);
             if node.unnamed() {
@@ -602,30 +601,25 @@ impl<'g> Going<'g> {
                     self.waits.push(wait);
                 }
             }
-            let Some(bound) = &node.binds else {
-                continue;
-            };
-            if node.is("", "PersistentVolumeClaim") {
-                let scratch = node.owners.iter().any(|owner| {
-                    owner.controller
-                        && owner.kind == "Pod"
-                        && owner.group.is_empty()
-                        && listing.by_uid(&owner.uid).is_some_and(|pod| {
-                            pod.scratch
-                                .iter()
-                                .any(|volume| node.name == format!("{}-{volume}", pod.name))
-                        })
-                });
-                volumes.push((bound, node.at.as_str(), scratch));
-            } else {
-                contents.push((bound, node.at.as_str(), false));
+            if let Some(name) = &node.binds {
+                let claim = node.is("", "PersistentVolumeClaim");
+                let scratch = claim
+                    && node.owners.iter().any(|owner| {
+                        owner.controller
+                            && owner.kind == "Pod"
+                            && owner.group.is_empty()
+                            && listing.by_uid(&owner.uid).is_some_and(|pod| {
+                                pod.scratch
+                                    .iter()
+                                    .any(|volume| node.name == format!("{}-{volume}", pod.name))
+                            })
+                    });
+                bound.push((!claim, name, node.at.as_str(), scratch));
             }
         }
-        for (name, owner, scratch) in volumes {
-            self.stored(true, name, owner, scratch);
-        }
-        for (name, owner, scratch) in contents {
-            self.stored(false, name, owner, scratch);
+        bound.sort_by_key(|(content, ..)| *content);
+        for (content, name, owner, scratch) in bound {
+            self.stored(!content, name, owner, scratch);
         }
         Ok(())
     }
