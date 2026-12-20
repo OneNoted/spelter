@@ -2,8 +2,8 @@ use std::collections::HashMap;
 
 use aws_sdk_cloudwatchlogs::types::LogGroup;
 use spelter::{
-    Apply, Delete, Error, Forecast, Found, Holder, Identity, Observation, Observe, Planning,
-    Provider, Result,
+    Apply, Delete, Error, Evidence, Forecast, Found, Identity, Mark, Observation, Observe, Parent,
+    Planning, Provider, Result, may_write,
 };
 
 use super::{Group, GroupAttrs, GroupProps, MADE_FOR, RETENTION_DAYS};
@@ -84,48 +84,9 @@ async fn tags(logs: &aws_sdk_cloudwatchlogs::Client, arn: &str) -> Result<HashMa
     Ok(tags.tags().cloned().unwrap_or_default())
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Owner {
-    This,
-    Made,
-    Other,
-}
-
-fn evidence(
-    identity: Identity<'_>,
-    function: Option<&str>,
-    recorded: bool,
-    tags: &HashMap<String, String>,
-) -> Owner {
-    let tag = |key: &str| tags.get(key).map(String::as_str);
-    match tag(ownership::INSTANCE) {
-        Some(tagged) if tagged == identity.instance => return Owner::This,
-        Some(_) => return Owner::Other,
-        None => {}
-    }
-    let Some(function) = function else {
-        return if ownership::owns(identity, recorded, tag) {
-            Owner::This
-        } else {
-            Owner::Other
-        };
-    };
-    match tag(MADE_FOR) {
-        Some(made_for) if made_for == function && recorded => Owner::This,
-        Some(made_for) if made_for == function => Owner::Made,
-        Some(_) => Owner::Other,
-        None if recorded => Owner::This,
-        None => Owner::Other,
-    }
-}
-
 /// Lambda leaves a function's tags out when the caller may not list them
 /// (<https://docs.aws.amazon.com/lambda/latest/api/API_GetFunction.html>).
-async fn this_stacks_function(
-    config: &aws_config::SdkConfig,
-    identity: Identity<'_>,
-    function: &str,
-) -> Result<bool> {
+async fn function_mark(config: &aws_config::SdkConfig, function: &str) -> Result<Mark> {
     let lambda = aws_sdk_lambda::Client::new(config);
     match lambda.get_function().function_name(function).send().await {
         Ok(found) => {
@@ -135,61 +96,53 @@ async fn this_stacks_function(
                     error.message()
                 )));
             }
-            let instance = found.tags().and_then(|tags| tags.get(ownership::INSTANCE));
-            let id = identity
-                .naming_id
-                .unwrap_or(identity.id)
-                .strip_suffix("Logs");
-            Ok(instance.zip(id).is_some_and(|(instance, id)| {
-                let named = Identity {
-                    id,
-                    instance,
-                    naming_id: None,
-                    ..identity
-                };
-                crate::lambda::function_name(&named) == function
-            }))
+            let tags = found.tags();
+            let instance = tags.and_then(|tags| tags.get(ownership::INSTANCE)).cloned();
+            Ok(Mark {
+                instance,
+                ..Mark::default()
+            })
         }
-        Err(error) if is_missing(&error) => Ok(false),
+        Err(error) if is_missing(&error) => Ok(Mark::default()),
         Err(error) => Err(describe(&error).context(format!("looking up function {function}"))),
     }
 }
 
-async fn owner(
-    aws: &Aws,
-    identity: Identity<'_>,
-    props: &GroupProps,
-    recorded: bool,
-    tags: &HashMap<String, String>,
-) -> Result<Option<Holder>> {
-    if let Some(claim) = ownership::claim(identity, |key| tags.get(key).map(String::as_str)) {
-        return Ok(Some(claim));
+fn made_for<'a>(props: &'a GroupProps, tags: &HashMap<String, String>) -> Option<&'a str> {
+    let made = tags.get(MADE_FOR);
+    let untagged = !tags.contains_key(ownership::INSTANCE);
+    props
+        .function
+        .as_deref()
+        .filter(|function| untagged && made.is_some_and(|made| made == function))
+}
+
+fn group_evidence(tags: &HashMap<String, String>, function: Option<(&str, Mark)>) -> Evidence {
+    Evidence {
+        parent: function.map(|(name, mark)| Parent {
+            kind: crate::lambda::TYPE.to_owned(),
+            address: name.to_owned(),
+            mark,
+        }),
+        ..ownership::evidence(|key| tags.get(key).map(String::as_str))
     }
-    let function = props.function.as_deref();
-    Ok(match evidence(identity, function, recorded, tags) {
-        Owner::This => Some(Holder::Ours),
-        Owner::Other => Some(Holder::Foreign),
-        Owner::Made => {
-            let made = function.unwrap_or_default();
-            if this_stacks_function(aws.config().await, identity, made).await? {
-                None
-            } else {
-                Some(Holder::Foreign)
-            }
-        }
-    })
+}
+
+async fn evidence(
+    aws: &Aws,
+    props: &GroupProps,
+    tags: &HashMap<String, String>,
+) -> Result<Evidence> {
+    let function = match made_for(props, tags) {
+        Some(name) => Some((name, function_mark(aws.config().await, name).await?)),
+        None => None,
+    };
+    Ok(group_evidence(tags, function))
 }
 
 fn unclaimed(function: &str, tags: &HashMap<String, String>) -> bool {
-    let nobody = Identity {
-        stack: "",
-        stage: "",
-        id: "",
-        instance: "",
-        naming_id: None,
-    };
     !tags.contains_key(ownership::INSTANCE)
-        && evidence(nobody, Some(function), false, tags) == Owner::Made
+        && tags.get(MADE_FOR).is_some_and(|made| made == function)
 }
 
 pub(crate) async fn delete_unclaimed(
@@ -249,16 +202,9 @@ impl Provider<Group> for Aws {
         let Some(group) = find(&logs, &request.props.name).await? else {
             return Ok(None);
         };
-        let owner = owner(
-            self,
-            request.identity,
-            request.props,
-            request.attrs.is_some(),
-            &tags(&logs, &arn(&group)?).await?,
-        )
-        .await?;
-        let attrs = attrs(&group)?;
-        Ok(owner.map(|holder| Found { attrs, holder }))
+        let tags = tags(&logs, &arn(&group)?).await?;
+        let evidence = evidence(self, request.props, &tags).await?;
+        Ok(Some(Found::new(attrs(&group)?, evidence)))
     }
 
     async fn plan(&self, request: Planning<'_, Group>) -> Result<Forecast<Group>> {
@@ -288,15 +234,9 @@ impl Provider<Group> for Aws {
             Some(group) => {
                 let arn = arn(&group)?;
                 let current = self::tags(&logs, &arn).await?;
-                let owner = owner(
-                    self,
-                    request.identity,
-                    props,
-                    request.attrs.is_some(),
-                    &current,
-                )
-                .await?;
-                if owner.is_some_and(|holder| !ownership::may_write(holder, request.adopting)) {
+                let found = evidence(self, props, &current).await?;
+                let confirmed = request.attrs.is_some();
+                if !may_write(&found, request.expected, request.identity, confirmed) {
                     return Err(Error::conflict(format!(
                         "log group {name} changed ownership. Plan again"
                     )));
@@ -367,16 +307,9 @@ impl Provider<Group> for Aws {
         let Some(group) = find(&logs, name).await? else {
             return Ok(());
         };
-        if owner(
-            self,
-            request.identity,
-            request.props,
-            request.attrs.is_some(),
-            &tags(&logs, &arn(&group)?).await?,
-        )
-        .await?
-        .is_some_and(|holder| holder != Holder::Ours)
-        {
+        let found = evidence(self, request.props, &tags(&logs, &arn(&group)?).await?).await?;
+        let confirmed = request.attrs.is_some();
+        if !may_write(&found, request.expected, request.identity, confirmed) {
             return Err(Error::conflict(format!("no longer own log group {name}")));
         }
         match logs.delete_log_group().log_group_name(name).send().await {
@@ -389,19 +322,20 @@ impl Provider<Group> for Aws {
 
 #[cfg(test)]
 mod tests {
-    use super::{GroupProps, MADE_FOR, Owner, check, evidence, unclaimed};
+    use super::{GroupProps, MADE_FOR, check, group_evidence, made_for, unclaimed};
     use crate::ownership::INSTANCE;
-    use spelter::Identity;
+    use spelter::{Identity, Mark, Verdict, judge};
     use std::collections::HashMap;
 
+    fn tags(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect()
+    }
+
     #[test]
-    fn a_group_is_this_stacks_only_by_evidence_and_another_instances_tag_says_otherwise() {
-        let tags = |pairs: &[(&str, &str)]| -> HashMap<String, String> {
-            pairs
-                .iter()
-                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-                .collect()
-        };
+    fn a_group_is_this_stacks_by_its_own_tags_or_by_the_function_it_was_made_for() {
         let i1 = Identity {
             stack: "notes",
             stage: "test",
@@ -409,46 +343,52 @@ mod tests {
             instance: "i1",
             naming_id: None,
         };
-        let function = Some("api-abc");
-        let ours = tags(&[(INSTANCE, "i1")]);
-        let theirs = tags(&[(INSTANCE, "i2")]);
-        let made = tags(&[(MADE_FOR, "api-abc")]);
-        let made_for_other = tags(&[(MADE_FOR, "api-xyz")]);
-        let none = tags(&[]);
-        let foreign = tags(&[("team", "audit")]);
-        for recorded in [false, true] {
-            assert_eq!(evidence(i1, function, recorded, &ours), Owner::This);
-            assert_eq!(evidence(i1, None, recorded, &ours), Owner::This);
-            assert_eq!(evidence(i1, function, recorded, &theirs), Owner::Other);
-            assert_eq!(evidence(i1, None, recorded, &theirs), Owner::Other);
-            assert_eq!(
-                evidence(i1, function, recorded, &made_for_other),
-                Owner::Other
-            );
-        }
-        assert_eq!(evidence(i1, function, false, &made), Owner::Made);
-        assert_eq!(evidence(i1, function, true, &made), Owner::This);
-        assert_eq!(evidence(i1, function, false, &none), Owner::Other);
-        assert_eq!(evidence(i1, function, true, &none), Owner::This);
-        assert_eq!(evidence(i1, function, false, &foreign), Owner::Other);
-        assert_eq!(evidence(i1, None, true, &none), Owner::Other);
-        let labelled = tags(&[
+        let labelled = [
             ("spelter:stack", "notes"),
             ("spelter:stage", "test"),
             ("spelter:id", "ApiLogs"),
-        ]);
-        assert_eq!(evidence(i1, None, true, &labelled), Owner::This);
-        assert_eq!(evidence(i1, None, false, &labelled), Owner::Other);
+        ];
+        let tagged = |instance| tags(&[&labelled[..], &[(INSTANCE, instance)]].concat());
+        let made = tags(&[(MADE_FOR, "api-abc")]);
+        let group = props("/aws/lambda/api-abc", None, Some("api-abc"));
+        let function = |tags: &HashMap<String, String>| {
+            made_for(&group, tags).map(|name| (name, Mark::default()))
+        };
+        let verdict = |tags: HashMap<String, String>, confirmed, parent_ours| {
+            let evidence = group_evidence(&tags, function(&tags));
+            judge(&evidence, i1, confirmed, parent_ours)
+        };
+        for confirmed in [false, true] {
+            assert_eq!(verdict(tagged("i1"), confirmed, None), Verdict::Ours);
+            assert_eq!(verdict(tagged("i2"), confirmed, None), Verdict::Foreign);
+            let other = tags(&[(MADE_FOR, "api-xyz")]);
+            assert_eq!(verdict(other, confirmed, Some(true)), Verdict::Foreign);
+            assert_eq!(
+                verdict(made.clone(), confirmed, Some(false)),
+                Verdict::Foreign
+            );
+            assert_eq!(verdict(tags(&[]), confirmed, None), Verdict::Foreign);
+            assert_eq!(
+                verdict(tags(&[("team", "audit")]), confirmed, None),
+                Verdict::Foreign
+            );
+            assert_eq!(
+                verdict(tags(&[(INSTANCE, "i1")]), confirmed, None),
+                Verdict::Foreign
+            );
+        }
+        assert_eq!(verdict(made.clone(), false, Some(true)), Verdict::Made);
+        assert_eq!(verdict(made, true, Some(true)), Verdict::Ours);
+        assert_eq!(verdict(tags(&labelled), true, None), Verdict::Ours);
+        assert_eq!(verdict(tags(&labelled), false, None), Verdict::Foreign);
+        let bare = props("/aws/lambda/api-abc", None, None);
+        assert!(made_for(&bare, &tags(&[(MADE_FOR, "api-abc")])).is_none());
+        let instance = tags(&[(MADE_FOR, "api-abc"), (INSTANCE, "i2")]);
+        assert!(made_for(&group, &instance).is_none());
     }
 
     #[test]
     fn a_function_answers_only_for_a_group_no_one_has_claimed_or_marked() {
-        let tags = |pairs: &[(&str, &str)]| -> HashMap<String, String> {
-            pairs
-                .iter()
-                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-                .collect()
-        };
         assert!(unclaimed("api-abc", &tags(&[(MADE_FOR, "api-abc")])));
         assert!(!unclaimed("api-abc", &tags(&[])));
         assert!(!unclaimed("api-abc", &tags(&[(INSTANCE, "i1")])));

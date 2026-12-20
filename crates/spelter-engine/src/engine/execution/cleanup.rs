@@ -4,6 +4,7 @@ use crate::plan::Action;
 use futures_util::future::join_all;
 use spelter_core::{
     Delete, DeleteReason, Error, ErrorKind, Identity, Observe, Result, Retired, Row, Transition,
+    Verdict,
 };
 use std::collections::BTreeSet;
 use std::time::Instant;
@@ -89,35 +90,37 @@ impl Engine<'_> {
     ) -> Result<()> {
         let before_replacement = reason == DeleteReason::MakingWay;
         let provider = self.provider_of(row, old.provider())?;
-        let request = Delete {
-            reason,
-            identity: Identity {
-                stack: rows.stack,
-                stage: rows.stage,
-                id: row.id(),
-                instance: old.instance(),
-                naming_id: old.naming_id(),
-            },
+        let identity = Identity {
+            stack: rows.stack,
+            stage: rows.stage,
+            id: row.id(),
+            instance: old.instance(),
+            naming_id: old.naming_id(),
+        };
+        let target = Observe {
+            identity,
             props: old.props(),
             attrs: old.attrs(),
         };
         let observed = self
-            .patiently(row.id(), || {
-                provider.observe(Observe {
-                    identity: request.identity,
-                    props: request.props,
-                    attrs: request.attrs,
-                })
-            })
+            .patiently(row.id(), || provider.observe(target))
             .await?;
-        if observed.as_ref().is_some_and(|found| !found.is_ours()) {
-            if before_replacement || old.attrs().is_some() {
+        let generations = super::super::generations(rows.rows.borrow().values(), None);
+        let found = self.providers.judged(observed, target, &generations)?;
+        let request = Delete {
+            reason,
+            identity,
+            props: old.props(),
+            attrs: old.attrs(),
+            expected: found.as_ref().and_then(|found| found.evidence.as_ref()),
+        };
+        match found.as_ref().map(|found| &found.verdict) {
+            Some(Verdict::Ours) => self.recheck_contents(rows, row, request).await?,
+            None | Some(Verdict::Made) => {}
+            Some(_) if before_replacement || old.attrs().is_some() => {
                 return Err(self.lost(row, reason == DeleteReason::Removed));
             }
-            return Ok(());
-        }
-        if observed.is_some() {
-            self.recheck_contents(rows, row, request).await?;
+            Some(_) => return Ok(()),
         }
         let removal = rows.claims.borrow().removal(
             row,

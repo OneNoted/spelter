@@ -840,7 +840,18 @@ where
                 "the function no longer uses its managed execution role",
             ));
         }
-        Ok(Some(Found::ours(attrs)))
+        let evidence = spelter::Evidence {
+            mark: spelter::Mark {
+                instance: Some(request.identity.instance.to_owned()),
+                ..spelter::Mark::default()
+            },
+            writes: spelter::Marks {
+                instance: true,
+                ..spelter::Marks::NONE
+            },
+            ..spelter::Evidence::default()
+        };
+        Ok(Some(Found::new(attrs, evidence)))
     }
 
     async fn plan(

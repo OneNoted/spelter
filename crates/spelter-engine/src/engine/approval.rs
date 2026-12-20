@@ -780,6 +780,7 @@ impl Engine<'_> {
     async fn requested(&self, plan: &Plan) -> Result<Vec<AuthorizedEffect>> {
         let work = &plan.work;
         let rows = work.migration.as_ref().map_or(&work.rows, |m| &m.rows);
+        let generations = super::generations(rows.values(), Some(&work.document));
         let mut effects = Vec::new();
         for (index, change) in plan.changes.iter().enumerate() {
             let declared = work
@@ -799,7 +800,9 @@ impl Engine<'_> {
             let deletions = self.deletions(&work.document, row, change)?;
             for (removal, (effect, _)) in deleting(change).zip(deletions) {
                 let old = removal.generation(row)?;
-                if old.attrs().is_some() || !self.held(&work.document, row, &old).await? {
+                if old.attrs().is_some()
+                    || !self.held(&work.document, row, &old, &generations).await?
+                {
                     effects.push(effect);
                 }
             }

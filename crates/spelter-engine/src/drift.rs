@@ -3,12 +3,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Serialize;
 use serde_json::Value;
 use spelter_core::{
-    ACTION, Document, Error, Expr, Hole, Identity, InputLink, Inputs, Observe, Observed, Resource,
-    Result, ResultExt, Row, Seal, Status,
+    ACTION, Document, Error, Expr, Hole, Identity, InputLink, Inputs, Observe, Resource, Result,
+    ResultExt, Row, Seal, Status, Verdict,
 };
 
 use crate::Engine;
-use crate::engine::Claims;
+use crate::engine::{Claims, Found, Generations, generations};
 use crate::graph::Graph;
 use crate::plan::{Action, Change, Decided, Plan, Work};
 
@@ -82,10 +82,10 @@ pub(crate) fn identity<'a>(stack: &'a str, stage: &'a str, row: &'a Row) -> Iden
     }
 }
 
-fn classify(row: &Row, observed: Option<&Observed>) -> Drift {
-    match observed {
+fn classify(row: &Row, found: Option<&Found>) -> Drift {
+    match found {
         None => Drift::Missing,
-        Some(found) if !found.is_ours() => Drift::Unowned,
+        Some(found) if found.verdict != Verdict::Ours => Drift::Unowned,
         Some(found) if Some(&found.attrs) != row.current().attrs() => Drift::Changed,
         _ => Drift::Unchanged,
     }
@@ -150,24 +150,24 @@ pub(crate) fn rewire(
 }
 
 impl Engine<'_> {
-    async fn inspect(&self, stack: &str, stage: &str, row: &Row) -> Result<Option<Observed>> {
+    pub(crate) async fn current_drift(
+        &self,
+        (stack, stage): (&str, &str),
+        row: &Row,
+        generations: &Generations,
+    ) -> Result<Drift> {
         let provider = self.provider_of(row, row.current().provider())?;
-        self.patiently(row.id(), || {
-            provider.observe(Observe {
-                identity: identity(stack, stage, row),
-                props: &row.current().inputs().props,
-                attrs: row.current().attrs(),
-            })
-        })
-        .await
-        .with_context(|| format!("checking {}", row.id()))
-    }
-
-    pub(crate) async fn current_drift(&self, stack: &str, stage: &str, row: &Row) -> Result<Drift> {
-        Ok(classify(
-            row,
-            self.inspect(stack, stage, row).await?.as_ref(),
-        ))
+        let request = Observe {
+            identity: identity(stack, stage, row),
+            props: &row.current().inputs().props,
+            attrs: row.current().attrs(),
+        };
+        let observed = self
+            .patiently(row.id(), || provider.observe(request))
+            .await
+            .with_context(|| format!("checking {}", row.id()))?;
+        let found = self.providers.judged(observed, request, generations)?;
+        Ok(classify(row, found.as_ref()))
     }
 
     /// Check only resources recorded in this stage. No provider writes.
@@ -184,6 +184,7 @@ impl Engine<'_> {
         rows: &BTreeMap<String, Row>,
     ) -> Result<DriftReport> {
         let mut resources = BTreeMap::new();
+        let generations = generations(rows.values(), None);
         for row in rows.values() {
             let status = if row.status() != Status::Live || !row.retired().is_empty() {
                 Drift::Interrupted
@@ -195,7 +196,8 @@ impl Engine<'_> {
             {
                 Drift::Skipped
             } else {
-                self.current_drift(stack, stage, row).await?
+                self.current_drift((stack, stage), row, &generations)
+                    .await?
             };
             resources.insert(row.id().to_owned(), status);
         }
@@ -310,6 +312,7 @@ impl Engine<'_> {
                     &resource,
                     &inputs,
                     observed,
+                    &generations(rows.values(), None),
                 )
                 .await?
             } else {

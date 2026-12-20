@@ -466,13 +466,15 @@ impl<B> Function<B, Request> {
     }
 }
 
+pub(crate) const TYPE: &str = "AWS.Lambda.Function";
+
 impl<B, E, R> Resource for Function<B, E, R>
 where
     B: Bindings<Function> + Send + Sync,
     E: Trigger<R>,
     R: 'static,
 {
-    const TYPE: &'static str = "AWS.Lambda.Function";
+    const TYPE: &'static str = TYPE;
     const ORIGIN: &'static str = env!("CARGO_PKG_NAME");
     type Props = FunctionProps;
     type Secrets = ();

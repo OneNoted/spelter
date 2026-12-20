@@ -18,9 +18,9 @@ use futures_util::future::{BoxFuture, LocalBoxFuture};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use serde_json::Value;
 use spelter_core::{
-    Data, Document, Effect, Error, ErrorKind, Hidden, Holder, Identity, Inputs, Observe, Observed,
-    Opaque, Partial, PlanRequest, Prior, Program, Provider, Resource, Result, ResultExt, Row,
-    Sealed, StateStore, Status, Step, Tree,
+    Data, Document, Effect, Error, ErrorKind, Evidence, Hidden, Holder, Identity, Inputs, Observe,
+    Observed, Opaque, Parent, Partial, PlanRequest, Prior, Program, Provider, Resource, Result,
+    ResultExt, Row, Sealed, StateStore, Status, Step, Tree, Verdict, judge,
 };
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
@@ -308,7 +308,26 @@ struct Planned {
 struct Target {
     delete_first: bool,
     instance: String,
-    observed: Option<Observed>,
+    found: Option<Found>,
+}
+
+impl Target {
+    fn observed(&self) -> Option<&Found> {
+        self.found
+            .as_ref()
+            .filter(|found| found.verdict != Verdict::Made)
+    }
+
+    fn expected(&self) -> Option<&Evidence> {
+        self.found.as_ref()?.evidence.as_ref()
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct Found {
+    pub(crate) attrs: Value,
+    pub(crate) evidence: Option<Evidence>,
+    pub(crate) verdict: Verdict,
 }
 
 fn naming_id<'a>(row: Option<&'a Row>, instance: &str) -> Option<&'a str> {
@@ -393,27 +412,105 @@ impl Engine<'_> {
     }
 }
 
+impl crate::Providers {
+    pub(crate) fn judged(
+        &self,
+        observed: Option<Observed>,
+        request: Observe<'_>,
+        generations: &Generations,
+    ) -> Result<Option<Found>> {
+        let Some(Observed { attrs, holder }) = observed else {
+            return Ok(None);
+        };
+        let (verdict, evidence) = match holder {
+            Holder::Evidence(evidence) => {
+                let parent = evidence.parent.as_ref();
+                let parent_ours = parent
+                    .map(|parent| self.holds(parent, request.identity, generations))
+                    .transpose()?;
+                let confirmed = request.attrs.is_some();
+                let verdict = judge(&evidence, request.identity, confirmed, parent_ours);
+                (verdict, Some(*evidence))
+            }
+            Holder::Ours => (Verdict::Ours, None),
+            Holder::Generation(instance) => (Verdict::Generation(instance), None),
+            Holder::Foreign => (Verdict::Foreign, None),
+            Holder::Claimed(by) => (Verdict::Claimed(by), None),
+        };
+        Ok(Some(Found {
+            attrs,
+            evidence,
+            verdict,
+        }))
+    }
+
+    fn holds(&self, parent: &Parent, me: Identity<'_>, generations: &Generations) -> Result<bool> {
+        let Some(instance) = parent.mark.instance.as_deref() else {
+            return Ok(false);
+        };
+        let holding = generations.owners.get(instance);
+        let Some(holding) = holding.filter(|holding| holding.kind == parent.kind) else {
+            return Ok(false);
+        };
+        let Some(provider) = self.select(&holding.kind, &holding.config) else {
+            return Ok(false);
+        };
+        let identity = Identity {
+            id: &holding.id,
+            instance,
+            naming_id: holding.naming_id.as_deref(),
+            ..me
+        };
+        Ok(provider.physical_key(identity, &holding.props)? == parent.address)
+    }
+}
+
 pub(crate) struct Generations {
-    owners: BTreeMap<String, (String, spelter_core::ProviderConfig)>,
+    owners: BTreeMap<String, Holding>,
     declared: std::collections::BTreeSet<String>,
+}
+
+struct Holding {
+    id: String,
+    kind: String,
+    config: spelter_core::ProviderConfig,
+    naming_id: Option<String>,
+    props: Sealed,
 }
 
 pub(crate) fn generations<'a>(
     rows: impl IntoIterator<Item = &'a Row>,
-    document: &Document,
+    document: Option<&Document>,
 ) -> Generations {
     let mut owners = BTreeMap::new();
     for row in rows {
-        let current = std::iter::once((row.current().instance(), row.current().provider()));
+        let current = row.current();
+        let current = std::iter::once((
+            current.instance(),
+            current.provider(),
+            current.naming_id(),
+            &current.inputs().props,
+        ));
         let retired = row
             .retired()
             .iter()
-            .map(|old| (old.instance(), old.provider()));
-        for (instance, config) in current.chain(retired) {
-            owners.insert(instance.to_owned(), (row.id().to_owned(), config.clone()));
+            .map(|old| (old.instance(), old.provider(), old.naming_id(), old.props()));
+        for (instance, config, naming_id, props) in current.chain(retired) {
+            let holding = Holding {
+                id: row.id().to_owned(),
+                kind: row.kind().to_owned(),
+                config: config.clone(),
+                naming_id: naming_id.map(str::to_owned),
+                props: props.clone(),
+            };
+            owners.insert(instance.to_owned(), holding);
         }
     }
-    let declared = document.resources.iter().map(|r| r.id.clone()).collect();
+    let declared = document
+        .into_iter()
+        .flat_map(|document| &document.resources)
+        .map(|resource| resource.id.clone())
+        .collect();
     Generations { owners, declared }
 }
 
@@ -703,10 +800,17 @@ impl<'e> Engine<'e> {
         resource: &Resource,
         inputs: &Inputs<Veil>,
         observed: Drift,
+        generations: &Generations,
     ) -> Result<Action> {
         let provider = self.provider_of(row, row.current().provider())?;
         let decision = self
-            .settle(identity, provider, row, inputs, resource, Some(observed))
+            .settle(
+                (identity, provider),
+                row,
+                (inputs, resource),
+                Some(observed),
+                generations,
+            )
             .await?;
         if decision.action == Action::Replace {
             return Err(Error::conflict(format!(
@@ -719,12 +823,11 @@ impl<'e> Engine<'e> {
 
     async fn settle(
         &self,
-        identity: Identity<'_>,
-        provider: &dyn Provider,
+        (identity, provider): (Identity<'_>, &dyn Provider),
         row: &Row,
-        veiled: &Inputs<Veil>,
-        resource: &Resource,
+        (veiled, resource): (&Inputs<Veil>, &Resource),
         checked: Option<Drift>,
+        generations: &Generations,
     ) -> Result<Settled> {
         let diff = diff(row.current().inputs(), veiled);
         let mut interrupted = row.status() == Status::Pending(Step::Update)
@@ -760,7 +863,7 @@ impl<'e> Engine<'e> {
             let drift = match checked {
                 Some(drift) => drift,
                 None => {
-                    self.current_drift(identity.stack, identity.stage, row)
+                    self.current_drift((identity.stack, identity.stage), row, generations)
                         .await?
                 }
             };
@@ -943,16 +1046,16 @@ impl<'e> Engine<'e> {
                 {
                     resume = false;
                 } else {
+                    let request = Observe {
+                        identity: current,
+                        props: &row.current().inputs().props,
+                        attrs: None,
+                    };
                     let found = self
-                        .patiently(current.id, || {
-                            provider.observe(Observe {
-                                identity: current,
-                                props: &row.current().inputs().props,
-                                attrs: None,
-                            })
-                        })
+                        .patiently(current.id, || provider.observe(request))
                         .await?;
-                    if let Some(issued) = found.as_ref().filter(|o| o.is_ours()) {
+                    let found = self.providers.judged(found, request, generations)?;
+                    if let Some(issued) = found.as_ref().filter(|o| o.verdict == Verdict::Ours) {
                         if row.protect() {
                             let credential = issued.attrs.get("id").unwrap_or(&issued.attrs);
                             return Err(Error::conflict(format!(
@@ -1096,20 +1199,23 @@ impl<'e> Engine<'e> {
         let observed = match resumed.filter(|_| retiring.is_none()) {
             Some(found) => found,
             None => {
-                self.patiently(identity.id, || provider.observe(probe))
-                    .await?
+                let found = self
+                    .patiently(identity.id, || provider.observe(probe))
+                    .await?;
+                self.providers.judged(found, probe, generations)?
             }
         };
-        if recreating && observed.as_ref().is_some_and(|found| found.is_ours()) {
+        let verdict = observed.as_ref().map(|found| &found.verdict);
+        if recreating && verdict == Some(&Verdict::Ours) {
             return Err(Error::conflict("the missing object reappeared. Plan again"));
         }
-        if let Some(found) = observed.as_ref().filter(|found| !found.is_ours()) {
+        if let Some(verdict) = verdict.filter(|v| !matches!(v, Verdict::Ours | Verdict::Made)) {
             if retiring.is_some() {
                 return Err(Error::conflict(
                     "the generation to delete no longer owns its target",
                 ));
             }
-            let taken = self.may_take(resource, &found.holder, generations);
+            let taken = self.may_take(resource, verdict, generations);
             if recreating {
                 taken.map_err(|error| {
                     error.context("its recorded object is gone and another is in its place")
@@ -1121,50 +1227,51 @@ impl<'e> Engine<'e> {
         Ok(Target {
             delete_first: retiring.is_some(),
             instance: identity.instance.to_owned(),
-            observed: observed.filter(|_| retiring.is_none()),
+            found: observed.filter(|_| retiring.is_none()),
         })
     }
 
     fn may_take(
         &self,
         resource: &Resource,
-        holder: &Holder,
+        verdict: &Verdict,
         generations: &Generations,
     ) -> Result<()> {
         let adopt = resource.adopt.unwrap_or(self.options.adopt);
-        match holder {
-            Holder::Ours => Ok(()),
-            Holder::Generation(instance) => match generations.owners.get(instance) {
-                Some((old, config)) if *old == resource.id => Err(Error::conflict(format!(
+        match verdict {
+            Verdict::Ours | Verdict::Made => Ok(()),
+            Verdict::Generation(instance) => match generations.owners.get(instance) {
+                Some(old) if old.id == resource.id => Err(Error::conflict(format!(
                     "it was deployed through {}, which reaches the same object as {}, which it is declared with now. A change of configuration replaces a resource, and a replacement cannot be the object it replaces. Declare it with {} again",
-                    configuration(config),
+                    configuration(&old.config),
                     configuration(&resource.provider),
-                    configuration(config),
+                    configuration(&old.config),
                 ))),
-                Some((old, _)) if generations.declared.contains(old) => {
+                Some(old) if generations.declared.contains(&old.id) => {
                     Err(Error::conflict(format!(
-                        "it is held by {old}, which the program declares too: {old} and {} claim the same physical object",
-                        resource.id
+                        "it is held by {}, which the program declares too: {} and {} claim the same physical object",
+                        old.id, old.id, resource.id
                     )))
                 }
-                Some((old, _)) => {
+                Some(old) => {
                     let advice = (self.options.advise)(&Advice::Rename {
                         id: resource.id.clone(),
-                        old: old.clone(),
+                        old: old.id.clone(),
                     });
                     Err(Error::conflict(format!(
-                        "it is held by {old}, another resource of this stack and stage, and one object cannot belong to two. {advice}"
+                        "it is held by {}, another resource of this stack and stage, and one object cannot belong to two. {advice}",
+                        old.id
                     )))
                 }
                 None if self.options.adopt || resource.adopt == Some(true) => Ok(()),
                 None => Err(self.kept_earlier()),
             },
-            Holder::Foreign if adopt => Ok(()),
-            Holder::Foreign if resource.adopt == Some(false) => Err(Error::conflict(
-                "it already exists and adoption is disabled on this resource",
-            )),
-            Holder::Foreign => Err(self.already_exists()),
-            Holder::Claimed(by) => Err(Error::conflict(format!(
+            Verdict::Foreign | Verdict::Replaced if adopt => Ok(()),
+            Verdict::Foreign | Verdict::Replaced if resource.adopt == Some(false) => Err(
+                Error::conflict("it already exists and adoption is disabled on this resource"),
+            ),
+            Verdict::Foreign | Verdict::Replaced => Err(self.already_exists()),
+            Verdict::Claimed(by) => Err(Error::conflict(format!(
                 "it already exists and is held by {by}, and Spelter takes nothing from that holder, even when asked to adopt"
             ))),
         }

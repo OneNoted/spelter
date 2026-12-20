@@ -94,6 +94,15 @@ pub struct Found<A> {
 }
 
 impl<A> Found<A> {
+    /// An object and what it says about who holds it, for the engine to
+    /// judge.
+    pub fn new(attrs: A, evidence: spelter_core::Evidence) -> Self {
+        Found {
+            attrs,
+            holder: spelter_core::Holder::Evidence(Box::new(evidence)),
+        }
+    }
+
     /// An object the requested generation holds.
     pub fn ours(attrs: A) -> Self {
         Found {
@@ -321,6 +330,9 @@ pub struct Apply<'a, R: Resource> {
     pub prior: Option<Prior<'a, R>>,
     /// The attributes last reported or observed for this instance, if any.
     pub attrs: Option<&'a PublicAttrs<R>>,
+    /// What the engine found on the object when it decided to write, if it
+    /// found one. Check the object again with [`may_write`](crate::may_write).
+    pub expected: Option<&'a spelter_core::Evidence>,
     /// Which props differ from `prior`.
     pub changes: &'a Changes,
 }
@@ -337,6 +349,9 @@ pub struct Delete<'a, R: Resource> {
     /// The attributes last reported for it. Missing if its create was
     /// never confirmed: deleting must not depend on them.
     pub attrs: Option<&'a PublicAttrs<R>>,
+    /// What the engine found on the object when it decided to delete it.
+    /// Check the object again with [`may_write`](crate::may_write).
+    pub expected: Option<&'a spelter_core::Evidence>,
 }
 
 /// The lifecycle of one kind of resource.

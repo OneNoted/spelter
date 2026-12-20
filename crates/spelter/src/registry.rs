@@ -271,6 +271,7 @@ impl<R: Resource> spelter_core::Provider for Typed<R> {
                     identity: request.identity,
                     props: &props,
                     attrs: known.as_ref(),
+                    expected: request.expected,
                 })
                 .await
         })
@@ -441,6 +442,7 @@ impl<R: Resource> spelter_core::Provider for Typed<R> {
                         given,
                     }),
                     attrs: known.as_ref(),
+                    expected: request.expected,
                     changes: &changes,
                 })
                 .await?;
@@ -458,6 +460,7 @@ impl<R: Resource> spelter_core::Provider for Typed<R> {
                     identity: request.identity,
                     props: &props,
                     attrs: known.as_ref(),
+                    expected: request.expected,
                 })
                 .await
         })

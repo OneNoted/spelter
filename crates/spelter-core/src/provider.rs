@@ -138,11 +138,6 @@ impl Observed {
             holder: Holder::Foreign,
         }
     }
-
-    /// Whether the requested generation holds it.
-    pub fn is_ours(&self) -> bool {
-        self.holder == Holder::Ours
-    }
 }
 
 /// Who holds an object that a provider found, as far as the object says.
@@ -167,6 +162,8 @@ pub enum Holder {
     /// as another stack's live object. The words finish "it is held by
     /// ...": "stack shop, stage prod".
     Claimed(String),
+    /// What the object says, for the engine to judge.
+    Evidence(Box<crate::Evidence>),
 }
 
 impl From<crate::Verdict> for Holder {
@@ -308,6 +305,9 @@ pub struct Apply<'a> {
     pub prior: Option<Prior<'a>>,
     /// The attributes last reported or observed for this instance, if any.
     pub attrs: Option<&'a Value>,
+    /// What the engine found on the object when it decided to write, if it
+    /// found one: the write may go to it as it was. See [`crate::may_write`].
+    pub expected: Option<&'a crate::Evidence>,
 }
 
 /// Why the engine deletes one generation of a resource.
@@ -337,6 +337,9 @@ pub struct Delete<'a> {
     /// The attributes last reported for it. Missing if the create was
     /// never confirmed, so deleting must not depend on them.
     pub attrs: Option<&'a Value>,
+    /// What the engine found on the object when it decided to delete it.
+    /// See [`crate::may_write`].
+    pub expected: Option<&'a crate::Evidence>,
 }
 
 /// What the service deletes along with a generation, besides the object

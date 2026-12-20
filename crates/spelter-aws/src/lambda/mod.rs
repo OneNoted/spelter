@@ -55,7 +55,9 @@ mod compile;
 #[cfg(not(spelter_function))]
 mod deploy;
 #[cfg(not(spelter_function))]
-pub(crate) use deploy::{function_name, log_group_name};
+pub(crate) use deploy::log_group_name;
+#[cfg(not(spelter_function))]
+pub(crate) use function::TYPE;
 #[cfg(feature = "sqs")]
 pub(crate) const QUEUE_EVENT_SOURCE: &str = "AWS.SQS.QueueEventSource";
 mod function;
