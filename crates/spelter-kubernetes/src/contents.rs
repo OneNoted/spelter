@@ -14,7 +14,8 @@ use kube::{
 use spelter::{Contents, DeleteReason, Error, Inside, Result, Unseen};
 
 use crate::cascade::{
-    Found, Going, Graph, Listing, Node, Outside, Owner, Root, Stored, Takes, Wants,
+    Deletion, Found, Going, Graph, Listing, Node, Outside, Owner, Propagation, Root, Stored, Takes,
+    Wants,
 };
 use crate::manifest::{STACK, key};
 use crate::object::classify;
@@ -734,14 +735,16 @@ async fn storage(
 }
 
 impl Graph {
-    pub(crate) async fn read(kubernetes: &Kubernetes, root: &Root) -> Result<Graph> {
+    pub(crate) async fn read(kubernetes: &Kubernetes, root: &Root, full: bool) -> Result<Graph> {
         let node = &root.node;
         let mut graph = Graph::default();
         match root.takes {
-            Takes::Owned | Takes::Handover => {
+            Takes::Owned | Takes::Handover if full || root.takes == Takes::Owned => {
                 let namespace = node.namespace.as_deref().unwrap_or_default();
-                graph.listings.push(kubernetes.listing(namespace).await?);
-                if node.is("", "ServiceAccount") {
+                let listing = kubernetes.listing(namespace).await?;
+                let blind = !listing.blind.is_empty();
+                graph.listings.push(listing);
+                if node.is("", "ServiceAccount") && (full || blind) {
                     match kubernetes.tokens(namespace, &node.name, &node.uid).await? {
                         Some(tokens) => graph.tokens = tokens,
                         None => graph.blind.push(Unseen {
@@ -751,16 +754,19 @@ impl Graph {
                     }
                 }
             }
-            Takes::Contained => graph.listings.push(kubernetes.listing(&node.name).await?),
-            Takes::Instances => {
+            Takes::Contained if full => graph.listings.push(kubernetes.listing(&node.name).await?),
+            Takes::Instances if full => {
                 let spec = serde_json::from_value(root.data["spec"].clone())?;
                 graph.instances(kubernetes, spec).await?;
             }
-            Takes::Nothing => graph.claim = kubernetes.bound_claim(&root.data).await?,
+            Takes::Nothing if full => graph.claim = kubernetes.bound_claim(&root.data).await?,
+            _ => {}
         }
-        let wants = graph.closure(root, "")?.wants;
-        if !wants.is_empty() {
-            kubernetes.fill(&mut graph, wants).await?;
+        if full {
+            let wants = graph.closure(&graph.deletion(root.clone()), "")?.wants;
+            if !wants.is_empty() {
+                kubernetes.fill(&mut graph, wants).await?;
+            }
         }
         Ok(graph)
     }
@@ -808,6 +814,65 @@ impl Graph {
         );
         for listing in reads.await {
             self.listings.push(listing?);
+        }
+        Ok(())
+    }
+}
+
+impl Deletion {
+    pub(crate) async fn ready(
+        &self,
+        kubernetes: &Kubernetes,
+        object: &DynamicObject,
+    ) -> Result<()> {
+        if self.how == Propagation::Cascade {
+            return Ok(());
+        }
+        let uids = std::iter::once(&self.root.node)
+            .chain(&self.later)
+            .map(|node| node.uid.clone())
+            .collect();
+        kubernetes.orphan_safe(&uids, &self.root.node.at).await?;
+        if self.how == Propagation::Finalizer {
+            kubernetes.definition_safe(object).await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn run(
+        &self,
+        kubernetes: &Kubernetes,
+        graph: &Graph,
+        api: &Api<DynamicObject>,
+        object: &DynamicObject,
+    ) -> Result<()> {
+        let revision = match self.how {
+            Propagation::Finalizer => crate::object::orphaning(api, object).await?,
+            _ => object.clone(),
+        };
+        crate::object::delete_revision(api, &revision, self.how != Propagation::Cascade).await?;
+        let Some(listing) = graph.listings.first().filter(|_| !self.later.is_empty()) else {
+            return Ok(());
+        };
+        let client = kubernetes.session().await?.client.clone();
+        for node in &self.later {
+            let api = Api::<DynamicObject>::namespaced_with(
+                client.clone(),
+                &listing.namespace,
+                &listing.kinds[node.resource],
+            );
+            let params = DeleteParams {
+                preconditions: Some(Preconditions {
+                    uid: Some(node.uid.clone()),
+                    resource_version: None,
+                }),
+                ..DeleteParams::orphan()
+            };
+            match api.delete(&node.name, &params).await {
+                Ok(_) => {}
+                Err(kube::Error::Api(status)) if matches!(status.code, 404 | 409) => {}
+                Err(error) => return Err(classify(error)),
+            }
         }
         Ok(())
     }
@@ -1027,8 +1092,9 @@ impl Kubernetes {
         let handover =
             crate::rollout::rolling_deployment(manifest) && reason == DeleteReason::MakingWay;
         let root = Root::of(group, kind, &live.metadata, &live.data, handover);
-        let graph = Graph::read(self, &root).await?;
-        Ok(graph.closure(&root, &owner.stack())?.contents)
+        let graph = Graph::read(self, &root, true).await?;
+        let deletion = graph.deletion(root);
+        Ok(graph.closure(&deletion, &owner.stack())?.contents)
     }
 
     pub(crate) async fn written(
@@ -1216,103 +1282,6 @@ impl Kubernetes {
             )),
         ))
     }
-
-    pub(crate) async fn delete_alone(
-        &self,
-        namespace: &str,
-        (group, kind, name, uid): (&str, &str, &str, &str),
-        delete: impl AsyncFnOnce() -> Result<()>,
-    ) -> Result<bool> {
-        let read = self.listing(namespace).await?;
-        if read.blind.is_empty() {
-            return Ok(false);
-        }
-        let tokens = if (group, kind) == ("", "ServiceAccount") {
-            self.tokens(namespace, name, uid).await?.unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        let root = Root {
-            node: Node {
-                uid: uid.to_owned(),
-                group: group.to_owned(),
-                kind: kind.to_owned(),
-                namespace: Some(namespace.to_owned()),
-                name: name.to_owned(),
-                ..Node::default()
-            },
-            data: serde_json::Value::Null,
-            takes: Takes::Owned,
-        };
-        let graph = Graph {
-            listings: vec![read.clone()],
-            tokens,
-            ..Graph::default()
-        };
-        let (by_name, found) = graph.taken(&read, &root);
-        let mut going: BTreeSet<&str> = BTreeSet::from([uid]);
-        going.extend(by_name.iter().map(|object| object.uid.as_str()));
-        loop {
-            let before = going.len();
-            for object in &found {
-                let all = object
-                    .owners
-                    .iter()
-                    .all(|owner| going.contains(owner.uid.as_str()));
-                if !object.owners.is_empty() && all && !going.contains(object.uid.as_str()) {
-                    going.insert(&object.uid);
-                }
-            }
-            if going.len() == before {
-                break;
-            }
-        }
-        let uids: BTreeSet<String> = going.iter().map(|uid| (*uid).to_owned()).collect();
-        self.orphan_safe(&uids, &key(group, kind, Some(namespace), name))
-            .await?;
-        delete().await?;
-        let client = self.session().await?.client.clone();
-        let mut order: Vec<&Node> = by_name
-            .iter()
-            .chain(&found)
-            .copied()
-            .filter(|object| object.uid != uid && going.contains(object.uid.as_str()))
-            .collect();
-        order.dedup_by(|a, b| a.uid == b.uid);
-        let depth = |object: &Node| {
-            let mut depth = 0;
-            let mut at = object;
-            while let Some(owner) = at.owners.iter().find_map(|owner| read.by_uid(&owner.uid)) {
-                depth += 1;
-                at = owner;
-                if depth > read.nodes.len() {
-                    break;
-                }
-            }
-            depth
-        };
-        order.sort_by_key(|object| depth(object));
-        for object in order {
-            let api = Api::<DynamicObject>::namespaced_with(
-                client.clone(),
-                namespace,
-                &read.kinds[object.resource],
-            );
-            let params = DeleteParams {
-                preconditions: Some(Preconditions {
-                    uid: Some(object.uid.clone()),
-                    resource_version: None,
-                }),
-                ..DeleteParams::orphan()
-            };
-            match api.delete(&object.name, &params).await {
-                Ok(_) => {}
-                Err(kube::Error::Api(status)) if matches!(status.code, 404 | 409) => {}
-                Err(error) => return Err(classify(error)),
-            }
-        }
-        Ok(true)
-    }
 }
 
 /// How long after a kind is served the garbage collector may still not
@@ -1350,7 +1319,8 @@ impl Kubernetes {
             &object.data,
             false,
         );
-        let found = Graph::read(self, &root).await?.closure(&root, "")?.contents;
+        let graph = Graph::read(self, &root, true).await?;
+        let found = graph.closure(&graph.deletion(root), "")?.contents;
         if let Some(child) = found
             .objects
             .iter()

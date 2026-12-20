@@ -15,6 +15,7 @@ use spelter::{
 };
 use tokio::time::{Instant, sleep};
 
+use crate::cascade::{Graph, Root};
 use crate::{
     Kubernetes, Manifest, ObjectAttrs,
     manifest::{OWNER, ObjectKind, STACK},
@@ -954,6 +955,9 @@ async fn status_only(
     refusal: Box<Status>,
     pinned: &str,
 ) -> Result<Option<String>> {
+    if seen.data.is_null() {
+        return Err(classify(kube::Error::Api(refusal)));
+    }
     let Some(fresh) = existing(api, &seen.name_any()).await? else {
         return Ok(None);
     };
@@ -971,7 +975,10 @@ async fn status_only(
 /// definition's deletion, and the garbage collector acts on the `orphan`
 /// finalizer whoever set it. See
 /// <https://kubernetes.io/docs/concepts/architecture/garbage-collection/#orphaned-dependents>.
-async fn orphaning(api: &Api<DynamicObject>, object: &DynamicObject) -> Result<DynamicObject> {
+pub(crate) async fn orphaning(
+    api: &Api<DynamicObject>,
+    object: &DynamicObject,
+) -> Result<DynamicObject> {
     let finalizers = object.metadata.finalizers.as_deref().unwrap_or_default();
     if finalizers.iter().any(|finalizer| finalizer == "orphan") {
         return Ok(object.clone());
@@ -1006,7 +1013,7 @@ pub(crate) async fn existing(
     }
 }
 
-async fn delete_revision(
+pub(crate) async fn delete_revision(
     api: &Api<DynamicObject>,
     object: &DynamicObject,
     orphan: bool,
@@ -1505,11 +1512,6 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
         let api = self.api(manifest).await?;
         let handover =
             rolling_deployment(manifest) && req.reason == spelter::DeleteReason::MakingWay;
-        // A cluster-scoped owner can have dependents in any namespace.
-        // Namespace deletion also removes objects without an owner.
-        // https://kubernetes.io/docs/concepts/overview/working-with-objects/owners-dependents/#owner-references-in-object-specifications
-        // https://kubernetes.io/docs/tasks/administer-cluster/namespaces/#deleting-a-namespace
-        let cluster = manifest.namespace().is_none();
         if let Some(object) = existing(&api, manifest.name()).await? {
             if holder(manifest, &object, req.identity.into(), req.attrs) != Holder::Ours {
                 return Err(Error::conflict(format!(
@@ -1519,35 +1521,17 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
             }
             if object.metadata.deletion_timestamp.is_none() {
                 let group = manifest.group_version().0;
-                let definition = (group, manifest.kind())
-                    == ("apiextensions.k8s.io", "CustomResourceDefinition");
-                // The garbage collector can orphan only dependents already in its graph.
-                // https://github.com/kubernetes/kubernetes/blob/v1.36.0/pkg/controller/garbagecollector/garbagecollector.go#L748-L771
-                if (handover || cluster || definition)
-                    && let Some(uid) = &object.metadata.uid
-                {
-                    self.orphan_safe(&BTreeSet::from([uid.clone()]), &manifest.key())
-                        .await?;
-                }
-                let revision = if definition {
-                    self.definition_safe(&object).await?;
-                    orphaning(&api, &object).await?
-                } else {
-                    object.clone()
-                };
-                let alone = match (manifest.namespace(), revision.metadata.uid.as_deref()) {
-                    (Some(namespace), Some(uid)) if !handover => {
-                        let what = (group, manifest.kind(), manifest.name(), uid);
-                        self.delete_alone(namespace, what, async || {
-                            delete_revision(&api, &revision, true).await
-                        })
-                        .await?
-                    }
-                    _ => false,
-                };
-                if !alone {
-                    delete_revision(&api, &revision, handover || cluster).await?;
-                }
+                let root = Root::of(
+                    group,
+                    manifest.kind(),
+                    &object.metadata,
+                    &object.data,
+                    handover,
+                );
+                let graph = Graph::read(self, &root, false).await?;
+                let deletion = graph.deletion(root);
+                deletion.ready(self, &object).await?;
+                deletion.run(self, &graph, &api, &object).await?;
             }
             let (api, uid) = (&api, &object.metadata.uid);
             self.until("its deletion. Check finalizers", manifest, || async move {

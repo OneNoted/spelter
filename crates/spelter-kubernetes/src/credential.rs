@@ -7,12 +7,14 @@ use k8s_openapi::api::core::v1::Secret;
 #[cfg(not(spelter_function))]
 use kube::{
     Api, ResourceExt as _,
-    api::{DeleteParams, ObjectMeta, PostParams, Preconditions},
+    api::{ApiResource, DynamicObject, ObjectMeta, PostParams, TypeMeta},
 };
 #[cfg(not(spelter_function))]
 use spelter::{Apply, Delete, Forecast, Found, Identity, Observe, Planning, Provider};
 use spelter::{Error, Handle, ResourceExt, Result, bail};
 
+#[cfg(not(spelter_function))]
+use crate::cascade::{Graph, Root};
 #[cfg(not(spelter_function))]
 use crate::manifest::{OWNER, STACK};
 use crate::{Kubernetes, Namespace};
@@ -307,7 +309,7 @@ impl Provider<RandomSecret> for Kubernetes {
         {
             return Ok(spelter::Contents::default());
         }
-        let root = crate::cascade::Root::of(
+        let root = Root::of(
             "",
             "Secret",
             &meta.metadata,
@@ -315,8 +317,8 @@ impl Provider<RandomSecret> for Kubernetes {
             false,
         );
         let stack = crate::object::Owner::from(target.identity).stack();
-        let graph = crate::cascade::Graph::read(self, &root).await?;
-        Ok(graph.closure(&root, &stack)?.contents)
+        let graph = Graph::read(self, &root, true).await?;
+        Ok(graph.closure(&graph.deletion(root), &stack)?.contents)
     }
 
     async fn delete(&self, req: Delete<'_, RandomSecret>) -> Result<()> {
@@ -334,31 +336,23 @@ impl Provider<RandomSecret> for Kubernetes {
         {
             return Err(Error::conflict("refusing to delete an unowned Secret"));
         }
-        let delete = async |orphan: bool| {
-            let params = DeleteParams {
-                preconditions: Some(Preconditions {
-                    uid: meta.uid(),
-                    resource_version: meta.resource_version(),
-                }),
-                ..if orphan {
-                    DeleteParams::orphan()
-                } else {
-                    Default::default()
-                }
-            };
-            api.delete(&req.props.name, &params)
-                .await
-                .map(|_| ())
-                .map_err(|_| Error::msg("could not delete generated Secret"))
+        let object = DynamicObject {
+            types: Some(TypeMeta {
+                api_version: "v1".into(),
+                kind: "Secret".into(),
+            }),
+            metadata: meta.metadata,
+            data: serde_json::Value::Null,
         };
-        let uid = meta.uid().unwrap_or_default();
-        let what = ("", "Secret", req.props.name.as_str(), uid.as_str());
-        if !self
-            .delete_alone(&req.props.namespace, what, async || delete(true).await)
-            .await?
-        {
-            delete(false).await?;
-        }
-        Ok(())
+        let root = Root::of("", "Secret", &object.metadata, &object.data, false);
+        let graph = Graph::read(self, &root, false).await?;
+        let deletion = graph.deletion(root);
+        deletion.ready(self, &object).await?;
+        let api = Api::namespaced_with(
+            self.session().await?.client.clone(),
+            &req.props.namespace,
+            &ApiResource::erase::<Secret>(&()),
+        );
+        deletion.run(self, &graph, &api, &object).await
     }
 }

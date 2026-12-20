@@ -202,6 +202,20 @@ pub(crate) struct Closure {
     pub(crate) wants: Wants,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Propagation {
+    Cascade,
+    Orphan,
+    Finalizer,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Deletion {
+    pub(crate) root: Root,
+    pub(crate) how: Propagation,
+    pub(crate) later: Vec<Node>,
+}
+
 impl Graph {
     pub(crate) fn taken<'a>(
         &'a self,
@@ -237,7 +251,72 @@ impl Graph {
         (by_name, listing.owned_by(&roots))
     }
 
-    pub(crate) fn closure(&self, root: &Root, stack: &str) -> Result<Closure> {
+    pub(crate) fn deletion(&self, root: Root) -> Deletion {
+        let blind = root.takes == Takes::Owned
+            && self
+                .listings
+                .first()
+                .is_some_and(|listing| !listing.blind.is_empty());
+        let how = match root.takes {
+            Takes::Instances => Propagation::Finalizer,
+            Takes::Owned if !blind => Propagation::Cascade,
+            _ => Propagation::Orphan,
+        };
+        let later = if blind { self.alone(&root) } else { Vec::new() };
+        Deletion { root, how, later }
+    }
+
+    fn alone(&self, root: &Root) -> Vec<Node> {
+        let listing = &self.listings[0];
+        let (by_name, found) = self.taken(listing, root);
+        let mut going: BTreeSet<&str> = std::iter::once(root.node.uid.as_str())
+            .chain(by_name.iter().map(|node| node.uid.as_str()))
+            .collect();
+        loop {
+            let before = going.len();
+            for node in &found {
+                if !node.owners.is_empty()
+                    && node
+                        .owners
+                        .iter()
+                        .all(|owner| going.contains(owner.uid.as_str()))
+                {
+                    going.insert(&node.uid);
+                }
+            }
+            if going.len() == before {
+                break;
+            }
+        }
+        let mut order: Vec<&Node> = by_name
+            .iter()
+            .chain(&found)
+            .copied()
+            .filter(|node| node.uid != root.node.uid && going.contains(node.uid.as_str()))
+            .collect();
+        order.dedup_by(|a, b| a.uid == b.uid);
+        let depth = |node: &Node| {
+            let mut depth = 0;
+            let mut at = node;
+            while let Some(owner) = at
+                .owners
+                .iter()
+                .find_map(|owner| listing.by_uid(&owner.uid))
+            {
+                depth += 1;
+                at = owner;
+                if depth > listing.nodes.len() {
+                    break;
+                }
+            }
+            depth
+        };
+        order.sort_by_key(|node| depth(node));
+        order.into_iter().cloned().collect()
+    }
+
+    pub(crate) fn closure(&self, deletion: &Deletion, stack: &str) -> Result<Closure> {
+        let root = &deletion.root;
         let node = &root.node;
         let mut going = Going::new(self, stack);
         going.unseen.extend(self.blind.iter().cloned());
@@ -885,7 +964,10 @@ pub(crate) mod tests {
         let (by_name, found) = graph.taken(&listing, &account);
         assert_eq!(names(&by_name), ["builder-token"]);
         assert_eq!(names(&found), ["token-note"]);
-        let contents = graph.closure(&account, "").unwrap().contents;
+        let contents = graph
+            .closure(&graph.deletion(account.clone()), "")
+            .unwrap()
+            .contents;
         let named: Vec<(&str, &[String])> = contents
             .objects
             .iter()
@@ -932,7 +1014,10 @@ pub(crate) mod tests {
             why: "this identity may not list Secrets".into(),
         });
         let contents = graph
-            .closure(&root("builder", "", "ServiceAccount", Takes::Owned), "")
+            .closure(
+                &graph.deletion(root("builder", "", "ServiceAccount", Takes::Owned)),
+                "",
+            )
             .unwrap()
             .contents;
         assert_eq!(contents.spared, graph.listings[0].blind);
@@ -970,7 +1055,7 @@ pub(crate) mod tests {
             data: serde_json::Value::Null,
             takes: Takes::Contained,
         };
-        let closure = graph.closure(&namespace, "").unwrap();
+        let closure = graph.closure(&graph.deletion(namespace), "").unwrap();
         assert!(closure.wants.is_empty());
         let named: Vec<&str> = addresses(&closure.contents)
             .into_iter()
@@ -1029,7 +1114,10 @@ pub(crate) mod tests {
             data: serde_json::Value::Null,
             takes: Takes::Instances,
         };
-        let contents = graph.closure(&definition, "").unwrap().contents;
+        let contents = graph
+            .closure(&graph.deletion(definition), "")
+            .unwrap()
+            .contents;
         assert_eq!(
             addresses(&contents),
             [
@@ -1061,10 +1149,56 @@ pub(crate) mod tests {
             data: serde_json::Value::Null,
             takes: Takes::Nothing,
         };
-        let contents = graph.closure(&volume, "").unwrap().contents;
+        let contents = graph.closure(&graph.deletion(volume), "").unwrap().contents;
         assert_eq!(contents.waits, [claim]);
         assert_eq!(contents.objects.len(), 1);
         assert_eq!(contents.objects[0].address, "core/PersistentVolume/-/pv-1");
         assert_eq!(contents.objects[0].loses.as_deref(), Some("the data in it"));
+    }
+
+    #[test]
+    fn a_deletion_cascades_only_through_a_whole_read_and_otherwise_deletes_what_it_saw() {
+        let mut read = shop();
+        read.nodes.extend([
+            node("web-copy", "ConfigMap", &["note"], false),
+            node("kept", "ConfigMap", &[], false),
+        ]);
+        let web = || root("web", "apps", "Deployment", Takes::Owned);
+        let deletion = graph(shop()).deletion(web());
+        assert_eq!(deletion.how, Propagation::Cascade);
+        assert!(deletion.later.is_empty());
+        read.blind.push(Unseen {
+            what: "the Widget objects (widgets.x.example) in namespace shop".into(),
+            why: "this identity may not list them".into(),
+        });
+        let deletion = graph(read).deletion(web());
+        assert_eq!(deletion.how, Propagation::Orphan);
+        let later: Vec<&str> = deletion
+            .later
+            .iter()
+            .map(|node| node.name.as_str())
+            .collect();
+        assert_eq!(
+            later,
+            [
+                "web-1",
+                "direct",
+                "web-1-a",
+                "note",
+                "web-1-a-scratch",
+                "note-copy",
+                "web-copy"
+            ]
+        );
+        for (takes, how) in [
+            (Takes::Handover, Propagation::Orphan),
+            (Takes::Contained, Propagation::Orphan),
+            (Takes::Nothing, Propagation::Orphan),
+            (Takes::Instances, Propagation::Finalizer),
+        ] {
+            let deletion = graph(shop()).deletion(root("web", "apps", "Deployment", takes));
+            assert_eq!(deletion.how, how, "{takes:?}");
+            assert!(deletion.later.is_empty(), "{takes:?}");
+        }
     }
 }
