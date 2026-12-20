@@ -9,7 +9,7 @@ use crate::seal::{known, seal, settled};
 use futures_util::future::LocalBoxFuture;
 use serde_json::Value;
 use spelter_core::{
-    Apply, Attempt, Data, Document, Error, Identity, Inputs, Observe, Provider, Resource, Result,
+    Apply, Attempt, Data, Document, Error, Identity, Observe, Provider, Resource, Result,
     ResultExt, Row, Sealed, Transition, Tree, step,
 };
 use std::cell::RefCell;
@@ -29,7 +29,7 @@ struct CyclePlan<'a> {
 struct Rows<'a> {
     repair: Option<&'a BTreeMap<String, Row>>,
     writer: &'a dyn spelter_core::StateWriter,
-    guard: Option<&'a approval::Guard<'a>>,
+    ledger: &'a approval::Ledger,
     engine: &'a Engine<'a>,
     stack: &'a str,
     stage: &'a str,
@@ -134,13 +134,10 @@ impl Rows<'_> {
     async fn dispatch(
         &self,
         provider: &dyn Provider,
-        resource: &Resource,
-        action: Action,
-        delete_first: bool,
-        inputs: &Inputs<spelter_core::Seal>,
+        effect: &approval::AuthorizedEffect,
         request: Apply<'_>,
     ) -> Result<Data> {
-        if action == Action::Update
+        if effect.action == Action::Update
             && let Some(previous) = request.prior
             && provider.observation() != spelter_core::Observation::StateOnly
         {
@@ -157,21 +154,9 @@ impl Rows<'_> {
                 ));
             }
         }
-        let Some(guard) = self.guard else {
-            return provider.apply(request).await;
-        };
-        let (effect, _) = approval::AuthorizedEffect::write(
-            provider,
-            provider.destination().await?,
-            request.identity,
-            resource,
-            action,
-            inputs,
-            delete_first,
-        )?;
-        guard.check(&effect)?;
+        self.ledger.check(effect)?;
         let result = provider.apply(request).await?;
-        guard.record(effect);
+        self.ledger.record(effect.clone());
         Ok(result)
     }
 
@@ -315,8 +300,8 @@ impl Rows<'_> {
 
     async fn save(&self, id: &str, transition: Transition) -> Result<Option<Row>> {
         let mut next = step(self.rows.borrow().get(id), transition)?;
-        if let (Some(guard), Some(row)) = (self.guard, &mut next) {
-            guard.checkpoint(row)?;
+        if let Some(row) = &mut next {
+            self.ledger.checkpoint(row)?;
         }
         match &next {
             Some(row) => self
@@ -533,9 +518,9 @@ impl Engine<'_> {
         writer: &dyn spelter_core::StateWriter,
         plan: Plan,
         approver: &dyn Approver,
-        guard: Option<&approval::Guard<'_>>,
+        ledger: &approval::Ledger,
     ) -> Result<Deployment> {
-        crate::with_pass(0, self.execute_in_pass(writer, plan, approver, guard)).await
+        crate::with_pass(0, self.execute_in_pass(writer, plan, approver, ledger)).await
     }
 
     async fn execute_in_pass(
@@ -543,7 +528,7 @@ impl Engine<'_> {
         writer: &dyn spelter_core::StateWriter,
         plan: Plan,
         approver: &dyn Approver,
-        guard: Option<&approval::Guard<'_>>,
+        ledger: &approval::Ledger,
     ) -> Result<Deployment> {
         let Plan {
             stack,
@@ -553,11 +538,6 @@ impl Engine<'_> {
             work,
             ..
         } = plan;
-        if self.options.selection != selection {
-            return Err(Error::conflict(
-                "the resource selection changed since planning",
-            ));
-        }
         let document = &work.document;
         let repair = work.repair.then(|| work.rows.clone());
         let mut graph = if let Some(before) = &repair {
@@ -566,9 +546,18 @@ impl Engine<'_> {
             Graph::new(document)?
         };
         let secrets = self.secrets(document).await?;
-        self.pin_secrets(&secrets, Some(&work.secret_pins))?;
+        let pins = self.pin_secrets(&secrets)?;
+        if let Some(name) = pins
+            .keys()
+            .chain(work.secret_pins.keys())
+            .find(|name| pins.get(*name) != work.secret_pins.get(*name))
+        {
+            return Err(Error::conflict(format!(
+                "secret {name} has changed since review. Plan again"
+            )));
+        }
         let resolver = Resolver {
-            approval: None,
+            approved: None,
             program: self.program,
             imports: &work.imports,
             secrets: &secrets,
@@ -579,9 +568,6 @@ impl Engine<'_> {
             return Err(Error::conflict(
                 "physical targets changed since planning. Plan again before applying",
             ));
-        }
-        if guard.is_none() {
-            self.check_removals(document, &initial, &planned).await?;
         }
         let mut deferred = BTreeSet::new();
         for (i, decision) in work.decided.iter().enumerate() {
@@ -611,12 +597,12 @@ impl Engine<'_> {
                 checkpoint = true;
             }
         }
-        if checkpoint && let Some(guard) = guard {
+        if checkpoint {
             for row in initial
                 .values_mut()
                 .filter(|row| selection.as_ref().is_none_or(|s| s.contains(row.id())))
             {
-                guard.checkpoint(row)?;
+                ledger.checkpoint(row)?;
             }
         }
         if self.runtime.installing {
@@ -636,7 +622,7 @@ impl Engine<'_> {
         let rows = Rows {
             repair: repair.as_ref(),
             writer,
-            guard,
+            ledger,
             engine: self,
             stack: &stack,
             stage: &stage,

@@ -258,7 +258,7 @@ async fn checking_receipts_rejects_substitutions_duplicates_and_non_preflighted_
     let app = stack(&Cloud::default(), &MemoryState::new());
     let (_, saved) = app.save_plan(&options()).await.unwrap();
     let mut changed = to_value(&saved).unwrap();
-    changed["review"]["resources"]["Data"]["inputs"]["props"]["size"] = json!(42);
+    changed["review"]["steps"]["Data"]["step"]["inputs"]["props"]["size"] = json!(42);
     assert!(SavedPlan::read(changed).is_err());
     let authorized = saved.effects();
     let mut r = Receipt {
@@ -1011,9 +1011,11 @@ async fn the_display_must_account_for_every_deletion_even_in_a_self_consistent_f
                 data["changes"].as_array_mut().unwrap().remove(0);
             }
             "extra" => {
-                data["cleanup"].as_array_mut().unwrap().pop();
+                data["removed"].as_array_mut().unwrap().pop();
             }
-            "reorder" => data["cleanup"][0]["delete_first"] = json!(true),
+            "reorder" => {
+                data["changes"][0]["removals"][0]["disposition"] = json!("before_replacement")
+            }
             "mask" => data["changes"][0]["removals"][0]["target"] = json!("elsewhere"),
             _ => unreachable!(),
         }

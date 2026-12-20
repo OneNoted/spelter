@@ -1,3 +1,5 @@
+mod admit;
+pub use admit::More;
 pub(crate) mod approval;
 mod claims;
 mod contents;
@@ -87,6 +89,7 @@ pub struct Amendment<'a> {
     pub planned: &'a Change,
     /// What it needs now that every value is known.
     pub now: &'a Change,
+    pub more: More,
 }
 
 /// Decides whether a deploy may go ahead.
@@ -682,23 +685,15 @@ impl<'e> Engine<'e> {
         }
     }
 
-    fn pin_secrets(
-        &self,
-        values: &BTreeMap<String, Hidden>,
-        expected: Option<&BTreeMap<String, Sealed>>,
-    ) -> Result<BTreeMap<String, Sealed>> {
-        let mut pins = BTreeMap::new();
-        for (name, value) in values {
-            let location = crate::seal::Location::Source(name);
-            let pin = Tree::Leaf(self.runtime.fingerprint(value.expose(), location, &[])?);
-            if expected.is_some_and(|p| p.get(name) != Some(&pin)) {
-                return Err(Error::conflict(format!(
-                    "secret {name} has changed since review. Plan again"
-                )));
-            }
-            pins.insert(name.clone(), pin);
-        }
-        Ok(pins)
+    fn pin_secrets(&self, values: &BTreeMap<String, Hidden>) -> Result<BTreeMap<String, Sealed>> {
+        values
+            .iter()
+            .map(|(name, value)| {
+                let location = crate::seal::Location::Source(name);
+                let pin = self.runtime.fingerprint(value.expose(), location, &[])?;
+                Ok((name.clone(), Tree::Leaf(pin)))
+            })
+            .collect()
     }
 
     pub(crate) async fn repair_action(
@@ -1218,36 +1213,14 @@ impl<'e> Engine<'e> {
                     "the plan was not approved; nothing was changed",
                 ));
             }
-            engine.execute(writer, plan, approver, None).await
-        })
-        .await
-    }
-
-    /// Do what `plan` shows. Fails without changing anything if state or a
-    /// known physical target has changed since the plan was made.
-    pub async fn apply(&self, plan: Plan, approver: &dyn Approver) -> Result<Deployment> {
-        let lock = self.state.lock(&plan.stack, &plan.stage).await?;
-        lock.run(async |writer| {
-            self.check_targets(&plan.work.document)?;
-            let runtime = self
-                .stage_runtime(&plan.stack, &plan.stage, Some(&plan.work.key))
+            let work = &plan.work;
+            let rows = work.migration.as_ref().map_or(&work.rows, |m| &m.rows);
+            engine
+                .check_removals(&work.document, rows, &plan.changes)
                 .await?;
-            if runtime.installing != plan.work.installing {
-                return Err(Error::conflict(
-                    "the stage key changed since planning. Plan again",
-                ));
-            }
-            let engine = self.scoped(&runtime);
-            let (rows, outputs) = engine.read_stage(&plan.stack, &plan.stage).await?;
-            if rows != plan.work.rows
-                || serde_json::to_string(&outputs)? != serde_json::to_string(&plan.work.outputs)?
-                || crate::imports::read(&plan.work.document, self.state).await? != plan.work.imports
-            {
-                return Err(Error::conflict(
-                    "state has changed since this plan was made; plan again",
-                ));
-            }
-            engine.execute(writer, plan, approver, None).await
+            engine
+                .execute(writer, plan, approver, &Default::default())
+                .await
         })
         .await
     }

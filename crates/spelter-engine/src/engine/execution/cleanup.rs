@@ -111,7 +111,7 @@ impl Engine<'_> {
             })
             .await?;
         if observed.as_ref().is_some_and(|found| !found.is_ours()) {
-            if before_replacement || old.attrs().is_some() || rows.guard.is_some() {
+            if before_replacement || old.attrs().is_some() {
                 return Err(self.lost(row, reason == DeleteReason::Removed));
             }
             return Ok(());
@@ -119,32 +119,31 @@ impl Engine<'_> {
         if observed.is_some() {
             self.recheck_contents(rows, row, request).await?;
         }
-        self.patiently(row.id(), || async {
-            let effect = if let Some(guard) = rows.guard {
-                let effect = approval::AuthorizedEffect::delete(
-                    provider,
-                    provider.destination().await?,
-                    request.identity,
-                    row.kind(),
-                    old,
-                    before_replacement,
-                )?;
-                guard.check(&effect)?;
-                Some((guard, effect))
+        let removal = rows.claims.borrow().removal(
+            row,
+            (old.instance(), old.provider(), old.destination()),
+            if before_replacement {
+                crate::Disposition::BeforeReplacement
             } else {
-                None
-            };
+                crate::Disposition::AfterDeployment
+            },
+        );
+        let effect = approval::AuthorizedEffect::deleted(
+            (rows.stack, rows.stage),
+            (row.id(), row.kind()),
+            &removal,
+            &approval::Removed::of(provider, old)?,
+        )?;
+        rows.ledger.check(&effect)?;
+        self.patiently(row.id(), || async {
             match provider.delete(request).await {
                 Err(error) if error.kind() != ErrorKind::NotFound => Err(error),
-                _ => {
-                    if let Some((guard, effect)) = effect {
-                        guard.record(effect);
-                    }
-                    Ok(())
-                }
+                _ => Ok(()),
             }
         })
-        .await
+        .await?;
+        rows.ledger.record(effect);
+        Ok(())
     }
 
     pub(super) async fn delete_all(

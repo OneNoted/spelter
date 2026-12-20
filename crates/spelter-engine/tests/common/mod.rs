@@ -41,6 +41,7 @@ pub struct CloudState {
     pub not_ready: HashMap<String, u32>,
     pub exists_passes: Vec<Option<u64>>,
     pub foresees_nothing: bool,
+    pub forecasts_stale: bool,
     pub short_answer: bool,
     pub forecasts_secret: bool,
     pub delete_first: bool,
@@ -348,6 +349,14 @@ impl Provider for Cloud {
                             json!("generated-value"),
                         )))]),
                     )])),
+                    notes: Vec::new(),
+                    takes: Default::default(),
+                });
+            }
+            if let Some(prior) = request.prior.filter(|_| self.state().forecasts_stale) {
+                return Ok(Planned {
+                    effect,
+                    attrs: Tree::from(prior.attrs.clone()),
                     notes: Vec::new(),
                     takes: Default::default(),
                 });
@@ -794,7 +803,11 @@ impl World {
     }
 
     pub fn destroy(&self, stage: &str) -> Result<Deployment> {
-        block_on(self.engine().destroy("test", stage, &ApproveAll))
+        self.destroy_with(stage, &ApproveAll)
+    }
+
+    pub fn destroy_with(&self, stage: &str, approver: &dyn Approver) -> Result<Deployment> {
+        block_on(self.engine().destroy("test", stage, approver))
     }
 
     pub fn rows(&self, stage: &str) -> Vec<Row> {
@@ -815,6 +828,20 @@ impl World {
             .lock()
             .unwrap()
             .insert(name.to_string(), value.to_string());
+    }
+}
+
+pub struct Meanwhile<F>(pub F, pub bool);
+
+impl<F: Fn(&Plan) + Send + Sync> Approver for Meanwhile<F> {
+    fn plan<'a>(&'a self, plan: &'a Plan) -> BoxFuture<'a, bool> {
+        (self.0)(plan);
+        Box::pin(async { true })
+    }
+
+    fn amendment<'a>(&'a self, _: spelter_engine::Amendment<'a>) -> BoxFuture<'a, bool> {
+        let accepted = self.1;
+        Box::pin(async move { accepted })
     }
 }
 

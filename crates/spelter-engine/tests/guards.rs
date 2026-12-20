@@ -1,10 +1,10 @@
 mod common;
 
-use common::{World, document, reference, widget};
+use common::{Meanwhile, World, document, reference, widget};
 use futures::executor::block_on;
 use serde_json::json;
 use spelter_core::Document;
-use spelter_engine::{ApproveAll, Selection};
+use spelter_engine::{ApproveAll, Plan, Selection, StateStore};
 
 #[test]
 fn grant_from_null_allow_saves() {
@@ -34,14 +34,15 @@ fn update_target_gone_before_write() {
             json!({"name": "w", "size": 1})
         )])))
         .unwrap();
-    let plan = world
-        .plan(&document(json!([widget(
-            "W",
-            json!({"name": "w", "size": 2})
-        )])))
-        .unwrap();
-    world.cloud.state().widgets.remove("w");
-    let error = block_on(world.engine().apply(plan, &ApproveAll))
+    let gone = Meanwhile(
+        |_: &Plan| drop(world.cloud.state().widgets.remove("w")),
+        true,
+    );
+    let error = world
+        .deploy_with(
+            &document(json!([widget("W", json!({"name": "w", "size": 2}))])),
+            &gone,
+        )
         .unwrap_err()
         .to_string();
     assert!(error.contains("lost its target"), "{error}");
@@ -167,4 +168,52 @@ fn retained_delete_first_replacement_keeps_the_old_object() {
     world.deploy(&doc("new")).unwrap();
     assert!(world.cloud.get("old").is_some(), "{:?}", world.cloud.log());
     assert!(world.cloud.get("new").is_some());
+}
+
+#[test]
+fn a_reviewed_row_that_disappears_stops_the_saved_apply() {
+    let world = World::new();
+    let app = |size: u32| {
+        document(json!([widget(
+            "Kept",
+            json!({"name": "kept", "size": size})
+        )]))
+    };
+    world.deploy(&app(1)).unwrap();
+    let next = Document::read(&app(2)).unwrap();
+    let (_, saved) = block_on(world.engine().save(&next)).unwrap();
+    let writer = block_on(world.state.lock("test", "unit")).unwrap();
+    block_on(writer.remove("Kept")).unwrap();
+    drop(writer);
+    let applied = block_on(world.engine().apply_saved(&saved, saved.digest(), false));
+    assert!(applied.is_err());
+    assert_eq!(world.cloud.get("kept").unwrap().size, 1);
+    assert!(world.row("Kept").is_none());
+}
+
+#[test]
+fn an_unconfirmed_generation_another_holds_is_left_alone_by_every_run() {
+    for saved in [false, true] {
+        let world = World::new();
+        world.cloud.fail(&["X"]);
+        assert!(
+            world
+                .deploy(&document(json!([widget("X", json!({"name": "x"}))])))
+                .is_err()
+        );
+        world.cloud.fail(&[]);
+        world.cloud.insert_foreign("x");
+        let empty = document(json!([]));
+        if saved {
+            let review = block_on(world.engine().save(&Document::read(&empty).unwrap()));
+            let (_, plan) = review.unwrap();
+            let engine = world.engine();
+            let (_, receipt) = block_on(engine.apply_saved(&plan, plan.digest(), false)).unwrap();
+            assert!(receipt.requested.is_empty() && receipt.effects.is_empty());
+        } else {
+            world.deploy(&empty).unwrap();
+        }
+        assert!(world.row("X").is_none(), "saved {saved}");
+        assert!(world.cloud.get("x").is_some(), "saved {saved}");
+    }
 }

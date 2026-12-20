@@ -767,10 +767,11 @@ impl Program for Sim {
 }
 
 #[derive(Default)]
-struct Asked(Mutex<Vec<String>>);
+struct Asked(Mutex<Vec<String>>, Mutex<Vec<Change>>);
 
 impl Approver for Asked {
-    fn plan<'a>(&'a self, _: &'a Plan) -> BoxFuture<'a, bool> {
+    fn plan<'a>(&'a self, plan: &'a Plan) -> BoxFuture<'a, bool> {
+        *self.1.lock().unwrap() = plan.changes.clone();
         Box::pin(async { true })
     }
 
@@ -1204,10 +1205,9 @@ fn run_seed(seed: u64, steps: usize, shape: Shape, explored: &mut Explored) {
 
         machine.restore(&base, None);
         let asked = Asked::default();
-        let outcome = machine.plan(&spec).and_then(|plan| {
-            let changes = plan.changes.clone();
-            block_on(machine.engine().apply(plan, &asked)).map(|deployment| (changes, deployment))
-        });
+        let outcome = machine
+            .deploy(&spec, &asked)
+            .map(|deployment| (asked.1.lock().unwrap().clone(), deployment));
         let effects = machine.sim.world().effects;
         match outcome {
             Ok((changes, deployment)) => {

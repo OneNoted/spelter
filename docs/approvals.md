@@ -130,10 +130,13 @@ provider. The common engine can require declared digests, while a
 provider must verify that the bytes it uses actually match.
 
 `apply` checks the supplied digest, backend and executable. It locks the
-stage, observes the targets again and recomputes the plan. Before the
-first checkpoint, it also compares the displayed changes, including
-changes to protection and retention. It checks all remaining operations
-before starting writes and checks individual effects again at dispatch.
+stage and works out each reviewed step again at its reviewed identity,
+observing the targets again. A step that would now do more, such as
+another action, another target or other inputs, stops the deployment
+before any write. Before the first checkpoint, it also compares the
+displayed changes, including changes to protection and retention. It
+checks all remaining operations before starting writes and checks
+individual effects again at dispatch.
 A changed destination, changed credential, new operation
 or unexpected owner stops the deployment. If an update target disappears,
 the old approval cannot recreate it. A fresh plan shows a create, or

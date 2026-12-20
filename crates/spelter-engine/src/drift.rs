@@ -325,7 +325,7 @@ impl Engine<'_> {
                 target: None,
                 renamed_from: None,
                 adopting: false,
-                conditional: action == Action::Noop,
+                conditional: true,
                 props: vec![],
                 grants: vec![],
                 access: None,
@@ -345,7 +345,7 @@ impl Engine<'_> {
             });
         }
         let graph = Graph::recorded(&document, &rows)?;
-        let reserved = graph.reserve(&document, &rows, self, None)?;
+        let reserved = graph.reserve(&document, &rows, self)?;
         for (id, slot) in &reserved {
             for link in rows[id].links() {
                 let source = &link.source;
@@ -372,7 +372,6 @@ impl Engine<'_> {
             first_key: false,
             work: Work {
                 key: self.runtime.record.clone(),
-                installing: self.runtime.installing,
                 repair: true,
                 outputs: None,
                 rows,
@@ -386,7 +385,7 @@ impl Engine<'_> {
             },
         };
         let deployment = self
-            .execute(writer, plan, &crate::ApprovePlanned, None)
+            .execute(writer, plan, &crate::ApprovePlanned, &Default::default())
             .await?;
         for (id, action) in deployment.changes {
             if action != Action::Noop {

@@ -827,18 +827,22 @@ impl Change {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Decided {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) adoption: Option<Value>,
     pub(crate) instance: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) delete_first: bool,
+    #[serde(rename = "inputs")]
     pub(crate) expect: Option<Inputs<Seal>>,
+    #[serde(skip)]
     pub(crate) takes: spelter_core::Contents,
 }
 
 pub(crate) struct Work {
     pub(crate) key: Option<spelter_core::WrappedKey>,
-    pub(crate) installing: bool,
     pub(crate) repair: bool,
     pub(crate) document: spelter_core::Document,
     pub(crate) claims: crate::engine::Claims,

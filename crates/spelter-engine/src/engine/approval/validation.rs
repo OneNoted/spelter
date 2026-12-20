@@ -13,13 +13,19 @@ impl SavedPlan {
             review: Review,
         }
         let Envelope { sha256, review } = serde_json::from_value(value.clone())?;
-        let plan = Self { sha256, review };
+        let mut plan = Self {
+            sha256,
+            review,
+            pins: BTreeMap::new(),
+            effects: Vec::new(),
+        };
         if plan.review.format != FORMAT
             || fingerprint(&plan.review)? != plan.sha256
             || serde_json::to_value(&plan)? != value
         {
             return Err(Error::invalid("saved plan format or digest mismatch"));
         }
+        (plan.pins, plan.effects) = plan.review.derive()?;
         let document = plan.document()?;
         document.check_closed()?;
         if let Some(selection) = &plan.review.selection {
@@ -36,7 +42,7 @@ impl SavedPlan {
             }
         }
         if document.write() != plan.review.document
-            || document.resources.len() != plan.review.resources.len()
+            || document.resources.len() != plan.review.steps.len()
             || (plan.review.destroy && !document.resources.is_empty())
         {
             return Err(Error::invalid("invalid saved declaration"));
@@ -45,7 +51,7 @@ impl SavedPlan {
             .review
             .sources
             .keys()
-            .any(|id| !plan.review.resources.contains_key(id))
+            .any(|id| !plan.review.steps.contains_key(id))
         {
             return Err(Error::invalid("invalid declaration sources"));
         }
@@ -56,8 +62,7 @@ impl SavedPlan {
             .collect();
         for (index, resource) in document.resources.iter().enumerate() {
             let pin = plan
-                .review
-                .resources
+                .pins
                 .get(&resource.id)
                 .ok_or_else(|| Error::invalid("missing approved resource"))?;
             let op = &pin.effect;
@@ -88,23 +93,29 @@ impl SavedPlan {
                     resource.id
                 )));
             }
-            if (!pin.description.unpinned.is_empty() && !resource.lookup)
-                || op.id != resource.id
-                || op.kind != resource.kind
-                || op.provider != resource.provider
-                || op.stack != document.stack
-                || op.stage != document.stage
-                || op.inputs != fingerprint(&pin.inputs)?
-                || super::private_permission(resource, &pin.inputs).is_some()
-                || op.target.is_empty()
-                || op.permissions
-                    != fingerprint(&AccessReport::new(resource, &pin.inputs, &pin.description))?
-                || op.id != change.id
-                || op.kind != change.kind
-                || op.action != change.action
-                || op.provider != change.provider
-                || op.destination != change.destination
-                || change.target.as_ref() != Some(&op.target)
+            let id = &resource.id;
+            let unpinned = pin.description.unpinned.join(", ");
+            let refusal = if change.adopting || change.action == Action::Adopt {
+                Some("needs explicit ownership transfer before saving a plan".to_owned())
+            } else if let Some(field) = super::private_permission(resource, &pin.inputs) {
+                Some(format!(
+                    "has private permission statements in {field}. Only public permissions and named secrets can be approved"
+                ))
+            } else if !unpinned.is_empty() && !resource.lookup {
+                Some(format!(
+                    "needs pinned artifact digests for a saved plan ({unpinned})"
+                ))
+            } else if (change.target.as_deref()).is_none_or(|t| t.is_empty() || t == op.instance) {
+                Some("needs a provider physical_key for saved plans".to_owned())
+            } else {
+                None
+            };
+            if let Some(refusal) = refusal {
+                return Err(Error::invalid(format!("{id} {refusal}")));
+            }
+            if change.id != resource.id
+                || change.kind != resource.kind
+                || change.provider != resource.provider
                 || change.conditional
                 || resource.lookup != (op.action == Action::Read)
                 || op.instance.is_empty()
@@ -114,13 +125,9 @@ impl SavedPlan {
                     Action::Create | Action::Update | Action::Replace | Action::Read | Action::Noop
                 )
             {
-                return Err(Error::invalid(format!(
-                    "invalid authority for {}",
-                    resource.id
-                )));
+                return Err(Error::invalid(format!("invalid authority for {id}")));
             }
         }
-        let mut cleanup = plan.review.cleanup.iter();
         for (i, change) in plan.changes().iter().enumerate() {
             let orphan = i >= document.resources.len();
             if change.adopting
@@ -149,7 +156,11 @@ impl SavedPlan {
                     || current.target != change.target
                     || current.destination != change.destination
                     || current.provider != change.provider
-                    || plan.review.resources.contains_key(&change.id)
+                    || plan.review.steps.contains_key(&change.id)
+                    || change
+                        .removals
+                        .iter()
+                        .any(|removal| removal.disposition == Disposition::BeforeReplacement)
                 {
                     return Err(Error::invalid("invalid removal target"));
                 }
@@ -162,95 +173,18 @@ impl SavedPlan {
                 if (removal.disposition == Disposition::Retain) != retain {
                     return Err(Error::invalid("inconsistent retention policy"));
                 }
-                if retain {
-                    continue;
-                }
-                let op = cleanup
-                    .next()
-                    .ok_or_else(|| Error::invalid("missing cleanup authority"))?;
-                if op.action != Action::Delete
-                    || op.stack != document.stack
-                    || op.stage != document.stage
-                    || op.id != change.id
-                    || op.kind != change.kind
-                    || op.instance != removal.instance
-                    || op.provider != removal.provider
-                    || op.destination != removal.destination
-                    || Some(&op.target) != removal.target.as_ref()
-                    || op.delete_first != (removal.disposition == Disposition::BeforeReplacement)
+                if !retain
+                    && (removal.target.as_deref())
+                        .is_none_or(|t| t.is_empty() || t == removal.instance)
                 {
-                    return Err(Error::invalid("invalid cleanup authority"));
+                    return Err(Error::invalid(format!(
+                        "{} has no physical key for reviewed deletion",
+                        change.id
+                    )));
                 }
             }
         }
-        if cleanup.next().is_some() {
-            return Err(Error::invalid("cleanup outside the displayed plan"));
-        }
-        let effects = plan.effects();
-        subset(&effects, &[])?;
+        subset(&plan.effects, &[])?;
         Ok(plan)
     }
-}
-
-impl Review {
-    pub(super) fn check_display(&self, candidate: &Self) -> Result<()> {
-        if candidate.base != self.base {
-            return Ok(());
-        }
-        if candidate.changes.len() != self.changes.len() {
-            return Err(Error::conflict(
-                "the locked plan has a different set of changes",
-            ));
-        }
-        for (new, old) in candidate.changes.iter().zip(&self.changes) {
-            let repaired = new.action == Action::Noop
-                && old.action != Action::Noop
-                && new.id == old.id
-                && new.renamed_from == old.renamed_from
-                && new.protect == old.protect
-                && new.on_removal == old.on_removal
-                && new.removals == old.removals;
-            if !fewer(new, old) && !repaired {
-                return Err(Error::conflict(format!(
-                    "{} differs from the displayed review. Plan again",
-                    new.id
-                )));
-            }
-        }
-        Ok(())
-    }
-}
-
-fn fewer(new: &Change, old: &Change) -> bool {
-    use crate::plan::{Gone, Line};
-    let (mut new, mut old) = (new.compared(), old.compared());
-    let (lines, shown) = (
-        std::mem::take(&mut new.lines),
-        std::mem::take(&mut old.lines),
-    );
-    if new != old {
-        return false;
-    }
-    let optional = |line: Line| {
-        matches!(
-            line,
-            Line::Goes {
-                what: Gone::Object(_) | Gone::Unseen(_),
-                ..
-            } | Line::OnRemoval(Gone::Object(_) | Gone::Unseen(_))
-        )
-    };
-    let mut shown = shown.into_iter();
-    'lines: for line in lines {
-        for was in shown.by_ref() {
-            if was == line {
-                continue 'lines;
-            }
-            if !optional(was) {
-                return false;
-            }
-        }
-        return false;
-    }
-    shown.all(optional)
 }

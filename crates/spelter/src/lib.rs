@@ -140,7 +140,7 @@ pub use registry::{Listed, Manages, Registry, listed};
 pub use spelter_engine::{
     AccessChange, AccessReport, Action, Advice, Amendment, ApproveAll, ApprovePlanned, Approver,
     AuthorizedEffect, Change, Disposition, Drift, DriftReport, Event, Explanation, Gone,
-    GrantChange, GrantKind, Graph, GraphEdge, GraphNode, ImportUse, Line, LocalKey, LogEntry,
+    GrantChange, GrantKind, Graph, GraphEdge, GraphNode, ImportUse, Line, LocalKey, LogEntry, More,
     Permission, Permissions, Plan, PolicyVerdict, PolicyViolation, PropChange, Receipt, Removal,
     Reporter, SavedPlan, Silent, SourceLocation, Sources,
 };
