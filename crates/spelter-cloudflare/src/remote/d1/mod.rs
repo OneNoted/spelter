@@ -37,31 +37,37 @@ enum Access {
         name: String,
         path: OnceCell<String>,
     },
-    Github(Api),
+    Github {
+        api: Api,
+        token: Token,
+    },
 }
+
+type Token = Box<dyn Fn() -> BoxFuture<'static, Result<String>> + Send + Sync>;
 
 impl Access {
     async fn query(&self, op: &str, params: &[&str]) -> Result<Vec<Value>> {
-        let statements: Vec<Statement> =
-            match self {
-                Self::Account {
-                    cloud,
-                    zone,
-                    name,
-                    path,
-                } => {
-                    let api = cloud.api().await?;
-                    let endpoint = path
+        let statements: Vec<Statement> = match self {
+            Self::Account {
+                cloud,
+                zone,
+                name,
+                path,
+            } => {
+                let api = cloud.api().await?;
+                let endpoint = path
                     .get_or_try_init(|| async {
                         let account = match zone {
-                            Some(zone) => cloud
-                            .resolve_zone(
-                                zone,
-                                std::env::var("CLOUDFLARE_ACCOUNT_ID").ok(),
-                                std::env::var("CLOUDFLARE_ZONE_ID").ok(),
-                            )
-                            .await?
-                            .account,
+                            Some(zone) => {
+                                cloud
+                                    .resolve_zone(
+                                        zone,
+                                        std::env::var("CLOUDFLARE_ACCOUNT_ID").ok(),
+                                        std::env::var("CLOUDFLARE_ZONE_ID").ok(),
+                                    )
+                                    .await?
+                                    .account
+                            }
                             None => super::selected_account()?,
                         };
                         let prefix = format!("/accounts/{account}/d1/database");
@@ -81,15 +87,16 @@ impl Access {
                         Ok(format!("{prefix}/{}/query", db.uuid))
                     })
                     .await?;
-                    api.send(
-                        api.request(Method::POST, endpoint)
-                            .json(&json!({"sql": QUERIES[op], "params":params})),
-                    )
-                    .await?
-                }
-                Self::Github(api) => {
-                    api.send(
-                        api.request(Method::POST, "/v1")
+                api.send(
+                    api.request(Method::POST, endpoint)
+                        .json(&json!({"sql": QUERIES[op], "params":params})),
+                )
+                .await?
+            }
+            Self::Github { api, token } => {
+                let token = token().await?;
+                api.send(
+                        api.bearer(Method::POST, "/v1", &token)
                             .json(&json!({"op":op,"params":params})),
                     )
                     .await.map_err(|error| {
@@ -99,8 +106,8 @@ impl Access {
                             error
                         }
                     })?
-                }
-            };
+            }
+        };
         let mut statements = statements.into_iter();
         match (statements.next(), statements.next()) {
             (Some(s), None) if s.success => Ok(s.results),
@@ -144,8 +151,12 @@ impl D1State {
         })
     }
 
-    /// Access one stage through the Spelter state Worker with a GitHub OIDC token.
-    pub fn github(origin: &str, jwt: String) -> Result<Self> {
+    /// Access one stage through the Spelter state Worker. `token` gives a
+    /// GitHub OIDC token for the Worker's origin and is asked for every request.
+    pub fn github(
+        origin: &str,
+        token: impl Fn() -> BoxFuture<'static, Result<String>> + Send + Sync + 'static,
+    ) -> Result<Self> {
         let url = reqwest::Url::parse(origin)?;
         if url.scheme() != "https"
             || url.origin().ascii_serialization() != origin
@@ -155,10 +166,10 @@ impl D1State {
                 "expected the HTTPS origin of a workers.dev state Worker",
             ));
         }
-        Ok(Self::connect(Access::Github(Api::new(
-            origin.to_owned(),
-            jwt,
-        )?)))
+        Ok(Self::connect(Access::Github {
+            api: Api::new(origin.to_owned(), String::new())?,
+            token: Box::new(token),
+        }))
     }
 
     fn connect(access: Access) -> Self {
@@ -171,7 +182,7 @@ impl D1State {
     }
 
     async fn has_table(&self) -> Result<bool> {
-        if self.initialized.get().is_some() || matches!(*self.access, Access::Github(_)) {
+        if self.initialized.get().is_some() || matches!(*self.access, Access::Github { .. }) {
             return Ok(true);
         }
         if self.access.query("exists", &[]).await?.is_empty() {
@@ -410,7 +421,7 @@ impl StateStore for D1State {
                 .get()
                 .map(|p| format!("d1:{p}"))
                 .ok_or_else(|| Error::invalid("read D1 state before reviewing a plan")),
-            Access::Github(api) => Ok(format!("d1:{}", api.base)),
+            Access::Github { api, .. } => Ok(format!("d1:{}", api.base)),
         }
     }
 
@@ -437,7 +448,7 @@ impl StateStore for D1State {
             };
             if !matches!(claim.as_slice(), [row] if row["owner"]==owner) {
                 guard.finished = true;
-                if matches!(*self.access, Access::Github(_)) {
+                if matches!(*self.access, Access::Github { .. }) {
                     return Err(Error::conflict(format!(
                         "another deploy holds {stack}/{stage}"
                     )));
@@ -462,7 +473,7 @@ impl StateStore for D1State {
         owner: &'a str,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            if matches!(*self.access, Access::Github(_))
+            if matches!(*self.access, Access::Github { .. })
                 || owner.len() != 32
                 || !owner.bytes().all(|b| b.is_ascii_hexdigit())
             {
@@ -607,7 +618,7 @@ mod tests {
             "https://state.example.workers.dev/path",
             "https://state.example.workers.dev?q=test",
         ] {
-            assert!(D1State::github(url, "unused".into()).is_err());
+            assert!(D1State::github(url, || Box::pin(async { Ok(String::new()) })).is_err());
         }
     }
 
@@ -805,9 +816,7 @@ async fn worker_refusal_is_distinct_from_a_lost_lock() {
             .mount(&server)
             .await;
         let mut guard = Guard::new(
-            D1State::connect(Access::Github(
-                Api::new(server.uri(), "unused".into()).unwrap(),
-            )),
+            D1State::connect(worker(&server.uri(), || "unused".to_owned())),
             ("app".into(), "prod".into()),
             owner,
         );
@@ -1383,9 +1392,7 @@ async fn the_d1_client_needs_only_the_a273684_worker() {
         })
         .mount(&server)
         .await;
-    let store = D1State::connect(Access::Github(
-        Api::new(server.uri(), "unused".into()).unwrap(),
-    ));
+    let store = D1State::connect(worker(&server.uri(), || "unused".to_owned()));
     let app = |n: u64| {
         Stack::new("web")
             .state(store.clone())
@@ -1410,4 +1417,76 @@ async fn the_d1_client_needs_only_the_a273684_worker() {
     assert!(!refused.load(Ordering::SeqCst));
     app(3).deploy(&opts).await.unwrap();
     assert!(!refused.load(Ordering::SeqCst));
+}
+
+#[cfg(all(test, feature = "testing"))]
+fn worker(origin: &str, token: impl Fn() -> String + Send + Sync + 'static) -> Access {
+    Access::Github {
+        api: Api::new(origin.to_owned(), String::new()).unwrap(),
+        token: Box::new(move || {
+            let token = token();
+            Box::pin(async move { Ok(token) })
+        }),
+    }
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn every_request_to_the_state_worker_carries_a_token_it_accepts() {
+    use spelter::{Options, Stack};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::path};
+    let clock = Arc::new(AtomicU64::new(1_000));
+    let refused = Arc::new(AtomicUsize::new(0));
+    let db = shared();
+    db.lock().unwrap().execute(&QUERIES["init"], []).unwrap();
+    let server = MockServer::start().await;
+    Mock::given(path("/v1"))
+        .respond_with({
+            let (clock, refused, db) = (clock.clone(), refused.clone(), db.clone());
+            move |req: &Request| {
+                let issued: Option<u64> = req
+                    .headers
+                    .get("authorization")
+                    .and_then(|value| value.to_str().ok()?.strip_prefix("Bearer t")?.parse().ok());
+                if issued.is_none_or(|at| clock.load(Ordering::SeqCst) - at > 300) {
+                    refused.fetch_add(1, Ordering::SeqCst);
+                    return ResponseTemplate::new(401).set_body_json(json!({"success":false}));
+                }
+                let body: Value = req.body_json().unwrap();
+                let params = body["params"].as_array().unwrap().iter();
+                let params = params.map(|p| p.as_str().unwrap().to_owned());
+                let op = body["op"].as_str().unwrap();
+                answered(rest_rows(&db.lock().unwrap(), &QUERIES[op], params))
+            }
+        })
+        .mount(&server)
+        .await;
+    let mint = {
+        let clock = clock.clone();
+        move || format!("t{}", clock.load(Ordering::SeqCst))
+    };
+    let store = D1State::connect(worker(&server.uri(), mint));
+    let app = Stack::new("web").state(store.clone()).program({
+        let clock = clock.clone();
+        move |cx| {
+            let clock = clock.clone();
+            async move {
+                cx.action("slow", 1u64, move |v| {
+                    clock.fetch_add(400, Ordering::SeqCst);
+                    async move { Ok(v) }
+                });
+                Ok(())
+            }
+        }
+    });
+    let deployed = app.deploy(&Options::stage("prod")).await;
+    assert_eq!(refused.load(Ordering::SeqCst), 0);
+    deployed.unwrap();
+    let owner = rest_rows(
+        &db.lock().unwrap(),
+        "SELECT owner FROM spelter_v1 WHERE stack='web' AND stage='prod'",
+        std::iter::empty(),
+    );
+    assert_eq!(owner, [json!({"owner": null})]);
 }

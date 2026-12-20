@@ -34,8 +34,10 @@ is a complete example. Use the same pinned SDK revision for the app
 and the publisher. On the trusted Linux runner, run
 [`scripts/ci-lean`](../scripts/ci-lean) before the publisher step to install
 the [Worker policy’s Lean toolchain](../crates/spelter-cloudflare/proof).
-The job needs `id-token: write`. The publisher gets a
-short-lived token with the state Worker's origin as audience. The Worker
+The job needs `id-token: write`. For every request to the
+state Worker the publisher asks GitHub for a new short-lived token with
+the Worker's origin as audience, since the Worker refuses one older than
+five minutes. The Worker
 checks [GitHub's signing keys and identity claims](https://docs.github.com/en/actions/reference/security/oidc)
 including the immutable repository and owner IDs, workflow path, branch,
 event and environment. Pull requests cannot use that identity. Protect

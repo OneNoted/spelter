@@ -246,9 +246,13 @@ impl Api {
     }
 
     pub(super) fn request(&self, method: Method, path: &str) -> RequestBuilder {
+        self.bearer(method, path, &self.token)
+    }
+
+    pub(super) fn bearer(&self, method: Method, path: &str, token: &str) -> RequestBuilder {
         self.http
             .request(method, format!("{}{path}", self.base))
-            .bearer_auth(&self.token)
+            .bearer_auth(token)
     }
 
     pub(super) fn upload(&self, account: &str, jwt: &str) -> RequestBuilder {
