@@ -19,4 +19,4 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(spelter_function)'] }
 
 [dev-dependencies]
 spelter.workspace = true
-tokio = { version = "1.54.1", features = ["rt", "macros"] }
+tokio = { version = "1.54.1", features = ["rt", "macros", "time"] }
