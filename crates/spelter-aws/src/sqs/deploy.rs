@@ -582,6 +582,10 @@ impl Provider<Subscription> for Aws {
                     _ => describe(&e),
                 })?;
             uuid
+        } else if request.prior.is_some() {
+            return Err(Error::not_found(
+                "the event source mapping disappeared during an update. Plan again",
+            ));
         } else {
             client
                 .create_event_source_mapping()

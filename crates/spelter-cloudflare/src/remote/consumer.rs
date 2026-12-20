@@ -307,6 +307,12 @@ impl Cloudflare {
             })?;
         let path = format!("/accounts/{account}/queues/{}/consumers", queue.queue_id);
         let saved: ConsumerRecord = match worker_consumer(api, &account, &queue).await? {
+            None if request.prior.is_some() => {
+                return Err(Error::not_found(format!(
+                    "the consumer of {} disappeared during an update. Plan again",
+                    props.queue
+                )));
+            }
             None => {
                 api.send(api.request(Method::POST, &path).json(&body(props)))
                     .await?
@@ -354,7 +360,10 @@ impl Cloudflare {
             return Ok(());
         };
         if !request.may_write(&evidence(request.attrs, &consumer)) {
-            return Ok(());
+            return Err(Error::conflict(format!(
+                "the queue {} delivers through another consumer than the one planned. Plan again",
+                request.props.queue
+            )));
         }
         let path = format!(
             "/accounts/{account}/queues/{}/consumers/{}",

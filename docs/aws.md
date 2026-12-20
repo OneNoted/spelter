@@ -221,7 +221,8 @@ to the alias. If none exists, the plan makes one again. One in its place
 requires adoption, even with identical tags, and a removal forgets the
 subscription and leaves that mapping alone. Without a recorded UUID, as
 after a create whose reply was lost, the mapping carrying this instance's
-tag is the one made for it. Check the UUID and owner
+tag is the one made for it. An update never creates a mapping: if its
+mapping is gone by the time it writes, it asks to plan again. Check the UUID and owner
 before using `--adopt`. Like a queue, a subscription never takes over a
 mapping tagged for another stack or stage. A changed UUID stops adoption.
 Removing a recorded subscription deletes only its recorded mapping,

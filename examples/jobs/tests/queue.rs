@@ -792,6 +792,71 @@ async fn a_recorded_mapping_that_is_gone_is_made_again_and_one_in_its_place_need
 
 #[tokio::test]
 #[ignore = "scripts/aws-local --test"]
+async fn a_subscription_update_whose_mapping_is_gone_plans_again() {
+    with_local_bootstrap(vanished()).await.unwrap();
+}
+
+async fn vanished() {
+    let config = spelter_aws::emulator::config().await.unwrap();
+    let client = aws_sdk_lambda::Client::new(&config);
+    let options = Options::stage("vanished");
+    let deployment = consumer(&MemoryState::new(), 128)
+        .deploy(&options)
+        .await
+        .unwrap();
+    let recorded = deployment.resources["ConsumeSubscription"].clone();
+    let attrs: sqs::SubscriptionAttrs = spelter::serde_json::from_value(recorded).unwrap();
+    let props = |batch: u32| -> <sqs::Subscription as spelter::Resource>::Props {
+        spelter::serde_json::from_value(json!({
+            "queue_arn": attrs.queue_arn,
+            "function_arn": attrs.function_arn,
+            "batch_size": batch,
+        }))
+        .unwrap()
+    };
+    let (previous, next) = (props(attrs.batch_size), props(attrs.batch_size - 1));
+    delete_mapping(&client, &attrs.uuid).await;
+    let (given, sealed) = (Default::default(), Default::default());
+    let aws = spelter_aws::Aws::from_config(config.clone());
+    let error = spelter::Provider::<sqs::Subscription>::apply(
+        &aws,
+        spelter::Apply {
+            adopting: false,
+            protected: false,
+            identity: spelter::Identity {
+                stack: "jobs",
+                stage: "vanished",
+                id: "ConsumeSubscription",
+                instance: "updating",
+                naming_id: None,
+            },
+            props: &next,
+            secrets: &(),
+            given: &given,
+            prior: Some(spelter::Prior {
+                props: &previous,
+                attrs: &attrs,
+                given: &sealed,
+            }),
+            attrs: Some(&attrs),
+            expected: None,
+            changes: &spelter::Changes::default(),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.kind(), spelter::ErrorKind::NotFound, "{error}");
+    let left = client
+        .list_event_source_mappings()
+        .event_source_arn(&attrs.queue_arn)
+        .send()
+        .await
+        .unwrap();
+    assert!(left.event_source_mappings().is_empty());
+}
+
+#[tokio::test]
+#[ignore = "scripts/aws-local --test"]
 async fn a_destroy_deletes_its_own_mapping_and_leaves_another_of_the_same_queue() {
     with_local_bootstrap(left_behind()).await.unwrap();
 }

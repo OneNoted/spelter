@@ -622,6 +622,63 @@ mod consumers {
     }
 
     #[tokio::test]
+    async fn a_consumer_update_whose_consumer_is_gone_plans_again() {
+        let (server, account) = simulator::account().await;
+        let state = MemoryState::new();
+        let deployed = prebuilt(
+            app(&server, &state, |cx| {
+                cx.add(Worker::new("Api").handler(jobs));
+            })
+            .deploy(&Options::stage("prod")),
+        )
+        .await
+        .unwrap();
+        let attrs: queues::ConsumerAttrs =
+            serde_json::from_value(deployed.resources["ApiJobsConsumer"].clone()).unwrap();
+        let props = |retries: Option<u32>| -> queues::ConsumerProps {
+            serde_json::from_value(serde_json::json!({
+                "queue": attrs.queue, "script": attrs.script, "max_retries": retries
+            }))
+            .unwrap()
+        };
+        let (previous, next) = (props(None), props(Some(5)));
+        account.lock().unwrap().consumers.clear();
+        let before = account.lock().unwrap().writes.len();
+        let (given, sealed) = (Default::default(), Default::default());
+        let error = Cloudflare::mock(server.uri())
+            .account(ACCOUNT)
+            .consumer_apply(spelter::Apply {
+                adopting: false,
+                protected: false,
+                identity: spelter::Identity {
+                    stack: "web",
+                    stage: "prod",
+                    id: "ApiJobsConsumer",
+                    instance: "original",
+                    naming_id: None,
+                },
+                props: &next,
+                secrets: &(),
+                given: &given,
+                prior: Some(spelter::Prior {
+                    props: &previous,
+                    attrs: &attrs,
+                    given: &sealed,
+                }),
+                attrs: Some(&attrs),
+                expected: None,
+                changes: &spelter::Changes::default(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), spelter::ErrorKind::NotFound);
+        assert!(error.to_string().ends_with("Plan again"), "{error}");
+        let account = account.lock().unwrap();
+        assert!(account.consumers.is_empty());
+        assert_eq!(account.writes.len(), before);
+    }
+
+    #[tokio::test]
     async fn a_destroy_leaves_the_replacement_consumer_alone() {
         let (server, account) = simulator::account().await;
         let state = MemoryState::new();
