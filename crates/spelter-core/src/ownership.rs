@@ -228,7 +228,7 @@ fn by_marks(evidence: &Evidence, me: Identity<'_>, confirmed: bool) -> Verdict {
                 Verdict::Foreign
             }
         }
-        None if writes.parent || evidence.parent.is_some() => Verdict::Foreign,
+        None if writes.parent => Verdict::Foreign,
         None if evidence.named_for_instance || evidence.recorded == AsRecorded::Same => {
             Verdict::Ours
         }
@@ -533,7 +533,8 @@ mod tests {
         assert_eq!(verdict(domain(Different), ME, true, Some(true)), Ours);
         assert_eq!(verdict(domain(Unknown), ME, false, Some(true)), Made);
         assert_eq!(verdict(domain(Different), ME, true, Some(false)), Replaced);
-        assert_eq!(verdict(domain(Same), ME, true, Some(false)), Foreign);
+        assert_eq!(verdict(domain(Same), ME, true, Some(false)), Ours);
+        assert_eq!(verdict(domain(Unknown), ME, false, Some(false)), Foreign);
         let current = held("the current binding");
         assert_eq!(verdict(binding(Same, true), ME, true, Some(true)), Ours);
         assert_eq!(

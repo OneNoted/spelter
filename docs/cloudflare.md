@@ -209,9 +209,11 @@ identity seen in the plan again before the write. When state has no record,
 as after a create whose reply was lost, a generated name decides: it ends
 in the suffix of the instance the engine chose when it planned the create,
 and the engine records that instance in state before it asks for the
-object, so an object found under exactly that name is this resource's. A domain is this stack's when it routes
-to the script its declaration names and that script carries the owner tag of
-a Worker this stage holds, and Worker scripts carry that tag. A plan refuses to adopt a foreign `Worker`, `WorkerScript` or
+object, so an object found under exactly that name is this resource's. A
+domain is this stack's when it is the one recorded for it, or when it
+routes to the script its declaration names and that script carries the
+owner tag of a Worker this stage holds. Worker scripts carry that tag. A
+plan refuses to adopt a foreign `Worker`, `WorkerScript` or
 `CustomDomain`. Choose another script name or hostname, or have the owner
 remove the existing script or binding first. A Worker's `.adopt()` can
 still take over a queue consumer.
