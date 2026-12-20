@@ -1,23 +1,18 @@
-use spelter_core::{Attempt, ErrorKind, StateArchive, StateStore, Transition, Tree, step};
+use spelter_core::{Attempt, ErrorKind, Row, StateArchive, StateStore, Transition, Tree, step};
 
-pub async fn check(
-    store: &impl StateStore,
-    stack: &str,
-    stage: &str,
-    revoke: impl Future<Output = ()>,
-) {
-    let row = step(
+pub fn row(id: &str) -> Row {
+    step(
         None,
         Transition::Create {
             default_provider: false,
-            id: "Owned".into(),
+            id: id.into(),
             kind: "Test.Thing".into(),
             origin: None,
             on_removal: spelter_core::OnRemoval::Delete,
             protect: false,
             generation: Attempt {
                 version: 1,
-                instance: "original".into(),
+                instance: id.into(),
                 naming_id: None,
                 provider: Default::default(),
                 destination: None,
@@ -29,7 +24,16 @@ pub async fn check(
         },
     )
     .unwrap()
-    .unwrap();
+    .unwrap()
+}
+
+pub async fn check(
+    store: &impl StateStore,
+    stack: &str,
+    stage: &str,
+    revoke: impl Future<Output = ()>,
+) {
+    let row = row("Owned");
     let mut archive = StateArchive::empty(stack, stage);
     archive.rows.insert(row.id().to_owned(), row.clone());
     archive.outputs = Some(Tree::from("successor"));

@@ -71,6 +71,10 @@ and finish the same operation before resuming.
 An active deploy holds a random lock ID. Every write and release checks
 the ID. A crash can leave a lock behind. Confirm the old process has
 stopped before unlocking. A stale ID cannot release a newer lock.
+After a write that got no answer, the deploy gives up its lock ID and
+takes the stage under a new one before it writes again. If another
+deploy took or changed the stage meanwhile, the deploy stops. The lock
+ID in messages can change during a deploy.
 
 ```sh
 cargo spelter state unlock LOCK_ID --stage prod

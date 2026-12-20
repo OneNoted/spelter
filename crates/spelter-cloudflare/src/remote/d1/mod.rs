@@ -209,70 +209,168 @@ impl D1State {
         {
             return Err(Error::conflict(format!("lost lock for {stack}/{stage}")));
         }
-        match row.get("data") {
-            Some(Value::Null) => Ok(StateArchive::empty(stack, stage)),
-            Some(Value::String(data)) => {
-                let archive: StateArchive = serde_json::from_str(data).map_err(|_| {
-                    Error::invalid("invalid D1 state record. Restore a complete stage backup")
-                })?;
-                archive.check(stack, stage)?;
-                Ok(archive)
-            }
-            _ => Err(Error::invalid(
-                "D1 returned a malformed state record. Restore a complete stage backup",
-            )),
-        }
+        archive(stack, stage, row)
     }
 }
 
-impl Guard {
-    async fn edit(&self, change: impl FnOnce(&mut StateArchive) -> Result<()>) -> Result<()> {
-        let (stack, stage) = &self.key;
-        let owner = &self.owner;
-        let _writing = self.store.write.lock().await;
-        let mut cached = self.archive.lock().await;
-        let mut archive = match cached.take() {
-            Some(existing) => existing,
-            None => self.store.snapshot(stack, stage, Some(owner)).await?,
-        };
-        change(&mut archive)?;
-        archive.check(stack, stage)?;
-        let data = if archive.is_empty() {
-            String::new()
-        } else {
-            serde_json::to_string(&archive)?
-        };
-        let result = self
-            .store
-            .access
-            .query("write", &[stack, stage, owner, &data])
-            .await;
-        if result?.len() == 1 {
-            *cached = Some(archive);
-            return Ok(());
+fn archive(stack: &str, stage: &str, row: &Value) -> Result<StateArchive> {
+    match row.get("data") {
+        Some(Value::Null) => Ok(StateArchive::empty(stack, stage)),
+        Some(Value::String(data)) => {
+            let archive: StateArchive = serde_json::from_str(data).map_err(|_| {
+                Error::invalid("invalid D1 state record. Restore a complete stage backup")
+            })?;
+            archive.check(stack, stage)?;
+            Ok(archive)
         }
-        Err(Error::conflict(format!("lost lock for {stack}/{stage}")))
+        _ => Err(Error::invalid(
+            "D1 returned a malformed state record. Restore a complete stage backup",
+        )),
     }
 }
 
 struct Guard {
     store: D1State,
     key: Key,
-    owner: String,
-    archive: tokio::sync::Mutex<Option<StateArchive>>,
+    held: AsyncMutex<Held>,
     finished: bool,
 }
+
+struct Held {
+    owner: String,
+    known: Known,
+}
+
+enum Known {
+    Unread,
+    Is(StateArchive),
+    Either {
+        before: StateArchive,
+        sent: StateArchive,
+    },
+    Released {
+        before: StateArchive,
+        sent: StateArchive,
+    },
+}
+
+fn lock_id() -> Result<String> {
+    let mut nonce = [0; 16];
+    getrandom::fill(&mut nonce).map_err(|_| Error::msg("cannot generate a lock ID"))?;
+    Ok(format!("{:032x}", u128::from_be_bytes(nonce)))
+}
+
 impl Guard {
+    fn new(store: D1State, key: Key, owner: String) -> Self {
+        Self {
+            store,
+            key,
+            held: AsyncMutex::new(Held {
+                owner,
+                known: Known::Unread,
+            }),
+            finished: false,
+        }
+    }
+
+    async fn edit(&self, change: impl FnOnce(&mut StateArchive) -> Result<()>) -> Result<()> {
+        let (stack, stage) = &self.key;
+        let _writing = self.store.write.lock().await;
+        let mut held = self.held.lock().await;
+        let before = match std::mem::replace(&mut held.known, Known::Unread) {
+            Known::Is(archive) => archive,
+            Known::Unread => self.store.snapshot(stack, stage, Some(&held.owner)).await?,
+            unsettled => {
+                held.known = unsettled;
+                self.settle(&mut held).await?
+            }
+        };
+        let mut sent = before.clone();
+        change(&mut sent)?;
+        sent.check(stack, stage)?;
+        let data = if sent.is_empty() {
+            String::new()
+        } else {
+            serde_json::to_string(&sent)?
+        };
+        held.known = Known::Either { before, sent };
+        let written = self
+            .store
+            .access
+            .query("write", &[stack, stage, &held.owner, &data])
+            .await?;
+        if written.len() != 1 {
+            return Err(Error::conflict(format!("lost lock for {stack}/{stage}")));
+        }
+        if let Known::Either { sent, .. } = std::mem::replace(&mut held.known, Known::Unread) {
+            held.known = Known::Is(sent);
+        }
+        Ok(())
+    }
+
+    async fn settle(&self, held: &mut Held) -> Result<StateArchive> {
+        let (stack, stage) = &self.key;
+        if matches!(held.known, Known::Either { .. }) {
+            let next = lock_id()?;
+            self.store.access.release(stack, stage, &held.owner).await?;
+            held.owner = next;
+            if let Known::Either { before, sent } =
+                std::mem::replace(&mut held.known, Known::Unread)
+            {
+                held.known = Known::Released { before, sent };
+            }
+        }
+        let claimed = self
+            .store
+            .access
+            .query("claim", &[stack, stage, &held.owner])
+            .await;
+        let rows = self
+            .store
+            .access
+            .query("read_locked", &[stack, stage, &held.owner])
+            .await?;
+        let Some(row) = rows.first() else {
+            claimed?;
+            return Err(Error::conflict(format!(
+                "another deploy took {stack}/{stage} after a write here got no answer. Plan again once it finishes"
+            )));
+        };
+        let found = archive(stack, stage, row)?;
+        let Known::Released { before, sent } = &held.known else {
+            return Err(Error::msg(
+                "spelter bug: a D1 lock was taken again without being released",
+            ));
+        };
+        if found != *before && found != *sent {
+            return Err(Error::conflict(format!(
+                "{stack}/{stage} changed while this deploy took its lock again after a write that got no answer. Plan again"
+            )));
+        }
+        held.known = Known::Unread;
+        Ok(found)
+    }
+
     async fn finish(mut self) -> Result<()> {
+        let held = self.held.get_mut();
         let result = self
             .store
             .access
-            .release(&self.key.0, &self.key.1, &self.owner)
+            .release(&self.key.0, &self.key.1, &held.owner)
             .await;
         self.finished = true;
-        result
+        match result {
+            Err(error)
+                if matches!(held.known, Known::Released { .. })
+                    && error.kind() == spelter_core::ErrorKind::Conflict =>
+            {
+                Ok(())
+            }
+            result => result,
+        }
     }
 }
+
 impl Drop for Guard {
     fn drop(&mut self) {
         if !self.finished
@@ -280,7 +378,7 @@ impl Drop for Guard {
         {
             let access = self.store.access.clone();
             let (stack, stage) = self.key.clone();
-            let owner = self.owner.clone();
+            let owner = self.held.get_mut().owner.clone();
             rt.spawn(async move {
                 let _ = access.release(&stack, &stage, &owner).await;
             });
@@ -314,17 +412,9 @@ impl StateStore for D1State {
                     .get_or_try_init(|| async { self.access.query("init", &[]).await.map(|_| ()) })
                     .await?;
             }
-            let mut nonce = [0; 16];
-            getrandom::fill(&mut nonce).map_err(|_| Error::msg("cannot generate a lock ID"))?;
-            let owner = format!("{:032x}", u128::from_be_bytes(nonce));
+            let owner = lock_id()?;
             let key = (stack.to_owned(), stage.to_owned());
-            let mut guard = Guard {
-                store: self.clone(),
-                key,
-                owner: owner.clone(),
-                archive: tokio::sync::Mutex::new(None),
-                finished: false,
-            };
+            let mut guard = Guard::new(self.clone(), key, owner.clone());
             let claim = self.access.query("claim", &[stack, stage, &owner]).await?;
             if !matches!(claim.as_slice(), [row] if row["owner"]==owner) {
                 guard.finished = true;
@@ -513,18 +603,9 @@ mod tests {
         let stack = "spelter-state-test";
         let stage = &format!("probe-{:016x}", getrandom::u64().unwrap());
         let value: Sealed = serde_json::from_value(json!({"result":"hello"}))?;
-        assert!(
-            Guard {
-                store: first.clone(),
-                key: (stack.into(), stage.clone()),
-                owner: "0".repeat(32),
-                archive: tokio::sync::Mutex::new(None),
-                finished: true,
-            }
-            .put_outputs(Some(&value))
-            .await
-            .is_err()
-        );
+        let mut stray = Guard::new(first.clone(), (stack.into(), stage.clone()), "0".repeat(32));
+        stray.finished = true;
+        assert!(stray.put_outputs(Some(&value)).await.is_err());
         let old = first.lock(stack, stage).await?;
         let locked = first.access.query("read", &[stack, stage]).await?;
         let owner = locked[0]["owner"].as_str().unwrap();
@@ -609,23 +690,44 @@ fn rest_rows(
 }
 
 #[cfg(all(test, feature = "testing"))]
-pub(super) async fn test_store(db: rusqlite::Connection) -> (wiremock::MockServer, D1State) {
-    use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::path};
+type Shared = Arc<std::sync::Mutex<rusqlite::Connection>>;
+
+#[cfg(all(test, feature = "testing"))]
+fn answered(results: Vec<Value>) -> wiremock::ResponseTemplate {
+    wiremock::ResponseTemplate::new(200).set_body_json(json!({
+        "success":true,"result":[{"success":true,"results":results}]
+    }))
+}
+
+#[cfg(all(test, feature = "testing"))]
+fn op(sql: &str) -> &'static str {
+    QUERIES
+        .iter()
+        .find(|(_, query)| *query == sql)
+        .map(|(name, _)| name.as_str())
+        .unwrap()
+}
+
+#[cfg(all(test, feature = "testing"))]
+async fn mock_d1(
+    db: Shared,
+    respond: impl Fn(&rusqlite::Connection, &str, Vec<String>) -> wiremock::ResponseTemplate
+    + Send
+    + Sync
+    + 'static,
+) -> (wiremock::MockServer, D1State) {
+    use wiremock::{Mock, MockServer, Request, matchers::path};
     let server = MockServer::start().await;
-    let db = std::sync::Mutex::new(db);
     Mock::given(path("/query"))
         .respond_with(move |req: &Request| {
             let body: Value = req.body_json().unwrap();
-            let sql = body["sql"].as_str().unwrap();
             let params = body["params"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .map(|p| p.as_str().unwrap().to_owned());
-            let results = rest_rows(&db.lock().unwrap(), sql, params);
-            ResponseTemplate::new(200).set_body_json(json!({
-                "success":true,"result":[{"success":true,"results":results}]
-            }))
+                .map(|p| p.as_str().unwrap().to_owned())
+                .collect();
+            respond(&db.lock().unwrap(), body["sql"].as_str().unwrap(), params)
         })
         .mount(&server)
         .await;
@@ -636,6 +738,14 @@ pub(super) async fn test_store(db: rusqlite::Connection) -> (wiremock::MockServe
         path: OnceCell::new_with(Some("/query".into())),
     });
     (server, store)
+}
+
+#[cfg(all(test, feature = "testing"))]
+pub(super) async fn test_store(db: rusqlite::Connection) -> (wiremock::MockServer, D1State) {
+    mock_d1(Arc::new(std::sync::Mutex::new(db)), |db, sql, params| {
+        answered(rest_rows(db, sql, params.into_iter()))
+    })
+    .await
 }
 
 #[cfg(feature = "testing")]
@@ -675,15 +785,14 @@ async fn worker_refusal_is_distinct_from_a_lost_lock() {
             })))
             .mount(&server)
             .await;
-        let guard = Guard {
-            store: D1State::connect(Access::Github(
+        let mut guard = Guard::new(
+            D1State::connect(Access::Github(
                 Api::new(server.uri(), "unused".into()).unwrap(),
             )),
-            key: ("app".into(), "prod".into()),
+            ("app".into(), "prod".into()),
             owner,
-            archive: tokio::sync::Mutex::new(None),
-            finished: true,
-        };
+        );
+        guard.finished = true;
         let error = guard.edit(|_| Ok(())).await.unwrap_err().to_string();
         assert!(
             error.contains(expected) && !error.contains(unexpected),
@@ -833,4 +942,305 @@ async fn a_saved_plan_applies_through_a_new_d1_client() {
         .apply_saved(&saved, saved.digest(), false)
         .await
         .unwrap();
+}
+
+#[cfg(all(test, feature = "testing"))]
+type Kept = Arc<std::sync::Mutex<Option<(String, Vec<String>)>>>;
+
+#[cfg(all(test, feature = "testing"))]
+fn stage_of(rows: &[&str]) -> StateArchive {
+    let mut archive = StateArchive::empty("app", "prod");
+    for id in rows {
+        archive.rows.insert((*id).to_owned(), fencing::row(id));
+    }
+    archive
+}
+
+#[cfg(all(test, feature = "testing"))]
+async fn ids(store: &D1State, stack: &str) -> Vec<String> {
+    let rows = store.list(stack, "prod").await.unwrap();
+    rows.iter().map(|row| row.id().to_owned()).collect()
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn a_d1_write_that_got_no_answer_cannot_land_after_a_later_one() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    for dropped in [false, true] {
+        let db: Shared = Arc::new(std::sync::Mutex::new(
+            rusqlite::Connection::open_in_memory().unwrap(),
+        ));
+        let kept = Kept::default();
+        let ops = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let armed = Arc::new(AtomicBool::new(false));
+        let held = Arc::new(tokio::sync::Notify::new());
+        let (_server, store) = mock_d1(db.clone(), {
+            let (kept, ops, armed, held) = (kept.clone(), ops.clone(), armed.clone(), held.clone());
+            move |db, sql, params| {
+                ops.lock().unwrap().push(op(sql));
+                if op(sql) == "write" && armed.swap(false, Ordering::SeqCst) {
+                    *kept.lock().unwrap() = Some((sql.to_owned(), params));
+                    held.notify_one();
+                    return if dropped {
+                        answered(Vec::new()).set_delay(std::time::Duration::from_secs(10))
+                    } else {
+                        wiremock::ResponseTemplate::new(503)
+                    };
+                }
+                answered(rest_rows(db, sql, params.into_iter()))
+            }
+        })
+        .await;
+        let guard = store.lock("app", "prod").await.unwrap();
+        guard.replace_stage(&stage_of(&["A"])).await.unwrap();
+        armed.store(true, Ordering::SeqCst);
+        let late = fencing::row("B");
+        if dropped {
+            tokio::select! {
+                () = held.notified() => {}
+                _ = guard.put(&late) => panic!("the held write was answered"),
+            }
+        } else {
+            assert!(guard.put(&late).await.is_err());
+        }
+        let mark = ops.lock().unwrap().len();
+        guard.put(&fencing::row("C")).await.unwrap();
+        assert_eq!(
+            ops.lock().unwrap()[mark..],
+            ["release", "claim", "read_locked", "write"]
+        );
+        let (sql, params) = kept.lock().unwrap().take().unwrap();
+        assert!(rest_rows(&db.lock().unwrap(), &sql, params.into_iter()).is_empty());
+        assert_eq!(ids(&store, "app").await, ["A", "C"], "dropped: {dropped}");
+        guard.release().await.unwrap();
+        assert!(store.lock("app", "prod").await.is_ok());
+    }
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn an_unanswered_d1_write_for_one_resource_keeps_another_resources_record() {
+    use spelter::{Options, Stack};
+    let kept = Kept::default();
+    let landed = Arc::new(std::sync::Mutex::new(None));
+    let db: Shared = Arc::new(std::sync::Mutex::new(
+        rusqlite::Connection::open_in_memory().unwrap(),
+    ));
+    let (_server, store) = mock_d1(db, {
+        let (kept, landed) = (kept.clone(), landed.clone());
+        let later = std::sync::atomic::AtomicUsize::new(0);
+        move |db, sql, params| {
+            if op(sql) != "write" {
+                return answered(rest_rows(db, sql, params.into_iter()));
+            }
+            let data: Value = serde_json::from_str(&params[3]).unwrap_or_default();
+            let mut kept = kept.lock().unwrap();
+            if kept.is_none() && data["rows"].get("x").is_some() {
+                *kept = Some((sql.to_owned(), params));
+                return wiremock::ResponseTemplate::new(503);
+            }
+            let results = rest_rows(db, sql, params.into_iter());
+            if data["rows"].get("y").is_some()
+                && later.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1
+                && let Some((sql, params)) = kept.take()
+            {
+                *landed.lock().unwrap() = Some(rest_rows(db, &sql, params.into_iter()));
+            }
+            answered(results)
+        }
+    })
+    .await;
+    let app = Stack::new("web")
+        .state(store.clone())
+        .program(|cx| async move {
+            cx.action("x", 1u64, |v| async move { Ok(v) });
+            cx.action("y", 2u64, |v| async move { Ok(v) });
+            Ok(())
+        });
+    assert!(app.deploy(&Options::stage("prod")).await.is_err());
+    assert_eq!(*landed.lock().unwrap(), Some(Vec::new()));
+    let rows = store.list("web", "prod").await.unwrap();
+    assert!(
+        rows.iter()
+            .any(|row| row.id() == "y" && row.status() == spelter_core::Status::Live),
+        "{rows:?}"
+    );
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn a_stage_changed_while_its_lock_was_taken_again_stops_the_deploy() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let db: Shared = Arc::new(std::sync::Mutex::new(
+        rusqlite::Connection::open_in_memory().unwrap(),
+    ));
+    let kept = Kept::default();
+    let (armed, other) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let theirs = serde_json::to_string(&stage_of(&["A", "Z"])).unwrap();
+    let (_server, store) = mock_d1(db.clone(), {
+        let (kept, armed, other) = (kept.clone(), armed.clone(), other.clone());
+        move |db, sql, params| {
+            if op(sql) == "write" && armed.swap(false, Ordering::SeqCst) {
+                *kept.lock().unwrap() = Some((sql.to_owned(), params));
+                return wiremock::ResponseTemplate::new(503);
+            }
+            if op(sql) == "claim" && other.swap(false, Ordering::SeqCst) {
+                let them = "b".repeat(32);
+                for (name, data) in [("claim", None), ("write", Some(&theirs)), ("release", None)] {
+                    let params = ["app", "prod", them.as_str()]
+                        .into_iter()
+                        .chain(data.map(String::as_str));
+                    assert_eq!(
+                        rest_rows(db, &QUERIES[name], params.map(str::to_owned)).len(),
+                        1
+                    );
+                }
+            }
+            answered(rest_rows(db, sql, params.into_iter()))
+        }
+    })
+    .await;
+    let guard = store.lock("app", "prod").await.unwrap();
+    guard.replace_stage(&stage_of(&["A"])).await.unwrap();
+    armed.store(true, Ordering::SeqCst);
+    assert!(guard.put(&fencing::row("B")).await.is_err());
+    other.store(true, Ordering::SeqCst);
+    let error = guard.put(&fencing::row("C")).await.unwrap_err();
+    assert_eq!(error.kind(), spelter_core::ErrorKind::Conflict);
+    assert!(
+        error.to_string().contains("app/prod changed while this deploy took its lock again after a write that got no answer. Plan again"),
+        "{error}"
+    );
+    let (sql, params) = kept.lock().unwrap().take().unwrap();
+    assert!(rest_rows(&db.lock().unwrap(), &sql, params.into_iter()).is_empty());
+    assert_eq!(ids(&store, "app").await, ["A", "Z"]);
+    guard.release().await.unwrap();
+    assert!(store.lock("app", "prod").await.is_ok());
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn the_d1_client_needs_only_the_a273684_worker() {
+    use spelter::{Options, Stack};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::path};
+    const OPERATIONS: [(&str, usize, &str); 5] = [
+        (
+            "read",
+            2,
+            "SELECT data, owner, locked_at FROM spelter_v1 WHERE stack=?1 AND stage=?2",
+        ),
+        (
+            "read_locked",
+            3,
+            "SELECT data, owner FROM spelter_v1 WHERE stack=?1 AND stage=?2 AND owner=?3",
+        ),
+        (
+            "claim",
+            3,
+            "INSERT INTO spelter_v1(stack,stage,owner,locked_at) VALUES(?1,?2,?3,unixepoch()) ON CONFLICT(stack,stage) DO UPDATE SET owner=excluded.owner,locked_at=excluded.locked_at WHERE spelter_v1.owner IS NULL RETURNING owner",
+        ),
+        (
+            "write",
+            4,
+            "UPDATE spelter_v1 SET data=NULLIF(?4,'') WHERE stack=?1 AND stage=?2 AND owner=?3 RETURNING owner",
+        ),
+        (
+            "release",
+            3,
+            "UPDATE spelter_v1 SET owner=NULL,locked_at=NULL WHERE stack=?1 AND stage=?2 AND owner=?3 RETURNING stage",
+        ),
+    ];
+    fn valid(op: &str, params: &[Value]) -> Option<(&'static str, Vec<String>)> {
+        let (_, count, sql) = OPERATIONS.iter().find(|(name, _, _)| *name == op)?;
+        let params: Vec<String> = params
+            .iter()
+            .map(|p| p.as_str().map(str::to_owned))
+            .collect::<Option<_>>()?;
+        if params.len() != *count || params[..2] != ["web", "prod"] {
+            return None;
+        }
+        if op != "read"
+            && !(params[2].len() == 32
+                && params[2]
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+        {
+            return None;
+        }
+        if op == "write" {
+            let archive: Value = serde_json::from_str(&params[3]).ok()?;
+            let rows = archive["rows"].as_object()?;
+            if archive["format"] != 1
+                || archive["stack"] != "web"
+                || archive["stage"] != "prod"
+                || rows.is_empty()
+            {
+                return None;
+            }
+        }
+        Some((sql, params))
+    }
+    let server = MockServer::start().await;
+    let db = std::sync::Mutex::new(rusqlite::Connection::open_in_memory().unwrap());
+    db.lock().unwrap().execute(&QUERIES["init"], []).unwrap();
+    let refused = Arc::new(AtomicBool::new(false));
+    let armed = Arc::new(AtomicBool::new(false));
+    let ops = Arc::new(std::sync::Mutex::new(Vec::new()));
+    Mock::given(path("/v1"))
+        .respond_with({
+            let (refused, armed, ops) = (refused.clone(), armed.clone(), ops.clone());
+            move |req: &Request| {
+                let body: Value = req.body_json().unwrap();
+                let op = body["op"].as_str().unwrap_or_default().to_owned();
+                let Some((sql, params)) = valid(&op, body["params"].as_array().unwrap()) else {
+                    refused.store(true, Ordering::SeqCst);
+                    return ResponseTemplate::new(400).set_body_json(json!({"success":false}));
+                };
+                ops.lock().unwrap().push(op.clone());
+                if op == "write" && armed.swap(false, Ordering::SeqCst) {
+                    return ResponseTemplate::new(503).set_body_json(json!({"success":false}));
+                }
+                let mut results = rest_rows(&db.lock().unwrap(), sql, params.into_iter());
+                if op == "read" {
+                    results = results
+                        .into_iter()
+                        .map(|row| json!({"data": row["data"]}))
+                        .collect();
+                }
+                answered(results)
+            }
+        })
+        .mount(&server)
+        .await;
+    let store = D1State::connect(Access::Github(
+        Api::new(server.uri(), "unused".into()).unwrap(),
+    ));
+    let app = |n: u64| {
+        Stack::new("web")
+            .state(store.clone())
+            .program(move |cx| async move {
+                cx.action("x", n, |v| async move { Ok(v) });
+                cx.action("y", n, |v| async move { Ok(v) });
+                Ok(())
+            })
+    };
+    let opts = Options::stage("prod");
+    app(1).deploy(&opts).await.unwrap();
+    armed.store(true, Ordering::SeqCst);
+    let mark = ops.lock().unwrap().len();
+    assert!(app(2).deploy(&opts).await.is_err());
+    let sent = ops.lock().unwrap()[mark..].to_vec();
+    assert!(
+        sent.windows(4)
+            .any(|w| w == ["release", "claim", "read_locked", "write"]),
+        "{sent:?}"
+    );
+    assert_eq!(sent.last().map(String::as_str), Some("release"));
+    assert!(!refused.load(Ordering::SeqCst));
+    app(3).deploy(&opts).await.unwrap();
+    assert!(!refused.load(Ordering::SeqCst));
 }
