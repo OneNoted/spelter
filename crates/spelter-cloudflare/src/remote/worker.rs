@@ -9,7 +9,6 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use spelter::{Artifact, Error, Found, Identity, Result};
 
-use super::api::Api;
 use super::{Cloudflare, Service};
 use crate::binding::{Allow, Binding, QUEUES_VAR, Secrets, queue_handlers};
 use crate::worker::{WorkerAttrs, WorkerProps};
@@ -79,18 +78,7 @@ pub(crate) fn metadata(
         "compatibility_date": props.compatibility_date,
         "bindings": all.into_values().collect::<Vec<_>>(),
     });
-    if let Some(cpu) = props.cpu_ms {
-        metadata["limits"]["cpu_ms"] = json!(cpu);
-    }
-    if let Some(requests) = props.subrequests {
-        metadata["limits"]["subrequests"] = json!(requests);
-    }
-    if let Some(enabled) = props.logs {
-        metadata["observability"] = json!({
-            "enabled": enabled,
-            "logs": {"enabled": enabled, "persist": enabled, "invocation_logs": false}
-        });
-    }
+    super::limits_and_logs(&mut metadata, props.cpu_ms, props.subrequests, props.logs);
     Ok(metadata)
 }
 
@@ -139,23 +127,12 @@ fn with_secrets(mut metadata: Value, secrets: &Secrets) -> Value {
 }
 
 impl Cloudflare {
-    async fn workers_dev(&self, api: &Api, account: &str) -> Result<String> {
-        #[derive(Deserialize)]
-        struct Subdomain {
-            subdomain: String,
-        }
-        let found: Subdomain = api
-            .get(&format!("/accounts/{account}/workers/subdomain"))
-            .await?;
-        Ok(found.subdomain)
-    }
-
     pub(crate) async fn worker_url(&self, name: &str, public: bool) -> Result<Option<String>> {
         if !public {
             return Ok(None);
         }
         let account = self.account_id()?;
-        let subdomain = self.workers_dev(self.api().await?, &account).await?;
+        let subdomain = super::account_subdomain(self.api().await?, &account).await?;
         Ok(Some(format!("https://{name}.{subdomain}.workers.dev")))
     }
 

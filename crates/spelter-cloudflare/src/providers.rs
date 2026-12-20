@@ -130,6 +130,13 @@ impl Standing for Secret {
     }
 }
 
+fn manages(r: &spelter::Inspection<'_>) -> spelter::Description {
+    spelter::Description {
+        access: Some(serde_json::json!({ "manages": r.props })),
+        ..Default::default()
+    }
+}
+
 async fn local_plan<R: Standing>(request: Planning<'_, R>) -> Result<Forecast<R>> {
     let forecast = request.forecast();
     Ok(match request.props {
@@ -168,10 +175,7 @@ macro_rules! managed_provider {
             }
 
             fn describe(&self, r: &spelter::Inspection<'_>) -> spelter::Description {
-                spelter::Description {
-                    access: Some(serde_json::json!({ "manages": r.props })),
-                    ..Default::default()
-                }
+                manages(r)
             }
 
             fn physical_key(
@@ -269,10 +273,7 @@ lookup_provider!(SearchInstance, crate::remote::find_search_instance);
 
 impl Provider<Consumer> for Cloudflare {
     fn describe(&self, r: &spelter::Inspection<'_>) -> spelter::Description {
-        spelter::Description {
-            access: Some(serde_json::json!({ "manages": r.props })),
-            ..Default::default()
-        }
+        manages(r)
     }
 
     fn physical_key(
@@ -348,21 +349,7 @@ lookup_provider!(Secret, crate::remote::find_secret);
 
 impl<B: Bindings<Worker>> Provider<Worker<B>> for Cloudflare {
     fn describe(&self, r: &spelter::Inspection<'_>) -> spelter::Description {
-        let mut description = spelter::Description::default();
-        match r.props["module"]["digest"].as_str() {
-            Some(digest) => {
-                description.artifacts.insert("module".into(), digest.into());
-            }
-            None => description.unpinned.push("module".into()),
-        }
-        let mut access = serde_json::Map::new();
-        for field in ["public", "crons", "events"] {
-            if let Some(value) = r.props.get(field) {
-                access.insert(field.into(), value.clone());
-            }
-        }
-        description.access = Some(serde_json::Value::Object(access));
-        description
+        crate::remote::worker_description(r, &["public", "crons", "events"], "module", None)
     }
 
     fn observation(&self) -> spelter::Observation {

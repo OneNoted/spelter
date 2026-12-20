@@ -262,7 +262,12 @@ fn split_bindings(
     (vars, resources)
 }
 
-fn worker_description(r: &spelter::Inspection<'_>, fields: &[&str]) -> spelter::Description {
+pub(crate) fn worker_description(
+    r: &spelter::Inspection<'_>,
+    fields: &[&str],
+    code: &str,
+    assets: Option<&str>,
+) -> spelter::Description {
     let mut access = serde_json::Map::new();
     for &field in fields {
         if let Some(value) = r.props.get(field) {
@@ -273,10 +278,10 @@ fn worker_description(r: &spelter::Inspection<'_>, fields: &[&str]) -> spelter::
         access: Some(serde_json::Value::Object(access)),
         ..Default::default()
     };
-    for key in ["bundle", "assets"] {
+    for key in std::iter::once(code).chain(assets) {
         if let Some(digest) = r.props[key]["digest"].as_str() {
             description.artifacts.insert(key.into(), digest.into());
-        } else if key == "bundle" || !r.props[key].is_null() {
+        } else if key == code || !r.props[key].is_null() {
             description.unpinned.push(key.into());
         }
     }
@@ -319,18 +324,7 @@ impl WorkerScriptProps {
             "compatibility_date":self.compatibility_date,
             "bindings":bindings,
         });
-        if let Some(cpu) = self.cpu_ms {
-            metadata["limits"]["cpu_ms"] = json!(cpu);
-        }
-        if let Some(requests) = self.subrequests {
-            metadata["limits"]["subrequests"] = json!(requests);
-        }
-        if let Some(enabled) = self.logs {
-            metadata["observability"] = json!({
-                "enabled": enabled,
-                "logs": {"enabled": enabled, "persist": enabled, "invocation_logs": false}
-            });
-        }
+        limits_and_logs(&mut metadata, self.cpu_ms, self.subrequests, self.logs);
         metadata
     }
 
@@ -353,21 +347,45 @@ impl WorkerScriptProps {
     }
 }
 
+fn limits_and_logs(
+    metadata: &mut Value,
+    cpu_ms: Option<u32>,
+    subrequests: Option<u32>,
+    logs: Option<bool>,
+) {
+    if let Some(cpu) = cpu_ms {
+        metadata["limits"]["cpu_ms"] = json!(cpu);
+    }
+    if let Some(requests) = subrequests {
+        metadata["limits"]["subrequests"] = json!(requests);
+    }
+    if let Some(enabled) = logs {
+        metadata["observability"] = json!({
+            "enabled": enabled,
+            "logs": {"enabled": enabled, "persist": enabled, "invocation_logs": false}
+        });
+    }
+}
+
+async fn account_subdomain(api: &Api, account: &str) -> Result<String> {
+    #[derive(Deserialize)]
+    struct Subdomain {
+        subdomain: String,
+    }
+    let found: Subdomain = api
+        .get(&format!("/accounts/{account}/workers/subdomain"))
+        .await?;
+    Ok(found.subdomain)
+}
+
 impl Service {
     async fn check_subdomain(&self, api: &Api, expected: &str) -> Result<()> {
-        #[derive(Deserialize)]
-        struct Account {
-            subdomain: String,
-        }
         if !valid_label(expected) {
             return Err(Error::invalid(
                 "expected the account label before .workers.dev",
             ));
         }
-        let account: Account = api
-            .get(&format!("/accounts/{}/workers/subdomain", self.account_id))
-            .await?;
-        if account.subdomain != expected {
+        if account_subdomain(api, &self.account_id).await? != expected {
             return Err(Error::conflict(
                 "the account's workers.dev subdomain differs from the declared preview target",
             ));
@@ -535,7 +553,12 @@ impl Provider<WorkerScript> for Cloudflare {
     }
 
     fn describe(&self, r: &spelter::Inspection<'_>) -> spelter::Description {
-        worker_description(r, &["resources", "logs", "workers_dev_subdomain"])
+        worker_description(
+            r,
+            &["resources", "logs", "workers_dev_subdomain"],
+            "bundle",
+            Some("assets"),
+        )
     }
     fn physical_key(&self, id: Identity<'_>, props: &WorkerScriptProps) -> Result<String> {
         let service = props.service(id);
