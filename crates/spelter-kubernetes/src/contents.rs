@@ -135,6 +135,7 @@ pub(crate) fn acting(finalizers: &[String], deleting: bool) -> Vec<String> {
 pub(crate) fn held(marks: Option<&str>, ours: &str) -> Option<String> {
     let ours = crate::object::stack_mark(Some(ours));
     crate::object::stack_mark(marks).held_by_another(
+        crate::object::WRITES,
         ours.stack.as_deref().unwrap_or_default(),
         ours.stage.as_deref().unwrap_or_default(),
     )

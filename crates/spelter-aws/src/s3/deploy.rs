@@ -7,7 +7,7 @@ use aws_sdk_s3::types::{
 use spelter::prelude::*;
 use spelter::{
     Apply, Delete, Error, Evidence, Forecast, Found, Identity, NameOptions, Observe, Planning,
-    Provider, Verdict, judge, may_write,
+    Provider, Verdict, judge,
 };
 
 use super::{Bucket, BucketAttrs, BucketProps};
@@ -308,13 +308,7 @@ impl Provider<Bucket> for Aws {
             }
         } else {
             let actual = tags(self, &name).await?;
-            let confirmed = request.attrs.is_some();
-            if !may_write(
-                &evidence(&actual),
-                request.expected,
-                request.identity,
-                confirmed,
-            ) {
+            if !request.may_write(&evidence(&actual)) {
                 return Err(Error::conflict(format!("no longer own bucket {name}")));
             }
             if actual != desired {
@@ -356,12 +350,7 @@ impl Provider<Bucket> for Aws {
             return Ok(());
         }
         let found = evidence(&tags(self, &name).await?);
-        if !may_write(
-            &found,
-            request.expected,
-            request.identity,
-            request.attrs.is_some(),
-        ) {
+        if !request.may_write(&found) {
             return Err(Error::conflict(format!("no longer own bucket {name}")));
         }
         if request.props.force_destroy {

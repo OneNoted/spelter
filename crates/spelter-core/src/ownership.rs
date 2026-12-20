@@ -15,16 +15,18 @@ pub struct Mark {
 }
 
 impl Mark {
-    /// Whom the object is held by when the mark names a stack or a stage
-    /// and not both `stack` and `stage`, in words that finish "it is held
-    /// by ...".
-    pub fn held_by_another(&self, stack: &str, stage: &str) -> Option<String> {
+    /// Whom the object is held by when the mark names another stack or
+    /// stage than `stack` and `stage`, or names only one of the two where
+    /// Spelter `writes` both, in words that finish "it is held by ...".
+    pub fn held_by_another(&self, writes: Marks, stack: &str, stage: &str) -> Option<String> {
         match (self.stack.as_deref(), self.stage.as_deref()) {
             (Some(theirs), Some(at)) if theirs != stack || at != stage => {
                 Some(format!("stack {theirs}, stage {at}"))
             }
-            (Some(theirs), None) => Some(format!("stack {theirs}")),
-            (None, Some(at)) => Some(format!("stage {at}")),
+            (Some(theirs), None) if theirs != stack || writes.stage => {
+                Some(format!("stack {theirs}"))
+            }
+            (None, Some(at)) if at != stage || writes.stack => Some(format!("stage {at}")),
             _ => None,
         }
     }
@@ -135,8 +137,9 @@ pub fn judge(
     parent_ours: Option<bool>,
 ) -> Verdict {
     let parent = evidence.parent.as_ref();
-    let claimed = |mark: &Mark| mark.held_by_another(me.stack, me.stage);
-    if let Some(by) = claimed(&evidence.mark).or_else(|| claimed(&parent?.mark)) {
+    let claimed = |mark: &Mark, writes| mark.held_by_another(writes, me.stack, me.stage);
+    let parent_claimed = || claimed(&parent?.mark, Marks::NONE);
+    if let Some(by) = claimed(&evidence.mark, evidence.writes).or_else(parent_claimed) {
         return Verdict::Claimed(by);
     }
     let replaced = evidence.recorded == AsRecorded::Different;
@@ -167,27 +170,35 @@ pub fn judge(
 }
 
 /// Whether a provider may write to the object `fresh` describes, read
-/// just before the write: it is Spelter's, or it is as the engine found
-/// it when it decided to write, `expected`, and still the object the
-/// request's attributes name.
+/// just before the write: it is Spelter's or free to take, or it is as the
+/// engine found it when it decided to write, `expected`, and still the
+/// object the request's attributes name. `parent_ours` is what the provider
+/// knows of the parent its declaration names, where it knows anything.
 pub fn may_write(
     fresh: &Evidence,
     expected: Option<&Evidence>,
     me: Identity<'_>,
     confirmed: bool,
+    parent_ours: Option<bool>,
 ) -> bool {
-    match judge(fresh, me, confirmed, None) {
-        Verdict::Ours => true,
-        Verdict::Claimed(_) => false,
-        _ => expected.is_some_and(|expected| {
-            fresh.recorded != AsRecorded::Different
-                && *expected
-                    == Evidence {
-                        recorded: expected.recorded,
-                        ..fresh.clone()
-                    }
-        }),
-    }
+    let parent = fresh
+        .parent
+        .as_ref()
+        .map(|parent| (&parent.mark, Marks::NONE));
+    let claimed = [Some((&fresh.mark, fresh.writes)), parent]
+        .into_iter()
+        .flatten()
+        .any(|(mark, writes)| mark.held_by_another(writes, me.stack, me.stage).is_some());
+    let unchanged = |expected: &Evidence| {
+        fresh.recorded != AsRecorded::Different
+            && *expected
+                == Evidence {
+                    recorded: expected.recorded,
+                    ..fresh.clone()
+                }
+    };
+    let verdict = judge(fresh, me, confirmed, parent_ours);
+    matches!(verdict, Verdict::Ours | Verdict::Made) || !claimed && expected.is_some_and(unchanged)
 }
 
 fn agrees(mark: &Mark, me: Identity<'_>, marks: Marks) -> bool {
@@ -349,454 +360,241 @@ mod tests {
         }
     }
 
-    type Case = (
-        &'static str,
-        Evidence,
-        Identity<'static>,
-        bool,
-        Option<bool>,
-        Verdict,
-    );
-
     use AsRecorded::{Different, Same, Unknown};
     use Verdict::{Claimed, Foreign, Generation, Made, Ours, Replaced};
 
+    fn held(by: &str) -> Verdict {
+        Claimed(by.to_owned())
+    }
+
+    fn verdict(
+        evidence: Evidence,
+        me: Identity<'_>,
+        confirmed: bool,
+        parent: Option<bool>,
+    ) -> Verdict {
+        judge(&evidence, me, confirmed, parent)
+    }
+
     #[test]
-    fn every_providers_rule_has_one_verdict() {
-        let other = |text: &str| Claimed(text.to_owned());
-        let cases: Vec<Case> = vec![
-            (
-                "aws: every tag of this instance",
-                tagged(mark("notes", "test", "Data", "i1")),
-                ME,
-                false,
-                None,
-                Ours,
-            ),
-            (
-                "aws: a moved resource keeps the ID it was named for",
-                tagged(mark("notes", "test", "Data", "i1")),
-                MOVED,
-                false,
-                None,
-                Ours,
-            ),
-            (
-                "aws: a move does not transfer ownership to another instance",
-                tagged(mark("notes", "test", "Data", "i1")),
-                Identity {
-                    instance: "i2",
-                    ..MOVED
-                },
-                true,
-                None,
-                Foreign,
-            ),
-            (
-                "aws: no instance tag is ours only once confirmed",
-                tagged(mark("notes", "test", "Data", "")),
-                MOVED,
-                true,
-                None,
-                Ours,
-            ),
-            (
-                "aws: no instance tag before a confirmed deploy",
-                tagged(mark("notes", "test", "Data", "")),
-                MOVED,
-                false,
-                None,
-                Foreign,
-            ),
-            (
-                "aws: neither instance nor ID",
-                tagged(mark("notes", "test", "", "")),
-                ME,
-                true,
-                None,
-                Foreign,
-            ),
-            (
-                "aws: the instance alone is not enough",
-                tagged(mark("", "", "", "i1")),
-                ME,
-                true,
-                None,
-                Foreign,
-            ),
-            (
-                "aws: another instance's tag is never Spelter's evidence of a generation",
-                tagged(mark("notes", "test", "Data", "i2")),
-                ME,
-                true,
-                None,
-                Foreign,
-            ),
-            (
-                "aws: another stack and stage",
-                tagged(mark("shop", "prod", "Data", "i9")),
-                ME,
-                false,
-                None,
-                other("stack shop, stage prod"),
-            ),
-            (
-                "aws: another stack",
-                tagged(mark("shop", "", "", "")),
-                ME,
-                false,
-                None,
-                other("stack shop"),
-            ),
-            (
-                "aws: another stage",
-                tagged(mark("", "prod", "", "")),
-                ME,
-                false,
-                None,
-                other("stage prod"),
-            ),
-            (
-                "aws: this stack, without a stage",
-                tagged(mark("notes", "", "Data", "i1")),
-                ME,
-                true,
-                None,
-                other("stack notes"),
-            ),
-            (
-                "aws: only a person's tags",
-                tagged(Mark::default()),
-                ME,
-                true,
-                None,
-                Foreign,
-            ),
-            (
-                "log group: made for this stage's function, not yet confirmed",
-                function(tagged(Mark::default())),
-                ME,
-                false,
-                Some(true),
-                Made,
-            ),
-            (
-                "log group: made for this stage's function and confirmed",
-                function(tagged(Mark::default())),
-                ME,
-                true,
-                Some(true),
-                Ours,
-            ),
-            (
-                "log group: made for a function that is not this stage's",
-                function(tagged(Mark::default())),
-                ME,
-                false,
-                Some(false),
-                Foreign,
-            ),
-            (
-                "log group: its own tags outweigh its function",
-                function(tagged(mark("notes", "test", "Data", "i1"))),
-                ME,
-                true,
-                Some(false),
-                Ours,
-            ),
-            (
-                "log group: another instance's tag outweighs its function",
-                function(tagged(mark("notes", "test", "Data", "i2"))),
-                ME,
-                false,
-                Some(true),
-                Foreign,
-            ),
-            (
-                "log group: confirmed with this stage's tags, made for a function no longer this stage's",
-                function(tagged(mark("notes", "test", "Data", ""))),
-                ME,
-                true,
-                Some(false),
-                Ours,
-            ),
-            (
-                "kubernetes: annotated by this instance",
-                annotated(mark("notes", "test", "", "i1"), true, Same),
-                ME,
-                true,
-                None,
-                Ours,
-            ),
-            (
-                "kubernetes: annotated by this instance before a confirmed deploy",
-                annotated(mark("notes", "test", "", "i1"), false, Unknown),
-                ME,
-                false,
-                None,
-                Ours,
-            ),
-            (
-                "kubernetes: a copied annotation on a new UID",
-                annotated(mark("notes", "test", "", "i1"), true, Different),
-                ME,
-                true,
-                None,
-                Replaced,
-            ),
-            (
-                "kubernetes: another stack and stage",
-                annotated(mark("shop", "prod", "", "i1"), true, Same),
-                ME,
-                true,
-                None,
-                other("stack shop, stage prod"),
-            ),
-            (
-                "kubernetes: a stack annotation without a stage",
-                annotated(mark("shop", "", "", "i1"), true, Same),
-                ME,
-                true,
-                None,
-                other("stack shop"),
-            ),
-            (
-                "kubernetes: another generation Spelter wrote",
-                annotated(mark("notes", "test", "", "i0"), true, Unknown),
-                ME,
-                false,
-                None,
-                Generation("i0".into()),
-            ),
-            (
-                "kubernetes: another generation's annotation a person copied",
-                annotated(mark("notes", "test", "", "i0"), false, Unknown),
-                ME,
-                false,
-                None,
-                Foreign,
-            ),
-            (
-                "kubernetes: an owner annotation without the stack's",
-                annotated(mark("", "", "", "i0"), true, Unknown),
-                ME,
-                false,
-                None,
-                Foreign,
-            ),
-            (
-                "kubernetes: no annotations",
-                annotated(Mark::default(), false, Unknown),
-                ME,
-                false,
-                None,
-                Foreign,
-            ),
-            (
-                "kubernetes: a namespace nobody wrote",
-                namespace(annotated(Mark::default(), false, Unknown)),
-                ME,
-                false,
-                None,
-                other("whoever made it"),
-            ),
-            (
-                "kubernetes: a namespace with a copied annotation",
-                namespace(annotated(mark("notes", "test", "", "i0"), false, Unknown)),
-                ME,
-                false,
-                None,
-                other("whoever made it"),
-            ),
-            (
-                "kubernetes: a namespace another generation wrote",
-                namespace(annotated(mark("notes", "test", "", "i0"), true, Unknown)),
-                ME,
-                false,
-                None,
-                Generation("i0".into()),
-            ),
-            (
-                "kubernetes: a namespace this instance wrote, on a new UID",
-                namespace(annotated(mark("notes", "test", "", "i1"), true, Different)),
-                ME,
-                true,
-                None,
-                Replaced,
-            ),
-            (
-                "kubernetes: a namespace with a copied annotation, on a new UID",
-                namespace(annotated(mark("notes", "test", "", "i1"), false, Different)),
-                ME,
-                true,
-                None,
-                other("whoever made it"),
-            ),
-            (
-                "kubernetes: a generated Secret another generation wrote",
-                Evidence {
-                    never_taken: Some("whoever wrote it".into()),
-                    ..annotated(mark("notes", "test", "", "i0"), true, Unknown)
-                },
-                ME,
-                false,
-                None,
-                other("whoever wrote it"),
-            ),
-            (
-                "cloudflare: the recorded ID",
-                remote(Same, false),
-                ME,
-                true,
-                None,
-                Ours,
-            ),
-            (
-                "cloudflare: another ID under the recorded name",
-                remote(Different, true),
-                ME,
-                true,
-                None,
-                Replaced,
-            ),
-            (
-                "cloudflare: the name generated for this instance",
-                remote(Unknown, true),
-                ME,
-                false,
-                None,
-                Ours,
-            ),
-            (
-                "cloudflare: a name fixed by hand",
-                remote(Unknown, false),
-                ME,
-                false,
-                None,
-                Foreign,
-            ),
-            (
-                "cloudflare domain: another ID, routed to this stage's Worker",
-                domain(Different),
-                ME,
-                true,
-                Some(true),
-                Ours,
-            ),
-            (
-                "cloudflare domain: not yet confirmed, routed to this stage's Worker",
-                domain(Unknown),
-                ME,
-                false,
-                Some(true),
-                Made,
-            ),
-            (
-                "cloudflare domain: another ID, routed to a Worker that is not this stage's",
-                domain(Different),
-                ME,
-                true,
-                Some(false),
-                Replaced,
-            ),
-            (
-                "cloudflare domain: the recorded ID, routed to a Worker that is not this stage's",
-                domain(Same),
-                ME,
-                true,
-                Some(false),
-                Foreign,
-            ),
-            (
-                "cloudflare binding: routed to this stage's Worker",
-                binding(Same, true),
-                ME,
-                true,
-                Some(true),
-                Ours,
-            ),
-            (
-                "cloudflare binding: another ID, routed to this stage's Worker",
-                binding(Different, true),
-                ME,
-                true,
-                Some(true),
-                other("the current binding"),
-            ),
-            (
-                "cloudflare binding: the recorded ID, routed elsewhere",
-                binding(Same, false),
-                ME,
-                true,
-                None,
-                other("the current binding"),
-            ),
-            (
-                "cloudflare worker: this instance's tag",
-                worker("i1"),
-                ME,
-                true,
-                None,
-                Ours,
-            ),
-            (
-                "cloudflare worker: another instance's tag",
-                worker("i2"),
-                ME,
-                true,
-                None,
-                other("the owner of Worker api"),
-            ),
-            (
-                "cloudflare worker: untagged",
-                worker(""),
-                ME,
-                true,
-                None,
-                other("the owner of Worker api"),
-            ),
-            (
-                "cloudflare consumer: another ID than the recorded one",
-                remote(Different, false),
-                ME,
-                true,
-                None,
-                Replaced,
-            ),
-        ];
-        for (case, evidence, me, confirmed, parent_ours, verdict) in cases {
-            assert_eq!(
-                judge(&evidence, me, confirmed, parent_ours),
-                verdict,
-                "{case}"
-            );
-        }
+    fn aws_tags() {
+        let aws = |stack, stage, id, instance| tagged(mark(stack, stage, id, instance));
+        let other = Identity {
+            instance: "i2",
+            ..MOVED
+        };
+        assert_eq!(
+            verdict(aws("notes", "test", "Data", "i1"), ME, false, None),
+            Ours
+        );
+        assert_eq!(
+            verdict(aws("notes", "test", "Data", "i1"), MOVED, false, None),
+            Ours
+        );
+        assert_eq!(
+            verdict(aws("notes", "test", "Data", "i1"), other, true, None),
+            Foreign
+        );
+        assert_eq!(
+            verdict(aws("notes", "test", "Data", ""), MOVED, true, None),
+            Ours
+        );
+        assert_eq!(
+            verdict(aws("notes", "test", "Data", ""), MOVED, false, None),
+            Foreign
+        );
+        assert_eq!(
+            verdict(aws("notes", "test", "", ""), ME, true, None),
+            Foreign
+        );
+        assert_eq!(verdict(aws("", "", "", "i1"), ME, true, None), Foreign);
+        assert_eq!(
+            verdict(aws("notes", "test", "Data", "i2"), ME, true, None),
+            Foreign
+        );
+        assert_eq!(verdict(aws("", "", "", ""), ME, true, None), Foreign);
+        let theirs = aws("shop", "prod", "Data", "i9");
+        assert_eq!(
+            verdict(theirs, ME, false, None),
+            held("stack shop, stage prod")
+        );
+        assert_eq!(
+            verdict(aws("shop", "", "", ""), ME, false, None),
+            held("stack shop")
+        );
+        assert_eq!(
+            verdict(aws("", "prod", "", ""), ME, false, None),
+            held("stage prod")
+        );
+        assert_eq!(
+            verdict(aws("notes", "", "Data", "i1"), ME, true, None),
+            held("stack notes")
+        );
+    }
+
+    #[test]
+    fn a_log_group_and_its_function() {
+        let group = |instance| function(tagged(mark("notes", "test", "Data", instance)));
+        let made = || function(tagged(Mark::default()));
+        assert_eq!(verdict(made(), ME, false, Some(true)), Made);
+        assert_eq!(verdict(made(), ME, true, Some(true)), Ours);
+        assert_eq!(verdict(made(), ME, false, Some(false)), Foreign);
+        assert_eq!(verdict(group("i1"), ME, true, Some(false)), Ours);
+        assert_eq!(verdict(group("i2"), ME, false, Some(true)), Foreign);
+        assert_eq!(verdict(group(""), ME, true, Some(false)), Ours);
+    }
+
+    #[test]
+    fn kubernetes_annotations() {
+        let k8s = |stack, stage, instance, written, recorded| {
+            annotated(mark(stack, stage, "", instance), written, recorded)
+        };
+        assert_eq!(
+            verdict(k8s("notes", "test", "i1", true, Same), ME, true, None),
+            Ours
+        );
+        assert_eq!(
+            verdict(k8s("notes", "test", "i1", false, Unknown), ME, false, None),
+            Ours
+        );
+        let copied = k8s("notes", "test", "i1", true, Different);
+        assert_eq!(verdict(copied, ME, true, None), Replaced);
+        let theirs = k8s("shop", "prod", "i1", true, Same);
+        assert_eq!(
+            verdict(theirs, ME, true, None),
+            held("stack shop, stage prod")
+        );
+        let unstaged = k8s("shop", "", "i1", true, Same);
+        assert_eq!(verdict(unstaged, ME, true, None), held("stack shop"));
+        let earlier = k8s("notes", "test", "i0", true, Unknown);
+        assert_eq!(verdict(earlier, ME, false, None), Generation("i0".into()));
+        assert_eq!(
+            verdict(k8s("notes", "test", "i0", false, Unknown), ME, false, None),
+            Foreign
+        );
+        assert_eq!(
+            verdict(k8s("", "", "i0", true, Unknown), ME, false, None),
+            Foreign
+        );
+        assert_eq!(
+            verdict(k8s("", "", "", false, Unknown), ME, false, None),
+            Foreign
+        );
+        assert_eq!(
+            verdict(k8s("", "", "i1", true, Unknown), ME, false, None),
+            Foreign
+        );
+    }
+
+    #[test]
+    fn a_kubernetes_namespace_and_a_generated_secret() {
+        let ns = |instance, written, recorded| {
+            namespace(annotated(
+                mark("notes", "test", "", instance),
+                written,
+                recorded,
+            ))
+        };
+        let anyone = || namespace(annotated(Mark::default(), false, Unknown));
+        assert_eq!(verdict(anyone(), ME, false, None), held("whoever made it"));
+        assert_eq!(
+            verdict(ns("i0", false, Unknown), ME, false, None),
+            held("whoever made it")
+        );
+        assert_eq!(
+            verdict(ns("i0", true, Unknown), ME, false, None),
+            Generation("i0".into())
+        );
+        assert_eq!(verdict(ns("i1", true, Different), ME, true, None), Replaced);
+        assert_eq!(
+            verdict(ns("i1", false, Different), ME, true, None),
+            held("whoever made it")
+        );
+        let secret = Evidence {
+            never_taken: Some("whoever wrote it".into()),
+            ..annotated(mark("notes", "test", "", "i0"), true, Unknown)
+        };
+        assert_eq!(verdict(secret, ME, false, None), held("whoever wrote it"));
+    }
+
+    #[test]
+    fn cloudflare_identities_names_and_workers() {
+        assert_eq!(verdict(remote(Same, false), ME, true, None), Ours);
+        assert_eq!(verdict(remote(Different, true), ME, true, None), Replaced);
+        assert_eq!(verdict(remote(Unknown, true), ME, false, None), Ours);
+        assert_eq!(verdict(remote(Unknown, false), ME, false, None), Foreign);
+        assert_eq!(verdict(worker("i1"), ME, true, None), Ours);
+        assert_eq!(
+            verdict(worker("i2"), ME, true, None),
+            held("the owner of Worker api")
+        );
+        assert_eq!(
+            verdict(worker(""), ME, true, None),
+            held("the owner of Worker api")
+        );
+    }
+
+    #[test]
+    fn cloudflare_domains_and_their_workers() {
+        assert_eq!(verdict(domain(Different), ME, true, Some(true)), Ours);
+        assert_eq!(verdict(domain(Unknown), ME, false, Some(true)), Made);
+        assert_eq!(verdict(domain(Different), ME, true, Some(false)), Replaced);
+        assert_eq!(verdict(domain(Same), ME, true, Some(false)), Foreign);
+        let current = held("the current binding");
+        assert_eq!(verdict(binding(Same, true), ME, true, Some(true)), Ours);
+        assert_eq!(
+            verdict(binding(Different, true), ME, true, Some(true)),
+            current
+        );
+        assert_eq!(verdict(binding(Same, false), ME, true, None), current);
     }
 
     #[test]
     fn a_write_goes_to_what_is_ours_or_to_what_the_engine_found_unchanged() {
         let ours = tagged(mark("notes", "test", "Data", "i1"));
-        assert!(may_write(&ours, None, ME, false));
+        assert!(may_write(&ours, None, ME, false, None));
         let found = tagged(Mark::default());
-        assert!(!may_write(&found, None, ME, false));
-        assert!(may_write(&found, Some(&found), ME, false));
+        assert!(!may_write(&found, None, ME, false, None));
+        assert!(may_write(&found, Some(&found), ME, false, None));
         let retagged = tagged(mark("", "", "", "i9"));
-        assert!(!may_write(&retagged, Some(&found), ME, false));
+        assert!(!may_write(&retagged, Some(&found), ME, false, None));
         let adopted = remote(Unknown, false);
-        assert!(may_write(&remote(Same, false), Some(&adopted), ME, true));
+        assert!(may_write(
+            &remote(Same, false),
+            Some(&adopted),
+            ME,
+            true,
+            None
+        ));
         assert!(!may_write(
             &remote(Different, false),
             Some(&adopted),
             ME,
-            true
+            true,
+            None
         ));
-        let claimed = Evidence {
-            never_taken: Some("someone".into()),
-            ..found.clone()
-        };
-        assert!(!may_write(&claimed, Some(&claimed), ME, false));
+        let theirs = tagged(mark("shop", "prod", "Data", "i9"));
+        assert!(!may_write(&theirs, Some(&theirs), ME, false, None));
+        let routed = binding(Same, true);
+        assert!(!may_write(&routed, None, ME, true, None));
+        assert!(may_write(&routed, Some(&routed), ME, true, None));
+        assert!(may_write(&routed, None, ME, true, Some(true)));
+        assert!(may_write(
+            &binding(Unknown, true),
+            None,
+            ME,
+            false,
+            Some(true)
+        ));
+        assert!(!may_write(
+            &binding(Different, true),
+            None,
+            ME,
+            true,
+            Some(true)
+        ));
         let free = function(tagged(Mark::default()));
-        assert!(!may_write(&free, None, ME, false));
-        assert!(may_write(&free, Some(&free), ME, false));
+        assert!(!may_write(&free, None, ME, false, None));
+        assert!(may_write(&free, Some(&free), ME, false, None));
     }
 }

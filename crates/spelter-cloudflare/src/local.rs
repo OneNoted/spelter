@@ -170,11 +170,22 @@ pub(crate) fn observe<A: DeserializeOwned>(
     };
     let record: Record<A> = serde_json::from_slice(&bytes)
         .map_err(|_| Error::invalid(format!("{} is not a local record", path.display())))?;
-    Ok(Some(if record.owner == owner(identity) {
-        Found::ours(record.attrs)
-    } else {
-        Found::foreign(record.attrs)
-    }))
+    let mut owner = record.owner.rsplitn(3, '/').map(str::to_owned);
+    let (instance, stage, stack) = (owner.next(), owner.next(), owner.next());
+    let evidence = spelter::Evidence {
+        mark: spelter::Mark {
+            stack,
+            stage,
+            instance,
+            ..spelter::Mark::default()
+        },
+        writes: spelter::Marks {
+            id: false,
+            ..spelter::Marks::ALL
+        },
+        ..spelter::Evidence::default()
+    };
+    Ok(Some(Found::new(record.attrs, evidence)))
 }
 
 pub(crate) fn apply<A: Serialize>(kind: &str, identity: Identity<'_>, attrs: &A) -> Result<()> {

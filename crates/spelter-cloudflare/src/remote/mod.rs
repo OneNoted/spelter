@@ -19,8 +19,8 @@ use reqwest::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use spelter::{
-    Apply, Artifact, Delete, Error, ErrorKind, Forecast, Found, Holder, Identity, Observe,
-    Planning, Provider, Result,
+    Apply, Artifact, Delete, Error, ErrorKind, Evidence, Forecast, Found, Identity, Mark, Marks,
+    Observe, Parent, Planning, Provider, Result,
 };
 
 use crate::Binding;
@@ -140,7 +140,7 @@ impl Service {
             .worker(api)
             .await?
             .ok_or_else(|| Error::not_found(format!("there is no Worker {}", self.name)))?;
-        Ok(worker.tags.contains(&self.owner))
+        Ok(self.carries_mark(&owner_mark(worker.tags.iter().map(String::as_str))))
     }
 
     fn conflict(&self) -> Error {
@@ -304,7 +304,7 @@ impl WorkerScriptProps {
         Service {
             account_id: self.account_id.clone(),
             name: self.name.clone(),
-            owner: format!("spelter-owner-{}", id.instance),
+            owner: owner_tag(id),
         }
     }
 
@@ -442,19 +442,51 @@ impl Service {
         Ok(forgot)
     }
 
-    async fn managed(&self, api: &Api) -> Result<Option<ScriptAttrs>> {
-        match self.observe(api).await? {
-            Some(found) if found.holder == Holder::Ours => Ok(Some(found.attrs)),
+    async fn managed(
+        &self,
+        api: &Api,
+        may_write: impl Fn(&Evidence) -> bool,
+    ) -> Result<Option<ScriptAttrs>> {
+        match self.read(api).await? {
+            Some((attrs, evidence)) if may_write(&evidence) => Ok(Some(attrs)),
             Some(_) => Err(self.conflict()),
             None => Ok(None),
         }
     }
 
-    async fn observe(&self, api: &Api) -> Result<Option<Found<ScriptAttrs>>> {
+    fn carries(&self, evidence: &Evidence) -> bool {
+        self.carries_mark(&evidence.mark)
+    }
+
+    fn carries_mark(&self, mark: &Mark) -> bool {
+        mark.instance.as_deref() == self.owner.strip_prefix(OWNER_TAG)
+    }
+
+    async fn parent(&self, api: &Api) -> Result<Parent> {
+        let tags = self.worker(api).await?.map(|worker| worker.tags);
+        Ok(Parent {
+            kind: <WorkerScript as spelter::Resource>::TYPE.to_owned(),
+            address: self.path(),
+            mark: owner_mark(tags.iter().flatten().map(String::as_str)),
+        })
+    }
+
+    async fn read(&self, api: &Api) -> Result<Option<(ScriptAttrs, Evidence)>> {
         let Some(worker) = self.worker(api).await? else {
             return Ok(None);
         };
-        let owned = worker.tags.contains(&self.owner);
+        let evidence = Evidence {
+            mark: owner_mark(worker.tags.iter().map(String::as_str)),
+            writes: Marks {
+                instance: true,
+                ..Marks::NONE
+            },
+            never_taken: Some(format!(
+                "the owner of Worker {} (choose another name or remove the existing script first)",
+                self.name
+            )),
+            ..Evidence::default()
+        };
         let path = self.path();
         let deployments: Deployments = api.get(&format!("{path}/deployments")).await?;
         let (version, digest) = match deployments.deployments.first() {
@@ -497,17 +529,23 @@ impl Service {
             workers_dev: worker.subdomain.enabled,
             preview_urls: worker.subdomain.previews_enabled,
         };
-        Ok(Some(if owned {
-            Found::ours(attrs)
-        } else {
-            Found {
-                attrs,
-                holder: Holder::Claimed(format!(
-                    "the owner of Worker {} (choose another name or remove the existing script first)",
-                    self.name
-                )),
-            }
-        }))
+        Ok(Some((attrs, evidence)))
+    }
+}
+
+pub(crate) const OWNER_TAG: &str = "spelter-owner-";
+
+pub(crate) fn owner_mark<'a>(tags: impl IntoIterator<Item = &'a str>) -> Mark {
+    let mut owners = tags
+        .into_iter()
+        .filter_map(|tag| tag.strip_prefix(OWNER_TAG));
+    let instance = match (owners.next(), owners.next()) {
+        (Some(instance), None) => Some(instance.to_owned()),
+        _ => None,
+    };
+    Mark {
+        instance,
+        ..Mark::default()
     }
 }
 
@@ -609,10 +647,9 @@ impl Provider<WorkerScript> for Cloudflare {
     }
 
     async fn observe(&self, req: Observe<'_, WorkerScript>) -> Result<Option<Found<ScriptAttrs>>> {
-        req.props
-            .service(req.identity)
-            .observe(self.api().await?)
-            .await
+        let service = req.props.service(req.identity);
+        let found = service.read(self.api().await?).await?;
+        Ok(found.map(|(attrs, evidence)| Found::new(attrs, evidence)))
     }
 
     async fn apply(&self, req: Apply<'_, WorkerScript>) -> Result<ScriptAttrs> {
@@ -625,7 +662,8 @@ impl Provider<WorkerScript> for Cloudflare {
             service.check_subdomain(api, subdomain).await?;
         }
         let public = p.workers_dev_subdomain.is_some();
-        let mut current = service.managed(api).await?;
+        let may_write = |evidence: &Evidence| req.may_write(evidence);
+        let mut current = service.managed(api, may_write).await?;
         if let Some(slot) = &self.publication {
             let permit = slot
                 .get()
@@ -641,7 +679,7 @@ impl Provider<WorkerScript> for Cloudflare {
         {
             self.require_general_deploy()?;
             service.set_route(api, false).await?;
-            current = service.managed(api).await?;
+            current = service.managed(api, may_write).await?;
             if current
                 .as_ref()
                 .is_none_or(|a| a.workers_dev || a.preview_urls)
@@ -676,7 +714,7 @@ impl Provider<WorkerScript> for Cloudflare {
                 let jwt = assets.upload(api, &service).await?;
                 metadata["assets"] = json!({"jwt":jwt,"config":{}});
                 let latest = service
-                    .managed(api)
+                    .managed(api, may_write)
                     .await?
                     .ok_or_else(|| Error::conflict("Worker disappeared during asset upload"))?;
                 if latest.version.as_ref() != current.as_ref().and_then(|w| w.version.as_ref())
@@ -698,7 +736,7 @@ impl Provider<WorkerScript> for Cloudflare {
         }
         let deployed = async || {
             service
-                .managed(api)
+                .managed(api, may_write)
                 .await?
                 .filter(|a| a.digest.as_ref() == Some(&digest))
                 .ok_or_else(|| {
@@ -726,7 +764,11 @@ impl Provider<WorkerScript> for Cloudflare {
         self.require_general_deploy()?;
         let api = self.api().await?;
         let service = req.props.service(req.identity);
-        if service.managed(api).await?.is_none() {
+        if service
+            .managed(api, |evidence| req.may_write(evidence))
+            .await?
+            .is_none()
+        {
             return Ok(());
         }
         let domains: Vec<Value> = api

@@ -443,6 +443,11 @@ fn readiness(manifest: &Manifest, object: &DynamicObject) -> Result<bool> {
     Ok(ready)
 }
 
+pub(crate) const WRITES: Marks = Marks {
+    id: false,
+    ..Marks::ALL
+};
+
 pub(crate) fn stack_mark(annotation: Option<&str>) -> Mark {
     let (stack, stage) = match annotation.map(|value| value.rsplit_once('/').ok_or(value)) {
         Some(Ok((stack, stage))) => (Some(stack), Some(stage)),
@@ -467,10 +472,7 @@ pub(crate) fn annotated(object: &DynamicObject, uid: Option<&str>) -> Evidence {
                 && instance.is_some_and(|instance| written_by(object, instance)),
             ..stack_mark(stack)
         },
-        writes: Marks {
-            id: false,
-            ..Marks::ALL
-        },
+        writes: WRITES,
         recorded: match uid {
             None => AsRecorded::Unknown,
             Some(uid) if object.metadata.uid.as_deref() == Some(uid) => AsRecorded::Same,

@@ -200,7 +200,9 @@ impl Release {
             .await
             .map_err(|error| policy.failure.into_inner().unwrap_or(error))?;
         let expected = result.resource::<super::WorkerScript>("Site")?;
-        let live = expected.service.managed(cloud.api().await?).await?;
+        let service = &expected.service;
+        let api = cloud.api().await?;
+        let live = service.managed(api, |found| service.carries(found)).await?;
         if expected.digest.as_deref() != Some(&policy.digest)
             || !live.is_some_and(|a| {
                 a.version.is_some()

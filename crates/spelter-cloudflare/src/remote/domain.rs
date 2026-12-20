@@ -2,7 +2,8 @@ use reqwest::Method;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use spelter::{
-    Apply, Delete, Error, Forecast, Found, Holder, Identity, Observe, Planning, Provider, Result,
+    Apply, AsRecorded, Delete, Error, Evidence, Forecast, Found, Identity, Marks, Observe,
+    Planning, Provider, Result,
 };
 
 use super::{Cloudflare, Service, api::Api, validate_id};
@@ -72,7 +73,7 @@ impl CustomDomainProps {
         &self,
         api: &Api,
         saved: Option<&DomainAttrs>,
-    ) -> Result<Option<Found<DomainAttrs>>> {
+    ) -> Result<Option<(DomainAttrs, Evidence)>> {
         self.validate()?;
         let records: Vec<Record> = api
             .get(&format!("{}?hostname={}", self.path(), self.hostname))
@@ -91,28 +92,43 @@ impl CustomDomainProps {
         if record.id.is_empty() || !record.id.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(Error::invalid("invalid Worker domain ID"));
         }
-        let owned = record.service == self.service.name
+        let routed = record.service == self.service.name
             && record.environment == "production"
-            && record.zone_id == self.zone_id
-            && saved.is_none_or(|a| a.id == record.id)
-            && self.service.owned(api).await?;
+            && record.zone_id == self.zone_id;
+        let parent = if routed {
+            Some(self.service.parent(api).await?)
+        } else {
+            None
+        };
+        let evidence = Evidence {
+            writes: Marks {
+                parent: true,
+                ..Marks::NONE
+            },
+            recorded: match saved {
+                None => AsRecorded::Unknown,
+                Some(saved) if saved.id == record.id => AsRecorded::Same,
+                Some(_) => AsRecorded::Different,
+            },
+            parent,
+            never_taken: Some(format!(
+                "the current binding for {} (choose another hostname or detach the binding first)",
+                self.hostname
+            )),
+            ..Evidence::default()
+        };
         let attrs = DomainAttrs {
             id: record.id,
             url: self.url(),
             enabled: record.enabled,
             previews_enabled: record.previews_enabled,
         };
-        Ok(Some(if owned {
-            Found::ours(attrs)
-        } else {
-            Found {
-                attrs,
-                holder: Holder::Claimed(format!(
-                    "the current binding for {} (choose another hostname or detach the binding first)",
-                    self.hostname
-                )),
-            }
-        }))
+        Ok(Some((attrs, evidence)))
+    }
+
+    fn declares(&self, found: &Evidence) -> Option<bool> {
+        let parent = found.parent.as_ref()?;
+        Some(self.service.carries_mark(&parent.mark))
     }
 
     fn conflict(&self) -> Error {
@@ -150,7 +166,8 @@ impl Provider<CustomDomain> for Cloudflare {
     }
 
     async fn observe(&self, req: Observe<'_, CustomDomain>) -> Result<Option<Found<DomainAttrs>>> {
-        req.props.observe(self.api().await?, req.attrs).await
+        let found = req.props.observe(self.api().await?, req.attrs).await?;
+        Ok(found.map(|(attrs, evidence)| Found::new(attrs, evidence)))
     }
 
     async fn apply(&self, req: Apply<'_, CustomDomain>) -> Result<DomainAttrs> {
@@ -158,10 +175,10 @@ impl Provider<CustomDomain> for Cloudflare {
         let api = self.api().await?;
         let p = req.props;
         match p.observe(api, req.attrs).await? {
-            Some(found) if found.holder != Holder::Ours => return Err(p.conflict()),
-            Some(Found { attrs, .. }) if attrs.enabled && !attrs.previews_enabled => {
-                return Ok(attrs);
+            Some((_, found)) if !req.may_write_under(&found, p.declares(&found)) => {
+                return Err(p.conflict());
             }
+            Some((attrs, _)) if attrs.enabled && !attrs.previews_enabled => return Ok(attrs),
             _ => {}
         }
         if !p.service.owned(api).await? {
@@ -178,8 +195,10 @@ impl Provider<CustomDomain> for Cloudflare {
             })))
             .await?;
         match p.observe(api, req.attrs).await? {
-            Some(found) if found.holder != Holder::Ours => Err(p.conflict()),
-            Some(Found { attrs, .. }) if attrs.enabled && !attrs.previews_enabled => Ok(attrs),
+            Some((_, written)) if !req.may_write_under(&written, p.declares(&written)) => {
+                Err(p.conflict())
+            }
+            Some((attrs, _)) if attrs.enabled && !attrs.previews_enabled => Ok(attrs),
             _ => Err(Error::not_ready(
                 "waiting for Cloudflare to confirm the custom domain",
             )),
@@ -192,7 +211,7 @@ impl Provider<CustomDomain> for Cloudflare {
         let p = req.props;
         let attrs = match p.observe(api, req.attrs).await? {
             None => return Ok(()),
-            Some(found) if found.holder == Holder::Ours => found.attrs,
+            Some((attrs, found)) if req.may_write_under(&found, p.declares(&found)) => attrs,
             Some(_) => return Err(p.conflict()),
         };
         let _: Value = api

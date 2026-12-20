@@ -354,6 +354,36 @@ pub struct Delete<'a, R: Resource> {
     pub expected: Option<&'a spelter_core::Evidence>,
 }
 
+impl<R: Resource> Apply<'_, R> {
+    /// Whether this write may go to the object `fresh` describes, read just
+    /// before the write. See [`may_write`](crate::may_write).
+    pub fn may_write(&self, fresh: &spelter_core::Evidence) -> bool {
+        self.may_write_under(fresh, None)
+    }
+
+    /// [`Apply::may_write`], for an object whose parent the provider knows
+    /// is, or is not, the one its declaration names.
+    pub fn may_write_under(&self, fresh: &spelter_core::Evidence, parent: Option<bool>) -> bool {
+        let confirmed = self.attrs.is_some();
+        spelter_core::may_write(fresh, self.expected, self.identity, confirmed, parent)
+    }
+}
+
+impl<R: Resource> Delete<'_, R> {
+    /// Whether this deletion may go to the object `fresh` describes, read
+    /// just before it. See [`may_write`](crate::may_write).
+    pub fn may_write(&self, fresh: &spelter_core::Evidence) -> bool {
+        self.may_write_under(fresh, None)
+    }
+
+    /// [`Delete::may_write`], for an object whose parent the provider knows
+    /// is, or is not, the one its declaration names.
+    pub fn may_write_under(&self, fresh: &spelter_core::Evidence, parent: Option<bool>) -> bool {
+        let confirmed = self.attrs.is_some();
+        spelter_core::may_write(fresh, self.expected, self.identity, confirmed, parent)
+    }
+}
+
 /// The lifecycle of one kind of resource.
 ///
 /// Every method must be safe to call again after it failed or its answer

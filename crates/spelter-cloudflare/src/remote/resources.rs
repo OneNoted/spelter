@@ -5,8 +5,8 @@ use reqwest::Method;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use spelter::{
-    Apply, Delete, Error, Forecast, Found, Identity, NameOptions, Observe, Planning, PublicAttrs,
-    Resource, Result,
+    Apply, AsRecorded, Delete, Error, Evidence, Forecast, Found, Identity, NameOptions, Observe,
+    Parent, Planning, PublicAttrs, Resource, Result,
 };
 
 use super::Cloudflare;
@@ -71,13 +71,17 @@ pub(crate) trait Remote: Resource {
 
     fn identity(attrs: &PublicAttrs<Self>) -> String;
 
-    fn vouches(
+    fn parent(
         _: &Api,
         _: &str,
         _: &Self::Props,
         _: &PublicAttrs<Self>,
-    ) -> impl Future<Output = Result<bool>> + Send {
-        async { Ok(false) }
+    ) -> impl Future<Output = Result<Option<Parent>>> + Send {
+        async { Ok(None) }
+    }
+
+    fn declares(_: &Self::Props, _: &Parent) -> bool {
+        false
     }
 
     fn address(identity: Identity<'_>, props: &Self::Props) -> String {
@@ -168,27 +172,25 @@ impl Cloudflare {
         Ok(R::forecast(&request, &name, &account, forecast))
     }
 
-    async fn owns<R: Remote>(
+    async fn evidence<R: Remote>(
         api: &Api,
         account: &str,
         identity: Identity<'_>,
         props: &R::Props,
         found: &PublicAttrs<R>,
         recorded: Option<&PublicAttrs<R>>,
-    ) -> Result<bool> {
-        if let Some(recorded) = recorded.filter(|recorded| R::identifies(recorded)) {
-            if R::same(found, recorded) {
-                return Ok(true);
-            }
-            return R::vouches(api, account, props, found).await;
-        }
-        if R::generated(props) && R::found_name(found) == R::name(identity, props) {
-            return Ok(true);
-        }
-        if recorded.is_some_and(|recorded| R::same(found, recorded)) {
-            return Ok(true);
-        }
-        R::vouches(api, account, props, found).await
+    ) -> Result<Evidence> {
+        Ok(Evidence {
+            recorded: match recorded {
+                Some(recorded) if R::same(found, recorded) => AsRecorded::Same,
+                Some(recorded) if R::identifies(recorded) => AsRecorded::Different,
+                _ => AsRecorded::Unknown,
+            },
+            named_for_instance: R::generated(props)
+                && R::found_name(found) == R::name(identity, props),
+            parent: R::parent(api, account, props, found).await?,
+            ..Evidence::default()
+        })
     }
 
     pub(crate) async fn remote_observe<R: Remote>(
@@ -205,7 +207,7 @@ impl Cloudflare {
         let Some(found) = R::find(api, &account, &name, request.attrs).await? else {
             return Ok(None);
         };
-        let owned = Self::owns::<R>(
+        let evidence = Self::evidence::<R>(
             api,
             &account,
             request.identity,
@@ -214,11 +216,7 @@ impl Cloudflare {
             request.attrs,
         )
         .await?;
-        Ok(Some(if owned {
-            Found::ours(found)
-        } else {
-            Found::foreign(found)
-        }))
+        Ok(Some(Found::new(found, evidence)))
     }
 
     pub(crate) async fn remote_apply<R: Remote>(
@@ -238,17 +236,7 @@ impl Cloudflare {
             ))),
             None => R::create(api, &account, &name, request.props).await,
             Some(found) => {
-                if request.adopting {
-                    if request
-                        .attrs
-                        .is_none_or(|recorded| !R::same(&found, recorded))
-                    {
-                        return Err(Error::conflict(format!(
-                            "{} {name} changed since adoption was approved. Plan again",
-                            R::TYPE
-                        )));
-                    }
-                } else if !Self::owns::<R>(
+                let fresh = Self::evidence::<R>(
                     api,
                     &account,
                     request.identity,
@@ -256,10 +244,19 @@ impl Cloudflare {
                     &found,
                     request.attrs,
                 )
-                .await?
-                {
-                    return Err(replaced::<R>(&found, request.attrs)
-                        .unwrap_or_else(|| not_ours::<R>(R::found_name(&found))));
+                .await?;
+                let parent = fresh.parent.as_ref();
+                let declared = parent.map(|parent| R::declares(request.props, parent));
+                if !request.may_write_under(&fresh, declared) {
+                    return Err(if request.adopting {
+                        Error::conflict(format!(
+                            "{} {name} changed since adoption was approved. Plan again",
+                            R::TYPE
+                        ))
+                    } else {
+                        replaced::<R>(&found, request.attrs)
+                            .unwrap_or_else(|| not_ours::<R>(R::found_name(&found)))
+                    });
                 }
                 R::update(api, &account, &name, request.props, found).await
             }
@@ -277,7 +274,7 @@ impl Cloudflare {
         let Some(found) = R::find(api, &account, &name, request.attrs).await? else {
             return Ok(());
         };
-        if !Self::owns::<R>(
+        let fresh = Self::evidence::<R>(
             api,
             &account,
             request.identity,
@@ -285,8 +282,10 @@ impl Cloudflare {
             &found,
             request.attrs,
         )
-        .await?
-        {
+        .await?;
+        let parent = fresh.parent.as_ref();
+        let declared = parent.map(|parent| R::declares(request.props, parent));
+        if !request.may_write_under(&fresh, declared) {
             return Err(replaced::<R>(&found, request.attrs).unwrap_or_else(|| {
                 Error::conflict(format!(
                     "refusing to delete {}: nothing shows that this stack created it. Deploy with --adopt to take it over first, or delete it by hand",
@@ -1142,21 +1141,31 @@ impl Remote for Domain {
         format!("ID {}", attrs.id)
     }
 
-    async fn vouches(
+    async fn parent(
         api: &Api,
         account: &str,
         props: &Self::Props,
         found: &DomainAttrs,
-    ) -> Result<bool> {
+    ) -> Result<Option<Parent>> {
+        if found.worker != props.worker {
+            return Ok(None);
+        }
         let path = format!("/accounts/{account}/workers/workers/{}", found.worker);
         let worker: Value = match api.get(&path).await {
             Ok(worker) => worker,
-            Err(error) if error.kind() == spelter::ErrorKind::NotFound => return Ok(false),
+            Err(error) if error.kind() == spelter::ErrorKind::NotFound => Value::Null,
             Err(error) => return Err(error),
         };
-        Ok(worker["tags"]
-            .as_array()
-            .is_some_and(|tags| tags.iter().any(|tag| tag == &props.owner)))
+        let tags = worker["tags"].as_array().into_iter().flatten();
+        Ok(Some(Parent {
+            kind: crate::worker::TYPE.to_owned(),
+            address: format!("{account}/workers/{}", found.worker),
+            mark: super::owner_mark(tags.filter_map(Value::as_str)),
+        }))
+    }
+
+    fn declares(props: &Self::Props, parent: &Parent) -> bool {
+        parent.mark == super::owner_mark([props.owner.as_str()])
     }
 
     fn found_name(attrs: &DomainAttrs) -> &str {
@@ -1255,7 +1264,12 @@ pub(crate) async fn find_search_instance(
     Ok(all
         .into_iter()
         .find(|instance| &instance.id == name)
-        .map(|instance| Found::foreign(SearchInstanceAttrs { name: instance.id })))
+        .map(|instance| {
+            Found::new(
+                SearchInstanceAttrs { name: instance.id },
+                Evidence::default(),
+            )
+        }))
 }
 
 pub(crate) async fn find_secret(
@@ -1279,9 +1293,10 @@ pub(crate) async fn find_secret(
         .into_iter()
         .find(|secret| secret.name == props.name)
         .map(|secret| {
-            Found::foreign(SecretAttrs {
+            let attrs = SecretAttrs {
                 store_id: props.store_id.clone(),
                 name: secret.name,
-            })
+            };
+            Found::new(attrs, Evidence::default())
         }))
 }

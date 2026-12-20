@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use aws_sdk_cloudwatchlogs::types::LogGroup;
 use spelter::{
     Apply, Delete, Error, Evidence, Forecast, Found, Identity, Mark, Observation, Observe, Parent,
-    Planning, Provider, Result, may_write,
+    Planning, Provider, Result,
 };
 
 use super::{Group, GroupAttrs, GroupProps, MADE_FOR, RETENTION_DAYS};
@@ -235,8 +235,7 @@ impl Provider<Group> for Aws {
                 let arn = arn(&group)?;
                 let current = self::tags(&logs, &arn).await?;
                 let found = evidence(self, props, &current).await?;
-                let confirmed = request.attrs.is_some();
-                if !may_write(&found, request.expected, request.identity, confirmed) {
+                if !request.may_write(&found) {
                     return Err(Error::conflict(format!(
                         "log group {name} changed ownership. Plan again"
                     )));
@@ -308,8 +307,7 @@ impl Provider<Group> for Aws {
             return Ok(());
         };
         let found = evidence(self, request.props, &tags(&logs, &arn(&group)?).await?).await?;
-        let confirmed = request.attrs.is_some();
-        if !may_write(&found, request.expected, request.identity, confirmed) {
+        if !request.may_write(&found) {
             return Err(Error::conflict(format!("no longer own log group {name}")));
         }
         match logs.delete_log_group().log_group_name(name).send().await {

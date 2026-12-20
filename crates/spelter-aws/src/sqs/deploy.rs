@@ -3,7 +3,7 @@ use aws_sdk_lambda::types::ScalingConfig;
 use aws_sdk_sqs::types::QueueAttributeName as Attribute;
 use spelter::{
     Apply, AsRecorded, Delete, Error, Evidence, Forecast, Found, Identity, NameOptions, Observe,
-    Planning, Provider, Result, Verdict, judge, may_write,
+    Planning, Provider, Result, Verdict, judge,
 };
 use std::collections::HashMap;
 
@@ -224,8 +224,7 @@ impl<T: 'static> Provider<Queue<T>> for Aws {
                 .ok_or_else(|| Error::not_ready("waiting for SQS queue URL"))?,
             Some(url) => {
                 let found = queue_evidence(&client, &url).await?;
-                let confirmed = request.attrs.is_some();
-                if !may_write(&found, request.expected, request.identity, confirmed) {
+                if !request.may_write(&found) {
                     return Err(Error::conflict("the queue changed ownership"));
                 }
                 client
@@ -267,8 +266,7 @@ impl<T: 'static> Provider<Queue<T>> for Aws {
         let client = aws_sdk_sqs::Client::new(self.config().await);
         if let Some(url) = url(&client, &name(request.identity, request.props)).await? {
             let found = queue_evidence(&client, &url).await?;
-            let confirmed = request.attrs.is_some();
-            if !may_write(&found, request.expected, request.identity, confirmed) {
+            if !request.may_write(&found) {
                 return Err(Error::conflict("the queue changed ownership"));
             }
             client
@@ -548,8 +546,7 @@ impl Provider<Subscription> for Aws {
                 .ok_or_else(|| Error::invalid("Lambda omitted the mapping UUID"))?
                 .to_owned();
             let found = mapping_evidence(&client, &existing, request.attrs).await?;
-            let confirmed = request.attrs.is_some();
-            if !may_write(&found, request.expected, request.identity, confirmed) {
+            if !request.may_write(&found) {
                 return Err(if request.adopting {
                     Error::conflict("the queue subscription changed before adoption")
                 } else {
@@ -626,8 +623,7 @@ impl Provider<Subscription> for Aws {
                 .uuid()
                 .ok_or_else(|| Error::invalid("Lambda omitted the mapping UUID"))?;
             let found = mapping_evidence(&client, &existing, request.attrs).await?;
-            let confirmed = request.attrs.is_some();
-            if !may_write(&found, request.expected, request.identity, confirmed) {
+            if !request.may_write(&found) {
                 return Err(not_ours(&existing));
             }
             if existing.state() == Some("Deleting") {

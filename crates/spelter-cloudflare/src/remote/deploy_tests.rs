@@ -545,7 +545,7 @@ mod consumers {
     }
 
     #[tokio::test]
-    async fn replacing_a_consumer_at_the_same_script_requires_adoption() {
+    async fn a_replaced_consumer_is_taken_over_only_once_its_record_is_forgotten() {
         let (server, account) = simulator::account().await;
         let state = MemoryState::new();
         let mut options = Options::stage("prod");
@@ -560,9 +560,20 @@ mod consumers {
             .await
             .unwrap_err()
             .to_string();
-        assert!(error.contains("adopt"), "{error}");
-        assert_eq!(account.lock().unwrap().writes.len(), before);
+        assert!(
+            error.contains("ApiJobsConsumer: something else holds its object now"),
+            "{error}"
+        );
         options.adopt = true;
+        let error = prebuilt(deploy(5).deploy(&options))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("something else holds"), "{error}");
+        assert_eq!(account.lock().unwrap().writes.len(), before);
+        prebuilt(deploy(5).forget_state(&options, "ApiJobsConsumer"))
+            .await
+            .unwrap();
         prebuilt(deploy(5).deploy(&options)).await.unwrap();
         let account = account.lock().unwrap();
         let consumer = account.consumers.values().next().unwrap();
@@ -607,6 +618,7 @@ mod consumers {
                 given: &given,
                 prior: None,
                 attrs: Some(&attrs),
+                expected: None,
                 changes: &spelter::Changes::default(),
             })
             .await

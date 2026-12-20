@@ -7,7 +7,7 @@ use reqwest::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use spelter::{Artifact, Error, Found, Identity, Result};
+use spelter::{Artifact, Error, Evidence, Found, Identity, Result};
 
 use super::{Cloudflare, Service};
 use crate::binding::{Allow, Binding, QUEUES_VAR, Secrets, queue_handlers};
@@ -18,7 +18,7 @@ pub(crate) fn script_name(identity: Identity<'_>) -> String {
 }
 
 pub(crate) fn owner_tag(identity: Identity<'_>) -> String {
-    format!("spelter-owner-{}", identity.instance)
+    format!("{}{}", super::OWNER_TAG, identity.instance)
 }
 
 fn service(identity: Identity<'_>, account: &str) -> Service {
@@ -144,10 +144,9 @@ impl Cloudflare {
         let account = self.account_id()?;
         let service = service(identity, &account);
         let api = self.api().await?;
-        let Some(found) = service.observe(api).await? else {
+        let Some((script, evidence)) = service.read(api).await? else {
             return Ok(None);
         };
-        let script = found.attrs;
         let attrs = WorkerAttrs {
             url: self
                 .worker_url(&service.name, props.public && script.workers_dev)
@@ -162,10 +161,7 @@ impl Cloudflare {
             fixtures: None,
             name: service.name,
         };
-        Ok(Some(Found {
-            attrs,
-            holder: found.holder,
-        }))
+        Ok(Some(Found::new(attrs, evidence)))
     }
 
     pub(crate) async fn worker_apply(
@@ -175,6 +171,7 @@ impl Cloudflare {
         allow: Vec<Allow>,
         secrets: &Secrets,
         given_changed: bool,
+        may_write: impl Fn(&Evidence) -> bool,
     ) -> Result<WorkerAttrs> {
         self.require_general_deploy()?;
         let account = self.account_id()?;
@@ -182,7 +179,7 @@ impl Cloudflare {
         let service = service(identity, &account);
         let mut metadata = metadata(identity, props, allow, secrets)?;
         let digest = digest(&metadata, props);
-        let current = service.managed(api).await?;
+        let current = service.managed(api, &may_write).await?;
         metadata["tags"] = json!([service.owner]);
         metadata["annotations"] = json!({"workers/message": format!("spelter:{digest}")});
         let upload = async || {
@@ -205,7 +202,7 @@ impl Cloudflare {
             upload().await?;
         }
         let deployed = service
-            .managed(api)
+            .managed(api, &may_write)
             .await?
             .filter(|a| a.digest.as_ref() == Some(&digest))
             .ok_or_else(|| {
@@ -256,12 +253,16 @@ impl Cloudflare {
     /// Cloudflare refuses to delete a script that still consumes a queue
     /// (code 10064, seen on the service on 2026-12-19) unless the request sets
     /// [`force`](https://developers.cloudflare.com/api/workers/legacy/scripts/methods/delete/).
-    pub(crate) async fn worker_delete(&self, identity: Identity<'_>) -> Result<()> {
+    pub(crate) async fn worker_delete(
+        &self,
+        identity: Identity<'_>,
+        may_write: impl Fn(&Evidence) -> bool,
+    ) -> Result<()> {
         self.require_general_deploy()?;
         let account = self.account_id()?;
         let api = self.api().await?;
         let service = service(identity, &account);
-        if service.managed(api).await?.is_none() {
+        if service.managed(api, may_write).await?.is_none() {
             return Ok(());
         }
         service.delete(api).await
