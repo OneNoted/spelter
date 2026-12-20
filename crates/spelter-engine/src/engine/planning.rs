@@ -368,14 +368,14 @@ impl Engine<'_> {
                 )
                 .await?;
             delete_first |= target.delete_first;
-            if row.is_none() && target.observed().is_some() {
-                change.action = Action::Adopt;
-            }
             adoption = target
                 .observed()
                 .filter(|found| found.verdict != Verdict::Ours)
                 .map(|found| found.attrs.clone());
             change.adopting = adoption.is_some();
+            if row.is_none() && change.adopting {
+                change.action = Action::Adopt;
+            }
             let forecast = self
                 .foresee(
                     identity(&target.instance),

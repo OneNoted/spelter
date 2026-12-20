@@ -18,7 +18,7 @@ use futures_util::future::{BoxFuture, LocalBoxFuture};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use serde_json::Value;
 use spelter_core::{
-    Data, Document, Effect, Error, ErrorKind, Evidence, Hidden, Holder, Identity, Inputs, Observe,
+    Data, Document, Effect, Error, ErrorKind, Evidence, Hidden, Identity, Inputs, Observe,
     Observed, Opaque, Parent, Partial, PlanRequest, Prior, Program, Provider, Resource, Result,
     ResultExt, Row, Sealed, StateStore, Status, Step, Tree, Verdict, judge,
 };
@@ -319,14 +319,14 @@ impl Target {
     }
 
     fn expected(&self) -> Option<&Evidence> {
-        self.found.as_ref()?.evidence.as_ref()
+        self.found.as_ref().map(|found| &found.evidence)
     }
 }
 
 #[derive(Clone)]
 pub(crate) struct Found {
     pub(crate) attrs: Value,
-    pub(crate) evidence: Option<Evidence>,
+    pub(crate) evidence: Evidence,
     pub(crate) verdict: Verdict,
 }
 
@@ -419,24 +419,15 @@ impl crate::Providers {
         request: Observe<'_>,
         generations: &Generations,
     ) -> Result<Option<Found>> {
-        let Some(Observed { attrs, holder }) = observed else {
+        let Some(Observed { attrs, evidence }) = observed else {
             return Ok(None);
         };
-        let (verdict, evidence) = match holder {
-            Holder::Evidence(evidence) => {
-                let parent = evidence.parent.as_ref();
-                let parent_ours = parent
-                    .map(|parent| self.holds(parent, request.identity, generations))
-                    .transpose()?;
-                let confirmed = request.attrs.is_some();
-                let verdict = judge(&evidence, request.identity, confirmed, parent_ours);
-                (verdict, Some(*evidence))
-            }
-            Holder::Ours => (Verdict::Ours, None),
-            Holder::Generation(instance) => (Verdict::Generation(instance), None),
-            Holder::Foreign => (Verdict::Foreign, None),
-            Holder::Claimed(by) => (Verdict::Claimed(by), None),
-        };
+        let parent = evidence.parent.as_ref();
+        let parent_ours = parent
+            .map(|parent| self.holds(parent, request.identity, generations))
+            .transpose()?;
+        let confirmed = request.attrs.is_some();
+        let verdict = judge(&evidence, request.identity, confirmed, parent_ours);
         Ok(Some(Found {
             attrs,
             evidence,

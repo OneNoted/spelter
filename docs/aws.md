@@ -222,8 +222,8 @@ If the recorded UUID is gone, an update looks for mappings from the queue
 to the alias. It recognizes its own stack, stage,
 original or current ID and instance tags. If no mapping exists it creates
 one. A different occupant requires adoption. Check the UUID and owner
-before using `--adopt`. Unlike a queue, a subscription can take over
-a mapping tagged for another stack. A changed UUID stops adoption.
+before using `--adopt`. Like a queue, a subscription never takes over a
+mapping tagged for another stack or stage. A changed UUID stops adoption.
 Removing a recorded subscription deletes only its recorded mapping,
 after checking ownership. A copy with identical tags survives.
 

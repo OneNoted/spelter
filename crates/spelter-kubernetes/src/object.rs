@@ -1297,10 +1297,10 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
         let secrets = self.secret_versions(manifest).await?;
         let holds = admission_holds(&api, manifest, req.identity.instance, &object).await?;
         let attrs = attributes(manifest, &object, secrets.as_deref(), holds)?;
-        Ok(Some(Found {
+        Ok(Some(Found::new(
             attrs,
-            holder: verdict(manifest, &object, req.identity, req.attrs).into(),
-        }))
+            evidence(manifest, &object, req.attrs),
+        )))
     }
 
     async fn plan(&self, req: Planning<'_, R>) -> Result<Forecast<R>> {
@@ -1322,14 +1322,6 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
         }
         let api = self.api(manifest).await?;
         let current = existing(&api, &name).await?;
-        if let (Some(prior), Some(current)) = (req.prior, &current)
-            && verdict(manifest, current, req.identity, Some(prior.attrs)) != Verdict::Ours
-        {
-            return Err(Error::conflict(format!(
-                "{} changed ownership or UID",
-                manifest.key()
-            )));
-        }
         // A planned namespace is not created by dry-run.
         // https://kubernetes.io/docs/reference/using-api/api-concepts/#dry-run
         let waiting_for_ns = current.is_none()
@@ -1459,17 +1451,16 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
         let secrets = secrets.as_deref();
         if let Some(object) = &current {
             let evidence = evidence(manifest, object, req.attrs);
-            let verdict = judge(&evidence, req.identity, req.attrs.is_some(), None);
-            let adopting = req.adopting
-                && evidence.recorded == AsRecorded::Same
-                && matches!(verdict, Verdict::Foreign | Verdict::Generation(_));
-            if !adopting && verdict != Verdict::Ours {
+            if !req.may_write(&evidence) {
                 return Err(Error::conflict(format!(
                     "{} changed ownership or UID",
                     manifest.key()
                 )));
             }
-            if adopting && let Verdict::Generation(earlier) = &verdict {
+            let verdict = judge(&evidence, req.identity, req.attrs.is_some(), None);
+            if req.adopting
+                && let Verdict::Generation(earlier) = &verdict
+            {
                 submit(
                     &api,
                     manifest,
@@ -1555,7 +1546,7 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
         let handover =
             rolling_deployment(manifest) && req.reason == spelter::DeleteReason::MakingWay;
         if let Some(object) = existing(&api, manifest.name()).await? {
-            if verdict(manifest, &object, req.identity, req.attrs) != Verdict::Ours {
+            if !req.may_write(&evidence(manifest, &object, req.attrs)) {
                 return Err(Error::conflict(format!(
                     "refusing to delete {} after an ownership or UID change",
                     manifest.key()

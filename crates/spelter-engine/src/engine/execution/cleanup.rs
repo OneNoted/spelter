@@ -112,7 +112,7 @@ impl Engine<'_> {
             identity,
             props: old.props(),
             attrs: old.attrs(),
-            expected: found.as_ref().and_then(|found| found.evidence.as_ref()),
+            expected: found.as_ref().map(|found| &found.evidence),
         };
         match found.as_ref().map(|found| &found.verdict) {
             Some(Verdict::Ours) => self.recheck_contents(rows, row, request).await?,

@@ -159,7 +159,7 @@ impl Rows<'_> {
                 ));
             }
         }
-        let expected = current.as_ref().and_then(|found| found.evidence.as_ref());
+        let expected = current.as_ref().map(|found| &found.evidence);
         let request = Apply {
             expected: expected.or(request.expected),
             ..request

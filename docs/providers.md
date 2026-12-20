@@ -42,9 +42,11 @@ wiring. Return confirmed attributes. Delete at the recorded address,
 guard against replacements and accept an already missing object.
 Paginate listings fully.
 
-`Error::not_ready` requests a retry. Return a conflict for a failed
-ownership check. Only `request.adopting` authorizes taking ownership of
-an unowned object. Verify its immutable identity before transfer.
+`Error::not_ready` requests a retry. Before a write or a deletion, read
+the object again and call `request.may_write` with what it says; return a
+conflict when it refuses. It allows what is the resource's own, and what
+the engine found and decided to take, adoption included, while it is
+unchanged.
 
 ### Find the object
 
@@ -59,21 +61,30 @@ would go. When the recorded object is missing, Spelter asks again this
 way before recreating it. A different object requires adoption, just as
 on the first deploy. Report what you can see and let Spelter check state.
 
-Distinguish your own object from a foreign occupant. Report stronger
-evidence through [Holder](../crates/spelter-core/src/provider.rs).
+Report what the object says about who holds it as
+[Evidence](../crates/spelter-core/src/ownership.rs), never a verdict:
+Spelter decides from it with `judge`, the same way for every provider.
 Reserving a name does not acquire it. A crash before confirmation can
 require fresh adoption. Never delete an occupant to abandon a reservation.
 
-- `Holder::Generation(instance)` when another instance of this stack and
-  stage wrote it, on evidence a person cannot copy onto another object.
-  Spelter then looks in its state. If the instance belongs to another
-  resource, the plan is refused and names it. If no resource has it, the
-  stack let the object go earlier, and `--adopt` takes it back.
-- `Holder::Claimed(words)` when someone holds it who must not be
-  displaced, such as another stack. The plan is refused with `--adopt` or
-  without. The words finish "it is held by ...". Evidence is needed to
-  take an object, never to refuse one: marks that name another owner are
-  enough to answer this.
+- `mark` and `writes`: the stack, stage, resource ID and instance marks
+  read off the object, and which of them Spelter writes on what it makes.
+  Set `written_by_spelter` only on evidence a person cannot copy onto
+  another object; then another instance of this stack and stage is a
+  generation Spelter looks up in its state: a resource that holds it is
+  named in the refusal, and one no resource holds was let go earlier and
+  `--adopt` takes it back.
+- `recorded`: the object's own ID, UID or creation time against the
+  recorded attributes. `Different` means someone made another object in
+  its place, and Spelter refuses to change or delete it.
+- `named_for_instance`: the name is the one generated for this instance,
+  for a service that keeps no owner on its objects.
+- `parent`: the object belongs to the object its declaration names, such
+  as the function a log group was made for, by kind, address and marks.
+  Spelter checks the parent against its state.
+- `never_taken`: whom the object is held by when it is not this
+  resource's and must not change hands, even with `--adopt`. Marks that
+  name another stack or stage are refused the same way.
 
 ### Planning
 

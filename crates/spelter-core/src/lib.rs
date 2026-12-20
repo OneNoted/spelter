@@ -24,9 +24,9 @@ pub use key::{DataKey, KeySource, WrappedKey};
 pub use naming::{NameOptions, physical_name};
 pub use ownership::{AsRecorded, Evidence, Mark, Marks, Parent, Verdict, judge, may_write};
 pub use provider::{
-    Apply, BoxFuture, Contents, Delete, DeleteReason, Description, Difference, Effect, Holder,
-    Identity, Inside, Inspection, LogLine, LogQuery, LogStream, Observation, Observe, Observed,
-    PlanRequest, Planned, Prior, Program, Provider, Unseen,
+    Apply, BoxFuture, Contents, Delete, DeleteReason, Description, Difference, Effect, Identity,
+    Inside, Inspection, LogLine, LogQuery, LogStream, Observation, Observe, Observed, PlanRequest,
+    Planned, Prior, Program, Provider, Unseen,
 };
 pub use seal::{Opaque, Partial, Seal, Sealed, Veil};
 pub use state::{

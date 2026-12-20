@@ -88,9 +88,14 @@ impl spelter::Provider<Endpoint> for Network {
     ) -> Result<Option<spelter::Found<NetworkAttrs>>> {
         let (version, exists) = *self.0.lock().unwrap();
         Ok(exists.then(|| {
-            spelter::Found::ours(NetworkAttrs {
+            let attrs = NetworkAttrs {
                 address: format!("net-{version}"),
-            })
+            };
+            let named = spelter::Evidence {
+                named_for_instance: true,
+                ..spelter::Evidence::default()
+            };
+            spelter::Found::new(attrs, named)
         }))
     }
     async fn apply(&self, _: spelter::Apply<'_, Endpoint>) -> Result<NetworkAttrs> {

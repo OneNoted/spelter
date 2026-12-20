@@ -78,46 +78,19 @@ pub struct Observe<'a, R: Resource> {
 }
 
 /// What [`Provider::observe`] found in the cloud: the object's attributes,
-/// and who holds it, as far as the object says.
-///
-/// Most providers can tell only "mine or not", and say it with
-/// [`Found::ours`] or [`Found::foreign`]. One that can tell more names the
-/// [`Holder`](spelter_core::Holder): another generation of this stack and
-/// stage, or a holder that must not be displaced. The engine decides from
-/// its state what that means and words the refusal.
+/// and what the object says about who holds it. Report facts only; the
+/// engine decides from them with [`judge`](crate::judge).
 #[derive(Clone, Debug)]
 pub struct Found<A> {
     /// The object's attributes as they are now.
     pub attrs: A,
-    /// Who holds it.
-    pub holder: spelter_core::Holder,
+    pub evidence: spelter_core::Evidence,
 }
 
 impl<A> Found<A> {
-    /// An object and what it says about who holds it, for the engine to
-    /// judge.
+    /// An object and what it says about who holds it.
     pub fn new(attrs: A, evidence: spelter_core::Evidence) -> Self {
-        Found {
-            attrs,
-            holder: spelter_core::Holder::Evidence(Box::new(evidence)),
-        }
-    }
-
-    /// An object the requested generation holds.
-    pub fn ours(attrs: A) -> Self {
-        Found {
-            attrs,
-            holder: spelter_core::Holder::Ours,
-        }
-    }
-
-    /// An object this stack did not create. The engine refuses to take it
-    /// over unless adoption was asked for.
-    pub fn foreign(attrs: A) -> Self {
-        Found {
-            attrs,
-            holder: spelter_core::Holder::Foreign,
-        }
+        Found { attrs, evidence }
     }
 }
 

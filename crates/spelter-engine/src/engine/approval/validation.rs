@@ -95,7 +95,7 @@ impl SavedPlan {
             }
             let id = &resource.id;
             let unpinned = pin.description.unpinned.join(", ");
-            let refusal = if change.adopting || change.action == Action::Adopt {
+            let refusal = if change.adopting {
                 Some("needs explicit ownership transfer before saving a plan".to_owned())
             } else if let Some(field) = super::private_permission(resource, &pin.inputs) {
                 Some(format!(

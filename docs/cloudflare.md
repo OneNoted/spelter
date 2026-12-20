@@ -210,8 +210,8 @@ as after a create whose reply was lost, a generated name decides: it ends
 in the suffix of the instance the engine chose when it planned the create,
 and the engine records that instance in state before it asks for the
 object, so an object found under exactly that name is this resource's. A domain is this stack's when it routes
-to a script that carries its Worker's owner tag, and Worker scripts carry
-that tag. A plan refuses to adopt a foreign `Worker`, `WorkerScript` or
+to the script its declaration names and that script carries the owner tag of
+a Worker this stage holds, and Worker scripts carry that tag. A plan refuses to adopt a foreign `Worker`, `WorkerScript` or
 `CustomDomain`. Choose another script name or hostname, or have the owner
 remove the existing script or binding first. A Worker's `.adopt()` can
 still take over a queue consumer.
@@ -223,9 +223,11 @@ records its account, and one deployed in another account is refused rather
 than left behind.
 
 A queue consumer is identified by its recorded consumer ID. If someone
-replaces it, even with one that delivers to the same script, the plan
-requires `--adopt` to take it over. Deleting the old consumer leaves the
-replacement in place. Before deleting a Worker, the plan checks the
+replaces it, even with one that delivers to the same script, it is
+refused like any object made in place of this stack's: the plan neither
+changes nor deletes it, with `--adopt` or without. To take it over,
+forget the old record with `cargo spelter state delete` and deploy with
+`--adopt`. Before deleting a Worker, the plan checks the
 [account’s queues](https://developers.cloudflare.com/api/queues/methods/list/)
 for consumers still delivering to it. If the plan leaves one in place,
 it names the queue and consumer and refuses before the first deletion.

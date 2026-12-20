@@ -1069,9 +1069,14 @@ impl Provider<Delivery> for Kubernetes {
         if req.attrs.is_none() || !self.loaded(req.props).await? {
             return Ok(None);
         }
-        Ok(Some(Found::ours(DeliveryAttrs {
+        let attrs = DeliveryAttrs {
             reference: req.props.reference.clone(),
-        })))
+        };
+        let loaded = spelter::Evidence {
+            recorded: spelter::AsRecorded::Same,
+            ..spelter::Evidence::default()
+        };
+        Ok(Some(Found::new(attrs, loaded)))
     }
     async fn plan(&self, req: Planning<'_, Delivery>) -> Result<Forecast<Delivery>> {
         let Some(props) = req.props else {

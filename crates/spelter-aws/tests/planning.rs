@@ -29,7 +29,14 @@ const CANARY: &str = "private-wiring-canary";
 
 impl Provider<Probe> for Platform {
     async fn observe(&self, request: Observe<'_, Probe>) -> Result<Option<Found<Published>>> {
-        Ok(request.attrs.cloned().map(Found::ours))
+        let recorded = spelter::Evidence {
+            recorded: spelter::AsRecorded::Same,
+            ..spelter::Evidence::default()
+        };
+        Ok(request
+            .attrs
+            .cloned()
+            .map(|attrs| Found::new(attrs, recorded)))
     }
     async fn apply(&self, request: Apply<'_, Probe>) -> Result<Published> {
         if request.props.revision == 2 {

@@ -14,9 +14,9 @@ use futures::future::BoxFuture;
 use serde_json::{Value, json};
 use spelter_core::{Data, Document, Error, Result, SecretRef, Tree};
 use spelter_engine::{
-    Apply, ApproveAll, Approver, Delete, Deployment, Effect, Engine, Event, Holder, Identity,
-    MemoryState, Observe, Observed, Opaque, Options, Partial, Plan, PlanRequest, Planned, Program,
-    Provider, Providers, Reporter, Row, Runtime, StateStore,
+    Apply, ApproveAll, Approver, Delete, Deployment, Effect, Engine, Event, Evidence, Identity,
+    Mark, Marks, MemoryState, Observe, Observed, Opaque, Options, Partial, Plan, PlanRequest,
+    Planned, Program, Provider, Providers, Reporter, Row, Runtime, StateStore,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -132,17 +132,28 @@ impl Cloud {
     }
 }
 
-fn holder(live: &Stored, identity: &Identity<'_>) -> Holder {
-    let stack = identity.stack;
-    let writer = live.writer.clone().unwrap_or_default();
-    match live.owner.as_deref() {
-        None => Holder::Foreign,
-        Some(owner) if owner == stack && writer == identity.instance => Holder::Ours,
-        Some(owner) if owner == stack || *owner == format!("{stack} (released)") => {
-            Holder::Generation(writer)
-        }
-        Some(owner) if owner.ends_with(" (released)") => Holder::Foreign,
-        Some(owner) => Holder::Claimed(format!("stack {owner}")),
+fn evidence(live: &Stored, identity: &Identity<'_>) -> Evidence {
+    let released = format!("{} (released)", identity.stack);
+    let stack = match live.owner.as_deref() {
+        Some(owner) if owner == released => Some(identity.stack.to_owned()),
+        Some(owner) if owner.ends_with(" (released)") => None,
+        owner => owner.map(str::to_owned),
+    };
+    Evidence {
+        mark: Mark {
+            instance: stack
+                .as_ref()
+                .map(|_| live.writer.clone().unwrap_or_default()),
+            stack,
+            written_by_spelter: true,
+            ..Mark::default()
+        },
+        writes: Marks {
+            stack: true,
+            instance: true,
+            ..Marks::NONE
+        },
+        ..Evidence::default()
     }
 }
 
@@ -310,7 +321,7 @@ impl Provider for Cloud {
             }
             Ok(cloud.widgets.get(&name).map(|live| Observed {
                 attrs: attrs(&name, live.size),
-                holder: holder(live, &request.identity),
+                evidence: evidence(live, &request.identity),
             }))
         })
     }
@@ -616,7 +627,13 @@ impl Provider for Functions {
                 .unwrap()
                 .get(&req.identity.physical_name())
                 .cloned()
-                .map(Observed::ours))
+                .map(|attrs| Observed {
+                    attrs,
+                    evidence: Evidence {
+                        named_for_instance: true,
+                        ..Evidence::default()
+                    },
+                }))
         })
     }
 

@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use spelter::prelude::*;
-use spelter::{Apply, Delete, Found, Identity, Observe, Provider};
+use spelter::{Apply, Delete, Evidence, Found, Identity, Mark, Marks, Observe, Provider};
 
 #[derive(Clone, Default)]
 pub struct Client {
@@ -31,6 +31,20 @@ pub struct ProjectAttrs {
 
 spelter::manages!(Client: Project);
 
+fn evidence(project: &ProjectAttrs) -> Evidence {
+    Evidence {
+        mark: Mark {
+            instance: Some(project.owner.clone()),
+            ..Mark::default()
+        },
+        writes: Marks {
+            instance: true,
+            ..Marks::NONE
+        },
+        ..Evidence::default()
+    }
+}
+
 impl Provider<Project> for Client {
     fn describe(&self, _: &spelter::Inspection<'_>) -> spelter::Description {
         spelter::Description::bindings_only()
@@ -53,13 +67,9 @@ impl Provider<Project> for Client {
 
     async fn observe(&self, req: Observe<'_, Project>) -> Result<Option<Found<ProjectAttrs>>> {
         let projects = self.projects.lock().unwrap();
-        Ok(projects.get(&req.props.slug).cloned().map(|project| {
-            if project.attrs.owner == req.identity.instance {
-                Found::ours(project.attrs)
-            } else {
-                Found::foreign(project.attrs)
-            }
-        }))
+        Ok(projects
+            .get(&req.props.slug)
+            .map(|project| Found::new(project.attrs.clone(), evidence(&project.attrs))))
     }
 
     async fn apply(&self, req: Apply<'_, Project>) -> Result<ProjectAttrs> {
@@ -68,11 +78,7 @@ impl Provider<Project> for Client {
             bail!("project disappeared during update. Plan again");
         }
         if let Some(existing) = projects.get(&req.props.slug)
-            && existing.attrs.owner != req.identity.instance
-            && (!req.adopting
-                || req
-                    .attrs
-                    .is_none_or(|observed| observed.owner != existing.attrs.owner))
+            && !req.may_write(&evidence(&existing.attrs))
         {
             bail!("project ownership changed");
         }
@@ -93,7 +99,7 @@ impl Provider<Project> for Client {
     async fn delete(&self, req: Delete<'_, Project>) -> Result<()> {
         let mut projects = self.projects.lock().unwrap();
         if let Some(existing) = projects.get(&req.props.slug)
-            && existing.attrs.owner != req.identity.instance
+            && !req.may_write(&evidence(&existing.attrs))
         {
             bail!("refusing to delete a foreign project");
         }

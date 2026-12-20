@@ -325,12 +325,12 @@ impl Engine<'_> {
                 &resource.id,
             )?;
             let verdict = target.observed().map(|found| &found.verdict);
-            now.action = match (&row, verdict) {
-                (None, Some(_)) => Action::Adopt,
-                (None, None) => Action::Create,
+            now.adopting = verdict.is_some_and(|verdict| *verdict != Verdict::Ours);
+            now.action = match (&row, now.adopting) {
+                (None, true) => Action::Adopt,
+                (None, false) => Action::Create,
                 _ => action,
             };
-            now.adopting = verdict.is_some_and(|verdict| *verdict != Verdict::Ours);
             if decided.adoption.is_some() && !now.adopting {
                 return Err(Error::conflict("the adoption target changed. Plan again"));
             }
@@ -473,6 +473,9 @@ impl Engine<'_> {
         let since = self.started(resource, action);
         let (transition, attrs) = match &target {
             Some(target) => {
+                let ours = target
+                    .observed()
+                    .filter(|found| found.verdict == Verdict::Ours);
                 let generation = Attempt {
                     secret_inputs: resource.secret_inputs(),
                     instance: instance.to_owned(),
@@ -481,10 +484,7 @@ impl Engine<'_> {
                     destination: planned.destination.clone(),
                     version: provider.version(),
                     inputs: sealed.clone(),
-                    attrs: target
-                        .observed()
-                        .filter(|found| found.verdict == Verdict::Ours)
-                        .map(|found| found.attrs.clone()),
+                    attrs: ours.map(|found| found.attrs.clone()),
                     upstream: upstream.clone(),
                 };
                 let attrs = (decided.adoption.as_ref())

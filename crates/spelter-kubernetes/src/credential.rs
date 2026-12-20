@@ -187,6 +187,17 @@ impl Kubernetes {
 }
 
 #[cfg(not(spelter_function))]
+fn attributes(props: &RandomSecretProps, secret: &DynamicObject) -> Result<RandomSecretAttrs> {
+    let uid = secret
+        .uid()
+        .ok_or_else(|| Error::invalid("missing Secret UID"))?;
+    Ok(RandomSecretAttrs {
+        name: props.name.clone(),
+        uid,
+    })
+}
+
+#[cfg(not(spelter_function))]
 impl Provider<RandomSecret> for Kubernetes {
     fn describe(&self, request: &spelter::Inspection<'_>) -> spelter::Description {
         spelter::Description {
@@ -239,40 +250,19 @@ impl Provider<RandomSecret> for Kubernetes {
         &self,
         req: Observe<'_, RandomSecret>,
     ) -> Result<Option<Found<RandomSecretAttrs>>> {
-        let found = self.judged(req.identity, req.props, req.attrs).await?;
-        let Some((secret, verdict)) = found else {
-            return Ok(None);
-        };
-        let uid = secret
-            .uid()
-            .ok_or_else(|| Error::invalid("missing Secret UID"))?;
-        let attrs = RandomSecretAttrs {
-            name: req.props.name.clone(),
-            uid,
-        };
-        Ok(Some(Found {
-            attrs,
-            holder: verdict.into(),
-        }))
+        let found = self.generated(req.props, req.attrs).await?;
+        found
+            .map(|(secret, evidence)| Ok(Found::new(attributes(req.props, &secret)?, evidence)))
+            .transpose()
     }
 
     async fn apply(&self, req: Apply<'_, RandomSecret>) -> Result<RandomSecretAttrs> {
         let name = &req.props.name;
-        if let Some(found) = self
-            .observe(Observe::<RandomSecret> {
-                identity: req.identity,
-                props: req.props,
-                attrs: req.attrs,
-            })
-            .await?
-        {
-            return match found {
-                Found {
-                    attrs,
-                    holder: spelter::Holder::Ours,
-                } => Ok(attrs),
-                _ => Err(Error::conflict("will not take over a Secret")),
-            };
+        if let Some((secret, evidence)) = self.generated(req.props, req.attrs).await? {
+            if !req.may_write(&evidence) {
+                return Err(Error::conflict("will not take over a Secret"));
+            }
+            return attributes(req.props, &secret);
         }
         if req.prior.is_some() || req.attrs.is_some() {
             bail!("generated Secret {name} disappeared. Restore it or rotate to a new name");
@@ -336,10 +326,10 @@ impl Provider<RandomSecret> for Kubernetes {
     }
 
     async fn delete(&self, req: Delete<'_, RandomSecret>) -> Result<()> {
-        let Some((secret, verdict)) = self.judged(req.identity, req.props, req.attrs).await? else {
+        let Some((secret, evidence)) = self.generated(req.props, req.attrs).await? else {
             return Ok(());
         };
-        if verdict != Verdict::Ours {
+        if !req.may_write(&evidence) {
             return Err(Error::conflict("refusing to delete an unowned Secret"));
         }
         let root = Root::of("", "Secret", &secret.metadata, &secret.data, false);
