@@ -180,7 +180,7 @@ impl Kubernetes {
     ) -> Result<Option<(DynamicObject, Verdict)>> {
         let found = self.generated(props, attrs).await?;
         Ok(found.map(|(secret, evidence)| {
-            let verdict = judge(&evidence, identity, attrs.is_some(), None);
+            let verdict = judge(&evidence, identity, attrs.is_some(), None).verdict;
             (secret, verdict)
         }))
     }

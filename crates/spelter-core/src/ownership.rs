@@ -117,12 +117,21 @@ pub enum Verdict {
     Generation(String),
     /// Nobody Spelter knows of. Adoption takes it over.
     Foreign,
-    /// Another object under the name of the one state recorded. Adoption
-    /// takes it over.
-    Replaced,
     /// Someone who must not be displaced, with adoption or without, in
     /// words that finish "it is held by ...".
     Claimed(String),
+}
+
+/// Who holds the object found, and whether it is the one state recorded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Judged {
+    pub verdict: Verdict,
+    /// State recorded another object at this address, and that one is
+    /// gone: [`AsRecorded::Different`]. Never with [`Verdict::Ours`] or
+    /// [`Verdict::Made`]: Spelter clears an object's recorded identity
+    /// before it makes a new one at its address, so marks on an object
+    /// made in another's place were copied.
+    pub replaced: bool,
 }
 
 /// Who holds the object `evidence` describes, for the generation `me`.
@@ -135,6 +144,18 @@ pub enum Verdict {
 /// still name it or it is the object state recorded ([`AsRecorded::Same`]),
 /// and [`Verdict::Foreign`] otherwise.
 pub fn judge(
+    evidence: &Evidence,
+    me: Identity<'_>,
+    confirmed: bool,
+    parent_ours: Option<bool>,
+) -> Judged {
+    let verdict = verdict(evidence, me, confirmed, parent_ours);
+    let replaced = evidence.recorded == AsRecorded::Different
+        && !matches!(verdict, Verdict::Ours | Verdict::Made);
+    Judged { verdict, replaced }
+}
+
+fn verdict(
     evidence: &Evidence,
     me: Identity<'_>,
     confirmed: bool,
@@ -160,13 +181,11 @@ pub fn judge(
                 Verdict::Made
             };
         }
-        _ if replaced => Verdict::Replaced,
+        _ if replaced => Verdict::Foreign,
         _ => by_marks(evidence, me, confirmed),
     };
     match (verdict, &evidence.never_taken) {
-        (Verdict::Foreign | Verdict::Replaced | Verdict::Generation(_), Some(by)) => {
-            Verdict::Claimed(by.clone())
-        }
+        (Verdict::Foreign | Verdict::Generation(_), Some(by)) => Verdict::Claimed(by.clone()),
         (verdict, _) => verdict,
     }
 }
@@ -192,7 +211,7 @@ pub fn may_write(
                     ..fresh.clone()
                 }
     };
-    let verdict = judge(fresh, me, confirmed, parent_ours);
+    let verdict = verdict(fresh, me, confirmed, parent_ours);
     matches!(verdict, Verdict::Ours | Verdict::Made) || !claimed && expected.is_some_and(unchanged)
 }
 
@@ -353,7 +372,7 @@ mod tests {
     }
 
     use AsRecorded::{Different, Same, Unknown};
-    use Verdict::{Claimed, Foreign, Generation, Made, Ours, Replaced};
+    use Verdict::{Claimed, Foreign, Generation, Made, Ours};
 
     fn held(by: &str) -> Verdict {
         Claimed(by.to_owned())
@@ -365,7 +384,25 @@ mod tests {
         confirmed: bool,
         parent: Option<bool>,
     ) -> Verdict {
+        let judged = judge(&evidence, me, confirmed, parent);
+        assert!(!judged.replaced, "{judged:?}");
+        judged.verdict
+    }
+
+    fn judged(
+        evidence: Evidence,
+        me: Identity<'_>,
+        confirmed: bool,
+        parent: Option<bool>,
+    ) -> Judged {
         judge(&evidence, me, confirmed, parent)
+    }
+
+    fn replaced(verdict: Verdict) -> Judged {
+        Judged {
+            verdict,
+            replaced: true,
+        }
     }
 
     #[test]
@@ -429,7 +466,10 @@ mod tests {
         assert_eq!(verdict(stripped(Same), ME, true, None), Ours);
         assert_eq!(verdict(stripped(Same), ME, false, None), Foreign);
         assert_eq!(verdict(stripped(Unknown), ME, true, None), Foreign);
-        assert_eq!(verdict(stripped(Different), ME, true, None), Replaced);
+        assert_eq!(
+            judged(stripped(Different), ME, true, None),
+            replaced(Foreign)
+        );
         let elsewhere = Evidence {
             recorded: Same,
             ..aws("shop", "prod", "", "")
@@ -454,7 +494,12 @@ mod tests {
             Ours
         );
         let copied = k8s("notes", "test", "i1", true, Different);
-        assert_eq!(verdict(copied, ME, true, None), Replaced);
+        assert_eq!(judged(copied, ME, true, None), replaced(Foreign));
+        let restored = k8s("notes", "test", "i0", true, Different);
+        assert_eq!(
+            judged(restored, ME, true, None),
+            replaced(Generation("i0".into()))
+        );
         let theirs = k8s("shop", "prod", "i1", true, Same);
         assert_eq!(
             verdict(theirs, ME, true, None),
@@ -505,10 +550,13 @@ mod tests {
             verdict(ns("i0", true, Unknown), ME, false, None),
             Generation("i0".into())
         );
-        assert_eq!(verdict(ns("i1", true, Different), ME, true, None), Replaced);
         assert_eq!(
-            verdict(ns("i1", false, Different), ME, true, None),
-            held("whoever made it")
+            judged(ns("i1", true, Different), ME, true, None),
+            replaced(Foreign)
+        );
+        assert_eq!(
+            judged(ns("i1", false, Different), ME, true, None),
+            replaced(held("whoever made it"))
         );
         let secret = Evidence {
             never_taken: Some("whoever wrote it".into()),
@@ -520,7 +568,10 @@ mod tests {
     #[test]
     fn cloudflare_identities_names_and_workers() {
         assert_eq!(verdict(remote(Same, false), ME, true, None), Ours);
-        assert_eq!(verdict(remote(Different, true), ME, true, None), Replaced);
+        assert_eq!(
+            judged(remote(Different, true), ME, true, None),
+            replaced(Foreign)
+        );
         assert_eq!(verdict(remote(Unknown, true), ME, false, None), Ours);
         assert_eq!(verdict(remote(Unknown, false), ME, false, None), Foreign);
         assert_eq!(verdict(worker("i1"), ME, true, None), Ours);
@@ -536,16 +587,25 @@ mod tests {
 
     #[test]
     fn cloudflare_domains_and_their_workers() {
-        assert_eq!(verdict(domain(Different), ME, true, Some(true)), Ours);
+        assert_eq!(
+            judged(domain(Different), ME, true, Some(true)),
+            Judged {
+                verdict: Ours,
+                replaced: false
+            }
+        );
         assert_eq!(verdict(domain(Unknown), ME, false, Some(true)), Made);
-        assert_eq!(verdict(domain(Different), ME, true, Some(false)), Replaced);
+        assert_eq!(
+            judged(domain(Different), ME, true, Some(false)),
+            replaced(Foreign)
+        );
         assert_eq!(verdict(domain(Same), ME, true, Some(false)), Ours);
         assert_eq!(verdict(domain(Unknown), ME, false, Some(false)), Foreign);
         let current = held("the current binding");
         assert_eq!(verdict(binding(Same, true), ME, true, Some(true)), Ours);
         assert_eq!(
-            verdict(binding(Different, true), ME, true, Some(true)),
-            current
+            judged(binding(Different, true), ME, true, Some(true)),
+            replaced(current.clone())
         );
         assert_eq!(verdict(binding(Same, false), ME, true, None), current);
     }

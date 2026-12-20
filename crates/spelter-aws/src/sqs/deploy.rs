@@ -252,7 +252,7 @@ impl<T: 'static> Provider<Queue<T>> for Aws {
         };
         // CreateQueue may return an existing queue for matching attributes.
         let made = queue_evidence(&client, &url).await?;
-        if judge(&made, request.identity, false, None) != Verdict::Ours {
+        if judge(&made, request.identity, false, None).verdict != Verdict::Ours {
             return Err(Error::conflict(
                 "SQS returned a queue without the expected ownership tags",
             ));
@@ -311,7 +311,7 @@ async fn mapping(
     }
     for candidate in &found {
         let evidence = mapping_evidence(client, candidate, None).await?;
-        if judge(&evidence, id, false, None) == Verdict::Ours {
+        if judge(&evidence, id, false, None).verdict == Verdict::Ours {
             return Ok(Some(candidate.clone()));
         }
     }

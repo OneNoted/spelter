@@ -273,7 +273,7 @@ impl Provider<Group> for Aws {
 mod tests {
     use super::{GroupAttrs, GroupProps, LogGroup, check, evidence, group_name};
     use crate::ownership::INSTANCE;
-    use spelter::{Identity, Verdict, judge};
+    use spelter::{Identity, Judged, Verdict, judge};
     use std::collections::HashMap;
 
     const I1: Identity<'static> = Identity {
@@ -320,7 +320,7 @@ mod tests {
         let recorded = applied(Some(MADE));
         let verdict = |tags: HashMap<String, String>, confirmed: bool| {
             let evidence = evidence(&tags, &found(MADE), confirmed.then_some(&recorded));
-            judge(&evidence, I1, confirmed, None)
+            judge(&evidence, I1, confirmed, None).verdict
         };
         for confirmed in [false, true] {
             assert_eq!(verdict(tagged(I1.instance), confirmed), Verdict::Ours);
@@ -343,12 +343,25 @@ mod tests {
             let evidence = evidence(&tags(&[]), &found(created), Some(&recorded));
             judge(&evidence, I1, confirmed, None)
         };
-        assert_eq!(verdict(MADE, Some(MADE), true), Verdict::Ours);
-        assert_eq!(verdict(MADE + 1, Some(MADE), true), Verdict::Replaced);
-        assert_eq!(verdict(MADE, Some(MADE), false), Verdict::Foreign);
-        assert_eq!(verdict(MADE, None, true), Verdict::Foreign);
+        let judged = |verdict, replaced| Judged { verdict, replaced };
+        assert_eq!(
+            verdict(MADE, Some(MADE), true),
+            judged(Verdict::Ours, false)
+        );
+        assert_eq!(
+            verdict(MADE + 1, Some(MADE), true),
+            judged(Verdict::Foreign, true)
+        );
+        assert_eq!(
+            verdict(MADE, Some(MADE), false),
+            judged(Verdict::Foreign, false)
+        );
+        assert_eq!(verdict(MADE, None, true), judged(Verdict::Foreign, false));
         let unrecorded = evidence(&tags(&[]), &found(MADE), None);
-        assert_eq!(judge(&unrecorded, I1, true, None), Verdict::Foreign);
+        assert_eq!(
+            judge(&unrecorded, I1, true, None),
+            judged(Verdict::Foreign, false)
+        );
     }
 
     fn props(name: Option<&str>, retention: Option<u32>) -> GroupProps {

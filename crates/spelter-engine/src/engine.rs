@@ -428,7 +428,7 @@ impl crate::Providers {
             .map(|parent| self.holds(parent, request.identity, generations))
             .transpose()?;
         let confirmed = request.attrs.is_some();
-        let verdict = judge(&evidence, request.identity, confirmed, parent_ours);
+        let verdict = judge(&evidence, request.identity, confirmed, parent_ours).verdict;
         Ok(Some(Found {
             attrs,
             evidence,
@@ -1281,11 +1281,11 @@ impl<'e> Engine<'e> {
                 None if self.options.adopt || resource.adopt == Some(true) => Ok(()),
                 None => Err(self.kept_earlier()),
             },
-            Verdict::Foreign | Verdict::Replaced if adopt => Ok(()),
-            Verdict::Foreign | Verdict::Replaced if resource.adopt == Some(false) => Err(
-                Error::conflict("it already exists and adoption is disabled on this resource"),
-            ),
-            Verdict::Foreign | Verdict::Replaced => Err(self.already_exists()),
+            Verdict::Foreign if adopt => Ok(()),
+            Verdict::Foreign if resource.adopt == Some(false) => Err(Error::conflict(
+                "it already exists and adoption is disabled on this resource",
+            )),
+            Verdict::Foreign => Err(self.already_exists()),
             Verdict::Claimed(by) => Err(Error::conflict(format!(
                 "it already exists and is held by {by}, and Spelter takes nothing from that holder, even when asked to adopt"
             ))),

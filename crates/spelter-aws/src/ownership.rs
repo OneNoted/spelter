@@ -55,7 +55,7 @@ mod tests {
         let mut current: BTreeMap<_, _> = tags(first).collect();
         let check = |id, confirmed, current: &BTreeMap<String, String>| {
             let evidence = evidence(|key| current.get(key).map(String::as_str));
-            judge(&evidence, id, confirmed, None) == Verdict::Ours
+            judge(&evidence, id, confirmed, None).verdict == Verdict::Ours
         };
         assert!(check(moved, false, &current));
         assert!(!check(
