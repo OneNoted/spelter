@@ -108,13 +108,17 @@ async fn function_mark(config: &aws_config::SdkConfig, function: &str) -> Result
     }
 }
 
-fn made_for<'a>(props: &'a GroupProps, tags: &HashMap<String, String>) -> Option<&'a str> {
-    let made = tags.get(MADE_FOR);
-    let untagged = !tags.contains_key(ownership::INSTANCE);
-    props
-        .function
-        .as_deref()
-        .filter(|function| untagged && made.is_some_and(|made| made == function))
+fn its_function<'a>(
+    props: &'a GroupProps,
+    applied: bool,
+    tags: &HashMap<String, String>,
+) -> Option<&'a str> {
+    let function = props.function.as_deref()?;
+    let its = match tags.get(MADE_FOR) {
+        Some(made) => made == function,
+        None => applied,
+    };
+    (its && !tags.contains_key(ownership::INSTANCE)).then_some(function)
 }
 
 fn group_evidence(tags: &HashMap<String, String>, function: Option<(&str, Mark)>) -> Evidence {
@@ -131,9 +135,10 @@ fn group_evidence(tags: &HashMap<String, String>, function: Option<(&str, Mark)>
 async fn evidence(
     aws: &Aws,
     props: &GroupProps,
+    applied: bool,
     tags: &HashMap<String, String>,
 ) -> Result<Evidence> {
-    let function = match made_for(props, tags) {
+    let function = match its_function(props, applied, tags) {
         Some(name) => Some((name, function_mark(aws.config().await, name).await?)),
         None => None,
     };
@@ -203,7 +208,7 @@ impl Provider<Group> for Aws {
             return Ok(None);
         };
         let tags = tags(&logs, &arn(&group)?).await?;
-        let evidence = evidence(self, request.props, &tags).await?;
+        let evidence = evidence(self, request.props, request.attrs.is_some(), &tags).await?;
         Ok(Some(Found::new(attrs(&group)?, evidence)))
     }
 
@@ -234,7 +239,7 @@ impl Provider<Group> for Aws {
             Some(group) => {
                 let arn = arn(&group)?;
                 let current = self::tags(&logs, &arn).await?;
-                let found = evidence(self, props, &current).await?;
+                let found = evidence(self, props, request.attrs.is_some(), &current).await?;
                 if !request.may_write(&found) {
                     return Err(Error::conflict(format!(
                         "log group {name} changed ownership. Plan again"
@@ -306,7 +311,8 @@ impl Provider<Group> for Aws {
         let Some(group) = find(&logs, name).await? else {
             return Ok(());
         };
-        let found = evidence(self, request.props, &tags(&logs, &arn(&group)?).await?).await?;
+        let tags = tags(&logs, &arn(&group)?).await?;
+        let found = evidence(self, request.props, request.attrs.is_some(), &tags).await?;
         if !request.may_write(&found) {
             return Err(Error::conflict(format!("no longer own log group {name}")));
         }
@@ -320,7 +326,7 @@ impl Provider<Group> for Aws {
 
 #[cfg(test)]
 mod tests {
-    use super::{GroupProps, MADE_FOR, check, group_evidence, made_for, unclaimed};
+    use super::{GroupProps, MADE_FOR, check, group_evidence, its_function, unclaimed};
     use crate::ownership::INSTANCE;
     use spelter::{Identity, Mark, Verdict, judge};
     use std::collections::HashMap;
@@ -349,11 +355,9 @@ mod tests {
         let tagged = |instance| tags(&[&labelled[..], &[(INSTANCE, instance)]].concat());
         let made = tags(&[(MADE_FOR, "api-abc")]);
         let group = props("/aws/lambda/api-abc", None, Some("api-abc"));
-        let function = |tags: &HashMap<String, String>| {
-            made_for(&group, tags).map(|name| (name, Mark::default()))
-        };
         let verdict = |tags: HashMap<String, String>, confirmed, parent_ours| {
-            let evidence = group_evidence(&tags, function(&tags));
+            let function = its_function(&group, confirmed, &tags);
+            let evidence = group_evidence(&tags, function.map(|name| (name, Mark::default())));
             judge(&evidence, i1, confirmed, parent_ours)
         };
         for confirmed in [false, true] {
@@ -377,12 +381,17 @@ mod tests {
         }
         assert_eq!(verdict(made.clone(), false, Some(true)), Verdict::Made);
         assert_eq!(verdict(made, true, Some(true)), Verdict::Ours);
+        for bare in [tags(&[]), tags(&[("team", "audit")])] {
+            assert_eq!(verdict(bare.clone(), true, Some(true)), Verdict::Ours);
+            assert_eq!(verdict(bare.clone(), true, Some(false)), Verdict::Foreign);
+            assert_eq!(verdict(bare, false, Some(true)), Verdict::Foreign);
+        }
         assert_eq!(verdict(tags(&labelled), true, None), Verdict::Ours);
         assert_eq!(verdict(tags(&labelled), false, None), Verdict::Foreign);
         let bare = props("/aws/lambda/api-abc", None, None);
-        assert!(made_for(&bare, &tags(&[(MADE_FOR, "api-abc")])).is_none());
+        assert!(its_function(&bare, true, &tags(&[(MADE_FOR, "api-abc")])).is_none());
         let instance = tags(&[(MADE_FOR, "api-abc"), (INSTANCE, "i2")]);
-        assert!(made_for(&group, &instance).is_none());
+        assert!(its_function(&group, true, &instance).is_none());
     }
 
     #[test]

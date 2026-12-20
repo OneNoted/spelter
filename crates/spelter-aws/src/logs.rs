@@ -36,12 +36,14 @@ pub struct GroupAttrs {
 /// - It carries no instance tag and its function's deploy made it, tagged
 ///   as made for that function, which is this stage's function. Its
 ///   resource then creates it, as its plan said, by taking it over.
+/// - It carries neither tag, was applied as this instance's before, and
+///   is the group of this stage's function.
 ///
 /// Any other group of the same name is someone else's: one tagged by
 /// another instance, even under the name of this stack's function, one
-/// made for another function, and one that carries only tags a person
-/// put there. Someone else's group is taken over only when adoption is
-/// asked for, and nothing deletes it when its function goes.
+/// made for another function, and one never applied that carries only
+/// tags a person put there. Someone else's group is taken over only when
+/// adoption is asked for, and nothing deletes it when its function goes.
 #[spelter::resource("AWS.Logs.LogGroup", attrs = GroupAttrs, provider = Aws)]
 pub struct Group {
     /// The group's name. Changing it replaces the group.
