@@ -25,8 +25,6 @@ pub(crate) struct Unnamed {
     group: &'static str,
     kind: &'static str,
     when: When,
-    #[allow(dead_code)]
-    why: &'static str,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -42,19 +40,16 @@ pub(crate) static UNNAMED: &[Unnamed] = &[
         group: "",
         kind: "Event",
         when: When::Always,
-        why: "a record of what happened, which expires by itself within the hour",
     },
     Unnamed {
         group: "events.k8s.io",
         kind: "Event",
         when: When::Always,
-        why: "a record of what happened, which expires by itself within the hour",
     },
     Unnamed {
         group: "metrics.k8s.io",
         kind: "*",
         when: When::Always,
-        why: "usage the metrics server reports: views of pods and nodes, not stored objects",
     },
     Unnamed {
         group: "",
@@ -63,7 +58,6 @@ pub(crate) static UNNAMED: &[Unnamed] = &[
             "endpoints.kubernetes.io/managed-by",
             &["endpoint-controller"],
         ),
-        why: "the endpoints controller writes them for a Service with a selector",
     },
     Unnamed {
         group: "discovery.k8s.io",
@@ -75,7 +69,6 @@ pub(crate) static UNNAMED: &[Unnamed] = &[
                 "endpointslicemirroring-controller.k8s.io",
             ],
         ),
-        why: "the endpoint slice controllers write them for a Service, from its selector or its Endpoints",
     },
     Unnamed {
         group: "networking.k8s.io",
@@ -84,7 +77,6 @@ pub(crate) static UNNAMED: &[Unnamed] = &[
             "ipaddress.kubernetes.io/managed-by",
             &["ipallocator.k8s.io"],
         ),
-        why: "the address the API server allocated to a Service, released with it",
     },
     Unnamed {
         group: "apiregistration.k8s.io",
@@ -93,160 +85,72 @@ pub(crate) static UNNAMED: &[Unnamed] = &[
             "kube-aggregator.kubernetes.io/automanaged",
             &["true", "onstart"],
         ),
-        why: "the API service the aggregator registers for a group that definitions serve, removed with the last of them",
     },
     Unnamed {
         group: "coordination.k8s.io",
         kind: "Lease",
         when: When::Controlled,
-        why: "a heartbeat its owner renews",
     },
     Unnamed {
         group: "apps",
         kind: "ControllerRevision",
         when: When::Controlled,
-        why: "the revisions a StatefulSet or a DaemonSet keeps of its template",
     },
     Unnamed {
         group: "",
         kind: "ServiceAccount",
         when: When::Named("default"),
-        why: "the service account Kubernetes gives every namespace",
     },
     Unnamed {
         group: "",
         kind: "ConfigMap",
         when: When::Named("kube-root-ca.crt"),
-        why: "the cluster's certificate authority, which Kubernetes publishes into every namespace",
     },
     Unnamed {
         group: "",
         kind: "Pod",
         when: When::Controlled,
-        why: "a controller makes its pods from a template, and makes them again",
     },
     Unnamed {
         group: "apps",
         kind: "ReplicaSet",
         when: When::Controlled,
-        why: "a Deployment's revisions, which it makes and scales by itself",
     },
     Unnamed {
         group: "batch",
         kind: "Job",
         when: When::Controlled,
-        why: "a CronJob's runs, which it makes on its schedule",
     },
 ];
-
-#[derive(Debug)]
-pub(crate) struct Finalizer {
-    name: &'static str,
-    prefix: bool,
-    #[allow(dead_code)]
-    why: &'static str,
-}
 
 /// Kubernetes' own finalizers: the API server, its controllers, and the
 /// storage sidecars of SIG Storage, as of 1.36. See
 /// <https://kubernetes.io/docs/concepts/overview/working-with-objects/finalizers/>
 /// and <https://kubernetes.io/docs/concepts/storage/persistent-volumes/#storage-object-in-use-protection>.
-pub(crate) static FINALIZERS: &[Finalizer] = &[
-    Finalizer {
-        name: "orphan",
-        prefix: false,
-        why: "the garbage collector leaves what names the object as owner, which a plan does not name",
-    },
-    Finalizer {
-        name: "foregroundDeletion",
-        prefix: false,
-        why: "the garbage collector deletes what names the object as owner first, which a plan names",
-    },
-    Finalizer {
-        name: "kubernetes",
-        prefix: false,
-        why: "the namespace controller deletes what is in a namespace, which a plan names",
-    },
-    Finalizer {
-        name: "kubernetes.io/pvc-protection",
-        prefix: false,
-        why: "keeps a claim while a pod uses it; a plan refuses to wait for a pod it keeps",
-    },
-    Finalizer {
-        name: "kubernetes.io/pv-protection",
-        prefix: false,
-        why: "keeps a volume while a claim is bound to it; a plan refuses to wait for a claim it keeps",
-    },
-    Finalizer {
-        name: "kubernetes.io/pv-controller",
-        prefix: false,
-        why: "the volume controller deletes the storage by the reclaim policy, which a plan reads",
-    },
-    Finalizer {
-        name: "external-provisioner.volume.kubernetes.io/finalizer",
-        prefix: false,
-        why: "the CSI provisioner deletes the storage by the reclaim policy, which a plan reads",
-    },
-    Finalizer {
-        name: "external-attacher/",
-        prefix: true,
-        why: "the CSI attacher detaches the volume from its node",
-    },
-    Finalizer {
-        name: "customresourcecleanup.apiextensions.k8s.io",
-        prefix: false,
-        why: "deletes a definition's custom resources, which a plan names",
-    },
-    Finalizer {
-        name: "service.kubernetes.io/load-balancer-cleanup",
-        prefix: false,
-        why: "the service controller removes the load balancer it made for the Service",
-    },
-    Finalizer {
-        name: "batch.kubernetes.io/job-tracking",
-        prefix: false,
-        why: "the job controller counts the pod before it goes",
-    },
-    Finalizer {
-        name: "resource.kubernetes.io/delete-protection",
-        prefix: false,
-        why: "keeps a device claim while a pod uses it",
-    },
-    Finalizer {
-        name: "networking.k8s.io/service-cidr-finalizer",
-        prefix: false,
-        why: "keeps a service range while an address in it is allocated",
-    },
-    Finalizer {
-        name: "snapshot.storage.kubernetes.io/volumesnapshot-bound-protection",
-        prefix: false,
-        why: "the snapshot controller deletes the content by its deletion policy, which a plan reads",
-    },
-    Finalizer {
-        name: "snapshot.storage.kubernetes.io/volumesnapshot-as-source-protection",
-        prefix: false,
-        why: "keeps a snapshot while a claim is restored from it",
-    },
-    Finalizer {
-        name: "snapshot.storage.kubernetes.io/volumesnapshotcontent-bound-protection",
-        prefix: false,
-        why: "keeps a snapshot's content while its snapshot is bound to it",
-    },
-    Finalizer {
-        name: "snapshot.storage.kubernetes.io/pvc-as-source-protection",
-        prefix: false,
-        why: "keeps a claim while a snapshot is taken of it",
-    },
+pub(crate) static FINALIZERS: &[&str] = &[
+    "orphan",
+    "foregroundDeletion",
+    "kubernetes",
+    "kubernetes.io/pvc-protection",
+    "kubernetes.io/pv-protection",
+    "kubernetes.io/pv-controller",
+    "external-provisioner.volume.kubernetes.io/finalizer",
+    "external-attacher/",
+    "customresourcecleanup.apiextensions.k8s.io",
+    "service.kubernetes.io/load-balancer-cleanup",
+    "batch.kubernetes.io/job-tracking",
+    "resource.kubernetes.io/delete-protection",
+    "networking.k8s.io/service-cidr-finalizer",
+    "snapshot.storage.kubernetes.io/volumesnapshot-bound-protection",
+    "snapshot.storage.kubernetes.io/volumesnapshot-as-source-protection",
+    "snapshot.storage.kubernetes.io/volumesnapshotcontent-bound-protection",
+    "snapshot.storage.kubernetes.io/pvc-as-source-protection",
 ];
 
 fn foreign(finalizers: &[String]) -> impl Iterator<Item = &String> {
     finalizers.iter().filter(|finalizer| {
         !FINALIZERS.iter().any(|known| {
-            if known.prefix {
-                finalizer.starts_with(known.name)
-            } else {
-                *finalizer == known.name
-            }
+            *finalizer == known || (known.ends_with('/') && finalizer.starts_with(known))
         })
     })
 }
