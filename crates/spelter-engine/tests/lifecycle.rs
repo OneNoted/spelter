@@ -410,6 +410,39 @@ fn what_is_not_known_yet_is_shown_as_such_and_the_deploy_stays_within_the_plan()
 }
 
 #[test]
+fn a_deploy_stops_and_asks_when_a_known_value_turns_out_different() {
+    let world = World::new();
+    world.cloud.state().forecasts_stale = true;
+    let app = |size: u32, color: &str| {
+        document(json!([
+            widget("Base", json!({ "size": size })),
+            widget(
+                "User",
+                json!({ "name": "user", "label": color, "size": reference("Base", "size") })
+            ),
+        ]))
+    };
+    world.deploy(&app(1, "red")).unwrap();
+
+    let plan = world.plan(&app(2, "blue")).unwrap();
+    let user = plan.change("User").unwrap();
+    assert_eq!((user.action, user.conditional), (Action::Update, false));
+    let error = world
+        .deploy_with(&app(2, "blue"), &ApprovePlanned)
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        error,
+        "User: stopped before changing it: its actual inputs differ from the approved inputs. Deploy again to see the new plan"
+    );
+    assert_eq!(world.cloud.get("user").unwrap().label, "red");
+
+    world.deploy_with(&app(2, "blue"), &ApproveAll).unwrap();
+    let user = world.cloud.get("user").unwrap();
+    assert_eq!((user.label.as_str(), user.size), ("blue", 2));
+}
+
+#[test]
 fn a_conditional_update_does_nothing_when_the_value_turns_out_unchanged() {
     let world = World::new();
     world.cloud.state().foresees_nothing = true;

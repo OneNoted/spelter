@@ -1,3 +1,5 @@
+mod admit;
+pub use admit::More;
 pub(crate) mod approval;
 mod claims;
 mod contents;
@@ -87,6 +89,7 @@ pub struct Amendment<'a> {
     pub planned: &'a Change,
     /// What it needs now that every value is known.
     pub now: &'a Change,
+    pub more: More,
 }
 
 /// Decides whether a deploy may go ahead.

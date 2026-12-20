@@ -325,7 +325,7 @@ impl Engine<'_> {
                 target: None,
                 renamed_from: None,
                 adopting: false,
-                conditional: action == Action::Noop,
+                conditional: true,
                 props: vec![],
                 grants: vec![],
                 access: None,

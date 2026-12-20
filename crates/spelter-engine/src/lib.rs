@@ -48,8 +48,8 @@ pub use advice::{Advice, Deletion};
 pub use drift::{Drift, DriftReport};
 pub use engine::approval::{AuthorizedEffect, Receipt, SavedPlan};
 pub use engine::{
-    Amendment, ApproveAll, ApprovePlanned, Approver, Deployment, Engine, Event, Options, Reporter,
-    Silent, wording,
+    Amendment, ApproveAll, ApprovePlanned, Approver, Deployment, Engine, Event, More, Options,
+    Reporter, Silent, wording,
 };
 pub use inspection::{
     AccessChange, AccessReport, Explanation, Graph, GraphEdge, GraphNode, ImportUse, Permission,

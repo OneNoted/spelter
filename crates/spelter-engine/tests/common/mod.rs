@@ -41,6 +41,7 @@ pub struct CloudState {
     pub not_ready: HashMap<String, u32>,
     pub exists_passes: Vec<Option<u64>>,
     pub foresees_nothing: bool,
+    pub forecasts_stale: bool,
     pub short_answer: bool,
     pub forecasts_secret: bool,
     pub delete_first: bool,
@@ -348,6 +349,14 @@ impl Provider for Cloud {
                             json!("generated-value"),
                         )))]),
                     )])),
+                    notes: Vec::new(),
+                    takes: Default::default(),
+                });
+            }
+            if let Some(prior) = request.prior.filter(|_| self.state().forecasts_stale) {
+                return Ok(Planned {
+                    effect,
+                    attrs: Tree::from(prior.attrs.clone()),
                     notes: Vec::new(),
                     takes: Default::default(),
                 });

@@ -1,5 +1,6 @@
+use super::super::admit::admit;
 use super::super::{
-    Amendment, Approver, Engine, Event, action_result, can_settle, naming_id, plain_attrs, wording,
+    Amendment, Approver, Engine, Event, action_result, can_settle, naming_id, plain_attrs,
 };
 use super::Rows;
 use crate::graph::Reservation;
@@ -114,16 +115,25 @@ impl Engine<'_> {
                 }
                 return Ok((Action::Noop, Data::from(action_result(row)?.clone())));
             }
-            if planned.action == Action::Noop {
-                let now = Change {
-                    action: Action::Run,
-                    ..planned.clone()
-                };
-                if !approver.amendment(Amendment { planned, now: &now }).await {
-                    return Err(Error::conflict(
-                        "the action's input changed since planning. Plan again",
-                    ));
-                }
+            let now = Change {
+                action: Action::Run,
+                conditional: false,
+                ..planned.clone()
+            };
+            let step = Decided {
+                expect: Some(sealed.clone()),
+                ..decided.clone()
+            };
+            if let Some(more) = admit((planned, decided), (&now, &step))
+                && !approver
+                    .amendment(Amendment {
+                        planned,
+                        now: &now,
+                        more,
+                    })
+                    .await
+            {
+                return Err(more.refusal(planned, &now));
             }
             let since = self.started(resource, Action::Run);
             let generation = Attempt {
@@ -204,7 +214,7 @@ impl Engine<'_> {
             })
         };
 
-        let (action, delete_first, instance) = if let Some(before) = rows.repair {
+        let (action, delete_first, instance, diff) = if let Some(before) = rows.repair {
             let old = &before[&resource.id];
             let current = identity(old.current().instance());
             let key = provider.physical_key(current, &sealed.props)?;
@@ -236,15 +246,14 @@ impl Engine<'_> {
             } else {
                 planned.action
             };
-            (action, false, decided.instance.clone())
+            (action, false, decided.instance.clone(), None)
         } else if let Some(row) = &row
             && can_settle(row, resource)
             && decided.expect.as_ref() != Some(&sealed)
         {
-            let current = identity(row.current().instance());
             let settled = self
                 .settle(
-                    current,
+                    identity(row.current().instance()),
                     provider,
                     row,
                     &veiled,
@@ -265,72 +274,33 @@ impl Engine<'_> {
                 (Action::Replace, _) => self.runtime.random_hex(16)?,
                 _ => row.current().instance().to_owned(),
             };
-            let earlier_delete = settled.delete_first && !decided.delete_first;
-            if settled.action.weight() > planned.action.weight() || earlier_delete {
-                let candidate = Identity {
-                    instance: &instance,
-                    naming_id: naming_id(Some(row), &instance),
-                    ..current
-                };
-                let key = provider.physical_key(candidate, &sealed.props)?;
-                let description = crate::inspection::inspect(
-                    provider,
-                    &sealed,
-                    &key,
-                    planned.destination.as_deref(),
-                );
-                let access = crate::AccessChange::compare(
-                    Some(crate::inspection::previous_access(
-                        row.current(),
-                        Some(resource),
-                    )),
-                    Some(crate::AccessReport::new(resource, &sealed, &description)),
-                    false,
-                    settled.action == Action::Replace,
-                );
-                let mut now = Change {
-                    target: (key != instance).then_some(key),
-                    action: settled.action,
-                    conditional: false,
-                    props: settled.diff.props,
-                    grants: settled.diff.grants,
-                    access,
-                    removals: rows.claims.borrow().removals(
-                        row,
-                        Some(&instance),
-                        resource.on_removal.retains(),
-                        settled.delete_first,
-                    ),
-                    ..planned.clone()
-                };
-                now.describe_generation(provider);
-                let amendment = Amendment { planned, now: &now };
-                if !approver.amendment(amendment).await {
-                    if earlier_delete {
-                        return Err(Error::conflict(
-                            "stopped before changing it: it must delete before replacement. Deploy again to review this order",
-                        ));
-                    }
-                    return Err(Error::conflict(format!(
-                        "stopped before changing it: it needs {}, and the plan showed {}. Deploy again to see the new plan",
-                        wording(settled.action),
-                        wording(planned.action)
-                    )));
-                }
-            }
-            (settled.action, settled.delete_first, instance)
+            (
+                settled.action,
+                settled.delete_first,
+                instance,
+                Some(settled.diff),
+            )
         } else {
             (
                 planned.action,
                 decided.delete_first,
                 decided.instance.clone(),
+                None,
             )
         };
-
-        if matches!(action, Action::Create | Action::Adopt | Action::Replace) {
+        let mut now = Change {
+            action,
+            conditional: false,
+            ..planned.clone()
+        };
+        if let Some(diff) = diff {
+            now.props = diff.props;
+            now.grants = diff.grants;
+        }
+        let target = if matches!(action, Action::Create | Action::Adopt | Action::Replace) {
             let generations = super::super::generations(rows.rows.borrow().values(), document);
-            let target = self
-                .target(
+            Some(
+                self.target(
                     provider,
                     identity(&instance),
                     resource,
@@ -340,29 +310,33 @@ impl Engine<'_> {
                     &generations,
                     None,
                 )
-                .await?;
+                .await?,
+            )
+        } else {
+            None
+        };
+        if let Some(target) = &target {
             if super::super::keeps_credentials(provider) && target.instance != instance {
                 return Err(Error::conflict(
                     "the credential to retire changed after planning. Run cargo spelter plan again",
                 ));
             }
-            let key = provider.physical_key(identity(&target.instance), &sealed.props)?;
             rows.claims.borrow_mut().claim(
                 &resource.kind,
                 &resource.provider,
-                key.clone(),
+                provider.physical_key(identity(&target.instance), &sealed.props)?,
                 &resource.id,
             )?;
-            let action = match (&row, &target.observed) {
+            now.action = match (&row, &target.observed) {
                 (None, Some(_)) => Action::Adopt,
                 (None, None) => Action::Create,
                 _ => action,
             };
-            let adopting = target.observed.as_ref().is_some_and(|obj| !obj.is_ours());
-            if decided.adoption.is_some() && !adopting {
+            now.adopting = target.observed.as_ref().is_some_and(|obj| !obj.is_ours());
+            if decided.adoption.is_some() && !now.adopting {
                 return Err(Error::conflict("the adoption target changed. Plan again"));
             }
-            if adopting && rows.repair.is_some() {
+            if now.adopting && rows.repair.is_some() {
                 let kept = target.observed.as_ref().is_some_and(|found| {
                     matches!(found.holder, spelter_core::Holder::Generation(_))
                 });
@@ -372,27 +346,63 @@ impl Engine<'_> {
                 )));
             }
             if rows.guard.is_some()
-                && (action != planned.action
+                && (now.action != planned.action
                     || target.instance != decided.instance
                     || delete_first != decided.delete_first
-                    || adopting)
+                    || now.adopting)
             {
                 return Err(Error::conflict("target changed between approval and apply"));
             }
-            if adopting && !planned.adopting {
-                let now = Change {
-                    action,
-                    adopting,
-                    conditional: false,
-                    target: (key != target.instance).then(|| key.clone()),
-                    ..planned.clone()
-                };
-                if !approver.amendment(Amendment { planned, now: &now }).await {
-                    return Err(Error::conflict(
-                        "stopped before taking ownership of an existing target. Deploy again to review the adoption",
-                    ));
-                }
+        }
+        let step = Decided {
+            instance: target
+                .as_ref()
+                .map_or_else(|| instance.clone(), |target| target.instance.clone()),
+            delete_first,
+            expect: Some(sealed.clone()),
+            ..decided.clone()
+        };
+        if let Some(more) = admit((planned, decided), (&now, &step)) {
+            let key = provider.physical_key(identity(&step.instance), &sealed.props)?;
+            if let Some(row) = &row {
+                let description = crate::inspection::inspect(
+                    provider,
+                    &sealed,
+                    &key,
+                    planned.destination.as_deref(),
+                );
+                now.access = crate::AccessChange::compare(
+                    Some(crate::inspection::previous_access(
+                        row.current(),
+                        Some(resource),
+                    )),
+                    Some(crate::AccessReport::new(resource, &sealed, &description)),
+                    false,
+                    now.action == Action::Replace,
+                );
+                now.removals = rows.claims.borrow().removals(
+                    row,
+                    Some(&step.instance),
+                    resource.on_removal.retains(),
+                    step.delete_first,
+                );
             }
+            now.target = (key != step.instance).then_some(key);
+            now.describe_generation(provider);
+            if !approver
+                .amendment(Amendment {
+                    planned,
+                    now: &now,
+                    more,
+                })
+                .await
+            {
+                return Err(more.refusal(planned, &now));
+            }
+        }
+        let (action, adopting) = (now.action, now.adopting);
+        if let Some(target) = &target {
+            let key = provider.physical_key(identity(&target.instance), &sealed.props)?;
             if (action != Action::Replace || !decided.delete_first)
                 && (target.observed.is_some() || decided.takes.recheck || !decided.takes.is_empty())
             {

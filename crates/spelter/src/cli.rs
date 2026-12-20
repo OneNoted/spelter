@@ -15,7 +15,8 @@ pub use spelter_cli::DEPLOYER;
 use spelter_cli::{AuthCommand, Cli, Command, SelectionArgs, StateCommand};
 use spelter_core::{Error, Result};
 use spelter_engine::{
-    Action, Amendment, ApprovePlanned, Approver, Event, Paint, Plan, Reporter, Silent, wording,
+    Action, Amendment, ApprovePlanned, Approver, Event, More, Paint, Plan, Reporter, Silent,
+    wording,
 };
 
 use crate::stack::{App, Options};
@@ -243,16 +244,22 @@ fn diagnostic(message: std::fmt::Arguments<'_>) {
 
 fn amended(amendment: &Amendment<'_>) -> String {
     let id = &amendment.now.id;
-    if amendment.now.adopting && !amendment.planned.adopting {
-        format!("{id} would take over an object that already exists, which the plan did not show.")
-    } else if amendment.planned.action == amendment.now.action {
-        format!("{id} now needs deletion before replacement.")
-    } else {
-        format!(
+    match amendment.more {
+        More::Adopts => format!(
+            "{id} would take over an object that already exists, which the plan did not show."
+        ),
+        More::DeletesFirst => format!("{id} now needs deletion before replacement."),
+        More::Action => format!(
             "{id} needs {}, and the plan showed {}. A value it depends on was not known until now.",
             wording(amendment.now.action),
             wording(amendment.planned.action),
-        )
+        ),
+        More::Inputs => format!(
+            "{id} would be given other values than the plan showed. A value it depends on turned out different."
+        ),
+        More::Target => {
+            format!("{id} would now be written to another target than the plan showed.")
+        }
     }
 }
 
@@ -1084,16 +1091,15 @@ mod tests {
             !terminal
                 .amendment(Amendment {
                     planned: &planned,
-                    now: &now
+                    now: &now,
+                    more: More::Action,
                 })
                 .await
         );
         assert!(!terminal.declined.load(Ordering::SeqCst));
-        let says = |planned: &spelter_engine::Change, now: &spelter_engine::Change| {
-            amended(&Amendment { planned, now })
-        };
+        let says = |planned, now, more| amended(&Amendment { planned, now, more });
         assert_eq!(
-            says(&planned, &now),
+            says(&planned, &now, More::Action),
             "Site needs a replacement, and the plan showed an update. A value it depends on was not known until now."
         );
         let created = spelter_engine::Change {
@@ -1105,7 +1111,7 @@ mod tests {
             ..created.clone()
         };
         assert_eq!(
-            says(&created, &adopting),
+            says(&created, &adopting, More::Adopts),
             "Site would take over an object that already exists, which the plan did not show."
         );
         let replaced = spelter_engine::Change {
@@ -1113,7 +1119,7 @@ mod tests {
             ..planned.clone()
         };
         assert_eq!(
-            says(&replaced, &replaced),
+            says(&replaced, &replaced, More::DeletesFirst),
             "Site now needs deletion before replacement."
         );
         let adopted = spelter_engine::Change {
@@ -1127,8 +1133,12 @@ mod tests {
             ..planned.clone()
         };
         assert_eq!(
-            says(&adopted, &replacing),
+            says(&adopted, &replacing, More::Action),
             "Site needs a replacement, and the plan showed an adoption. A value it depends on was not known until now."
+        );
+        assert_eq!(
+            says(&planned, &planned, More::Inputs),
+            "Site would be given other values than the plan showed. A value it depends on turned out different."
         );
     }
 
