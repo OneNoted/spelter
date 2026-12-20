@@ -17,7 +17,7 @@ struct Identity {
     value: String,
 }
 
-async fn identity(audience: &str) -> Result<String> {
+async fn identity(client: Client, audience: String) -> Result<String> {
     let url = Url::parse(&required("ACTIONS_ID_TOKEN_REQUEST_URL")?)?;
     if url.scheme() != "https"
         || !url
@@ -28,10 +28,7 @@ async fn identity(audience: &str) -> Result<String> {
             "expected a GitHub Actions identity endpoint",
         ));
     }
-    let response = Client::builder()
-        .redirect(redirect::Policy::none())
-        .timeout(Duration::from_secs(30))
-        .build()?
+    let response = client
         .get(url)
         .query(&[("audience", audience)])
         .bearer_auth(required("ACTIONS_ID_TOKEN_REQUEST_TOKEN")?)
@@ -76,7 +73,14 @@ async fn run() -> Result<()> {
     let account = required("CLOUDFLARE_ACCOUNT_ID")?;
     required("CLOUDFLARE_ZONE_ID")?;
     let origin = required("SPELTER_STATE_URL")?;
-    let state = D1State::github(&origin, identity(&origin).await?)?;
+    let client = Client::builder()
+        .redirect(redirect::Policy::none())
+        .timeout(Duration::from_secs(30))
+        .build()?;
+    let audience = origin.clone();
+    let state = D1State::github(&origin, move || {
+        Box::pin(identity(client.clone(), audience.clone()))
+    })?;
     let result = release
         .publish(Cloudflare::default(), state, &account)
         .await?;

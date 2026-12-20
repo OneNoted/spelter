@@ -496,6 +496,36 @@ async fn read_only_targets_are_pinned_without_claiming_ownership() {
 }
 
 #[tokio::test]
+async fn a_retry_after_its_outputs_landed_stops_when_a_lookup_changed() {
+    let cloud = Cloud::default();
+    cloud.insert_foreign("shared");
+    let state = MemoryState::new();
+    let app = app(&cloud, &state, |cx| async move {
+        let data = cx.lookup(Widget::new("Shared").name("shared"));
+        Ok(outputs! { size: data.size })
+    });
+    let (_, saved) = app.save_plan(&options()).await.unwrap();
+    apply(&app, &saved).await.unwrap();
+    let landed = app.export_state(&options()).await.unwrap();
+    assert!(landed.outputs.is_some());
+    cloud
+        .0
+        .lock()
+        .unwrap()
+        .widgets
+        .get_mut("shared")
+        .unwrap()
+        .size = 5;
+    let error = apply(&app, &saved).await.unwrap_err().to_string();
+    assert!(
+        error.contains("the stack outputs changed since review. Plan again"),
+        "{error}"
+    );
+    assert_eq!(app.export_state(&options()).await.unwrap(), landed);
+    assert!(cloud.log().is_empty());
+}
+
+#[tokio::test]
 async fn an_import_change_blocks_even_unrelated_writes_before_the_first_call() {
     let state = MemoryState::new();
     let cloud = Cloud::default();

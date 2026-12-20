@@ -175,8 +175,8 @@ def check_lean(crate, module, expected, *, imports=(), native=()):
         checks = subprocess.run(["lean", root / "Checks.lean"], check=False, env=env, text=True, stdout=subprocess.PIPE)
         print(checks.stdout, end="", flush=True)
         checks.check_returncode()
-        reports = re.findall(r"'Spelter\.(\w+)' depends on axioms: \[(.*?)\]", checks.stdout)
-        independent = re.findall(r"'Spelter\.(\w+)' does not depend on any axioms", checks.stdout)
+        reports = re.findall(r"'Spelter\.([\w.]+)' depends on axioms: \[(.*?)\]", checks.stdout)
+        independent = re.findall(r"'Spelter\.([\w.]+)' does not depend on any axioms", checks.stdout)
         actual = {name for name, _ in reports} | set(independent)
         if actual != expected:
             raise SystemExit(f"Lean reports missing {sorted(expected - actual)}, unexpected {sorted(actual - expected)}")
@@ -285,7 +285,8 @@ def proof():
         "wellFormed", "noOrphan", "releaseOnly", "releasedSurvives", "retainedSurvives",
         "protectedCurrent", "retiredExit", "acceptedPath", "recoveryConverges", "recreationNeedsPermission", "availability",
         "editedRetries", "initialSound", "noDestruction", "traceSound", "protectedRow", "splitPath",
-    }, native=("Lifecycle", "Protocol"))
+        "Fence.soundStep", "Fence.noLostUpdate", "Fence.keepsUpdates",
+    }, imports=("Fence",), native=("Lifecycle", "Protocol"))
     check_lean("spelter-engine", "Report", {
         "exactAuthorization", "authorized", "composition", "noPermissionExpansion", "exactCompletion",
         "noReplay", "resumedAuthorization",

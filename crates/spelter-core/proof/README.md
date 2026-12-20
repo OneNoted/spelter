@@ -37,4 +37,14 @@ planner choices or prove Rust or provider behavior. Cross-resource order,
 dependency graphs, cycles, renames across rows, saved plans and concurrency
 are outside this proof. Simulation does not test concurrent deploys,
 delayed visibility of writes, secret handling or client wiring. Locks
-have separate tests.
+have separate tests. [Fence](Fence.lean) covers D1. Writes, claims and
+releases are requests that can land late or never, other clients claim,
+write and release, and an operator can unlock at any time. A deploy sends
+at most one claim per lock ID, writes only under an ID a read showed it
+holds, and after a write that got no answer releases that ID before it
+claims a new one. Every write that changes the stage was then computed
+from what the stage held. Two examples lose an update when an ID is read
+again without being released, and when an ID is claimed twice. A claim
+that lands after the deploy released its IDs and stopped leaves the stage
+locked under an ID nobody holds. Nothing is written under it, and the
+model says nothing about that lock.

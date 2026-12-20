@@ -414,6 +414,7 @@ impl Engine<'_> {
                 key: self.runtime.record.clone(),
                 repair: true,
                 outputs: None,
+                leaves: None,
                 rows,
                 document,
                 decided,

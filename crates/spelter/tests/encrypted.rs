@@ -827,6 +827,28 @@ async fn a_saved_plan_does_not_install_a_key_over_state_written_after_review() -
 }
 
 #[tokio::test]
+async fn a_saved_apply_retried_after_its_outputs_landed_keeps_a_generated_secret() -> Result<()> {
+    let root = std::env::temp_dir().join(format!("spelter-retried-{}", std::process::id()));
+    let app = Stack::new("vault")
+        .state(LocalState::new(&root))
+        .state_key(Secret::new([7; 32]))
+        .program(|cx| async move {
+            let generated = cx.add(Password::new("First").label("First"));
+            Ok(outputs! { value: generated.password })
+        });
+    let (_, saved) = app.save_plan(&options()).await?;
+    app.apply_saved(&saved, saved.digest(), false).await?;
+    let state = LocalState::new(&root);
+    let landed = state.outputs("vault", "unit").await?;
+    assert!(landed.is_some());
+    let (_, retry) = app.apply_saved(&saved, saved.digest(), false).await?;
+    assert!(retry.requested.is_empty() && retry.effects.is_empty());
+    assert_eq!(state.outputs("vault", "unit").await?, landed);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn first_protection_is_atomic_and_missing_records_stop_all_writes() -> Result<()> {
     let root = tempfile::tempdir()?;
     let cloud = Cloud::default();

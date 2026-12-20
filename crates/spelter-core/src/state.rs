@@ -1100,6 +1100,8 @@ impl StateArchive {
 /// archive or nothing for clear). Release sends the same three values.
 /// The server must check ownership atomically with each mutation, including
 /// release, and reject superseded writers even after another acquisition.
+/// A write whose outcome the writer did not learn must not land after a
+/// later write. Retire the fence it carried before writing again.
 /// A dedicated locked database session can itself serve as the fence.
 pub trait StateStore: Send + Sync + 'static {
     /// Public address of the exact state store for a saved deployment.

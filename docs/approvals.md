@@ -115,7 +115,8 @@ a replacement that would take over an existing target. Saved plans refuse
 that transfer. Ordinary plans can still show conditional work.
 
 `plan --out` saves the closed document, deployment executable digest, state
-address, base row digests and removal policies, imported values' digest, secret fingerprints,
+address, base row digests and removal policies, the stack outputs' digest,
+imported values' digest, secret fingerprints,
 sealed inputs and source locations. Each authorized operation binds the
 resource, generation, action, provider, destination, physical target,
 input and access digests, and replacement ordering. Provider-reported
@@ -133,7 +134,8 @@ provider must verify that the bytes it uses actually match.
 stage and works out each reviewed step again at its reviewed identity,
 observing the targets again. A step that would now do more, such as
 another action, another target or other inputs, stops the deployment
-before any write. Before the first checkpoint, it also compares the
+before any write. Stack outputs written by someone else since review
+stop the apply. Before the first checkpoint, it also compares the
 displayed changes, including changes to protection and retention. It
 checks all remaining operations before starting writes and checks
 individual effects again at dispatch.
@@ -146,7 +148,9 @@ still enforce ownership and concurrency at the service.
 
 A retry recognizes state checkpointed under the same approval. Keep the
 same plan, executable, state and artifacts. An effect that lost its
-acknowledgement can run again. A confirmed create or update that later
+acknowledgement can run again. If an earlier attempt already wrote the
+stack outputs and a lookup they use now returns another value, the retry
+stops and asks you to plan again, because the review showed the old value. A confirmed create or update that later
 drifts needs a fresh review. Never erase state to get past a conflict.
 
 The receipt lists earlier writes with durable confirmations in `previous`,

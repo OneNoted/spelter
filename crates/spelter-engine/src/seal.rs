@@ -1,5 +1,5 @@
 use serde_json::Value;
-use spelter_core::{Data, Hidden, Inputs, Opaque, Partial, Result, Seal, Sealed, Tree};
+use spelter_core::{Data, Document, Hidden, Inputs, Opaque, Partial, Result, Seal, Sealed, Tree};
 
 use crate::runtime::Runtime;
 
@@ -89,6 +89,15 @@ fn veil(value: &Partial, runtime: &Runtime, location: Location<'_>) -> Result<Ve
 
 pub(crate) fn seal(value: &Partial, runtime: &Runtime) -> Result<Veiled> {
     veil(value, runtime, Location::Outputs)
+}
+
+pub(crate) fn recorded(
+    document: &Document,
+    values: &Partial,
+    runtime: &Runtime,
+) -> Result<Option<Option<Sealed>>> {
+    let recorded = !document.resources.is_empty() || !document.outputs.is_empty();
+    Ok(settled(&seal(values, runtime)?).map(|sealed| recorded.then_some(sealed)))
 }
 
 pub(crate) fn seal_inputs(

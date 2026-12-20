@@ -12,7 +12,15 @@ impl SavedPlan {
             sha256: String,
             review: Review,
         }
-        let Envelope { sha256, review } = serde_json::from_value(value.clone())?;
+        let Envelope { sha256, review } =
+            serde_json::from_value(value.clone()).map_err(|error| {
+                let saved = value["review"]["executable"].as_str();
+                if saved.is_some_and(|saved| executable().is_ok_and(|this| this != saved)) {
+                    another_build()
+                } else {
+                    error.into()
+                }
+            })?;
         let mut plan = Self {
             sha256,
             review,

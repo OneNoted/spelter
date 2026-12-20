@@ -250,6 +250,7 @@ struct Review {
     destroy: bool,
     sources: Sources,
     base: BTreeMap<String, Baseline>,
+    outputs: String,
     imports: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     key: Option<spelter_core::WrappedKey>,
@@ -588,6 +589,7 @@ impl Engine<'_> {
             destroy: self.options.destroying,
             sources: Sources::new(),
             base,
+            outputs: fingerprint(&work.outputs)?,
             imports: fingerprint(&work.imports.iter().collect::<Vec<_>>())?,
             key: work.key.clone(),
             first_key: plan.first_key,
@@ -636,9 +638,12 @@ impl Engine<'_> {
         let document = saved.document()?;
         self.check_key(&document)?;
         document.check_closed()?;
-        if self.state.address()? != saved.state() || executable()? != saved.review.executable {
+        if executable()? != saved.review.executable {
+            return Err(another_build());
+        }
+        if self.state.address()? != saved.state() {
             return Err(Error::conflict(
-                "the state backend or provider executable changed since review",
+                "the state backend changed since review. Plan again",
             ));
         }
         let lock = self.state.lock(&document.stack, &document.stage).await?;
@@ -692,6 +697,13 @@ impl Engine<'_> {
             return Err(Error::conflict("deployment context changed since review"));
         }
         let (previous, untouched) = saved.check_base(&work.rows)?;
+        let stored = fingerprint(&work.outputs)?;
+        if !saved.is_partial() && stored != review.outputs {
+            let finished = plan.is_noop() && work.migration.is_none();
+            if !finished || work.leaves.as_ref().map(fingerprint).transpose()? != Some(stored) {
+                return Err(outputs_changed());
+            }
+        }
         if untouched && plan.changes.len() != review.changes.len() {
             return Err(Error::conflict(
                 "the locked plan has a different set of changes",
@@ -743,6 +755,7 @@ impl Engine<'_> {
                 digest: saved.sha256.clone(),
                 previous,
                 requested,
+                outputs: review.outputs.clone(),
             }),
             completed: RefCell::default(),
         })
@@ -847,6 +860,17 @@ struct Approval {
     digest: String,
     previous: Vec<AuthorizedEffect>,
     requested: Vec<AuthorizedEffect>,
+    outputs: String,
+}
+
+fn another_build() -> Error {
+    Error::conflict(
+        "this plan was saved by another build of this program. Plan again with this build",
+    )
+}
+
+fn outputs_changed() -> Error {
+    Error::conflict("the stack outputs changed since review. Plan again")
 }
 
 #[derive(Default)]
@@ -887,6 +911,12 @@ impl Ledger {
         Ok(())
     }
 
+    pub(super) fn may_replace_outputs(&self, stored: &Option<Sealed>) -> Result<()> {
+        match &self.approval {
+            Some(approval) if fingerprint(stored)? != approval.outputs => Err(outputs_changed()),
+            _ => Ok(()),
+        }
+    }
     pub(super) fn record(&self, operation: AuthorizedEffect) {
         self.completed.borrow_mut().push(operation);
     }
@@ -896,6 +926,7 @@ impl Ledger {
             digest,
             previous,
             requested,
+            ..
         } = self.approval.unwrap_or_default();
         Receipt {
             approval: digest,

@@ -34,8 +34,10 @@ is a complete example. Use the same pinned SDK revision for the app
 and the publisher. On the trusted Linux runner, run
 [`scripts/ci-lean`](../scripts/ci-lean) before the publisher step to install
 the [Worker policy’s Lean toolchain](../crates/spelter-cloudflare/proof).
-The job needs `id-token: write`. The publisher gets a
-short-lived token with the state Worker's origin as audience. The Worker
+The job needs `id-token: write`. For every request to the
+state Worker the publisher asks GitHub for a new short-lived token with
+the Worker's origin as audience, since the Worker refuses one older than
+five minutes. The Worker
 checks [GitHub's signing keys and identity claims](https://docs.github.com/en/actions/reference/security/oidc)
 including the immutable repository and owner IDs, workflow path, branch,
 event and environment. Pull requests cannot use that identity. Protect
@@ -71,6 +73,13 @@ and finish the same operation before resuming.
 An active deploy holds a random lock ID. Every write and release checks
 the ID. A crash can leave a lock behind. Confirm the old process has
 stopped before unlocking. A stale ID cannot release a newer lock.
+After a write that got no answer, the deploy gives up its lock ID and
+takes the stage under a new one before it writes again. If another
+deploy took or changed the stage meanwhile, the deploy stops. The lock
+ID in messages can change during a deploy. A claim that lands after its
+deploy released its lock IDs and stopped leaves the stage locked under an
+ID nobody holds. Nothing was written under it; unlock it as above, with
+the ID a blocked local deployment reports.
 
 ```sh
 cargo spelter state unlock LOCK_ID --stage prod

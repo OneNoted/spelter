@@ -253,3 +253,53 @@ async fn values_come_back_as_written_also_in_a_table_from_an_earlier_release() {
         assert!(app.plan(&options).await.unwrap().is_noop(), "{number:?}");
     }
 }
+
+#[tokio::test]
+#[ignore = "scripts/check postgres"]
+async fn a_postgres_write_held_back_runs_before_the_next_one() {
+    use std::time::Duration;
+    let mut config = Config::new();
+    config
+        .host_path(std::env::var_os("SPELTER_TEST_PG_SOCKET").unwrap())
+        .dbname("postgres");
+    let store = PostgresState::connect(config.clone(), NoTls).await.unwrap();
+    let value = |n: u64| spelter_core::Tree::from(format!("v{n}"));
+    for disconnected in [false, true] {
+        let stack = format!("held-{}-{disconnected}", std::process::id());
+        let guard = store.lock(&stack, "test").await.unwrap();
+        guard.put_outputs(Some(&value(1))).await.unwrap();
+        let (mut control, connection) = config.connect(NoTls).await.unwrap();
+        tokio::spawn(connection);
+        let hold = control.transaction().await.unwrap();
+        hold.execute(
+            "SELECT 1 FROM spelter_state WHERE stack=$1 AND stage='test' AND id='' FOR UPDATE",
+            &[&stack],
+        )
+        .await
+        .unwrap();
+        let wait = Duration::from_millis(300);
+        let dropped = value(2);
+        assert!(
+            tokio::time::timeout(wait, guard.put_outputs(Some(&dropped)))
+                .await
+                .is_err()
+        );
+        let next = value(3);
+        let later = guard.put_outputs(Some(&next));
+        tokio::pin!(later);
+        assert!(tokio::time::timeout(wait, &mut later).await.is_err());
+        if disconnected {
+            disconnect(&config, &stack, "test").await;
+            hold.rollback().await.unwrap();
+            assert!(later.await.is_err());
+            assert_eq!(store.outputs(&stack, "test").await.unwrap(), Some(value(1)));
+            let lock = store.lock(&stack, "test").await.unwrap();
+            lock.put_outputs(Some(&value(4))).await.unwrap();
+            assert_eq!(store.outputs(&stack, "test").await.unwrap(), Some(value(4)));
+        } else {
+            hold.commit().await.unwrap();
+            later.await.unwrap();
+            assert_eq!(store.outputs(&stack, "test").await.unwrap(), Some(value(3)));
+        }
+    }
+}

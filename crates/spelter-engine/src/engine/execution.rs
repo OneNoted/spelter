@@ -5,12 +5,12 @@ use super::{
 use crate::graph::{Graph, Reservations};
 use crate::plan::{Action, Change, Decided, Disposition, Going, Plan};
 use crate::resolve::{Attrs, Resolver};
-use crate::seal::{known, seal, settled};
+use crate::seal::known;
 use futures_util::future::LocalBoxFuture;
 use serde_json::Value;
 use spelter_core::{
     Apply, Attempt, Data, Document, Error, Identity, Observe, Provider, Resource, Result,
-    ResultExt, Row, Sealed, Transition, Tree, Verdict, step,
+    ResultExt, Row, Transition, Tree, Verdict, step,
 };
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -865,9 +865,10 @@ impl Engine<'_> {
         }
         let outputs: Data = Tree::Map(outputs);
         if selection.is_none() && !work.repair {
-            let recorded: Option<Sealed> = settled(&seal(&known(&outputs), self.runtime)?)
-                .filter(|_| !document.resources.is_empty() || !document.outputs.is_empty());
+            let recorded = crate::seal::recorded(document, &known(&outputs), self.runtime)?
+                .ok_or_else(|| Error::msg("spelter bug: a stack output is still unknown"))?;
             if serde_json::to_string(&recorded)? != serde_json::to_string(&work.outputs)? {
+                ledger.may_replace_outputs(&work.outputs)?;
                 writer
                     .put_outputs(recorded.as_ref())
                     .await

@@ -608,6 +608,10 @@ impl Engine<'_> {
         )
         .await;
 
+        let leaves = match approved {
+            Some(_) => self.leaves(document, &resolver, &attrs.into_inner()).await,
+            None => None,
+        };
         let declared: BTreeSet<&str> = document
             .resources
             .iter()
@@ -795,6 +799,7 @@ impl Engine<'_> {
                 document: document.clone(),
                 rows: saved,
                 outputs,
+                leaves,
                 migration,
                 imports,
                 reserved: reserved.into_inner(),
@@ -802,6 +807,19 @@ impl Engine<'_> {
                 secret_pins,
             },
         })
+    }
+
+    async fn leaves(
+        &self,
+        document: &Document,
+        resolver: &Resolver<'_>,
+        attrs: &Attrs,
+    ) -> Option<Option<spelter_core::Sealed>> {
+        let mut values = BTreeMap::new();
+        for (name, expr) in &document.outputs {
+            values.insert(name.clone(), resolver.resolve(expr, attrs).await.ok()?);
+        }
+        crate::seal::recorded(document, &Tree::Map(values), self.runtime).ok()?
     }
 }
 
