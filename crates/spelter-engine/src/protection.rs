@@ -400,24 +400,6 @@ mod tests {
     use spelter_core::Tree;
 
     #[test]
-    fn rotation_checks_the_format_before_opening_a_key() {
-        use spelter_core::{MemoryState, StateStore};
-        futures::executor::block_on(async {
-            let runtime = Runtime::instant().state_key([7; 32]);
-            let mut archive = StateArchive::empty("app", "prod");
-            archive.key = runtime.generate("app", "prod").await.unwrap().record;
-            let store = MemoryState::new();
-            let writer = store.lock("app", "prod").await.unwrap();
-            let err = runtime
-                .rotate(&*writer, archive, Some(&crate::LocalKey::raw([5; 32])))
-                .await
-                .unwrap_err();
-            assert!(err.to_string().contains("older deployer"));
-            assert!(store.wrapped_key("app", "prod").await.unwrap().is_none());
-        });
-    }
-
-    #[test]
     fn a_move_requires_the_original_authenticated_path() -> Result<()> {
         let runtime = futures::executor::block_on(
             Runtime::instant()

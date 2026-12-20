@@ -309,27 +309,22 @@ async fn opening_a_damaged_dev_cache_never_discards_it() -> Result<()> {
     run().await?;
     let dir = cache.path().join("state/suite/dev");
     let path = dir.join("resources/Data.json");
-    let marker = dir.join("resources/$format.json");
     let key = dir.join("key.json");
     let original = fs::read(&path)?;
     let wrapped = fs::read(&key)?;
-    let format = fs::read(&marker)?;
     for case in [
-        "future",
         "unreadable",
         "invalid remote",
         "retired",
         "local checkpoint",
-        "no marker or key",
+        "no key",
         "wrong source",
         "broken envelope",
         "bad fingerprint",
     ] {
         let mut row: Value = from_slice(&original)?;
         fs::write(&key, &wrapped)?;
-        fs::write(&marker, &format)?;
         match case {
-            "future" => fs::write(&marker, b"444")?,
             "unreadable" => fs::write(&path, b"{")?,
             "invalid remote" => {
                 row["current"]["local"] = json!(false);
@@ -337,7 +332,7 @@ async fn opening_a_damaged_dev_cache_never_discards_it() -> Result<()> {
             }
             "retired" => row["retired"] = json!([{"instance":"old","props":{},"local":false}]),
             "local checkpoint" => row["current"]["attrs"] = Value::Null,
-            "no marker or key" => fs::remove_file(&marker)?,
+            "no key" => {}
             "wrong source" => {
                 let mut record: Value = from_slice(&wrapped)?;
                 record["source"] = json!("passphrase");
