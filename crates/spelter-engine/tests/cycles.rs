@@ -1,7 +1,8 @@
 mod common;
-use common::{World, document, reference, widget};
+use common::{Meanwhile, World, document, reference, widget};
 use serde_json::{Value, json};
 use spelter_core::{Status, Step};
+use std::sync::Mutex;
 
 fn peer(id: &str, other: &str, field: &str, fail: bool) -> Value {
     json!({"id":id,"type":"Test.Func","props":{"fail":fail},
@@ -133,8 +134,8 @@ fn circular_use_of_a_late_attribute_fails_before_writes() {
 use futures::executor::block_on;
 use spelter_core::{BoxFuture, Data, Result};
 use spelter_engine::{
-    Action, Apply, ApproveAll, Delete, Drift, Identity, Observe, Observed, PlanRequest, Planned,
-    Provider,
+    Action, Apply, ApproveAll, Delete, Drift, Identity, Observe, Observed, Plan, PlanRequest,
+    Planned, Provider,
 };
 use std::sync::Arc;
 
@@ -197,7 +198,7 @@ fn replacing_a_peer_rewires_the_cycle_and_reuses_the_reservation_after_failure()
         assert_eq!(plan.changes[0].action, Action::Update);
         assert_eq!(plan.changes[1].action, Action::Replace);
         world.cloud.fail(&["A"]);
-        assert!(block_on(world.engine().apply(plan, &ApproveAll)).is_err());
+        assert!(world.deploy(&next).is_err());
         let pending = world.row("A").unwrap();
         assert_eq!(pending.status(), Status::Pending(Step::Replace));
         assert_eq!(world.cloud.get(old_name).is_none(), delete_first);
@@ -221,6 +222,21 @@ fn replacing_a_peer_rewires_the_cycle_and_reuses_the_reservation_after_failure()
     }
 }
 
+fn occupy<'w>(
+    world: &'w World,
+    taken: &'w Mutex<String>,
+) -> Meanwhile<impl Fn(&Plan) + Send + Sync + 'w> {
+    Meanwhile(
+        move |plan: &Plan| {
+            let target = plan.change("A").unwrap().target.clone().unwrap();
+            world.cloud.insert_foreign(&target);
+            world.cloud.clear_log();
+            *taken.lock().unwrap() = target;
+        },
+        true,
+    )
+}
+
 #[test]
 fn a_foreign_target_blocks_the_entire_cycle_before_writes() {
     for delete_first in [false, true] {
@@ -228,11 +244,13 @@ fn a_foreign_target_blocks_the_entire_cycle_before_writes() {
         world.cloud.state().delete_first = delete_first;
         world.deploy(&pair("eu")).unwrap();
         let before = world.rows("unit");
-        let plan = world.plan(&pair("west")).unwrap();
-        let target = plan.change("A").unwrap().target.clone().unwrap();
-        world.cloud.insert_foreign(&target);
-        world.cloud.clear_log();
-        assert!(block_on(world.engine().apply(plan, &ApproveAll)).is_err());
+        let taken = Mutex::new(String::new());
+        assert!(
+            world
+                .deploy_with(&pair("west"), &occupy(&world, &taken))
+                .is_err()
+        );
+        let target = taken.lock().unwrap().clone();
         assert!(world.cloud.log().is_empty());
         assert_eq!(world.rows("unit"), before);
         world.destroy("unit").unwrap();
@@ -252,9 +270,14 @@ fn a_transfer_of_the_retiring_peer_stops_the_whole_cycle_before_writes() {
         let replacement = plan.change("A").unwrap();
         assert_ne!(replacement.target.as_deref(), Some(retiring));
         assert_eq!(replacement.removals[0].target.as_deref(), Some(retiring));
-        world.cloud.insert_foreign(retiring);
-        world.cloud.clear_log();
-        let error = block_on(world.engine().apply(plan, &ApproveAll)).unwrap_err();
+        let transferred = Meanwhile(
+            |_: &Plan| {
+                world.cloud.insert_foreign(retiring);
+                world.cloud.clear_log();
+            },
+            true,
+        );
+        let error = world.deploy_with(&pair("west"), &transferred).unwrap_err();
         assert!(
             error.to_string().ends_with(
                 "A no longer owns its object: something else holds it now, so it is not deleted. Give it back to A"
@@ -352,17 +375,14 @@ fn an_explicit_adoption_can_take_over_a_newly_occupied_peer() {
     world.deploy(&pair("eu")).unwrap();
     let mut next = pair("west");
     next["resources"][1]["adopt"] = json!(false);
-    let plan = world.plan(&next).unwrap();
-    let target = plan.change("A").unwrap().target.clone().unwrap();
-    world.cloud.insert_foreign(&target);
-    assert!(block_on(world.engine().apply(plan, &ApproveAll)).is_err());
+    let taken = Mutex::new(String::new());
+    assert!(world.deploy_with(&next, &occupy(&world, &taken)).is_err());
+    let target = taken.lock().unwrap().clone();
     assert_eq!(world.cloud.get(&target).unwrap().owner, None);
     next["resources"][1]["adopt"] = json!(true);
     world.options.adopt = false;
-    let plan = world.plan(&next).unwrap();
-    let target = plan.change("A").unwrap().target.clone().unwrap();
-    world.cloud.insert_foreign(&target);
-    block_on(world.engine().apply(plan, &ApproveAll)).unwrap();
+    world.deploy_with(&next, &occupy(&world, &taken)).unwrap();
+    let target = taken.lock().unwrap().clone();
     assert_eq!(
         world.cloud.get(&target).unwrap().owner.as_deref(),
         Some("test")

@@ -1075,7 +1075,7 @@ mod permission_tests {
 #[cfg(test)]
 mod key_tests {
     use super::*;
-    use crate::{ApproveAll, NoProgram, Providers, Runtime, Silent};
+    use crate::{NoProgram, Providers, Runtime, Silent};
     use spelter_core::{MemoryState, StateStore};
 
     #[test]
@@ -1116,7 +1116,7 @@ mod key_tests {
     }
 
     #[test]
-    fn approval_and_in_memory_apply_check_the_exact_key_transition() {
+    fn a_saved_plan_refuses_a_stage_key_it_did_not_review() {
         futures::executor::block_on(async {
             let state = MemoryState::new();
             let engine = Engine {
@@ -1127,36 +1127,21 @@ mod key_tests {
                 runtime: &Runtime::instant().state_key([3; 32]),
                 options: Default::default(),
             };
-            let doc = Document::empty("shop", "prod");
-            let (plan, saved) = engine.save(&doc).await.unwrap();
+            let (_, saved) = engine.save(&Document::empty("shop", "prod")).await.unwrap();
             let rotated = Runtime::instant()
                 .state_key([4; 32])
                 .generate("shop", "prod")
                 .await
                 .unwrap();
-            let other = MemoryState::new();
-            let elsewhere = Engine {
-                state: &other,
-                ..engine.clone()
-            };
-            let (_, approval) = elsewhere.save(&doc).await.unwrap();
-            other
+            state
                 .lock("shop", "prod")
                 .await
                 .unwrap()
                 .put_key(rotated.record.as_ref().unwrap())
                 .await
                 .unwrap();
-            let refused = elsewhere.apply_saved(&approval, approval.digest(), false);
+            let refused = engine.apply_saved(&saved, saved.digest(), false);
             assert!(refused.await.is_err());
-            state
-                .lock("shop", "prod")
-                .await
-                .unwrap()
-                .put_key(saved.review.key.as_ref().unwrap())
-                .await
-                .unwrap();
-            assert!(engine.apply(plan, &ApproveAll).await.is_err());
         });
     }
 }

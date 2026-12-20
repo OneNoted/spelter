@@ -775,7 +775,6 @@ impl Engine<'_> {
             first_key: self.runtime.installing && (!saved.is_empty() || outputs.is_some()),
             work: Work {
                 key: self.runtime.record.clone(),
-                installing: self.runtime.installing,
                 repair: false,
                 claims,
                 document: document.clone(),

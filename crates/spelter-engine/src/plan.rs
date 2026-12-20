@@ -843,7 +843,6 @@ pub(crate) struct Decided {
 
 pub(crate) struct Work {
     pub(crate) key: Option<spelter_core::WrappedKey>,
-    pub(crate) installing: bool,
     pub(crate) repair: bool,
     pub(crate) document: spelter_core::Document,
     pub(crate) claims: crate::engine::Claims,

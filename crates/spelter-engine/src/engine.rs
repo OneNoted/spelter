@@ -1213,43 +1213,10 @@ impl<'e> Engine<'e> {
                     "the plan was not approved; nothing was changed",
                 ));
             }
-            let ledger = engine.ledger(&plan)?;
-            engine.execute(writer, plan, approver, &ledger).await
-        })
-        .await
-    }
-
-    /// Do what `plan` shows. Fails without changing anything if state or a
-    /// known physical target has changed since the plan was made.
-    pub async fn apply(&self, plan: Plan, approver: &dyn Approver) -> Result<Deployment> {
-        let lock = self.state.lock(&plan.stack, &plan.stage).await?;
-        lock.run(async |writer| {
-            self.check_targets(&plan.work.document)?;
-            let runtime = self
-                .stage_runtime(&plan.stack, &plan.stage, Some(&plan.work.key))
-                .await?;
-            if runtime.installing != plan.work.installing {
-                return Err(Error::conflict(
-                    "the stage key changed since planning. Plan again",
-                ));
-            }
-            let engine = self.scoped(&runtime);
-            let (rows, outputs) = engine.read_stage(&plan.stack, &plan.stage).await?;
-            if rows != plan.work.rows
-                || serde_json::to_string(&outputs)? != serde_json::to_string(&plan.work.outputs)?
-                || crate::imports::read(&plan.work.document, self.state).await? != plan.work.imports
-            {
-                return Err(Error::conflict(
-                    "state has changed since this plan was made; plan again",
-                ));
-            }
-            let rows = plan
-                .work
-                .migration
-                .as_ref()
-                .map_or(&plan.work.rows, |m| &m.rows);
+            let work = &plan.work;
+            let rows = work.migration.as_ref().map_or(&work.rows, |m| &m.rows);
             engine
-                .check_removals(&plan.work.document, rows, &plan.changes)
+                .check_removals(&work.document, rows, &plan.changes)
                 .await?;
             let ledger = engine.ledger(&plan)?;
             engine.execute(writer, plan, approver, &ledger).await

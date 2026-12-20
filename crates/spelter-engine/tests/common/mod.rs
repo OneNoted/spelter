@@ -803,7 +803,11 @@ impl World {
     }
 
     pub fn destroy(&self, stage: &str) -> Result<Deployment> {
-        block_on(self.engine().destroy("test", stage, &ApproveAll))
+        self.destroy_with(stage, &ApproveAll)
+    }
+
+    pub fn destroy_with(&self, stage: &str, approver: &dyn Approver) -> Result<Deployment> {
+        block_on(self.engine().destroy("test", stage, approver))
     }
 
     pub fn rows(&self, stage: &str) -> Vec<Row> {
@@ -824,6 +828,20 @@ impl World {
             .lock()
             .unwrap()
             .insert(name.to_string(), value.to_string());
+    }
+}
+
+pub struct Meanwhile<F>(pub F, pub bool);
+
+impl<F: Fn(&Plan) + Send + Sync> Approver for Meanwhile<F> {
+    fn plan<'a>(&'a self, plan: &'a Plan) -> BoxFuture<'a, bool> {
+        (self.0)(plan);
+        Box::pin(async { true })
+    }
+
+    fn amendment<'a>(&'a self, _: spelter_engine::Amendment<'a>) -> BoxFuture<'a, bool> {
+        let accepted = self.1;
+        Box::pin(async move { accepted })
     }
 }
 

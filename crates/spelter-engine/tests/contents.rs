@@ -2,11 +2,11 @@ mod common;
 
 use std::sync::Arc;
 
-use common::{Far, World, document, widget};
+use common::{Far, Meanwhile, World, document, widget};
 use futures::executor::block_on;
 use serde_json::{Value, json};
 use spelter_core::Document;
-use spelter_engine::{Action, ApproveAll, Gone, Line};
+use spelter_engine::{Action, Gone, Line, Plan};
 
 fn container(id: &str, name: &str) -> Value {
     widget(id, json!({"name": name, "container": true}))
@@ -390,7 +390,6 @@ fn a_deletion_takes_only_what_the_review_showed() {
     world.deploy(&document(json!([boxed_again()]))).unwrap();
     let empty = Document::read(&destroyed()).unwrap();
     let (_, saved) = block_on(world.engine().save(&empty)).unwrap();
-    let plan = destroy_plan(&world).unwrap();
 
     world.cloud.insert_foreign("box/late");
     let error = block_on(world.engine().apply_saved(&saved, saved.digest(), false))
@@ -400,9 +399,9 @@ fn a_deletion_takes_only_what_the_review_showed() {
         error,
         "Box would now also delete box/late, which the review did not show. Plan again"
     );
-    let error = block_on(world.engine().apply(plan, &ApproveAll))
-        .unwrap_err()
-        .to_string();
+    world.cloud.state().widgets.remove("box/late");
+    let late = Meanwhile(|_: &Plan| world.cloud.insert_foreign("box/late"), true);
+    let error = world.destroy_with("unit", &late).unwrap_err().to_string();
     assert!(
         error.contains(
             "deleting box would now also delete box/late, which the plan did not show. Plan again"
@@ -496,13 +495,18 @@ fn an_update_takes_only_what_the_plan_showed() {
         .state()
         .takes
         .insert("set".into(), vec!["set-claim-2".into()]);
-    let plan = world.plan(&resize(1)).unwrap();
-    stray(&world, "set-claim-1", None);
-    world.cloud.state().takes.insert(
-        "set".into(),
-        vec!["set-claim-1".into(), "set-claim-2".into()],
+    let more = Meanwhile(
+        |_: &Plan| {
+            stray(&world, "set-claim-1", None);
+            world.cloud.state().takes.insert(
+                "set".into(),
+                vec!["set-claim-1".into(), "set-claim-2".into()],
+            );
+        },
+        true,
     );
-    let error = block_on(world.engine().apply(plan, &ApproveAll))
+    let error = world
+        .deploy_with(&resize(1), &more)
         .unwrap_err()
         .to_string();
     assert!(
@@ -830,15 +834,14 @@ fn a_retained_object_is_not_taken_by_a_late_deletion() {
             with(widget("Data", json!({"name": "elsewhere/data"})), "retain")
         ])))
         .unwrap();
-    let plan = destroy_plan(&world).unwrap();
-    world
-        .cloud
-        .state()
-        .extra
-        .insert("box".into(), vec!["elsewhere/data".into()]);
-    let error = block_on(world.engine().apply(plan, &ApproveAll))
-        .unwrap_err()
-        .to_string();
+    let late = Meanwhile(
+        |_: &Plan| {
+            let taken = vec!["elsewhere/data".into()];
+            world.cloud.state().extra.insert("box".into(), taken);
+        },
+        true,
+    );
+    let error = world.destroy_with("unit", &late).unwrap_err().to_string();
     assert!(
         error.contains("deleting box would now also delete elsewhere/data"),
         "{error}"
@@ -1023,7 +1026,6 @@ fn less_than_the_plan_showed_is_refused_unless_gone() {
     let mut engine = world.engine();
     engine.options.destroying = true;
     let (_, saved) = block_on(engine.save(&empty)).unwrap();
-    let plan = destroy_plan(&world).unwrap();
     world.cloud.state().extra.clear();
     let error = block_on(world.engine().apply_saved(&saved, saved.digest(), false))
         .unwrap_err()
@@ -1032,7 +1034,19 @@ fn less_than_the_plan_showed_is_refused_unless_gone() {
         error,
         "Box would now leave loose, which the review showed going with it. Plan again"
     );
-    let error = block_on(world.engine().apply(plan, &ApproveAll))
+    let shown = || {
+        drop(
+            world
+                .cloud
+                .state()
+                .extra
+                .insert("box".into(), vec!["loose".into()]),
+        )
+    };
+    shown();
+    let cleared = Meanwhile(|_: &Plan| world.cloud.state().extra.clear(), true);
+    let error = world
+        .destroy_with("unit", &cleared)
         .unwrap_err()
         .to_string();
     assert!(
@@ -1041,17 +1055,16 @@ fn less_than_the_plan_showed_is_refused_unless_gone() {
         ),
         "{error}"
     );
-    world
-        .cloud
-        .state()
-        .extra
-        .insert("box".into(), vec!["loose".into()]);
-    let short = destroy_plan(&world).unwrap();
-    world.cloud.state().extra.clear();
-    world.cloud.state().short_answer = true;
-    let error = block_on(world.engine().apply(short, &ApproveAll))
-        .unwrap_err()
-        .to_string();
+    shown();
+    let short = Meanwhile(
+        |_: &Plan| {
+            let mut cloud = world.cloud.state();
+            cloud.extra.clear();
+            cloud.short_answer = true;
+        },
+        true,
+    );
+    let error = world.destroy_with("unit", &short).unwrap_err().to_string();
     assert!(
         error.contains("could not check every object the plan showed going"),
         "{error}"
@@ -1067,16 +1080,15 @@ fn an_object_with_several_holders_that_appears_is_refused_only_if_it_goes() {
         let other = with(widget("Other", json!({"name": "other"})), "destroy");
         world.deploy(&document(json!([boxed, other]))).unwrap();
         stray(&world, "keeper", None);
-        let plan = destroy_plan(&world).unwrap();
-        stray(&world, "box/late", None);
-        world
-            .cloud
-            .state()
-            .widgets
-            .get_mut("box/late")
-            .unwrap()
-            .with = vec![holder.into()];
-        let result = block_on(world.engine().apply(plan, &ApproveAll));
+        let late = Meanwhile(
+            |_: &Plan| {
+                stray(&world, "box/late", None);
+                let mut cloud = world.cloud.state();
+                cloud.widgets.get_mut("box/late").unwrap().with = vec![holder.into()];
+            },
+            true,
+        );
+        let result = world.destroy_with("unit", &late);
         assert_eq!(result.is_err(), refused, "{holder}: {result:?}");
         if refused {
             assert!(
@@ -1118,7 +1130,7 @@ fn what_an_update_takes_is_shown_at_its_destination() {
             .contains("this also deletes set-claim-1, not declared by this stack"),
         "{plan}"
     );
-    block_on(world.engine().apply(plan, &ApproveAll)).unwrap();
+    world.deploy(&set(1)).unwrap();
     assert!(world.cloud.get("set-claim-1").is_none());
 }
 
@@ -1208,12 +1220,18 @@ fn a_create_that_takes_is_decided_as_an_update() {
         ),
         "{plan}"
     );
-    stray(&world, "set-claim-2", None);
-    world.cloud.state().takes.insert(
-        "scaler".into(),
-        vec!["set-claim-1".into(), "set-claim-2".into()],
+    let more = Meanwhile(
+        |_: &Plan| {
+            stray(&world, "set-claim-2", None);
+            world.cloud.state().takes.insert(
+                "scaler".into(),
+                vec!["set-claim-1".into(), "set-claim-2".into()],
+            );
+        },
+        true,
     );
-    let error = block_on(world.engine().apply(plan, &ApproveAll))
+    let error = world
+        .deploy_with(&document(json!([with(scaler, "destroy")])), &more)
         .unwrap_err()
         .to_string();
     assert!(
@@ -1269,24 +1287,25 @@ fn notes_survive_creation_and_adoption() {
 fn a_create_can_request_a_second_look_even_if_nothing_went_at_review() {
     for unknown in [false, true] {
         let world = World::new();
-        let plan = world
-            .plan(&document(json!([
-                widget("Base", json!({"name":"base","unknown":unknown})),
-                widget(
-                    "Bound",
-                    json!({"name":"bound","recheck":true,"label":common::reference("Base","name")})
-                )
-            ])))
-            .unwrap();
-        stray(&world, "disk", None);
-        world
-            .cloud
-            .state()
-            .takes
-            .insert("bound".into(), vec!["disk".into()]);
-        let error = block_on(world.engine().apply(plan, &ApproveAll))
-            .unwrap_err()
-            .to_string();
+        let late = Meanwhile(
+            |_: &Plan| {
+                stray(&world, "disk", None);
+                world
+                    .cloud
+                    .state()
+                    .takes
+                    .insert("bound".into(), vec!["disk".into()]);
+            },
+            true,
+        );
+        let app = document(json!([
+            widget("Base", json!({"name":"base","unknown":unknown})),
+            widget(
+                "Bound",
+                json!({"name":"bound","recheck":true,"label":common::reference("Base","name")})
+            )
+        ]));
+        let error = world.deploy_with(&app, &late).unwrap_err().to_string();
         assert!(
             error.contains("writing bound would now also delete disk"),
             "{error}"
@@ -1357,13 +1376,20 @@ fn a_write_that_deletes_itself_also_endangers_its_dependents() {
 fn an_update_cannot_start_deleting_its_target_after_review() {
     let world = World::new();
     world.deploy(&resize(2)).unwrap();
-    let plan = world.plan(&resize(1)).unwrap();
-    world
-        .cloud
-        .state()
-        .takes
-        .insert("set".into(), vec!["set".into()]);
-    let error = block_on(world.engine().apply(plan, &ApproveAll))
+    let itself = Meanwhile(
+        |_: &Plan| {
+            drop(
+                world
+                    .cloud
+                    .state()
+                    .takes
+                    .insert("set".into(), vec!["set".into()]),
+            )
+        },
+        true,
+    );
+    let error = world
+        .deploy_with(&resize(1), &itself)
         .unwrap_err()
         .to_string();
     assert!(
@@ -1431,13 +1457,15 @@ fn a_new_finalizer_on_a_dependent_stops_the_deletion() {
         .deploy(&document(json!([with(container("A", "a"), "destroy")])))
         .unwrap();
     stray(&world, "a/disk", None);
-    let plan = destroy_plan(&world).unwrap();
-    world
-        .cloud
-        .state()
-        .acts
-        .insert("a/disk".into(), vec!["finalizer drop".into()]);
-    let error = block_on(world.engine().apply(plan, &ApproveAll))
+    let finalizer = Meanwhile(
+        |_: &Plan| {
+            let acts = vec!["finalizer drop".into()];
+            world.cloud.state().acts.insert("a/disk".into(), acts);
+        },
+        true,
+    );
+    let error = world
+        .destroy_with("unit", &finalizer)
         .unwrap_err()
         .to_string();
     assert!(
@@ -1491,12 +1519,13 @@ fn a_local_absence_never_proves_a_remote_object_gone() {
     let empty = Document::read(&destroyed()).unwrap();
     let mut engine = world.engine();
     engine.options.destroying = true;
-    let (plan, saved) = block_on(engine.save(&empty)).unwrap();
-    world.cloud.state().widgets.remove("box/disk");
-    for error in [
-        block_on(world.engine().apply_saved(&saved, saved.digest(), false)).unwrap_err(),
-        block_on(world.engine().apply(plan, &ApproveAll)).unwrap_err(),
-    ] {
+    let (_, saved) = block_on(engine.save(&empty)).unwrap();
+    let gone = || drop(world.cloud.state().widgets.remove("box/disk"));
+    gone();
+    let reviewed = block_on(world.engine().apply_saved(&saved, saved.digest(), false));
+    stray(&world, "box/disk", None);
+    let planned = world.destroy_with("unit", &Meanwhile(|_: &Plan| gone(), true));
+    for error in [reviewed.unwrap_err(), planned.unwrap_err()] {
         assert!(
             error
                 .to_string()

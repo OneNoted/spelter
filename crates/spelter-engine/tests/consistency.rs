@@ -1,28 +1,13 @@
 mod common;
 
-use common::{World, document, document_with, widget};
+use common::{Meanwhile, World, document, document_with, widget};
 use futures::executor::block_on;
 use serde_json::json;
 use spelter_core::{
     Apply, BoxFuture, Data, Delete, Document, Observe, Observed, PlanRequest, Planned, Result,
     StateStore, Tree,
 };
-use spelter_engine::{ApproveAll, ApprovePlanned, SavedPlan};
-
-#[test]
-fn a_plan_made_before_another_deploy_does_not_write_its_older_outputs() {
-    let world = World::new();
-    let app = |name| document_with(json!([]), json!({"name": name}));
-    world.deploy(&app("initial")).unwrap();
-    let plan = world.plan(&app("old")).unwrap();
-    world.deploy(&app("new")).unwrap();
-    let error = block_on(world.engine().apply(plan, &ApproveAll))
-        .map(|_| ())
-        .unwrap_err();
-    assert!(error.to_string().contains("plan again"), "{error}");
-    let outputs = block_on(world.state.outputs("test", "unit")).unwrap();
-    assert_eq!(outputs.unwrap().as_plain().unwrap()["name"], "new");
-}
+use spelter_engine::{ApproveAll, ApprovePlanned, Plan, SavedPlan};
 
 #[test]
 fn a_stage_that_holds_only_outputs_is_told_of_its_first_key() {
@@ -97,17 +82,22 @@ fn a_deletion_stops_when_what_it_takes_changed_after_the_plan() {
         world.deploy(&document(json!([held]))).unwrap();
         world.cloud.insert_foreign("box/item");
         world.cloud.insert_foreign("stays");
-        let plan = world.plan(&document(json!([]))).unwrap();
-        {
-            let mut cloud = world.cloud.state();
-            match case {
-                "holder" => drop(cloud.held.insert("box/item".into(), "stack other".into())),
-                "data" => cloud.widgets.get_mut("box/item").unwrap().holds = Some("data".into()),
-                "own data" => drop(cloud.own_loss.insert("box".into(), "data".into())),
-                _ => cloud.widgets.get_mut("box/item").unwrap().with = vec!["stays".into()],
-            }
-        }
-        let error = block_on(world.engine().apply(plan, &ApprovePlanned))
+        let changed = Meanwhile(
+            |_: &Plan| {
+                let mut cloud = world.cloud.state();
+                match case {
+                    "holder" => drop(cloud.held.insert("box/item".into(), "stack other".into())),
+                    "data" => {
+                        cloud.widgets.get_mut("box/item").unwrap().holds = Some("data".into())
+                    }
+                    "own data" => drop(cloud.own_loss.insert("box".into(), "data".into())),
+                    _ => cloud.widgets.get_mut("box/item").unwrap().with = vec!["stays".into()],
+                }
+            },
+            false,
+        );
+        let error = world
+            .deploy_with(&document(json!([])), &changed)
             .map(|_| ())
             .unwrap_err();
         assert!(error.to_string().contains("Plan again"), "{case}: {error}");
@@ -162,14 +152,11 @@ fn a_partial_deploy_does_not_take_a_protected_resource_it_leaves_out() {
 }
 
 #[test]
-fn an_output_that_changes_only_its_sign_is_saved_and_fails_an_older_plan() {
+fn an_output_that_changes_only_its_sign_is_saved() {
     let w = World::new();
     let app = |n: f64| document_with(json!([]), json!({"value": n}));
     w.deploy(&app(0.0)).unwrap();
-    let old = w.plan(&app(7.0)).unwrap();
     w.deploy(&app(-0.0)).unwrap();
     let stored = block_on(w.state.outputs("test", "unit")).unwrap().unwrap();
     assert_eq!(stored.as_plain().unwrap()["value"].to_string(), "-0.0");
-    let error = block_on(w.engine().apply(old, &ApproveAll)).unwrap_err();
-    assert!(error.to_string().contains("state has changed"), "{error}");
 }

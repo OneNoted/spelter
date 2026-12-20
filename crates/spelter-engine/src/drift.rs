@@ -372,7 +372,6 @@ impl Engine<'_> {
             first_key: false,
             work: Work {
                 key: self.runtime.record.clone(),
-                installing: self.runtime.installing,
                 repair: true,
                 outputs: None,
                 rows,

@@ -1,10 +1,10 @@
 mod common;
 
-use common::{World, document, reference, widget};
+use common::{Meanwhile, World, document, reference, widget};
 use futures::executor::block_on;
 use serde_json::json;
 use spelter_core::Document;
-use spelter_engine::{ApproveAll, Selection};
+use spelter_engine::{ApproveAll, Plan, Selection};
 
 #[test]
 fn grant_from_null_allow_saves() {
@@ -34,14 +34,15 @@ fn update_target_gone_before_write() {
             json!({"name": "w", "size": 1})
         )])))
         .unwrap();
-    let plan = world
-        .plan(&document(json!([widget(
-            "W",
-            json!({"name": "w", "size": 2})
-        )])))
-        .unwrap();
-    world.cloud.state().widgets.remove("w");
-    let error = block_on(world.engine().apply(plan, &ApproveAll))
+    let gone = Meanwhile(
+        |_: &Plan| drop(world.cloud.state().widgets.remove("w")),
+        true,
+    );
+    let error = world
+        .deploy_with(
+            &document(json!([widget("W", json!({"name": "w", "size": 2}))])),
+            &gone,
+        )
         .unwrap_err()
         .to_string();
     assert!(error.contains("lost its target"), "{error}");

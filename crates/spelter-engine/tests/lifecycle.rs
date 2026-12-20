@@ -1,17 +1,18 @@
 mod common;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::{
-    Cloud, World, document, document_with, output, output_text, reference, stage_document, widget,
+    Cloud, Meanwhile, World, document, document_with, output, output_text, reference,
+    stage_document, widget,
 };
 use futures::executor::block_on;
 use serde_json::{Value, json};
 use spelter_core::{Document, ErrorKind};
 use spelter_engine::{
-    Action, ApproveAll, ApprovePlanned, Gone, Line, LocalState, MemoryState, StateStore, Status,
-    Step,
+    Action, ApproveAll, ApprovePlanned, Gone, Line, LocalState, MemoryState, Plan, SavedPlan,
+    StateStore, Status, Step,
 };
 
 #[track_caller]
@@ -111,9 +112,14 @@ fn a_changed_physical_target_stops_create_update_and_delete_before_writing() {
             plan.change("Main").unwrap().target.as_deref(),
             Some("/one/file")
         );
-        world.cloud.clear_log();
-        world.cloud.state().namespace = "/two/".into();
-        let error = block_on(world.engine().apply(plan, &ApproveAll)).unwrap_err();
+        let moved = Meanwhile(
+            |_: &Plan| {
+                world.cloud.clear_log();
+                world.cloud.state().namespace = "/two/".into();
+            },
+            true,
+        );
+        let error = world.deploy_with(&doc, &moved).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Conflict);
         assert!(error.to_string().contains("physical targets changed"));
         assert!(world.cloud.log().is_empty());
@@ -330,14 +336,18 @@ fn a_replacement_moves_dependents_before_the_old_one_is_deleted() {
     let old_base = output_text(&world.deploy(&base_and_user("eu")).unwrap(), "base");
     world.cloud.clear_log();
 
-    let plan = world.plan(&base_and_user("us")).unwrap();
-    assert_eq!(plan.change("Base").unwrap().action, Action::Replace);
-    let user = plan.change("User").unwrap();
+    let shown = Mutex::new(Vec::new());
+    let seen = Meanwhile(
+        |plan: &Plan| *shown.lock().unwrap() = plan.changes.clone(),
+        false,
+    );
+    let second = world.deploy_with(&base_and_user("us"), &seen).unwrap();
+    let shown = shown.into_inner().unwrap();
+    assert_eq!(shown[0].action, Action::Replace);
+    let user = &shown[1];
     assert_eq!((user.action, user.conditional), (Action::Update, false));
     assert_eq!(user.props[0].before, Some(json!(old_base)));
     let planned_name = user.props[0].after.clone().unwrap();
-
-    let second = block_on(world.engine().apply(plan, &ApprovePlanned)).unwrap();
     let new_base = output_text(&second, "base");
     assert_ne!(old_base, new_base, "a replacement gets a new physical name");
     assert_eq!(
@@ -1427,21 +1437,23 @@ fn provider_calls_are_bounded() {
 fn a_plan_is_not_applied_to_state_it_was_not_made_for() {
     let world = World::new();
     let first = Document::read(&document(json!([widget("Main", json!({}))]))).unwrap();
-    let plan = block_on(world.engine().plan(&first)).unwrap();
+    let apply =
+        |saved: &SavedPlan| block_on(world.engine().apply_saved(saved, saved.digest(), false));
+    let (_, stale) = block_on(world.engine().save(&first)).unwrap();
 
     world
         .deploy(&document(json!([widget("Other", json!({}))])))
         .unwrap();
-    let error = block_on(world.engine().apply(plan, &ApproveAll)).unwrap_err();
+    let error = apply(&stale).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Conflict);
     assert_eq!(
         error.to_string(),
-        "state has changed since this plan was made; plan again"
+        "state changed outside the approved apply at Other. Plan again"
     );
     assert_eq!(world.cloud.names().len(), 1);
 
-    let plan = block_on(world.engine().plan(&first)).unwrap();
-    let deployment = block_on(world.engine().apply(plan, &ApproveAll)).unwrap();
+    let (_, saved) = block_on(world.engine().save(&first)).unwrap();
+    let (deployment, _) = apply(&saved).unwrap();
     assert_eq!(deployment.action("Main"), Some(Action::Create));
     assert_eq!(deployment.action("Other"), Some(Action::Delete));
 }
@@ -1770,15 +1782,24 @@ fn removing_a_resource_whose_object_changed_hands_names_both_ways_out() {
     assert!(error.ends_with("Give it back to Data"), "{error}");
 }
 
+fn taken(world: &World, amend: bool) -> Meanwhile<impl Fn(&Plan) + Send + Sync + '_> {
+    Meanwhile(
+        move |_: &Plan| {
+            world.cloud.insert_foreign("target");
+            world.cloud.clear_log();
+        },
+        amend,
+    )
+}
+
 #[test]
 fn a_replacement_rechecks_a_name_taken_after_planning() {
     let world = World::new();
     world.cloud.state().delete_first = true;
     world.deploy(&named("original")).unwrap();
-    let plan = world.plan(&named("target")).unwrap();
-    world.cloud.insert_foreign("target");
-    world.cloud.clear_log();
-    let error = block_on(world.engine().apply(plan, &ApproveAll)).unwrap_err();
+    let error = world
+        .deploy_with(&named("target"), &taken(&world, true))
+        .unwrap_err();
     assert!(error.to_string().contains("allowing adoption"));
     assert!(world.cloud.log().is_empty());
     assert_eq!(world.row("Data").unwrap().status(), Status::Live);
@@ -1794,10 +1815,9 @@ fn permission_to_adopt_does_not_approve_an_undisclosed_transfer() {
             world.deploy(&named("original")).unwrap();
         }
         let before = world.row("Data");
-        let plan = world.plan(&named("target")).unwrap();
-        world.cloud.insert_foreign("target");
-        world.cloud.clear_log();
-        let err = block_on(world.engine().apply(plan, &ApprovePlanned)).unwrap_err();
+        let err = world
+            .deploy_with(&named("target"), &taken(&world, false))
+            .unwrap_err();
         assert!(err.to_string().contains("review the adoption"), "{err}");
         assert!(world.cloud.log().is_empty());
         assert_eq!(world.row("Data"), before);
@@ -1810,7 +1830,9 @@ fn permission_to_adopt_does_not_approve_an_undisclosed_transfer() {
         } else {
             assert_eq!(disclosed.action, Action::Adopt);
         }
-        block_on(world.engine().apply(fresh, &ApprovePlanned)).unwrap();
+        world
+            .deploy_with(&named("target"), &ApprovePlanned)
+            .unwrap();
         assert_eq!(world.cloud.names(), ["target"]);
     }
 }
@@ -1992,9 +2014,8 @@ fn an_in_memory_plan_rechecks_all_credential_fingerprints_before_any_write() {
             ]))
         };
         world.secret("TOKEN", "before-review");
-        let plan = world.plan(&app).unwrap();
-        world.secret("TOKEN", "after-review");
-        let result = block_on(world.engine().apply(plan, &ApproveAll));
+        let rotated = Meanwhile(|_: &Plan| world.secret("TOKEN", "after-review"), true);
+        let result = world.deploy_with(&app, &rotated);
         let Err(error) = result else {
             panic!("approved stale credential material")
         };
@@ -2068,9 +2089,15 @@ fn a_late_decision_cannot_silently_move_deletion_ahead_of_replacement() {
     let plan = world.plan(&app("us")).unwrap();
     assert_eq!(plan.change("User").unwrap().action, Action::Replace);
     assert!(!plan.to_string().contains("delete before replacement"));
-    world.cloud.clear_log();
-    world.cloud.state().delete_first = true;
-    let error = block_on(world.engine().apply(plan, &ApprovePlanned))
+    let reordered = Meanwhile(
+        |_: &Plan| {
+            world.cloud.clear_log();
+            world.cloud.state().delete_first = true;
+        },
+        false,
+    );
+    let error = world
+        .deploy_with(&app("us"), &reordered)
         .unwrap_err()
         .to_string();
     assert!(error.contains("delete before replacement"), "{error}");
@@ -2389,10 +2416,11 @@ fn a_deploy_rechecks_who_holds_an_address_with_the_rows_it_has_then() {
     ]));
     let plan = world.plan(&app).unwrap();
     assert_eq!(plan.change("Copy").unwrap().action, Action::Create);
-    world.cloud.insert_held("copy", "test", &base);
-    let error = block_on(world.engine().apply(plan, &ApproveAll))
-        .unwrap_err()
-        .to_string();
+    let held = Meanwhile(
+        |_: &Plan| world.cloud.insert_held("copy", "test", &base),
+        true,
+    );
+    let error = world.deploy_with(&app, &held).unwrap_err().to_string();
     assert!(
         error.contains("it is held by Base, which the program declares too"),
         "{error}"

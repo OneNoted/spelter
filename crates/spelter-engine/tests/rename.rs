@@ -26,13 +26,13 @@ fn a_protected_move_keeps_the_physical_name_and_rewrites_dependencies() {
     world.deploy(&app("Old", &[])).unwrap();
     let was = world.row("Old").unwrap();
     let names = world.cloud.names();
-    world.cloud.clear_log();
     let next = app("Assets", &["Old"]);
     let plan = world.plan(&next).unwrap();
     assert!(plan.to_string().contains("renamed from Old"));
     assert_eq!(plan.change("Assets").unwrap().action, Action::Update);
     assert_eq!(world.row("Old").unwrap(), was);
-    block_on(world.engine().apply(plan, &ApproveAll)).unwrap();
+    world.cloud.clear_log();
+    world.deploy(&next).unwrap();
     assert_eq!(world.cloud.log(), ["observe Assets"]);
     assert_eq!(world.cloud.names(), names);
     assert_eq!(
