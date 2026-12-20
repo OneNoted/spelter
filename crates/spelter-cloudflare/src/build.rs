@@ -364,7 +364,7 @@ fn carries_the_deployer(module: &[u8]) -> bool {
     module.windows(needle.len()).any(|window| window == needle)
 }
 
-fn bindgen_cli() -> Option<&'static Path> {
+fn reindenting_bindgen_cli() -> Option<&'static Path> {
     static CLI: OnceLock<Option<PathBuf>> = OnceLock::new();
     CLI.get_or_init(|| {
         let mut command = std::process::Command::new("wasm-bindgen");
@@ -463,7 +463,9 @@ fn package(wasm: &Path, cache: &Path, local: bool) -> Result<Artifact> {
     fs::create_dir_all(cache)?;
     let staging = tempfile::tempdir_in(cache)?;
     let dir = staging.path();
-    match bindgen_cli().filter(|_| local) {
+    // The CLI writes the glue re-indented, `Output::js` as generated, so a module the CLI packs has another digest.
+    // https://docs.rs/crate/wasm-bindgen-cli-support/0.2.130/source/src/lib.rs#950
+    match reindenting_bindgen_cli().filter(|_| local) {
         Some(cli) => package_with_cli(cli, wasm, dir)?,
         None => package_in_process(bytes, dir, local)?,
     }
