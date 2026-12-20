@@ -40,6 +40,7 @@ pub(crate) struct Node {
     pub(crate) at: String,
     pub(crate) group: String,
     pub(crate) kind: String,
+    pub(crate) namespace: Option<String>,
     pub(crate) name: String,
     pub(crate) owners: Vec<Owner>,
     pub(crate) finalizers: Vec<String>,
@@ -49,6 +50,7 @@ pub(crate) struct Node {
     pub(crate) mounts: Vec<String>,
     pub(crate) scratch: Vec<String>,
     pub(crate) binds: Option<String>,
+    pub(crate) loses: Option<&'static str>,
     pub(crate) resource: usize,
 }
 
@@ -139,7 +141,7 @@ pub(crate) enum Outside {
 
 #[derive(Clone, Debug)]
 pub(crate) enum Stored {
-    Reclaimed(Box<Node>, &'static str),
+    Reclaimed(Box<Node>),
     Kept,
     Unreadable,
 }
@@ -147,8 +149,10 @@ pub(crate) enum Stored {
 #[derive(Debug, Default)]
 pub(crate) struct Graph {
     pub(crate) listings: Vec<Arc<Listing>>,
+    pub(crate) instances: Vec<Node>,
     pub(crate) blind: Vec<Unseen>,
     pub(crate) tokens: Vec<String>,
+    pub(crate) claim: Vec<Inside>,
     pub(crate) owners: BTreeMap<String, Outside>,
     pub(crate) volumes: BTreeMap<String, Stored>,
     pub(crate) contents: BTreeMap<String, Stored>,
@@ -158,12 +162,15 @@ pub(crate) struct Graph {
 pub(crate) enum Takes {
     Owned,
     Handover,
+    Contained,
+    Instances,
+    Nothing,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct Root {
     pub(crate) node: Node,
-    pub(crate) namespace: Option<String>,
+    pub(crate) data: serde_json::Value,
     pub(crate) takes: Takes,
 }
 
@@ -175,14 +182,17 @@ impl Root {
         data: &serde_json::Value,
         handover: bool,
     ) -> Root {
+        let takes = match (group, kind) {
+            ("apiextensions.k8s.io", "CustomResourceDefinition") => Takes::Instances,
+            ("", "Namespace") => Takes::Contained,
+            _ if meta.namespace.is_none() => Takes::Nothing,
+            _ if handover => Takes::Handover,
+            _ => Takes::Owned,
+        };
         Root {
             node: node(group, kind, meta, data),
-            namespace: meta.namespace.clone(),
-            takes: if handover {
-                Takes::Handover
-            } else {
-                Takes::Owned
-            },
+            data: data.clone(),
+            takes,
         }
     }
 }
@@ -231,28 +241,64 @@ impl Graph {
         let node = &root.node;
         let mut going = Going::new(self, stack);
         going.unseen.extend(self.blind.iter().cloned());
-        let listing = &self.listings[0];
-        let (by_name, found) = self.taken(listing, root);
-        going.name(listing, by_name, None)?;
-        going.name(listing, found, Some(&BTreeSet::from([node.uid.clone()])))?;
-        let claim = node.is("", "PersistentVolumeClaim");
-        if let Some(bound) = &node.binds {
-            going.stored(claim, bound, &node.at, false);
+        let mut spared = Vec::new();
+        match root.takes {
+            Takes::Owned | Takes::Handover => {
+                let listing = &self.listings[0];
+                let (by_name, found) = self.taken(listing, root);
+                going.name(listing, by_name, None)?;
+                going.name(listing, found, Some(&BTreeSet::from([node.uid.clone()])))?;
+                let claim = node.is("", "PersistentVolumeClaim");
+                if let Some(bound) = &node.binds {
+                    going.stored(claim, bound, &node.at, false);
+                }
+                if claim {
+                    let waits = going.mounting(listing, &node.name, &BTreeSet::new())?;
+                    going.waits.extend(waits);
+                }
+                spared = listing.blind.clone();
+            }
+            Takes::Contained => {
+                let listing = &self.listings[0];
+                going.unseen(&listing.blind);
+                going.name(listing, listing.nodes.iter().collect(), None)?;
+            }
+            Takes::Instances => {
+                for instance in &self.instances {
+                    going.add(going.inside(instance));
+                }
+                for listing in &self.listings {
+                    let uids: BTreeSet<String> = self
+                        .instances
+                        .iter()
+                        .filter(|instance| instance.namespace.as_ref() == Some(&listing.namespace))
+                        .map(|instance| instance.uid.clone())
+                        .collect();
+                    going.unseen(&listing.blind);
+                    going.name(listing, listing.owned_by(&uids), Some(&uids))?;
+                }
+            }
+            Takes::Nothing => going.waits.extend(self.claim.iter().cloned()),
         }
-        if claim {
-            let waits = going.mounting(listing, &node.name, &BTreeSet::new())?;
-            going.waits.extend(waits);
+        let mut objects: Vec<Inside> = going
+            .objects
+            .into_iter()
+            .filter(|inside| inside.address != node.at)
+            .collect();
+        if node.is("", "PersistentVolume")
+            && let Some(loses) = node.loses
+        {
+            objects.push(Inside {
+                loses: Some(loses.into()),
+                ..Inside::at(&node.at)
+            });
         }
         Ok(Closure {
             contents: Contents {
                 recheck: false,
-                objects: going
-                    .objects
-                    .into_iter()
-                    .filter(|inside| inside.address != node.at)
-                    .collect(),
+                objects,
                 unseen: going.unseen,
-                spared: listing.blind.clone(),
+                spared,
                 waits: going.waits,
                 acts: acting(&node.finalizers, node.deleting),
             },
@@ -496,9 +542,9 @@ impl<'g> Going<'g> {
             (&graph.contents, "VolumeSnapshotContent")
         };
         match read.get(name) {
-            Some(Stored::Reclaimed(node, loses)) => {
+            Some(Stored::Reclaimed(node)) => {
                 let inside = Inside {
-                    loses: (!scratch).then(|| (*loses).into()),
+                    loses: node.loses.filter(|_| !scratch).map(Into::into),
                     with: vec![owner.to_owned()],
                     ..self.inside(node)
                 };
@@ -749,17 +795,16 @@ pub(crate) mod tests {
         let volume = |name: &str| Node {
             at: key("", "PersistentVolume", None, name),
             kind: "PersistentVolume".into(),
+            loses: Some("the data in it"),
             ..Node::default()
         };
         let mut graph = Graph::default();
-        graph.volumes.insert(
-            "pv-1".into(),
-            Stored::Reclaimed(Box::new(volume("pv-1")), "the data in it"),
-        );
-        graph.volumes.insert(
-            "pv-2".into(),
-            Stored::Reclaimed(Box::new(volume("pv-2")), "the data in it"),
-        );
+        graph
+            .volumes
+            .insert("pv-1".into(), Stored::Reclaimed(Box::new(volume("pv-1"))));
+        graph
+            .volumes
+            .insert("pv-2".into(), Stored::Reclaimed(Box::new(volume("pv-2"))));
         let mut going = Going::new(&graph, "");
         let found = read.owned_by(&BTreeSet::from(["web-uid".to_owned()]));
         going
@@ -802,10 +847,11 @@ pub(crate) mod tests {
                 at: key(group, kind, Some("shop"), name),
                 group: group.into(),
                 kind: kind.into(),
+                namespace: Some("shop".into()),
                 name: name.into(),
                 ..Node::default()
             },
-            namespace: Some("shop".into()),
+            data: serde_json::Value::Null,
             takes,
         }
     }
@@ -892,5 +938,133 @@ pub(crate) mod tests {
         assert_eq!(contents.spared, graph.listings[0].blind);
         assert_eq!(contents.unseen, graph.blind);
         assert!(contents.objects.is_empty());
+    }
+
+    fn addresses(contents: &Contents) -> Vec<(&str, &[String])> {
+        contents
+            .objects
+            .iter()
+            .map(|inside| (inside.address.as_str(), inside.with.as_slice()))
+            .collect()
+    }
+
+    #[test]
+    fn a_namespace_takes_everything_in_it_whatever_owns_it() {
+        let mut read = shop();
+        read.blind.push(Unseen {
+            what: "the Widget objects (widgets.x.example) in namespace shop".into(),
+            why: "this identity may not list them".into(),
+        });
+        let mut graph = graph(read);
+        graph.owners.insert(
+            "elsewhere-uid".into(),
+            Outside::At("core/Thing/-/elsewhere".into()),
+        );
+        let namespace = Root {
+            node: Node {
+                at: key("", "Namespace", None, "shop"),
+                kind: "Namespace".into(),
+                name: "shop".into(),
+                ..Node::default()
+            },
+            data: serde_json::Value::Null,
+            takes: Takes::Contained,
+        };
+        let closure = graph.closure(&namespace, "").unwrap();
+        assert!(closure.wants.is_empty());
+        let named: Vec<&str> = addresses(&closure.contents)
+            .into_iter()
+            .map(|(address, with)| {
+                assert!(with.is_empty());
+                address
+            })
+            .collect();
+        assert_eq!(
+            named,
+            [
+                "core/ConfigMap/shop/note-copy",
+                "core/Secret/shop/note",
+                "core/PersistentVolumeClaim/shop/web-1-a-scratch",
+                "core/Deployment/shop/web",
+                "core/Secret/shop/other",
+                "core/Secret/shop/shared",
+                "core/Secret/shop/direct",
+            ]
+        );
+        assert_eq!(closure.contents.unseen, graph.listings[0].blind);
+        assert!(closure.contents.spared.is_empty());
+    }
+
+    #[test]
+    fn a_definition_takes_its_instances_and_what_only_they_own() {
+        let widget = |name: &str, namespace: Option<&str>| Node {
+            uid: format!("{name}-uid"),
+            at: key("x.example", "Widget", namespace, name),
+            group: "x.example".into(),
+            kind: "Widget".into(),
+            namespace: namespace.map(str::to_owned),
+            name: name.into(),
+            ..Node::default()
+        };
+        let mut read = shop();
+        read.nodes.extend([
+            node("w-config", "ConfigMap", &["w1"], false),
+            node("w-shared", "Secret", &["w1", "web"], false),
+        ]);
+        let graph = Graph {
+            listings: vec![Arc::new(read)],
+            instances: vec![widget("w1", Some("shop")), widget("w2", Some("other"))],
+            ..Graph::default()
+        };
+        let definition = Root {
+            node: Node {
+                at: key(
+                    "apiextensions.k8s.io",
+                    "CustomResourceDefinition",
+                    None,
+                    "widgets.x.example",
+                ),
+                ..Node::default()
+            },
+            data: serde_json::Value::Null,
+            takes: Takes::Instances,
+        };
+        let contents = graph.closure(&definition, "").unwrap().contents;
+        assert_eq!(
+            addresses(&contents),
+            [
+                ("x.example/Widget/shop/w1", &[][..]),
+                ("x.example/Widget/other/w2", &[][..]),
+                ("core/ConfigMap/shop/w-config", &[][..]),
+                (
+                    "core/Secret/shop/w-shared",
+                    &["core/Deployment/shop/web".to_owned()][..]
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_volume_says_its_own_loss_and_waits_for_its_bound_claim() {
+        let claim = Inside::at(key("", "PersistentVolumeClaim", Some("shop"), "files"));
+        let graph = Graph {
+            claim: vec![claim.clone()],
+            ..Graph::default()
+        };
+        let volume = Root {
+            node: Node {
+                at: key("", "PersistentVolume", None, "pv-1"),
+                kind: "PersistentVolume".into(),
+                loses: Some("the data in it"),
+                ..Node::default()
+            },
+            data: serde_json::Value::Null,
+            takes: Takes::Nothing,
+        };
+        let contents = graph.closure(&volume, "").unwrap().contents;
+        assert_eq!(contents.waits, [claim]);
+        assert_eq!(contents.objects.len(), 1);
+        assert_eq!(contents.objects[0].address, "core/PersistentVolume/-/pv-1");
+        assert_eq!(contents.objects[0].loses.as_deref(), Some("the data in it"));
     }
 }

@@ -412,6 +412,7 @@ pub(crate) fn node(group: &str, kind: &str, meta: &ObjectMeta, data: &serde_json
     Node {
         uid: meta.uid.clone().unwrap_or_default(),
         at: key(group, kind, meta.namespace.as_deref(), &name),
+        namespace: meta.namespace.clone(),
         owners: meta
             .owner_references
             .iter()
@@ -443,6 +444,15 @@ pub(crate) fn node(group: &str, kind: &str, meta: &ObjectMeta, data: &serde_json
             ("", "PersistentVolumeClaim") => text(&data["spec"]["volumeName"]),
             (SNAPSHOTS, "VolumeSnapshot") => {
                 text(&data["status"]["boundVolumeSnapshotContentName"])
+            }
+            _ => None,
+        },
+        loses: match (group, kind) {
+            ("", "PersistentVolume") => {
+                reclaimed(data["spec"]["persistentVolumeReclaimPolicy"].as_str())
+            }
+            (SNAPSHOTS, "VolumeSnapshotContent") => {
+                (data["spec"]["deletionPolicy"] == "Delete").then_some("the snapshot it holds")
             }
             _ => None,
         },
@@ -698,23 +708,16 @@ async fn storage(
     for (name, found) in names.into_iter().zip(reads) {
         let answer = match found {
             Ok(Some(found)) => {
-                let spec = &found.data["spec"];
-                let loses = if volume {
-                    reclaimed(spec["persistentVolumeReclaimPolicy"].as_str())
+                let node = node(
+                    &resource.group,
+                    &resource.kind,
+                    &found.metadata,
+                    &found.data,
+                );
+                if node.loses.is_some() {
+                    Stored::Reclaimed(Box::new(node))
                 } else {
-                    (spec["deletionPolicy"] == "Delete").then_some("the snapshot it holds")
-                };
-                match loses {
-                    Some(loses) => Stored::Reclaimed(
-                        Box::new(node(
-                            &resource.group,
-                            &resource.kind,
-                            &found.metadata,
-                            &found.data,
-                        )),
-                        loses,
-                    ),
-                    None => Stored::Kept,
+                    Stored::Kept
                 }
             }
             Ok(None) => Stored::Kept,
@@ -730,49 +733,83 @@ async fn storage(
     Ok(stored)
 }
 
-#[derive(Default)]
-struct Instances {
-    blind: Vec<Unseen>,
-    nodes: Vec<Node>,
-    listings: Vec<(Arc<Listing>, BTreeSet<String>)>,
-}
-
-impl Instances {
-    fn name(&self, going: &mut Going<'_>) -> Result<()> {
-        going.unseen.extend(self.blind.iter().cloned());
-        for node in &self.nodes {
-            going.add(going.inside(node));
-        }
-        for (listing, uids) in &self.listings {
-            going.unseen(&listing.blind);
-            going.name(listing, listing.owned_by(uids), Some(uids))?;
-        }
-        Ok(())
-    }
-}
-
 impl Graph {
     pub(crate) async fn read(kubernetes: &Kubernetes, root: &Root) -> Result<Graph> {
         let node = &root.node;
-        let namespace = root.namespace.as_deref().unwrap_or_default();
-        let mut graph = Graph {
-            listings: vec![kubernetes.listing(namespace).await?],
-            ..Graph::default()
-        };
-        if node.is("", "ServiceAccount") {
-            match kubernetes.tokens(namespace, &node.name, &node.uid).await? {
-                Some(tokens) => graph.tokens = tokens,
-                None => graph.blind.push(Unseen {
-                    what: format!("the long-lived tokens of {}", node.at),
-                    why: "this identity may not list Secrets".into(),
-                }),
+        let mut graph = Graph::default();
+        match root.takes {
+            Takes::Owned | Takes::Handover => {
+                let namespace = node.namespace.as_deref().unwrap_or_default();
+                graph.listings.push(kubernetes.listing(namespace).await?);
+                if node.is("", "ServiceAccount") {
+                    match kubernetes.tokens(namespace, &node.name, &node.uid).await? {
+                        Some(tokens) => graph.tokens = tokens,
+                        None => graph.blind.push(Unseen {
+                            what: format!("the long-lived tokens of {}", node.at),
+                            why: "this identity may not list Secrets".into(),
+                        }),
+                    }
+                }
             }
+            Takes::Contained => graph.listings.push(kubernetes.listing(&node.name).await?),
+            Takes::Instances => {
+                let spec = serde_json::from_value(root.data["spec"].clone())?;
+                graph.instances(kubernetes, spec).await?;
+            }
+            Takes::Nothing => graph.claim = kubernetes.bound_claim(&root.data).await?,
         }
         let wants = graph.closure(root, "")?.wants;
         if !wants.is_empty() {
             kubernetes.fill(&mut graph, wants).await?;
         }
         Ok(graph)
+    }
+
+    async fn instances(
+        &mut self,
+        kubernetes: &Kubernetes,
+        spec: CustomResourceDefinitionSpec,
+    ) -> Result<()> {
+        let namespaced = spec.scope != "Cluster";
+        let Some(resource) = served(spec) else {
+            return Ok(());
+        };
+        let (group, kind, plural) = (&resource.group, &resource.kind, &resource.plural);
+        let client = kubernetes.session().await?.client.clone();
+        let api = Api::<DynamicObject>::all_with(client, &resource);
+        let result = list_kind(|| async {
+            api.list_metadata(&ListParams::default())
+                .await
+                .map(|l| l.items)
+        })
+        .await;
+        let Some(mut list) = read_list(result, &resource, None, &mut self.blind)? else {
+            return Ok(());
+        };
+        list.sort_by_key(|o| (o.metadata.namespace.clone(), o.metadata.name.clone()));
+        let mut namespaces = BTreeSet::new();
+        for object in &list {
+            let node = node(group, kind, &object.metadata, &serde_json::Value::Null);
+            if namespaced {
+                namespaces.extend(node.namespace.clone());
+            }
+            self.instances.push(node);
+        }
+        if !namespaced && !list.is_empty() {
+            self.blind.push(Unseen {
+                what: format!("what the {kind} objects ({plural}.{group}) own"),
+                why: "what a cluster-scoped object owns can be in any namespace, and a plan does not read them all".into(),
+            });
+        }
+        let reads = join_all(
+            namespaces
+                .iter()
+                .map(|namespace| kubernetes.listing(namespace)),
+        );
+        for listing in reads.await {
+            self.listings.push(listing?);
+        }
+        Ok(())
     }
 }
 
@@ -825,52 +862,6 @@ impl Kubernetes {
         let mut going = Going::new(&graph, stack);
         run(&mut going)?;
         Ok(going.finish())
-    }
-
-    async fn instances(&self, spec: CustomResourceDefinitionSpec) -> Result<Instances> {
-        let mut found = Instances::default();
-        let namespaced = spec.scope != "Cluster";
-        let Some(resource) = served(spec) else {
-            return Ok(found);
-        };
-        let (group, kind, plural) = (&resource.group, &resource.kind, &resource.plural);
-        let api = Api::<DynamicObject>::all_with(self.session().await?.client.clone(), &resource);
-        let result = list_kind(|| async {
-            api.list_metadata(&ListParams::default())
-                .await
-                .map(|l| l.items)
-        })
-        .await;
-        let Some(mut list) = read_list(result, &resource, None, &mut found.blind)? else {
-            return Ok(found);
-        };
-        list.sort_by_key(|o| (o.metadata.namespace.clone(), o.metadata.name.clone()));
-        let mut roots: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        for object in &list {
-            let meta = &object.metadata;
-            found
-                .nodes
-                .push(node(group, kind, meta, &serde_json::Value::Null));
-            if let (Some(namespace), Some(uid)) =
-                (meta.namespace.as_deref().filter(|_| namespaced), &meta.uid)
-            {
-                roots
-                    .entry(namespace.to_owned())
-                    .or_default()
-                    .insert(uid.clone());
-            }
-        }
-        if !namespaced && !list.is_empty() {
-            found.blind.push(Unseen {
-                what: format!("what the {kind} objects ({plural}.{group}) own"),
-                why: "what a cluster-scoped object owns can be in any namespace, and a plan does not read them all".into(),
-            });
-        }
-        let reads = join_all(roots.keys().map(|namespace| self.listing(namespace))).await;
-        for ((_, uids), listing) in roots.into_iter().zip(reads) {
-            found.listings.push((listing?, uids));
-        }
-        Ok(found)
     }
 }
 
@@ -987,8 +978,8 @@ impl Kubernetes {
         ))
     }
 
-    async fn bound_claim(&self, live: &DynamicObject) -> Result<Vec<Inside>> {
-        let claim = &live.data["spec"]["claimRef"];
+    async fn bound_claim(&self, volume: &serde_json::Value) -> Result<Vec<Inside>> {
+        let claim = &volume["spec"]["claimRef"];
         let (Some(namespace), Some(name), Some(uid)) = (
             claim["namespace"].as_str(),
             claim["name"].as_str(),
@@ -1033,59 +1024,11 @@ impl Kubernetes {
         if !crate::object::owned(&live, owner.instance, attrs) {
             return Ok(Contents::default());
         }
-        let own = manifest.key();
-        let stack = owner.stack();
-        let found = if (group, kind) == ("apiextensions.k8s.io", "CustomResourceDefinition") {
-            let instances = self
-                .instances(serde_json::from_value(manifest.as_json()["spec"].clone())?)
-                .await?;
-            self.settle(&stack, |going| instances.name(going)).await?
-        } else if (group, kind) == ("", "Namespace") {
-            let read = self.listing(manifest.name()).await?;
-            self.settle(&stack, |going| {
-                going.unseen(&read.blind);
-                going.name(&read, read.nodes.iter().collect(), None)
-            })
-            .await?
-        } else if manifest.namespace().is_some() {
-            let handover =
-                crate::rollout::rolling_deployment(manifest) && reason == DeleteReason::MakingWay;
-            let root = Root::of(group, kind, &live.metadata, &live.data, handover);
-            let graph = Graph::read(self, &root).await?;
-            return Ok(graph.closure(&root, &stack)?.contents);
-        } else if (group, kind) == ("", "PersistentVolume") {
-            Found {
-                waits: self.bound_claim(&live).await?,
-                ..Found::default()
-            }
-        } else {
-            Found::default()
-        };
-        let mut objects: Vec<Inside> = found
-            .objects
-            .into_iter()
-            .filter(|inside| inside.address != own)
-            .collect();
-        if (group, kind) == ("", "PersistentVolume")
-            && let Some(loses) =
-                reclaimed(live.data["spec"]["persistentVolumeReclaimPolicy"].as_str())
-        {
-            objects.push(Inside {
-                loses: Some(loses.into()),
-                ..Inside::at(own.clone())
-            });
-        }
-        Ok(Contents {
-            recheck: false,
-            objects,
-            unseen: found.unseen,
-            spared: Vec::new(),
-            waits: found.waits,
-            acts: acting(
-                live.metadata.finalizers.as_deref().unwrap_or_default(),
-                live.metadata.deletion_timestamp.is_some(),
-            ),
-        })
+        let handover =
+            crate::rollout::rolling_deployment(manifest) && reason == DeleteReason::MakingWay;
+        let root = Root::of(group, kind, &live.metadata, &live.data, handover);
+        let graph = Graph::read(self, &root).await?;
+        Ok(graph.closure(&root, &owner.stack())?.contents)
     }
 
     pub(crate) async fn written(
@@ -1294,10 +1237,11 @@ impl Kubernetes {
                 uid: uid.to_owned(),
                 group: group.to_owned(),
                 kind: kind.to_owned(),
+                namespace: Some(namespace.to_owned()),
                 name: name.to_owned(),
                 ..Node::default()
             },
-            namespace: Some(namespace.to_owned()),
+            data: serde_json::Value::Null,
             takes: Takes::Owned,
         };
         let graph = Graph {
@@ -1396,11 +1340,17 @@ impl Kubernetes {
         if remaining == 0 {
             return Ok(());
         }
-        let spec = definition.spec;
+        let spec = &definition.spec;
         let instance = kind_of(&spec.group, &spec.names.kind);
         let name = format!("{}.{}", spec.names.plural, spec.group);
-        let instances = self.instances(spec).await?;
-        let found = self.settle("", |going| instances.name(going)).await?;
+        let root = Root::of(
+            "apiextensions.k8s.io",
+            "CustomResourceDefinition",
+            &object.metadata,
+            &object.data,
+            false,
+        );
+        let found = Graph::read(self, &root).await?.closure(&root, "")?.contents;
         if let Some(child) = found
             .objects
             .iter()
