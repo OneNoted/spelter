@@ -64,6 +64,7 @@ pub enum Delivery {
 
 pub(crate) const QUEUES_VAR: &str = "SPELTER_QUEUES";
 
+#[cfg(not(spelter_function))]
 pub(crate) fn queue_handlers(deliveries: &[Delivery]) -> Option<String> {
     let map: std::collections::BTreeMap<&str, &str> = deliveries
         .iter()
