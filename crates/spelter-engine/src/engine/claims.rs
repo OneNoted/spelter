@@ -65,6 +65,23 @@ impl Claims {
             .cloned()
     }
 
+    pub(super) fn removal(
+        &self,
+        row: &Row,
+        (instance, provider, destination): (&str, &spelter_core::ProviderConfig, Option<&str>),
+        disposition: crate::Disposition,
+    ) -> crate::Removal {
+        crate::Removal {
+            instance: instance.to_owned(),
+            disposition,
+            target: self.address(row, instance),
+            provider: provider.clone(),
+            destination: destination
+                .map(str::to_owned)
+                .or_else(|| self.destination(row.kind(), provider)),
+        }
+    }
+
     pub(super) fn removals(
         &self,
         row: &Row,
@@ -75,33 +92,28 @@ impl Claims {
         let current = row.current();
         let old = row.retired().iter().map(|g| {
             (
-                g.instance(),
-                g.provider(),
-                g.destination(),
+                (g.instance(), g.provider(), g.destination()),
                 g.delete_first(),
             )
         });
         old.chain(std::iter::once((
-            current.instance(),
-            current.provider(),
-            current.destination(),
+            (
+                current.instance(),
+                current.provider(),
+                current.destination(),
+            ),
             delete_first,
         )))
-        .filter(|(instance, ..)| Some(*instance) != successor)
-        .map(|(instance, provider, destination, first)| crate::Removal {
-            instance: instance.to_owned(),
-            disposition: if retain {
+        .filter(|((instance, ..), _)| Some(*instance) != successor)
+        .map(|(generation, first)| {
+            let disposition = if retain {
                 crate::Disposition::Retain
             } else if first && successor.is_some() {
                 crate::Disposition::BeforeReplacement
             } else {
                 crate::Disposition::AfterDeployment
-            },
-            target: self.address(row, instance),
-            provider: provider.clone(),
-            destination: destination
-                .map(str::to_owned)
-                .or_else(|| self.destination(row.kind(), provider)),
+            };
+            self.removal(row, generation, disposition)
         })
         .collect()
     }

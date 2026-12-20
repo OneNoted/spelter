@@ -119,14 +119,20 @@ impl Engine<'_> {
         if observed.is_some() {
             self.recheck_contents(rows, row, request).await?;
         }
-        let destination = rows.claims.borrow().destination(row.kind(), old.provider());
-        let effect = approval::AuthorizedEffect::delete(
-            provider,
-            destination,
-            request.identity,
-            row.kind(),
-            old,
-            before_replacement,
+        let removal = rows.claims.borrow().removal(
+            row,
+            (old.instance(), old.provider(), old.destination()),
+            if before_replacement {
+                crate::Disposition::BeforeReplacement
+            } else {
+                crate::Disposition::AfterDeployment
+            },
+        );
+        let effect = approval::AuthorizedEffect::deleted(
+            (rows.stack, rows.stage),
+            (row.id(), row.kind()),
+            &removal,
+            &approval::Removed::of(provider, old)?,
         )?;
         rows.ledger.check(&effect)?;
         self.patiently(row.id(), || async {

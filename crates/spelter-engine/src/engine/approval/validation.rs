@@ -13,13 +13,19 @@ impl SavedPlan {
             review: Review,
         }
         let Envelope { sha256, review } = serde_json::from_value(value.clone())?;
-        let plan = Self { sha256, review };
+        let mut plan = Self {
+            sha256,
+            review,
+            pins: BTreeMap::new(),
+            effects: Vec::new(),
+        };
         if plan.review.format != FORMAT
             || fingerprint(&plan.review)? != plan.sha256
             || serde_json::to_value(&plan)? != value
         {
             return Err(Error::invalid("saved plan format or digest mismatch"));
         }
+        (plan.pins, plan.effects) = plan.review.derive()?;
         let document = plan.document()?;
         document.check_closed()?;
         if let Some(selection) = &plan.review.selection {
@@ -36,7 +42,7 @@ impl SavedPlan {
             }
         }
         if document.write() != plan.review.document
-            || document.resources.len() != plan.review.resources.len()
+            || document.resources.len() != plan.review.steps.len()
             || (plan.review.destroy && !document.resources.is_empty())
         {
             return Err(Error::invalid("invalid saved declaration"));
@@ -45,7 +51,7 @@ impl SavedPlan {
             .review
             .sources
             .keys()
-            .any(|id| !plan.review.resources.contains_key(id))
+            .any(|id| !plan.review.steps.contains_key(id))
         {
             return Err(Error::invalid("invalid declaration sources"));
         }
@@ -56,8 +62,7 @@ impl SavedPlan {
             .collect();
         for (index, resource) in document.resources.iter().enumerate() {
             let pin = plan
-                .review
-                .resources
+                .pins
                 .get(&resource.id)
                 .ok_or_else(|| Error::invalid("missing approved resource"))?;
             let op = &pin.effect;
@@ -89,22 +94,11 @@ impl SavedPlan {
                 )));
             }
             if (!pin.description.unpinned.is_empty() && !resource.lookup)
-                || op.id != resource.id
-                || op.kind != resource.kind
-                || op.provider != resource.provider
-                || op.stack != document.stack
-                || op.stage != document.stage
-                || op.inputs != fingerprint(&pin.inputs)?
+                || change.id != resource.id
+                || change.kind != resource.kind
+                || change.provider != resource.provider
                 || super::private_permission(resource, &pin.inputs).is_some()
-                || op.target.is_empty()
-                || op.permissions
-                    != fingerprint(&AccessReport::new(resource, &pin.inputs, &pin.description))?
-                || op.id != change.id
-                || op.kind != change.kind
-                || op.action != change.action
-                || op.provider != change.provider
-                || op.destination != change.destination
-                || change.target.as_ref() != Some(&op.target)
+                || change.target.as_deref().is_none_or(str::is_empty)
                 || change.conditional
                 || resource.lookup != (op.action == Action::Read)
                 || op.instance.is_empty()
@@ -120,7 +114,6 @@ impl SavedPlan {
                 )));
             }
         }
-        let mut cleanup = plan.review.cleanup.iter();
         for (i, change) in plan.changes().iter().enumerate() {
             let orphan = i >= document.resources.len();
             if change.adopting
@@ -149,7 +142,11 @@ impl SavedPlan {
                     || current.target != change.target
                     || current.destination != change.destination
                     || current.provider != change.provider
-                    || plan.review.resources.contains_key(&change.id)
+                    || plan.review.steps.contains_key(&change.id)
+                    || change
+                        .removals
+                        .iter()
+                        .any(|removal| removal.disposition == Disposition::BeforeReplacement)
                 {
                     return Err(Error::invalid("invalid removal target"));
                 }
@@ -162,32 +159,12 @@ impl SavedPlan {
                 if (removal.disposition == Disposition::Retain) != retain {
                     return Err(Error::invalid("inconsistent retention policy"));
                 }
-                if retain {
-                    continue;
-                }
-                let op = cleanup
-                    .next()
-                    .ok_or_else(|| Error::invalid("missing cleanup authority"))?;
-                if op.action != Action::Delete
-                    || op.stack != document.stack
-                    || op.stage != document.stage
-                    || op.id != change.id
-                    || op.kind != change.kind
-                    || op.instance != removal.instance
-                    || op.provider != removal.provider
-                    || op.destination != removal.destination
-                    || Some(&op.target) != removal.target.as_ref()
-                    || op.delete_first != (removal.disposition == Disposition::BeforeReplacement)
-                {
+                if !retain && removal.target.as_deref().is_none_or(str::is_empty) {
                     return Err(Error::invalid("invalid cleanup authority"));
                 }
             }
         }
-        if cleanup.next().is_some() {
-            return Err(Error::invalid("cleanup outside the displayed plan"));
-        }
-        let effects = plan.effects();
-        subset(&effects, &[])?;
+        subset(&plan.effects, &[])?;
         Ok(plan)
     }
 }

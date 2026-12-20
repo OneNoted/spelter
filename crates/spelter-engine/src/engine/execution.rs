@@ -9,7 +9,7 @@ use crate::seal::{known, seal, settled};
 use futures_util::future::LocalBoxFuture;
 use serde_json::Value;
 use spelter_core::{
-    Apply, Attempt, Data, Document, Error, Identity, Inputs, Observe, Provider, Resource, Result,
+    Apply, Attempt, Data, Document, Error, Identity, Observe, Provider, Resource, Result,
     ResultExt, Row, Sealed, Transition, Tree, step,
 };
 use std::cell::RefCell;
@@ -134,13 +134,10 @@ impl Rows<'_> {
     async fn dispatch(
         &self,
         provider: &dyn Provider,
-        resource: &Resource,
-        action: Action,
-        delete_first: bool,
-        inputs: &Inputs<spelter_core::Seal>,
+        effect: &approval::AuthorizedEffect,
         request: Apply<'_>,
     ) -> Result<Data> {
-        if action == Action::Update
+        if effect.action == Action::Update
             && let Some(previous) = request.prior
             && provider.observation() != spelter_core::Observation::StateOnly
         {
@@ -157,22 +154,9 @@ impl Rows<'_> {
                 ));
             }
         }
-        let destination = self
-            .claims
-            .borrow()
-            .destination(&resource.kind, &resource.provider);
-        let (effect, _) = approval::AuthorizedEffect::write(
-            provider,
-            destination,
-            request.identity,
-            resource,
-            action,
-            inputs,
-            delete_first,
-        )?;
-        self.ledger.check(&effect)?;
+        self.ledger.check(effect)?;
         let result = provider.apply(request).await?;
-        self.ledger.record(effect);
+        self.ledger.record(effect.clone());
         Ok(result)
     }
 
@@ -506,7 +490,6 @@ impl Engine<'_> {
                 }
                 rows.ledger.allow(self.effects_of(
                     plan.document,
-                    &rows.claims.borrow(),
                     prior,
                     &result.change,
                     Some((resource, &result.decided)),

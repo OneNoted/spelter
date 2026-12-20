@@ -392,13 +392,16 @@ impl Engine<'_> {
             }
             rows.ledger.allow(self.effects_of(
                 document,
-                &rows.claims.borrow(),
                 row.as_ref(),
                 &now,
                 Some((resource, &step)),
             )?);
         }
         let (action, adopting) = (now.action, now.adopting);
+        let written = || {
+            self.written(document, resource, &now, &step)?
+                .ok_or_else(|| Error::msg("spelter bug: a write without known inputs"))
+        };
         if let Some(target) = &target {
             let key = provider.physical_key(identity(&target.instance), &sealed.props)?;
             if (action != Action::Replace || !decided.delete_first)
@@ -426,6 +429,7 @@ impl Engine<'_> {
                 )
                 .await?;
             }
+            let effect = written()?;
             let since = self.started(resource, action);
             let generation = Attempt {
                 secret_inputs: resource.secret_inputs(),
@@ -449,10 +453,7 @@ impl Engine<'_> {
                 .patiently(&resource.id, || {
                     rows.dispatch(
                         provider,
-                        resource,
-                        action,
-                        delete_first,
-                        &sealed,
+                        &effect,
                         Apply {
                             sealed: &sealed,
                             adopting,
@@ -522,6 +523,7 @@ impl Engine<'_> {
                     )
                     .await?;
                 }
+                let effect = written()?;
                 let since = self.started(resource, Action::Update);
                 rows.record(
                     &resource.id,
@@ -547,10 +549,7 @@ impl Engine<'_> {
                     .patiently(&resource.id, || {
                         rows.dispatch(
                             provider,
-                            resource,
-                            action,
-                            false,
-                            &sealed,
+                            &effect,
                             Apply {
                                 sealed: &sealed,
                                 adopting: false,
