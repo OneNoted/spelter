@@ -43,7 +43,7 @@ def policy(function, expected):
         return value if isinstance(value, list) else [value]
 
     region, account = function["arn"].split(":")[3:5]
-    group = f"arn:aws:logs:{region}:{account}:log-group:/aws/lambda/{function['name']}:*"
+    group = f"arn:aws:logs:{region}:{account}:log-group:{function['log_group']}:*"
     expected = expected | {("logs:CreateLogStream", group), ("logs:PutLogEvents", group)}
     attached = aws("iam", "list-attached-role-policies", "--role-name", function["role_name"])
     require(not attached["AttachedPolicies"], f"Managed policies on {function['name']}: {attached}")
@@ -252,7 +252,7 @@ def check_jobs(resources, live):
     first = submit(resources["Submit"], "first")
     retry = submit(resources["Submit"], "retry-once")
     require(first != retry, "Reused job ID")
-    group = "/aws/lambda/" + resources["Consume"]["name"]
+    group = resources["Consume"]["log_group"]
     deadline = time.monotonic() + queue["visibility_timeout"] + 150
     while time.monotonic() < deadline:
         result = aws(
@@ -290,7 +290,7 @@ def verify_absent(resources):
         if name in resources:
             function = resources[name]
             gone("lambda", "get-function-configuration", "--function-name", function["name"])
-            group = "/aws/lambda/" + function["name"]
+            group = function["log_group"]
             deadline = time.monotonic() + 90
             while has_group(group):
                 require(time.monotonic() < deadline, f"Log group remains: {group}")
@@ -430,10 +430,12 @@ def exercise(package, live):
 
 
 def verify_log_group(function, row):
-    group = "/aws/lambda/" + function["name"]
+    group = function["log_group"]
     require(row and row["type"] == "AWS.Logs.LogGroup", f"No log group resource for {function['name']}")
     attrs = row["current"]["attrs"]
-    require(attrs["name"] == group, f"Unexpected log group {attrs['name']}")
+    require(attrs["name"] == group, f"{function['name']} logs to {group}, not its group {attrs['name']}")
+    configured = aws("lambda", "get-function-configuration", "--function-name", function["arn"])
+    require(configured["LoggingConfig"]["LogGroup"] == group, f"{function['name']} is not pointed at {group}")
     response = aws("logs", "describe-log-groups", "--log-group-name-prefix", group)
     live = [g for g in response["logGroups"] if g["logGroupName"] == group]
     require(live, f"Missing log group {group}")

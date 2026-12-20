@@ -182,10 +182,10 @@ pub(super) fn percent_decode(text: &str) -> String {
 
 pub fn needs(
     account: &str,
-    function: &str,
+    group: &str,
     extra: impl IntoIterator<Item = (&'static str, String)>,
 ) -> BTreeSet<(String, String)> {
-    let group = format!("arn:aws:logs:us-east-1:{account}:log-group:/aws/lambda/{function}:*");
+    let group = format!("arn:aws:logs:us-east-1:{account}:log-group:{group}:*");
     let mut pairs: BTreeSet<(String, String)> = [
         ("logs:CreateLogStream".to_owned(), group.clone()),
         ("logs:PutLogEvents".to_owned(), group),
@@ -214,18 +214,17 @@ pub async fn function_named(
 
 pub async fn log_group(
     logs: &aws_sdk_cloudwatchlogs::Client,
-    function: &str,
+    group: &str,
 ) -> Result<Option<Option<i32>>> {
-    let group = format!("/aws/lambda/{function}");
     let found = logs
         .describe_log_groups()
-        .log_group_name_prefix(&group)
+        .log_group_name_prefix(group)
         .send()
         .await?;
     Ok(found
         .log_groups()
         .iter()
-        .find(|g| g.log_group_name() == Some(group.as_str()))
+        .find(|g| g.log_group_name() == Some(group))
         .map(|g| g.retention_in_days()))
 }
 

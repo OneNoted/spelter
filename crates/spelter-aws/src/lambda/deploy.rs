@@ -2,7 +2,6 @@ mod components;
 mod logs;
 mod release;
 
-pub(crate) use components::log_group_name;
 use release::ALIAS;
 
 use crate::ownership::INSTANCE;
@@ -14,7 +13,7 @@ use std::time::{Duration, SystemTime};
 use aws_sdk_lambda::primitives::Blob;
 use aws_sdk_lambda::types::{
     Architecture as SdkArchitecture, Environment, FunctionCode, FunctionConfiguration,
-    FunctionUrlAuthType, LastUpdateStatus, Runtime, State,
+    FunctionUrlAuthType, LastUpdateStatus, LoggingConfig, Runtime, State,
 };
 use aws_sdk_ssm::types::ParameterType;
 use spelter::prelude::*;
@@ -24,8 +23,8 @@ use spelter::{
 };
 
 use super::function::{
-    Allow, Architecture, Function, FunctionAttrs, FunctionProps, SECRETS_ENV, SECRETS_VERSION_ENV,
-    WIRING_ENV,
+    Allow, Architecture, Function, FunctionAttrs, FunctionProps, LOGS_FIELD, SECRETS_ENV,
+    SECRETS_VERSION_ENV, WIRING_ENV,
 };
 use super::trigger::Trigger;
 use crate::aws::{Aws, code, describe, is_missing};
@@ -140,38 +139,6 @@ fn check_size(env: &HashMap<String, String>) -> Result<()> {
         )));
     }
     Ok(())
-}
-
-fn logging_policy(partition: &str, region: &str, account: &str, function: &str) -> Statement {
-    Statement {
-        effect: crate::iam::Effect::Allow,
-        actions: vec![
-            "logs:CreateLogStream".to_owned(),
-            "logs:PutLogEvents".to_owned(),
-        ],
-        resources: vec![format!(
-            "arn:{partition}:logs:{region}:{account}:log-group:{}:*",
-            components::log_group_name(function)
-        )],
-    }
-}
-
-async fn ensure_log_group(logs: &aws_sdk_cloudwatchlogs::Client, function: &str) -> Result<()> {
-    let group = log_group_name(function);
-    if crate::logs::find(logs, &group).await?.is_some() {
-        return Ok(());
-    }
-    match logs
-        .create_log_group()
-        .log_group_name(&group)
-        .tags(crate::logs::MADE_FOR, function)
-        .send()
-        .await
-    {
-        Ok(_) => Ok(()),
-        Err(error) if code(&error) == Some("ResourceAlreadyExistsException") => Ok(()),
-        Err(error) => Err(describe(&error).context(format!("creating log group {group}"))),
-    }
 }
 
 fn secrets_parameter(function: &str) -> String {
@@ -668,6 +635,7 @@ struct Serving {
     memory: Option<i32>,
     timeout: Option<i32>,
     env: HashMap<String, String>,
+    log_group: Option<String>,
 }
 
 macro_rules! serving {
@@ -684,6 +652,10 @@ macro_rules! serving {
                 .and_then(|e| e.variables())
                 .cloned()
                 .unwrap_or_default(),
+            log_group: c
+                .logging_config()
+                .and_then(|l| l.log_group())
+                .map(str::to_owned),
         }
     }};
 }
@@ -738,6 +710,7 @@ async fn live_attrs(
         secrets_parameter: live.env.get(SECRETS_ENV).cloned(),
         role_arn: role,
         name: name.into(),
+        log_group: live.log_group,
     })
 }
 
@@ -752,11 +725,9 @@ where
         target: Observe<'_, Function<B, E, R>>,
         query: spelter::LogQuery,
     ) -> Result<Option<spelter::LogStream>> {
-        Ok(Some(logs::source(
-            self.clone(),
-            function_name(&target.identity),
-            query,
-        )))
+        let group = target.attrs.and_then(|attrs| attrs.log_group.clone());
+        let group = group.unwrap_or_else(|| logs::default_group(&function_name(&target.identity)));
+        Ok(Some(logs::source(self.clone(), group, query)))
     }
 
     fn physical_key(
@@ -778,9 +749,9 @@ where
         let account = destination.next().unwrap_or("{account}");
         let region = destination.next().unwrap_or("{region}");
         let function = r.target.unwrap_or("{function}");
-        let mut access = json!({"logs":logging_policy(partition, region, account, function)});
+        let mut access = json!({});
         if r.private_wiring {
-            let parameter = secrets_parameter(r.target.unwrap_or("{function}"));
+            let parameter = secrets_parameter(function);
             access["parameter"] = json!(parameter_policy(partition, region, account, &parameter));
         }
         if r.props.get("url").is_some_and(|url| url != false) {
@@ -848,13 +819,16 @@ where
         request: Planning<'_, Function<B, E, R>>,
     ) -> Result<Forecast<Function<B, E, R>>> {
         let name = function_name(&request.identity);
+        let mut log_group = None;
         if let Some(props) = request.props {
             validate(props)?;
             let mut plain = BTreeMap::new();
             let mut allowed = Vec::new();
             let mut has_secrets = false;
             for (field, grant) in request.given() {
-                if let Some(value) = grant.wiring.as_plain() {
+                if field == LOGS_FIELD {
+                    log_group = grant.wiring.as_plain();
+                } else if let Some(value) = grant.wiring.as_plain() {
                     plain.insert(field.clone(), value);
                 } else if grant.capability == "AWS.Lambda.Secret" {
                     has_secrets = true;
@@ -913,6 +887,13 @@ where
             .know(|function| &function.arn, &arn)
             .know(|function| &function.role_name, &name)
             .know(|function| &function.role_arn, &role_arn);
+        forecast = match log_group
+            .map(serde_json::from_value::<String>)
+            .transpose()?
+        {
+            Some(group) => forecast.know(|function| &function.log_group, &Some(group)),
+            None => forecast.unknown(|function| &function.log_group),
+        };
         Ok(match request.props {
             Some(props) => forecast
                 .know(|f| &f.code_sha256, &props.code.sha256)
@@ -934,7 +915,6 @@ where
         deploy.store_secrets().await?;
         let role_arn = deploy.widen_role().await?;
         let latest = deploy.update_latest(&role_arn).await?;
-        ensure_log_group(&deploy.logs, &deploy.name).await?;
         let serving = deploy.move_alias(&latest).await?;
         let url = sync_url(&deploy.lambda, &deploy.name, deploy.props.url).await?;
         deploy.retire_what_only_old_versions_need(&serving).await?;
@@ -946,7 +926,6 @@ where
         let iam = aws_sdk_iam::Client::new(config);
         let lambda = aws_sdk_lambda::Client::new(config);
         let ssm = aws_sdk_ssm::Client::new(config);
-        let logs = aws_sdk_cloudwatchlogs::Client::new(config);
         let name = &function_name(&request.identity);
         let role = name;
 
@@ -965,7 +944,6 @@ where
         if parts.parameter {
             delete_secrets(&ssm, name).await?;
         }
-        crate::logs::delete_unclaimed(&logs, name).await?;
         if parts.role.is_none() {
             return Ok(());
         }
@@ -992,8 +970,8 @@ struct Deploy<'a> {
     iam: aws_sdk_iam::Client,
     lambda: aws_sdk_lambda::Client,
     ssm: aws_sdk_ssm::Client,
-    logs: aws_sdk_cloudwatchlogs::Client,
     name: String,
+    log_group: String,
     props: &'a FunctionProps,
     zip: Vec<u8>,
     env: HashMap<String, String>,
@@ -1018,8 +996,12 @@ impl<'a> Deploy<'a> {
         let name = function_name(&request.identity);
         let props = request.props;
         validate(props)?;
-        let (allowed, wired) = spelter::allowed::<Function>(request.given)?;
+        let (allowed, mut wired) = spelter::allowed::<Function>(request.given)?;
         let (mut needed, variables) = split_allowed(allowed)?;
+        let log_group = wired
+            .remove(LOGS_FIELD)
+            .and_then(|group| group.as_plain()?.as_str().map(str::to_owned))
+            .ok_or_else(|| Error::invalid(format!("function {name} is given no log group")))?;
         let mut plain = BTreeMap::new();
         let mut secrets = BTreeMap::new();
         for (field, data) in wired {
@@ -1047,7 +1029,6 @@ impl<'a> Deploy<'a> {
         parts.check(|found| request.may_write(found))?;
         let (partition, region, account) =
             (&identity.partition, &identity.region, &identity.account_id);
-        needed.push(logging_policy(partition, region, account, &name));
         if !secrets.is_empty() {
             let parameter = secrets_parameter(&name);
             needed.push(parameter_policy(partition, region, account, &parameter));
@@ -1068,8 +1049,8 @@ impl<'a> Deploy<'a> {
             iam,
             lambda: aws_sdk_lambda::Client::new(config),
             ssm: aws_sdk_ssm::Client::new(config),
-            logs: aws_sdk_cloudwatchlogs::Client::new(config),
             name,
+            log_group,
             props,
             zip,
             env,
@@ -1125,6 +1106,7 @@ impl<'a> Deploy<'a> {
         let environment = Environment::builder()
             .set_variables(Some(self.env.clone()))
             .build();
+        let logging = LoggingConfig::builder().log_group(&self.log_group).build();
         let Some(latest) = &self.parts.function else {
             lambda
                 .create_function()
@@ -1137,6 +1119,7 @@ impl<'a> Deploy<'a> {
                 .memory_size(self.memory())
                 .timeout(self.timeout())
                 .environment(environment)
+                .logging_config(logging)
                 .code(
                     FunctionCode::builder()
                         .zip_file(Blob::new(self.zip.clone()))
@@ -1169,6 +1152,7 @@ impl<'a> Deploy<'a> {
             || latest.timeout() != Some(self.timeout())
             || latest.role() != Some(role_arn)
             || latest.environment().and_then(|e| e.variables()) != Some(&self.env)
+            || latest.logging_config().and_then(|l| l.log_group()) != Some(self.log_group.as_str())
         {
             lambda
                 .update_function_configuration()
@@ -1177,6 +1161,7 @@ impl<'a> Deploy<'a> {
                 .memory_size(self.memory())
                 .timeout(self.timeout())
                 .environment(environment)
+                .logging_config(logging)
                 .send()
                 .await
                 .map_err(|error| busy(&error, format!("configuring function {name}")))?;
@@ -1284,6 +1269,7 @@ impl<'a> Deploy<'a> {
                 .contains_key(SECRETS_ENV)
                 .then(|| secrets_parameter(name)),
             name: name.clone(),
+            log_group: Some(self.log_group.clone()),
         })
     }
 }

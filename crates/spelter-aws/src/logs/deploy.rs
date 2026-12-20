@@ -2,18 +2,31 @@ use std::collections::HashMap;
 
 use aws_sdk_cloudwatchlogs::types::LogGroup;
 use spelter::{
-    Apply, AsRecorded, Delete, Error, Evidence, Forecast, Found, Identity, Mark, Observation,
-    Observe, Parent, Planning, Provider, Result,
+    Apply, AsRecorded, Delete, Error, Evidence, Forecast, Found, Identity, NameOptions,
+    Observation, Observe, Planning, Provider, Result,
 };
 
-use super::{Group, GroupAttrs, GroupProps, MADE_FOR, RETENTION_DAYS};
+use super::{Group, GroupAttrs, GroupProps, RETENTION_DAYS};
 use crate::aws::{Aws, code, describe, is_missing};
 use crate::ownership;
 
-pub(crate) async fn find(
-    logs: &aws_sdk_cloudwatchlogs::Client,
-    name: &str,
-) -> Result<Option<LogGroup>> {
+/// The longest group name CloudWatch Logs takes, from
+/// <https://docs.aws.amazon.com/AmazonCloudWatchLogs/latest/APIReference/API_CreateLogGroup.html>.
+const LONGEST: usize = 512;
+
+/// Lambda names a function's default group `/aws/lambda/` followed by the
+/// function's name
+/// (<https://docs.aws.amazon.com/lambda/latest/api/API_LoggingConfig.html>).
+const FUNCTIONS: &str = "/aws/lambda/";
+
+fn group_name(identity: Identity<'_>, props: &GroupProps) -> String {
+    props.name.clone().unwrap_or_else(|| {
+        let options = NameOptions::default().max_length(LONGEST - FUNCTIONS.len());
+        format!("{FUNCTIONS}{}", identity.physical_name_with(&options))
+    })
+}
+
+async fn find(logs: &aws_sdk_cloudwatchlogs::Client, name: &str) -> Result<Option<LogGroup>> {
     let found = logs
         .describe_log_groups()
         .log_group_name_prefix(name)
@@ -46,18 +59,25 @@ fn attrs(group: &LogGroup) -> Result<GroupAttrs> {
     })
 }
 
-fn as_recorded(group: &LogGroup, recorded: Option<&GroupAttrs>) -> AsRecorded {
-    match (recorded.and_then(|r| r.created), group.creation_time()) {
+fn evidence(
+    tags: &HashMap<String, String>,
+    group: &LogGroup,
+    recorded: Option<&GroupAttrs>,
+) -> Evidence {
+    let recorded = match (recorded.and_then(|r| r.created), group.creation_time()) {
         (Some(recorded), Some(found)) if recorded == found => AsRecorded::Same,
         (Some(_), Some(_)) => AsRecorded::Different,
         _ => AsRecorded::Unknown,
+    };
+    Evidence {
+        recorded,
+        ..ownership::evidence(|key| tags.get(key).map(String::as_str))
     }
 }
 
-fn check(props: &GroupProps) -> Result<()> {
-    let name = &props.name;
+fn check(name: &str, props: &GroupProps) -> Result<()> {
     if name.is_empty()
-        || name.len() > 512
+        || name.len() > LONGEST
         || !name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || "._-/#".contains(c))
@@ -73,13 +93,6 @@ fn check(props: &GroupProps) -> Result<()> {
             "CloudWatch Logs keeps events for one of {RETENTION_DAYS:?} days, not {days} (see https://docs.aws.amazon.com/AmazonCloudWatchLogs/latest/APIReference/API_PutRetentionPolicy.html)"
         )));
     }
-    if let Some(function) = &props.function
-        && *name != crate::lambda::log_group_name(function)
-    {
-        return Err(Error::invalid(format!(
-            "the log group of function {function} is named after it, not {name:?}"
-        )));
-    }
     Ok(())
 }
 
@@ -91,96 +104,6 @@ async fn tags(logs: &aws_sdk_cloudwatchlogs::Client, arn: &str) -> Result<HashMa
         .await
         .map_err(|error| describe(&error).context(format!("reading the tags of {arn}")))?;
     Ok(tags.tags().cloned().unwrap_or_default())
-}
-
-/// Lambda leaves a function's tags out when the caller may not list them
-/// (<https://docs.aws.amazon.com/lambda/latest/api/API_GetFunction.html>).
-async fn function_mark(config: &aws_config::SdkConfig, function: &str) -> Result<Mark> {
-    let lambda = aws_sdk_lambda::Client::new(config);
-    match lambda.get_function().function_name(function).send().await {
-        Ok(found) => {
-            if let Some(error) = found.tags_error() {
-                return Err(Error::conflict(format!(
-                    "cannot read the tags of function {function}, which say whether its log group is this stack's: {}. The deployer needs lambda:ListTags",
-                    error.message()
-                )));
-            }
-            let tags = found.tags();
-            let instance = tags.and_then(|tags| tags.get(ownership::INSTANCE)).cloned();
-            Ok(Mark {
-                instance,
-                ..Mark::default()
-            })
-        }
-        Err(error) if is_missing(&error) => Ok(Mark::default()),
-        Err(error) => Err(describe(&error).context(format!("looking up function {function}"))),
-    }
-}
-
-fn its_function<'a>(
-    props: &'a GroupProps,
-    applied: bool,
-    tags: &HashMap<String, String>,
-) -> Option<&'a str> {
-    let function = props.function.as_deref()?;
-    let its = match tags.get(MADE_FOR) {
-        Some(made) => made == function,
-        None => applied,
-    };
-    (its && !tags.contains_key(ownership::INSTANCE)).then_some(function)
-}
-
-fn group_evidence(
-    tags: &HashMap<String, String>,
-    function: Option<(&str, Mark)>,
-    recorded: AsRecorded,
-) -> Evidence {
-    Evidence {
-        recorded,
-        parent: function.map(|(name, mark)| Parent {
-            kind: crate::lambda::TYPE.to_owned(),
-            address: name.to_owned(),
-            mark,
-        }),
-        ..ownership::evidence(|key| tags.get(key).map(String::as_str))
-    }
-}
-
-async fn evidence(
-    aws: &Aws,
-    props: &GroupProps,
-    (group, recorded): (&LogGroup, Option<&GroupAttrs>),
-    applied: bool,
-    tags: &HashMap<String, String>,
-) -> Result<Evidence> {
-    let function = match its_function(props, applied, tags) {
-        Some(name) => Some((name, function_mark(aws.config().await, name).await?)),
-        None => None,
-    };
-    Ok(group_evidence(tags, function, as_recorded(group, recorded)))
-}
-
-fn unclaimed(function: &str, tags: &HashMap<String, String>) -> bool {
-    !tags.contains_key(ownership::INSTANCE)
-        && tags.get(MADE_FOR).is_some_and(|made| made == function)
-}
-
-pub(crate) async fn delete_unclaimed(
-    logs: &aws_sdk_cloudwatchlogs::Client,
-    function: &str,
-) -> Result<()> {
-    let name = crate::lambda::log_group_name(function);
-    let Some(group) = find(logs, &name).await? else {
-        return Ok(());
-    };
-    if !unclaimed(function, &tags(logs, &arn(&group)?).await?) {
-        return Ok(());
-    }
-    match logs.delete_log_group().log_group_name(&name).send().await {
-        Ok(_) => Ok(()),
-        Err(error) if is_missing(&error) => Ok(()),
-        Err(error) => Err(describe(&error).context(format!("deleting log group {name}"))),
-    }
 }
 
 impl Provider<Group> for Aws {
@@ -196,8 +119,8 @@ impl Provider<Group> for Aws {
         Observation::Always
     }
 
-    fn physical_key(&self, _: Identity<'_>, props: &GroupProps) -> Result<String> {
-        Ok(props.name.clone())
+    fn physical_key(&self, identity: Identity<'_>, props: &GroupProps) -> Result<String> {
+        Ok(group_name(identity, props))
     }
 
     fn holds(&self, _: &GroupProps) -> Option<String> {
@@ -219,12 +142,12 @@ impl Provider<Group> for Aws {
 
     async fn observe(&self, request: Observe<'_, Group>) -> Result<Option<Found<GroupAttrs>>> {
         let logs = aws_sdk_cloudwatchlogs::Client::new(self.config().await);
-        let Some(group) = find(&logs, &request.props.name).await? else {
+        let name = group_name(request.identity, request.props);
+        let Some(group) = find(&logs, &name).await? else {
             return Ok(None);
         };
         let tags = tags(&logs, &arn(&group)?).await?;
-        let found = (&group, request.attrs);
-        let evidence = evidence(self, request.props, found, request.attrs.is_some(), &tags).await?;
+        let evidence = evidence(&tags, &group, request.attrs);
         Ok(Some(Found::new(attrs(&group)?, evidence)))
     }
 
@@ -233,16 +156,17 @@ impl Provider<Group> for Aws {
         let Some(props) = request.props else {
             return Ok(forecast);
         };
-        check(props)?;
+        let name = group_name(request.identity, props);
+        check(&name, props)?;
         let identity = self.identity().await?;
         let kept = request.prior.filter(|_| !request.changes.prop("name"));
         let created = kept.and_then(|prior| prior.attrs.created);
         let forecast = forecast.attrs(&GroupAttrs {
             arn: format!(
-                "arn:{}:logs:{}:{}:log-group:{}",
-                identity.partition, identity.region, identity.account_id, props.name
+                "arn:{}:logs:{}:{}:log-group:{name}",
+                identity.partition, identity.region, identity.account_id
             ),
-            name: props.name.clone(),
+            name,
             retention: props.retention,
             created,
         });
@@ -255,17 +179,14 @@ impl Provider<Group> for Aws {
     async fn apply(&self, request: Apply<'_, Group>) -> Result<GroupAttrs> {
         let logs = aws_sdk_cloudwatchlogs::Client::new(self.config().await);
         let props = request.props;
-        check(props)?;
-        let name = &props.name;
+        let name = &group_name(request.identity, props);
+        check(name, props)?;
         let tags: HashMap<String, String> = ownership::tags(request.identity).collect();
         let group = match find(&logs, name).await? {
             Some(group) => {
                 let arn = arn(&group)?;
                 let current = self::tags(&logs, &arn).await?;
-                let recorded = (&group, request.attrs);
-                let confirmed = request.confirmed();
-                let found = evidence(self, props, recorded, confirmed, &current).await?;
-                if !request.may_write(&found) {
+                if !request.may_write(&evidence(&current, &group, request.attrs)) {
                     return Err(Error::conflict(format!(
                         "log group {name} changed ownership. Plan again"
                     )));
@@ -332,21 +253,12 @@ impl Provider<Group> for Aws {
 
     async fn delete(&self, request: Delete<'_, Group>) -> Result<()> {
         let logs = aws_sdk_cloudwatchlogs::Client::new(self.config().await);
-        let name = &request.props.name;
+        let name = &group_name(request.identity, request.props);
         let Some(group) = find(&logs, name).await? else {
             return Ok(());
         };
         let tags = tags(&logs, &arn(&group)?).await?;
-        let recorded = (&group, request.attrs);
-        let found = evidence(
-            self,
-            request.props,
-            recorded,
-            request.attrs.is_some(),
-            &tags,
-        )
-        .await?;
-        if !request.may_write(&found) {
+        if !request.may_write(&evidence(&tags, &group, request.attrs)) {
             return Err(Error::conflict(format!("no longer own log group {name}")));
         }
         match logs.delete_log_group().log_group_name(name).send().await {
@@ -359,10 +271,20 @@ impl Provider<Group> for Aws {
 
 #[cfg(test)]
 mod tests {
-    use super::{GroupProps, MADE_FOR, check, group_evidence, its_function, unclaimed};
+    use super::{GroupAttrs, GroupProps, LogGroup, check, evidence, group_name};
     use crate::ownership::INSTANCE;
-    use spelter::{AsRecorded, Identity, Mark, Verdict, judge};
+    use spelter::{Identity, Verdict, judge};
     use std::collections::HashMap;
+
+    const I1: Identity<'static> = Identity {
+        stack: "notes",
+        stage: "test",
+        id: "ApiLogs",
+        instance: "0123456789abcdef0123456789abcdef",
+        naming_id: None,
+    };
+
+    const MADE: i64 = 1_797_000_000_000;
 
     fn tags(pairs: &[(&str, &str)]) -> HashMap<String, String> {
         pairs
@@ -371,138 +293,101 @@ mod tests {
             .collect()
     }
 
+    fn found(created: i64) -> LogGroup {
+        LogGroup::builder()
+            .log_group_name("/aws/lambda/api")
+            .creation_time(created)
+            .build()
+    }
+
+    fn applied(created: Option<i64>) -> GroupAttrs {
+        GroupAttrs {
+            name: "/aws/lambda/api".into(),
+            arn: "arn:aws:logs:us-east-1:123456789012:log-group:/aws/lambda/api".into(),
+            retention: None,
+            created,
+        }
+    }
+
     #[test]
-    fn a_group_is_this_stacks_by_its_own_tags_or_by_the_function_it_was_made_for() {
-        let i1 = Identity {
-            stack: "notes",
-            stage: "test",
-            id: "ApiLogs",
-            instance: "i1",
-            naming_id: None,
-        };
+    fn a_group_is_this_stacks_by_its_own_tags_or_its_creation_time() {
         let labelled = [
             ("spelter:stack", "notes"),
             ("spelter:stage", "test"),
             ("spelter:id", "ApiLogs"),
         ];
         let tagged = |instance| tags(&[&labelled[..], &[(INSTANCE, instance)]].concat());
-        let made = tags(&[(MADE_FOR, "api-abc")]);
-        let group = props("/aws/lambda/api-abc", None, Some("api-abc"));
-        let verdict = |tags: HashMap<String, String>, confirmed, parent_ours| {
-            let function = its_function(&group, confirmed, &tags);
-            let function = function.map(|name| (name, Mark::default()));
-            let evidence = group_evidence(&tags, function, AsRecorded::Unknown);
-            judge(&evidence, i1, confirmed, parent_ours)
+        let recorded = applied(Some(MADE));
+        let verdict = |tags: HashMap<String, String>, confirmed: bool| {
+            let evidence = evidence(&tags, &found(MADE), confirmed.then_some(&recorded));
+            judge(&evidence, I1, confirmed, None)
         };
         for confirmed in [false, true] {
-            assert_eq!(verdict(tagged("i1"), confirmed, None), Verdict::Ours);
-            assert_eq!(verdict(tagged("i2"), confirmed, None), Verdict::Foreign);
-            let other = tags(&[(MADE_FOR, "api-xyz")]);
-            assert_eq!(verdict(other, confirmed, Some(true)), Verdict::Foreign);
+            assert_eq!(verdict(tagged(I1.instance), confirmed), Verdict::Ours);
+            assert_eq!(verdict(tagged("i2"), confirmed), Verdict::Foreign);
             assert_eq!(
-                verdict(made.clone(), confirmed, Some(false)),
-                Verdict::Foreign
-            );
-            assert_eq!(verdict(tags(&[]), confirmed, None), Verdict::Foreign);
-            assert_eq!(
-                verdict(tags(&[("team", "audit")]), confirmed, None),
-                Verdict::Foreign
-            );
-            assert_eq!(
-                verdict(tags(&[(INSTANCE, "i1")]), confirmed, None),
+                verdict(tags(&[(INSTANCE, I1.instance)]), confirmed),
                 Verdict::Foreign
             );
         }
-        assert_eq!(verdict(made.clone(), false, Some(true)), Verdict::Made);
-        assert_eq!(verdict(made, true, Some(true)), Verdict::Ours);
-        for bare in [tags(&[]), tags(&[("team", "audit")])] {
-            assert_eq!(verdict(bare.clone(), true, Some(true)), Verdict::Ours);
-            assert_eq!(verdict(bare.clone(), true, Some(false)), Verdict::Foreign);
-            assert_eq!(verdict(bare, false, Some(true)), Verdict::Foreign);
+        for bare in [tags(&[]), tags(&[("team", "audit")]), tags(&labelled)] {
+            assert_eq!(verdict(bare.clone(), true), Verdict::Ours);
+            assert_eq!(verdict(bare, false), Verdict::Foreign);
         }
-        assert_eq!(verdict(tags(&labelled), true, None), Verdict::Ours);
-        assert_eq!(verdict(tags(&labelled), false, None), Verdict::Foreign);
-        let bare = props("/aws/lambda/api-abc", None, None);
-        assert!(its_function(&bare, true, &tags(&[(MADE_FOR, "api-abc")])).is_none());
-        let instance = tags(&[(MADE_FOR, "api-abc"), (INSTANCE, "i2")]);
-        assert!(its_function(&group, true, &instance).is_none());
     }
 
     #[test]
     fn a_group_whose_tags_were_removed_is_still_the_one_applied() {
-        use super::{GroupAttrs, LogGroup, as_recorded};
-        let i1 = Identity {
-            stack: "notes",
-            stage: "test",
-            id: "Audit",
-            instance: "i1",
-            naming_id: None,
+        let verdict = |created, recorded: Option<i64>, confirmed| {
+            let recorded = applied(recorded);
+            let evidence = evidence(&tags(&[]), &found(created), Some(&recorded));
+            judge(&evidence, I1, confirmed, None)
         };
-        let found = |created| {
-            LogGroup::builder()
-                .log_group_name("/audit")
-                .creation_time(created)
-                .build()
-        };
-        let applied = GroupAttrs {
-            name: "/audit".into(),
-            arn: "arn:aws:logs:us-east-1:123456789012:log-group:/audit".into(),
-            retention: None,
-            created: Some(1_797_000_000_000),
-        };
-        let before = GroupAttrs {
-            created: None,
-            ..applied.clone()
-        };
-        let verdict = |created, recorded: Option<&GroupAttrs>, confirmed| {
-            let recorded = as_recorded(&found(created), recorded);
-            judge(
-                &group_evidence(&tags(&[]), None, recorded),
-                i1,
-                confirmed,
-                None,
-            )
-        };
-        let made = 1_797_000_000_000;
-        assert_eq!(verdict(made, Some(&applied), true), Verdict::Ours);
-        assert_eq!(verdict(made + 1, Some(&applied), true), Verdict::Replaced);
-        assert_eq!(verdict(made, Some(&applied), false), Verdict::Foreign);
-        assert_eq!(verdict(made, Some(&before), true), Verdict::Foreign);
-        assert_eq!(verdict(made, None, true), Verdict::Foreign);
+        assert_eq!(verdict(MADE, Some(MADE), true), Verdict::Ours);
+        assert_eq!(verdict(MADE + 1, Some(MADE), true), Verdict::Replaced);
+        assert_eq!(verdict(MADE, Some(MADE), false), Verdict::Foreign);
+        assert_eq!(verdict(MADE, None, true), Verdict::Foreign);
+        let unrecorded = evidence(&tags(&[]), &found(MADE), None);
+        assert_eq!(judge(&unrecorded, I1, true, None), Verdict::Foreign);
     }
 
-    #[test]
-    fn a_function_answers_only_for_a_group_no_one_has_claimed_or_marked() {
-        assert!(unclaimed("api-abc", &tags(&[(MADE_FOR, "api-abc")])));
-        assert!(!unclaimed("api-abc", &tags(&[])));
-        assert!(!unclaimed("api-abc", &tags(&[(INSTANCE, "i1")])));
-        assert!(!unclaimed(
-            "api-abc",
-            &tags(&[(INSTANCE, "i2"), (MADE_FOR, "api-abc")])
-        ));
-        assert!(!unclaimed("api-abc", &tags(&[(MADE_FOR, "api-xyz")])));
-        assert!(!unclaimed("api-abc", &tags(&[("team", "audit")])));
-    }
-
-    fn props(name: &str, retention: Option<u32>, function: Option<&str>) -> GroupProps {
+    fn props(name: Option<&str>, retention: Option<u32>) -> GroupProps {
         GroupProps {
-            name: name.into(),
+            name: name.map(Into::into),
             retention,
-            function: function.map(Into::into),
         }
     }
 
     #[test]
     fn a_group_takes_only_what_cloudwatch_logs_accepts() {
-        assert!(check(&props("/aws/lambda/api", Some(30), Some("api"))).is_ok());
-        assert!(check(&props("/audit", None, None)).is_ok());
+        let checked = |name: &str, retention| check(name, &props(Some(name), retention));
+        assert!(checked("/aws/lambda/api", Some(30)).is_ok());
+        assert!(checked("/audit", None).is_ok());
         for days in [0, 2, 31, 366, 3654] {
-            let refused = check(&props("/audit", Some(days), None)).unwrap_err();
+            let refused = checked("/audit", Some(days)).unwrap_err();
             assert!(refused.to_string().contains("3653"), "{refused}");
         }
-        assert!(check(&props("", None, None)).is_err());
-        assert!(check(&props("has space", None, None)).is_err());
-        assert!(check(&props(&"a".repeat(513), None, None)).is_err());
-        assert!(check(&props("/aws/lambda/other", None, Some("api"))).is_err());
+        assert!(checked("", None).is_err());
+        assert!(checked("has space", None).is_err());
+        assert!(checked(&"a".repeat(513), None).is_err());
+    }
+
+    #[test]
+    fn a_group_without_a_name_is_named_for_its_own_instance_where_lambda_keeps_its_groups() {
+        let named = group_name(I1, &props(None, None));
+        assert!(
+            named.starts_with("/aws/lambda/notes-ApiLogs-test-"),
+            "{named}"
+        );
+        assert!(check(&named, &props(None, None)).is_ok());
+        let replaced = Identity {
+            instance: "fedcba9876543210fedcba9876543210",
+            ..I1
+        };
+        assert_ne!(group_name(replaced, &props(None, None)), named);
+        let id = "Logs".repeat(200);
+        let long = group_name(Identity { id: &id, ..I1 }, &props(None, None));
+        assert!(long.len() <= 512 && check(&long, &props(None, None)).is_ok());
+        assert_eq!(group_name(I1, &props(Some("/audit"), None)), "/audit");
     }
 }

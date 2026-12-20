@@ -9,9 +9,15 @@ fn millis(time: SystemTime) -> Result<i64> {
     Ok(time.duration_since(UNIX_EPOCH)?.as_millis().try_into()?)
 }
 
-pub(super) fn source(aws: Aws, function: String, query: LogQuery) -> LogStream {
+/// Lambda's default group for a function's logs, where a function deployed
+/// without a logging configuration sends them
+/// (<https://docs.aws.amazon.com/lambda/latest/api/API_LoggingConfig.html>).
+pub(super) fn default_group(function: &str) -> String {
+    format!("/aws/lambda/{function}")
+}
+
+pub(super) fn source(aws: Aws, group: String, query: LogQuery) -> LogStream {
     Box::pin(async_stream::try_stream! {
-        let group = super::log_group_name(&function);
         let client = aws_sdk_cloudwatchlogs::Client::new(aws.config().await);
         let mut from = millis(query.since.unwrap_or_else(|| SystemTime::now() - Duration::from_secs(3600)))?;
         let mut seen = BTreeMap::new();

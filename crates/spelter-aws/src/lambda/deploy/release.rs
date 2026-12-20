@@ -142,6 +142,7 @@ pub(super) async fn publish(
         .set_memory_size(published.memory_size())
         .set_timeout(published.timeout())
         .set_environment(published.environment().cloned())
+        .set_logging_config(published.logging_config().cloned())
         .build())
 }
 

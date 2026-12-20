@@ -18,11 +18,6 @@ pub(super) struct Components {
 
 type Tagged<T> = Option<(T, Option<String>)>;
 
-/// Lambda's default log group name.
-pub(crate) fn log_group_name(function: &str) -> String {
-    format!("/aws/lambda/{function}")
-}
-
 impl Components {
     /// Read all three. Fails only when one cannot be read, never because
     /// of whom one belongs to.

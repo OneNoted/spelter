@@ -38,7 +38,10 @@ async fn a_version_reader_needs_only_the_version_action_on_its_bucket() {
         .unwrap()
         .permissions();
     let access = &report.resources["Archive"].access;
-    assert_eq!(access.bindings.len(), 1);
+    assert_eq!(
+        access.bindings.keys().collect::<Vec<_>>(),
+        ["@logs", "history"]
+    );
     assert_eq!(
         access.bindings["history"],
         json!([{
@@ -71,7 +74,7 @@ async fn each_copy_of_notes_uses_its_own_bucket() {
         }
         assert_eq!(
             api.upstream().into_iter().collect::<Vec<_>>(),
-            [format!("{tenant}/Notes")]
+            [format!("{tenant}/ApiLogs"), format!("{tenant}/Notes")]
         );
         let logs = doc.resource(&format!("{tenant}/ApiLogs")).unwrap();
         assert_eq!(logs.kind, "AWS.Logs.LogGroup");
@@ -96,7 +99,9 @@ async fn sharing_a_bucket_is_explicit_and_does_not_affect_siblings() {
         ("Private/Api", "Notes"),
     ] {
         let api = doc.resources.iter().find(|r| r.id == id).unwrap();
-        assert_eq!(api.upstream().into_iter().collect::<Vec<_>>(), [bucket]);
+        let mut upstream = vec![format!("{id}Logs"), bucket.to_owned()];
+        upstream.sort();
+        assert_eq!(api.upstream().into_iter().collect::<Vec<_>>(), upstream);
         assert_eq!(api.inputs.given["write"].on, [bucket]);
     }
     assert_eq!(doc.resources.len(), 8);

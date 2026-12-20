@@ -68,6 +68,13 @@ private def arnRef (j : Json) : Read String := do
 -- https://docs.aws.amazon.com/IAM/latest/UserGuide/reference-arns.html#arns-syntax
 private def literal (arn : String) : Read Target := do
   let invalid := s!"unsupported ARN {repr arn}"
+  -- A log group's ARN for IAM ends in `:*`, and its name may hold `/` and `#`.
+  -- https://docs.aws.amazon.com/AmazonCloudWatchLogs/latest/APIReference/API_LogGroup.html
+  -- https://docs.aws.amazon.com/AmazonCloudWatchLogs/latest/APIReference/API_CreateLogGroup.html
+  if let ["arn", _, "logs", _, _, "log-group", name, "*"] := arn.splitOn ":" then
+    requireShape (!name.isEmpty && name.toList.all fun c =>
+      c.isAlphanum || ['-', '_', '.', '/', '#'].contains c) invalid
+    return .physical "AWS.Logs.LogGroup" name false
   let (kind, name, objects) ← match arn.splitOn ":" with
     | ["arn", _, "s3", "", "", path] =>
       if path.endsWith "/*" then pure ("AWS.S3.Bucket", (path.dropEnd 2).toString, true)
@@ -94,6 +101,7 @@ def resource (resolved : Bool) (j : Json) : Read Pattern := do
     let id ← arnRef head
     let tail := String.join (← rest.mapM Json.getStr?)
     if tail == "" then return .exact (.resource id)
+    if tail == ":*" then return .exact (.logGroup id)
     if tail.startsWith "/" && tail != "/" && !tail.contains '?' && !tail.contains '$' then
       return .exact (.objects id)
   throw s!"unsupported resource {j.compress}"
@@ -104,6 +112,12 @@ def statement (resolved : Bool) (j : Json) : Read Statement := do
   let allowed := (← (← strings j "actions").mapM expand).flatten
   let targets ← (← j.getObjValAs? (List Json) "resources").mapM (resource resolved)
   requireShape (!allowed.isEmpty && !targets.isEmpty) "empty IAM statement"
+  let logs := [Action.createLogGroup, .createLogStream, .putLogEvents]
+  let group : Pattern → Bool
+    | .exact (.logGroup _) | .exact (.physical "AWS.Logs.LogGroup" _ _) => true
+    | _ => false
+  requireShape (!targets.any group || allowed.all logs.contains)
+    "only log actions apply to a log group"
   return .allow allowed targets
 
 def binding (resolved : Bool) (j : Json) : Read (List Statement) := do
@@ -129,13 +143,6 @@ private def parameterArn (s : Subject) : Read String := do
     | throw "missing parameter destination"
   return s!"arn:{partition}:ssm:{region}:{account}:parameter/spelter/{name}/secrets"
 
-private def logGroupArn (s : Subject) : Read String := do
-  let some name := s.target
-    | return "arn:{partition}:logs:{region}:{account}:log-group:/aws/lambda/{function}:*"
-  let partition :: account :: region :: _ := (s.destination.getD "").splitOn ":"
-    | throw "missing log group destination"
-  return s!"arn:{partition}:logs:{region}:{account}:log-group:/aws/lambda/{name}:*"
-
 def additional (s : Subject) (j : Json) : Read (List Statement) := do
   if s.kind == "AWS.Lambda.EventSourceMapping" then
     fields j ["source", "function"]
@@ -143,14 +150,8 @@ def additional (s : Subject) (j : Json) : Read (List Statement) := do
     let fn ← endpoint s "AWS.Lambda.Function" (← j.getObjVal? "function")
     return [.allow [.deliver] [.exact (.delivery queue fn)]]
   requireShape (s.kind == "AWS.Lambda.Function") "unsupported AWS resource"
-  fields j ["logs", "parameter", "publicUrl"]
-  let logs ← j.getObjVal? "logs"
-  fields logs ["effect", "actions", "resources"]
-  requireShape ((← string logs "effect") == "Allow" &&
-    (← strings logs "actions") == ["logs:CreateLogStream", "logs:PutLogEvents"] &&
-    (← strings logs "resources") == [← logGroupArn s])
-    s!"unsupported logging grant {logs.compress}"
-  let mut result := [Statement.allow [.createLogStream, .putLogEvents] [.exact (.logGroup s.id)]]
+  fields j ["parameter", "publicUrl"]
+  let mut result := []
   if let some p := optional j "parameter" then
     fields p ["effect", "actions", "resources"]
     requireShape ((← string p "effect") == "Allow" && (← strings p "actions") == ["ssm:GetParameter"] &&
