@@ -10,7 +10,9 @@ use kube::{
     api::{ApiResource, DynamicObject, ObjectMeta, PostParams, TypeMeta},
 };
 #[cfg(not(spelter_function))]
-use spelter::{Apply, Delete, Forecast, Found, Identity, Observe, Planning, Provider};
+use spelter::{
+    Apply, Delete, Evidence, Forecast, Found, Identity, Observe, Planning, Provider, Verdict, judge,
+};
 use spelter::{Error, Handle, ResourceExt, Result, bail};
 
 #[cfg(not(spelter_function))]
@@ -146,29 +148,41 @@ impl Kubernetes {
     async fn generated(
         &self,
         props: &RandomSecretProps,
-        instance: &str,
         attrs: Option<&RandomSecretAttrs>,
-    ) -> Result<Option<(DynamicObject, bool)>> {
+    ) -> Result<Option<(DynamicObject, Evidence)>> {
         let api = self.secret_api(props).await?;
         let Some(meta) = api.get_metadata_opt(&props.name).await? else {
             return Ok(None);
         };
-        let ours = meta.annotations().get(OWNER).is_some_and(|o| o == instance)
-            && attrs.is_none_or(|a| meta.metadata.uid.as_ref() == Some(&a.uid));
-        let types = TypeMeta {
-            api_version: "v1".into(),
-            kind: "Secret".into(),
+        let secret = DynamicObject {
+            types: Some(TypeMeta {
+                api_version: "v1".into(),
+                kind: "Secret".into(),
+            }),
+            metadata: meta.metadata,
+            data: serde_json::Value::Null,
         };
-        let metadata = meta.metadata;
-        let data = serde_json::Value::Null;
-        Ok(Some((
-            DynamicObject {
-                types: Some(types),
-                metadata,
-                data,
-            },
-            ours,
-        )))
+        let evidence = Evidence {
+            never_taken: Some(format!(
+                "whoever wrote Secret {}: Spelter never takes over a generated Secret",
+                props.name
+            )),
+            ..crate::object::annotated(&secret, attrs.map(|attrs| attrs.uid.as_str()))
+        };
+        Ok(Some((secret, evidence)))
+    }
+
+    async fn judged(
+        &self,
+        identity: Identity<'_>,
+        props: &RandomSecretProps,
+        attrs: Option<&RandomSecretAttrs>,
+    ) -> Result<Option<(DynamicObject, Verdict)>> {
+        let found = self.generated(props, attrs).await?;
+        Ok(found.map(|(secret, evidence)| {
+            let verdict = judge(&evidence, identity, attrs.is_some(), None);
+            (secret, verdict)
+        }))
     }
 }
 
@@ -225,8 +239,8 @@ impl Provider<RandomSecret> for Kubernetes {
         &self,
         req: Observe<'_, RandomSecret>,
     ) -> Result<Option<Found<RandomSecretAttrs>>> {
-        let found = self.generated(req.props, req.identity.instance, req.attrs);
-        let Some((secret, owned)) = found.await? else {
+        let found = self.judged(req.identity, req.props, req.attrs).await?;
+        let Some((secret, verdict)) = found else {
             return Ok(None);
         };
         let uid = secret
@@ -236,17 +250,9 @@ impl Provider<RandomSecret> for Kubernetes {
             name: req.props.name.clone(),
             uid,
         };
-        Ok(Some(if owned {
-            Found::ours(attrs)
-        } else {
-            let holder = format!(
-                "whoever wrote Secret {}: Spelter never takes over a generated Secret",
-                req.props.name
-            );
-            Found {
-                attrs,
-                holder: spelter::Holder::Claimed(holder),
-            }
+        Ok(Some(Found {
+            attrs,
+            holder: verdict.into(),
         }))
     }
 
@@ -317,8 +323,10 @@ impl Provider<RandomSecret> for Kubernetes {
     /// A Secret's [dependents](https://kubernetes.io/docs/concepts/overview/working-with-objects/owners-dependents/#owner-references-in-object-specifications)
     /// can be collected recursively once they have no remaining owners.
     async fn contents(&self, target: Delete<'_, RandomSecret>) -> Result<spelter::Contents> {
-        let found = self.generated(target.props, target.identity.instance, target.attrs);
-        let Some((secret, true)) = found.await? else {
+        let found = self
+            .judged(target.identity, target.props, target.attrs)
+            .await?;
+        let Some((secret, Verdict::Ours)) = found else {
             return Ok(spelter::Contents::default());
         };
         let root = Root::of("", "Secret", &secret.metadata, &secret.data, false);
@@ -328,11 +336,10 @@ impl Provider<RandomSecret> for Kubernetes {
     }
 
     async fn delete(&self, req: Delete<'_, RandomSecret>) -> Result<()> {
-        let found = self.generated(req.props, req.identity.instance, req.attrs);
-        let Some((secret, ours)) = found.await? else {
+        let Some((secret, verdict)) = self.judged(req.identity, req.props, req.attrs).await? else {
             return Ok(());
         };
-        if !ours {
+        if verdict != Verdict::Ours {
             return Err(Error::conflict("refusing to delete an unowned Secret"));
         }
         let root = Root::of("", "Secret", &secret.metadata, &secret.data, false);

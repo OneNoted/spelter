@@ -14,6 +14,22 @@ pub struct Mark {
     pub written_by_spelter: bool,
 }
 
+impl Mark {
+    /// Whom the object is held by when the mark names a stack or a stage
+    /// and not both `stack` and `stage`, in words that finish "it is held
+    /// by ...".
+    pub fn held_by_another(&self, stack: &str, stage: &str) -> Option<String> {
+        match (self.stack.as_deref(), self.stage.as_deref()) {
+            (Some(theirs), Some(at)) if theirs != stack || at != stage => {
+                Some(format!("stack {theirs}, stage {at}"))
+            }
+            (Some(theirs), None) => Some(format!("stack {theirs}")),
+            (None, Some(at)) => Some(format!("stage {at}")),
+            _ => None,
+        }
+    }
+}
+
 /// What shows that an object is Spelter's: the marks Spelter writes on
 /// it, and whether it is Spelter's only through the object it belongs to.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -119,7 +135,8 @@ pub fn judge(
     parent_ours: Option<bool>,
 ) -> Verdict {
     let parent = evidence.parent.as_ref();
-    if let Some(by) = claimed(&evidence.mark, me).or_else(|| claimed(&parent?.mark, me)) {
+    let claimed = |mark: &Mark| mark.held_by_another(me.stack, me.stage);
+    if let Some(by) = claimed(&evidence.mark).or_else(|| claimed(&parent?.mark)) {
         return Verdict::Claimed(by);
     }
     let replaced = evidence.recorded == AsRecorded::Different;
@@ -142,7 +159,9 @@ pub fn judge(
         _ => by_marks(evidence, me, confirmed),
     };
     match (verdict, &evidence.never_taken) {
-        (Verdict::Foreign | Verdict::Replaced, Some(by)) => Verdict::Claimed(by.clone()),
+        (Verdict::Foreign | Verdict::Replaced | Verdict::Generation(_), Some(by)) => {
+            Verdict::Claimed(by.clone())
+        }
         (verdict, _) => verdict,
     }
 }
@@ -168,17 +187,6 @@ pub fn may_write(
                         ..fresh.clone()
                     }
         }),
-    }
-}
-
-fn claimed(mark: &Mark, me: Identity<'_>) -> Option<String> {
-    match (mark.stack.as_deref(), mark.stage.as_deref()) {
-        (Some(stack), Some(stage)) if stack != me.stack || stage != me.stage => {
-            Some(format!("stack {stack}, stage {stage}"))
-        }
-        (Some(stack), None) if stack != me.stack => Some(format!("stack {stack}")),
-        (None, Some(stage)) if stage != me.stage => Some(format!("stage {stage}")),
-        _ => None,
     }
 }
 
@@ -449,6 +457,14 @@ mod tests {
                 other("stage prod"),
             ),
             (
+                "aws: this stack, without a stage",
+                tagged(mark("notes", "", "Data", "i1")),
+                ME,
+                true,
+                None,
+                other("stack notes"),
+            ),
+            (
                 "aws: only a person's tags",
                 tagged(Mark::default()),
                 ME,
@@ -615,6 +631,17 @@ mod tests {
                 true,
                 None,
                 other("whoever made it"),
+            ),
+            (
+                "kubernetes: a generated Secret another generation wrote",
+                Evidence {
+                    never_taken: Some("whoever wrote it".into()),
+                    ..annotated(mark("notes", "test", "", "i0"), true, Unknown)
+                },
+                ME,
+                false,
+                None,
+                other("whoever wrote it"),
             ),
             (
                 "cloudflare: the recorded ID",

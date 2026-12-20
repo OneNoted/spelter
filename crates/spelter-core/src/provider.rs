@@ -169,6 +169,19 @@ pub enum Holder {
     Claimed(String),
 }
 
+impl From<crate::Verdict> for Holder {
+    fn from(verdict: crate::Verdict) -> Self {
+        match verdict {
+            crate::Verdict::Ours => Holder::Ours,
+            crate::Verdict::Generation(instance) => Holder::Generation(instance),
+            crate::Verdict::Claimed(by) => Holder::Claimed(by),
+            crate::Verdict::Foreign | crate::Verdict::Replaced | crate::Verdict::Made => {
+                Holder::Foreign
+            }
+        }
+    }
+}
+
 /// A request for recent application logs or an ongoing stream. History
 /// defaults to 100 lines. A live tail without an explicit limit runs until
 /// the reader disconnects or all sources finish.
