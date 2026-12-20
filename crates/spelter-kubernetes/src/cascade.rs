@@ -158,13 +158,14 @@ pub(crate) struct Graph {
     pub(crate) contents: BTreeMap<String, Stored>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Takes {
     Owned,
     Handover,
     Contained,
     Instances,
     Nothing,
+    Condemned(BTreeSet<String>),
 }
 
 #[derive(Clone, Debug)]
@@ -257,7 +258,7 @@ impl Graph {
                 .listings
                 .first()
                 .is_some_and(|listing| !listing.blind.is_empty());
-        let how = match root.takes {
+        let how = match &root.takes {
             Takes::Instances => Propagation::Finalizer,
             Takes::Owned if !blind => Propagation::Cascade,
             _ => Propagation::Orphan,
@@ -321,7 +322,7 @@ impl Graph {
         let mut going = Going::new(self, stack);
         going.unseen.extend(self.blind.iter().cloned());
         let mut spared = Vec::new();
-        match root.takes {
+        match &root.takes {
             Takes::Owned | Takes::Handover => {
                 let listing = &self.listings[0];
                 let (by_name, found) = self.taken(listing, root);
@@ -358,6 +359,37 @@ impl Graph {
                 }
             }
             Takes::Nothing => going.waits.extend(self.claim.iter().cloned()),
+            Takes::Condemned(claims) => {
+                let listing = &self.listings[0];
+                let named: Vec<&Node> = listing
+                    .nodes
+                    .iter()
+                    .filter(|n| {
+                        n.is("", "PersistentVolumeClaim") && claims.contains(&n.name) && !n.deleting
+                    })
+                    .collect();
+                let roots: BTreeSet<String> = named.iter().map(|n| n.uid.clone()).collect();
+                let mut first = roots.clone();
+                if !node.uid.is_empty() {
+                    first.extend(
+                        listing
+                            .nodes
+                            .iter()
+                            .filter(|pod| {
+                                pod.kind == "Pod"
+                                    && pod.owners.iter().any(|o| o.controller && o.uid == node.uid)
+                                    && claims
+                                        .iter()
+                                        .any(|claim| claim.ends_with(&format!("-{}", pod.name)))
+                            })
+                            .map(|pod| pod.uid.clone()),
+                    );
+                    first.insert(node.uid.clone());
+                }
+                going.unseen(&listing.blind);
+                going.name(listing, named, Some(&first))?;
+                going.name(listing, listing.owned_by(&roots), Some(&roots))?;
+            }
         }
         let mut objects: Vec<Inside> = going
             .objects
@@ -399,13 +431,6 @@ impl Wants {
     }
 }
 
-#[derive(Debug, Default)]
-pub(crate) struct Found {
-    pub(crate) objects: Vec<Inside>,
-    pub(crate) unseen: Vec<Unseen>,
-    pub(crate) waits: Vec<Inside>,
-}
-
 pub(crate) struct Going<'g> {
     graph: &'g Graph,
     stack: &'g str,
@@ -424,14 +449,6 @@ impl<'g> Going<'g> {
             unseen: Vec::new(),
             waits: Vec::new(),
             wants: Wants::default(),
-        }
-    }
-
-    pub(crate) fn finish(self) -> Found {
-        Found {
-            objects: self.objects,
-            unseen: self.unseen,
-            waits: self.waits,
         }
     }
 
@@ -707,7 +724,7 @@ pub(crate) mod tests {
         let mut going = Going::new(graph, "");
         going.name(listing, vec![found], Some(&except)).unwrap();
         assert!(going.wants.is_empty());
-        going.finish().objects.remove(0).with
+        going.objects.remove(0).with
     }
 
     #[test]
@@ -790,7 +807,7 @@ pub(crate) mod tests {
             .name(&read, vec![shared], Some(&BTreeSet::new()))
             .unwrap();
         assert!(going.wants.is_empty());
-        let found = going.finish();
+        let found = going;
         assert_eq!(
             found.unseen[0].what,
             "whether core/Thing/-/elsewhere still exists"
@@ -889,7 +906,7 @@ pub(crate) mod tests {
         going
             .name(&read, found, Some(&BTreeSet::from(["web-uid".to_owned()])))
             .unwrap();
-        let found = going.finish();
+        let found = going;
         let volume = |name: &str| {
             found
                 .objects
@@ -1196,9 +1213,65 @@ pub(crate) mod tests {
             (Takes::Nothing, Propagation::Orphan),
             (Takes::Instances, Propagation::Finalizer),
         ] {
-            let deletion = graph(shop()).deletion(root("web", "apps", "Deployment", takes));
+            let deletion = graph(shop()).deletion(root("web", "apps", "Deployment", takes.clone()));
             assert_eq!(deletion.how, how, "{takes:?}");
             assert!(deletion.later.is_empty(), "{takes:?}");
         }
+    }
+
+    #[test]
+    fn a_scale_down_takes_the_condemned_claims_and_what_only_they_own() {
+        let mut read = shop();
+        read.kinds.push(kind("", "Pod"));
+        let mut pod = node("db-1", "Pod", &["db"], true);
+        pod.owners[0].controller = true;
+        read.nodes.extend([
+            pod,
+            node(
+                "files-db-1",
+                "PersistentVolumeClaim",
+                &["db-1", "db"],
+                false,
+            ),
+            node(
+                "logs-db-1",
+                "PersistentVolumeClaim",
+                &["db-1", "settings"],
+                false,
+            ),
+            node("settings", "ConfigMap", &[], false),
+            node("files-db-0", "PersistentVolumeClaim", &["db"], false),
+            node("note-of-files", "Secret", &["files-db-1"], false),
+        ]);
+        let set = Root {
+            node: Node {
+                uid: "db-uid".into(),
+                at: key("apps", "StatefulSet", Some("shop"), "db"),
+                group: "apps".into(),
+                kind: "StatefulSet".into(),
+                namespace: Some("shop".into()),
+                name: "db".into(),
+                ..Node::default()
+            },
+            data: serde_json::Value::Null,
+            takes: Takes::Condemned(BTreeSet::from([
+                "files-db-1".to_owned(),
+                "logs-db-1".to_owned(),
+            ])),
+        };
+        let graph = graph(read);
+        let contents = graph.closure(&graph.deletion(set), "").unwrap().contents;
+        assert_eq!(
+            addresses(&contents),
+            [
+                ("core/PersistentVolumeClaim/shop/files-db-1", &[][..]),
+                (
+                    "core/PersistentVolumeClaim/shop/logs-db-1",
+                    &["core/ConfigMap/shop/settings".to_owned()][..]
+                ),
+                ("core/Secret/shop/note-of-files", &[][..]),
+            ]
+        );
+        assert!(contents.acts.is_empty() && contents.spared.is_empty());
     }
 }

@@ -14,8 +14,7 @@ use kube::{
 use spelter::{Contents, DeleteReason, Error, Inside, Result, Unseen};
 
 use crate::cascade::{
-    Deletion, Found, Going, Graph, Listing, Node, Outside, Owner, Propagation, Root, Stored, Takes,
-    Wants,
+    Deletion, Graph, Listing, Node, Outside, Owner, Propagation, Root, Stored, Takes, Wants,
 };
 use crate::manifest::{STACK, key};
 use crate::object::classify;
@@ -738,8 +737,10 @@ impl Graph {
     pub(crate) async fn read(kubernetes: &Kubernetes, root: &Root, full: bool) -> Result<Graph> {
         let node = &root.node;
         let mut graph = Graph::default();
-        match root.takes {
-            Takes::Owned | Takes::Handover if full || root.takes == Takes::Owned => {
+        match &root.takes {
+            Takes::Owned | Takes::Handover | Takes::Condemned(_)
+                if full || root.takes == Takes::Owned =>
+            {
                 let namespace = node.namespace.as_deref().unwrap_or_default();
                 let listing = kubernetes.listing(namespace).await?;
                 let blind = !listing.blind.is_empty();
@@ -1043,25 +1044,6 @@ impl Kubernetes {
             .extend(storage(&client, &snapshot_contents(), wants.contents).await?);
         Ok(())
     }
-
-    pub(crate) async fn settle(
-        &self,
-        stack: &str,
-        run: impl Fn(&mut Going<'_>) -> Result<()>,
-    ) -> Result<Found> {
-        let mut graph = Graph::default();
-        let wants = {
-            let mut going = Going::new(&graph, stack);
-            run(&mut going)?;
-            going.wants
-        };
-        if !wants.is_empty() {
-            self.fill(&mut graph, wants).await?;
-        }
-        let mut going = Going::new(&graph, stack);
-        run(&mut going)?;
-        Ok(going.finish())
-    }
 }
 
 /// A volume's reclaim policy:
@@ -1353,39 +1335,23 @@ impl Kubernetes {
         if removed.is_empty() {
             return Ok(none());
         }
-        let read = self.listing(namespace).await?;
-        let named: Vec<_> = read
-            .nodes
-            .iter()
-            .filter(|o| {
-                o.is("", "PersistentVolumeClaim") && removed.contains(&o.name) && !o.deleting
-            })
-            .collect();
-        let roots: BTreeSet<_> = named.iter().map(|o| o.uid.clone()).collect();
-        let mut first = roots.clone();
-        if let Some(uid) = uid {
-            for pod in &read.nodes {
-                if pod.kind == "Pod"
-                    && pod
-                        .owners
-                        .iter()
-                        .any(|owner| owner.controller && owner.uid == uid)
-                    && removed
-                        .iter()
-                        .any(|claim| claim.ends_with(&format!("-{}", pod.name)))
-                {
-                    first.insert(pod.uid.clone());
-                }
-            }
-            first.insert(uid);
-        }
-        let found = self
-            .settle(&owner.stack(), |going| {
-                going.unseen(&read.blind);
-                going.name(&read, named.clone(), Some(&first))?;
-                going.name(&read, read.owned_by(&roots), Some(&roots))
-            })
-            .await?;
+        let root = Root {
+            node: Node {
+                uid: uid.unwrap_or_default(),
+                at: key("apps", "StatefulSet", Some(namespace), name),
+                group: "apps".into(),
+                kind: "StatefulSet".into(),
+                namespace: Some(namespace.to_owned()),
+                name: name.to_owned(),
+                ..Node::default()
+            },
+            data: serde_json::Value::Null,
+            takes: Takes::Condemned(removed),
+        };
+        let graph = Graph::read(self, &root, true).await?;
+        let found = graph
+            .closure(&graph.deletion(root), &owner.stack())?
+            .contents;
         contents.objects = found.objects;
         contents.unseen = found.unseen;
         contents.waits = found.waits;
