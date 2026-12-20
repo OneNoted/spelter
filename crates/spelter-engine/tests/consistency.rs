@@ -180,6 +180,24 @@ fn an_output_that_changes_only_its_sign_is_saved_and_stops_an_older_saved_plan()
 }
 
 #[test]
+fn a_plan_file_saved_by_another_build_says_to_plan_again() {
+    let w = World::new();
+    let file = serde_json::to_value(saved(&w, &document_with(json!([]), json!({})))).unwrap();
+    let older = |executable: &str| {
+        let mut older = file.clone();
+        older["review"]["executable"] = json!(executable);
+        older["review"].as_object_mut().unwrap().remove("outputs");
+        SavedPlan::read(older).unwrap_err().to_string()
+    };
+    assert_eq!(
+        older(&"0".repeat(64)),
+        "this plan was saved by another build of this program. Plan again with this build"
+    );
+    let this = file["review"]["executable"].as_str().unwrap();
+    assert!(!older(this).contains("another build"));
+}
+
+#[test]
 fn a_saved_plan_made_before_another_deploy_does_not_write_its_older_outputs() {
     let w = World::new();
     let app = |name: &str| document_with(json!([]), json!({"name": name}));

@@ -638,9 +638,12 @@ impl Engine<'_> {
         let document = saved.document()?;
         self.check_key(&document)?;
         document.check_closed()?;
-        if self.state.address()? != saved.state() || executable()? != saved.review.executable {
+        if executable()? != saved.review.executable {
+            return Err(another_build());
+        }
+        if self.state.address()? != saved.state() {
             return Err(Error::conflict(
-                "the state backend or provider executable changed since review",
+                "the state backend changed since review. Plan again",
             ));
         }
         let lock = self.state.lock(&document.stack, &document.stage).await?;
@@ -856,6 +859,12 @@ struct Approval {
     previous: Vec<AuthorizedEffect>,
     requested: Vec<AuthorizedEffect>,
     outputs: String,
+}
+
+fn another_build() -> Error {
+    Error::conflict(
+        "this plan was saved by another build of this program. Plan again with this build",
+    )
 }
 
 fn outputs_changed() -> Error {

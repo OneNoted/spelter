@@ -148,7 +148,9 @@ still enforce ownership and concurrency at the service.
 
 A retry recognizes state checkpointed under the same approval. Keep the
 same plan, executable, state and artifacts. An effect that lost its
-acknowledgement can run again. A confirmed create or update that later
+acknowledgement can run again. If an earlier attempt already wrote the
+stack outputs and a lookup they use now returns another value, the retry
+stops and asks you to plan again, because the review showed the old value. A confirmed create or update that later
 drifts needs a fresh review. Never erase state to get past a conflict.
 
 The receipt lists earlier writes with durable confirmations in `previous`,
