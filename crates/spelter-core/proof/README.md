@@ -37,4 +37,7 @@ planner choices or prove Rust or provider behavior. Cross-resource order,
 dependency graphs, cycles, renames across rows, saved plans and concurrency
 are outside this proof. Simulation does not test concurrent deploys,
 delayed visibility of writes, secret handling or client wiring. Locks
-have separate tests.
+have separate tests. [Fence](Fence.lean) covers D1, where a write that got
+no answer can still land later: the deploy gives up that lock ID and takes
+the stage under a new one before it writes again, so every write that
+changes the stage was computed from what the stage held.
