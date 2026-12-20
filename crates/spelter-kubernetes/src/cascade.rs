@@ -15,11 +15,14 @@
 //!   keeps a claim while a pod uses it and a volume while a claim is bound to it.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
 
 use kube::api::ApiResource;
-use spelter::{Error, Inside, Result, Unseen};
+use spelter::{Contents, Error, Inside, Result, Unseen};
 
-use crate::contents::{acting, held, kind_of};
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+
+use crate::contents::{acting, held, kind_of, node};
 use crate::manifest::key;
 
 #[derive(Clone, Debug, Default)]
@@ -143,9 +146,119 @@ pub(crate) enum Stored {
 
 #[derive(Debug, Default)]
 pub(crate) struct Graph {
+    pub(crate) listings: Vec<Arc<Listing>>,
+    pub(crate) blind: Vec<Unseen>,
+    pub(crate) tokens: Vec<String>,
     pub(crate) owners: BTreeMap<String, Outside>,
     pub(crate) volumes: BTreeMap<String, Stored>,
     pub(crate) contents: BTreeMap<String, Stored>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Takes {
+    Owned,
+    Handover,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Root {
+    pub(crate) node: Node,
+    pub(crate) namespace: Option<String>,
+    pub(crate) takes: Takes,
+}
+
+impl Root {
+    pub(crate) fn of(
+        group: &str,
+        kind: &str,
+        meta: &ObjectMeta,
+        data: &serde_json::Value,
+        handover: bool,
+    ) -> Root {
+        Root {
+            node: node(group, kind, meta, data),
+            namespace: meta.namespace.clone(),
+            takes: if handover {
+                Takes::Handover
+            } else {
+                Takes::Owned
+            },
+        }
+    }
+}
+
+pub(crate) struct Closure {
+    pub(crate) contents: Contents,
+    pub(crate) wants: Wants,
+}
+
+impl Graph {
+    pub(crate) fn taken<'a>(
+        &'a self,
+        listing: &'a Listing,
+        root: &Root,
+    ) -> (Vec<&'a Node>, Vec<&'a Node>) {
+        let node = &root.node;
+        let handover = root.takes == Takes::Handover;
+        let roots: BTreeSet<String> = if handover {
+            listing
+                .nodes
+                .iter()
+                .filter(|n| n.unnamed() && n.owners.iter().any(|o| o.uid == node.uid))
+                .map(|n| n.uid.clone())
+                .collect()
+        } else {
+            std::iter::once(node.uid.clone())
+                .chain(self.tokens.iter().cloned())
+                .collect()
+        };
+        let mut by_name = Vec::new();
+        if !handover {
+            by_name.extend(self.tokens.iter().filter_map(|token| listing.by_uid(token)));
+        }
+        if node.is("", "Service") {
+            by_name.extend(
+                listing
+                    .nodes
+                    .iter()
+                    .filter(|n| n.is("", "Endpoints") && n.name == node.name),
+            );
+        }
+        (by_name, listing.owned_by(&roots))
+    }
+
+    pub(crate) fn closure(&self, root: &Root, stack: &str) -> Result<Closure> {
+        let node = &root.node;
+        let mut going = Going::new(self, stack);
+        going.unseen.extend(self.blind.iter().cloned());
+        let listing = &self.listings[0];
+        let (by_name, found) = self.taken(listing, root);
+        going.name(listing, by_name, None)?;
+        going.name(listing, found, Some(&BTreeSet::from([node.uid.clone()])))?;
+        let claim = node.is("", "PersistentVolumeClaim");
+        if let Some(bound) = &node.binds {
+            going.stored(claim, bound, &node.at, false);
+        }
+        if claim {
+            let waits = going.mounting(listing, &node.name, &BTreeSet::new())?;
+            going.waits.extend(waits);
+        }
+        Ok(Closure {
+            contents: Contents {
+                recheck: false,
+                objects: going
+                    .objects
+                    .into_iter()
+                    .filter(|inside| inside.address != node.at)
+                    .collect(),
+                unseen: going.unseen,
+                spared: listing.blind.clone(),
+                waits: going.waits,
+                acts: acting(&node.finalizers, node.deleting),
+            },
+            wants: going.wants,
+        })
+    }
 }
 
 #[derive(Debug, Default)]
@@ -680,5 +793,104 @@ pub(crate) mod tests {
                 .name(&read, found, Some(&BTreeSet::from(["web-uid".to_owned()])))
                 .is_err()
         );
+    }
+
+    fn root(name: &str, group: &str, kind: &str, takes: Takes) -> Root {
+        Root {
+            node: Node {
+                uid: format!("{name}-uid"),
+                at: key(group, kind, Some("shop"), name),
+                group: group.into(),
+                kind: kind.into(),
+                name: name.into(),
+                ..Node::default()
+            },
+            namespace: Some("shop".into()),
+            takes,
+        }
+    }
+
+    fn graph(listing: Listing) -> Graph {
+        Graph {
+            listings: vec![Arc::new(listing)],
+            ..Graph::default()
+        }
+    }
+
+    fn names(nodes: &[&Node]) -> Vec<String> {
+        nodes.iter().map(|node| node.name.clone()).collect()
+    }
+
+    #[test]
+    fn what_controllers_delete_by_name_is_apart() {
+        let mut read = shop();
+        read.nodes.extend([
+            node("db", "Endpoints", &["keep"], false),
+            node("builder-token", "Secret", &["keep"], false),
+            node("token-note", "ConfigMap", &["builder-token"], false),
+        ]);
+        let mut graph = graph(read);
+        let listing = graph.listings[0].clone();
+        let (by_name, found) = graph.taken(&listing, &root("db", "", "Service", Takes::Owned));
+        assert_eq!(names(&by_name), ["db"]);
+        assert!(found.is_empty());
+        graph.tokens = vec!["builder-token-uid".into()];
+        let account = root("builder", "", "ServiceAccount", Takes::Owned);
+        let (by_name, found) = graph.taken(&listing, &account);
+        assert_eq!(names(&by_name), ["builder-token"]);
+        assert_eq!(names(&found), ["token-note"]);
+        let contents = graph.closure(&account, "").unwrap().contents;
+        let named: Vec<(&str, &[String])> = contents
+            .objects
+            .iter()
+            .map(|inside| (inside.address.as_str(), inside.with.as_slice()))
+            .collect();
+        assert_eq!(
+            named,
+            [
+                ("core/Secret/shop/builder-token", &[][..]),
+                (
+                    "core/ConfigMap/shop/token-note",
+                    &["core/Secret/shop/builder-token".to_owned()][..]
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_handover_takes_only_what_its_replica_sets_take() {
+        let graph = graph(shop());
+        let listing = graph.listings[0].clone();
+        let (_, removed) = graph.taken(&listing, &root("web", "apps", "Deployment", Takes::Owned));
+        assert!(names(&removed).contains(&"direct".to_owned()));
+        let (_, handover) = graph.taken(
+            &listing,
+            &root("web", "apps", "Deployment", Takes::Handover),
+        );
+        let handover = names(&handover);
+        assert!(!handover.contains(&"direct".to_owned()), "{handover:?}");
+        assert!(!handover.contains(&"shared".to_owned()), "{handover:?}");
+        assert!(handover.contains(&"note".to_owned()), "{handover:?}");
+    }
+
+    #[test]
+    fn what_could_not_be_listed_is_spared_and_unread_tokens_are_unseen() {
+        let mut read = shop();
+        read.blind.push(Unseen {
+            what: "the Widget objects (widgets.x.example) in namespace shop".into(),
+            why: "this identity may not list them".into(),
+        });
+        let mut graph = graph(read);
+        graph.blind.push(Unseen {
+            what: "the long-lived tokens of core/ServiceAccount/shop/builder".into(),
+            why: "this identity may not list Secrets".into(),
+        });
+        let contents = graph
+            .closure(&root("builder", "", "ServiceAccount", Takes::Owned), "")
+            .unwrap()
+            .contents;
+        assert_eq!(contents.spared, graph.listings[0].blind);
+        assert_eq!(contents.unseen, graph.blind);
+        assert!(contents.objects.is_empty());
     }
 }

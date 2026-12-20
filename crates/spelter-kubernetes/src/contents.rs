@@ -13,7 +13,9 @@ use kube::{
 };
 use spelter::{Contents, DeleteReason, Error, Inside, Result, Unseen};
 
-use crate::cascade::{Found, Going, Graph, Listing, Node, Outside, Owner, Stored, Wants};
+use crate::cascade::{
+    Found, Going, Graph, Listing, Node, Outside, Owner, Root, Stored, Takes, Wants,
+};
 use crate::manifest::{STACK, key};
 use crate::object::classify;
 use crate::{Kubernetes, ObjectAttrs, ObjectProps};
@@ -401,7 +403,11 @@ pub(crate) struct Discovered {
 
 pub(crate) fn node(group: &str, kind: &str, meta: &ObjectMeta, data: &serde_json::Value) -> Node {
     let name = meta.name.clone().unwrap_or_default();
-    let volumes = data["spec"]["volumes"].as_array().into_iter().flatten();
+    let volumes = data["spec"]["volumes"]
+        .as_array()
+        .filter(|_| (group, kind) == ("", "Pod"))
+        .into_iter()
+        .flatten();
     let text = |value: &serde_json::Value| value.as_str().map(str::to_owned);
     Node {
         uid: meta.uid.clone().unwrap_or_default(),
@@ -433,8 +439,13 @@ pub(crate) fn node(group: &str, kind: &str, meta: &ObjectMeta, data: &serde_json
             .filter(|volume| volume["ephemeral"].is_object())
             .filter_map(|volume| text(&volume["name"]))
             .collect(),
-        binds: text(&data["spec"]["volumeName"])
-            .or_else(|| text(&data["status"]["boundVolumeSnapshotContentName"])),
+        binds: match (group, kind) {
+            ("", "PersistentVolumeClaim") => text(&data["spec"]["volumeName"]),
+            (SNAPSHOTS, "VolumeSnapshot") => {
+                text(&data["status"]["boundVolumeSnapshotContentName"])
+            }
+            _ => None,
+        },
         group: group.to_owned(),
         kind: kind.to_owned(),
         name,
@@ -740,6 +751,31 @@ impl Instances {
     }
 }
 
+impl Graph {
+    pub(crate) async fn read(kubernetes: &Kubernetes, root: &Root) -> Result<Graph> {
+        let node = &root.node;
+        let namespace = root.namespace.as_deref().unwrap_or_default();
+        let mut graph = Graph {
+            listings: vec![kubernetes.listing(namespace).await?],
+            ..Graph::default()
+        };
+        if node.is("", "ServiceAccount") {
+            match kubernetes.tokens(namespace, &node.name, &node.uid).await? {
+                Some(tokens) => graph.tokens = tokens,
+                None => graph.blind.push(Unseen {
+                    what: format!("the long-lived tokens of {}", node.at),
+                    why: "this identity may not list Secrets".into(),
+                }),
+            }
+        }
+        let wants = graph.closure(root, "")?.wants;
+        if !wants.is_empty() {
+            kubernetes.fill(&mut graph, wants).await?;
+        }
+        Ok(graph)
+    }
+}
+
 impl Kubernetes {
     async fn fill(&self, graph: &mut Graph, wants: Wants) -> Result<()> {
         let client = self.session().await?.client.clone();
@@ -914,44 +950,6 @@ fn condemned(
         .collect()
 }
 
-struct Taken<'r> {
-    found: Vec<&'r Node>,
-    by_name: Vec<&'r Node>,
-}
-
-impl<'r> Taken<'r> {
-    fn of(
-        read: &'r Listing,
-        (group, kind, name, uid): (&str, &str, &str, &str),
-        tokens: &[String],
-        handover: bool,
-    ) -> Self {
-        let mut roots = BTreeSet::from([uid.to_owned()]);
-        roots.extend(tokens.iter().cloned());
-        if handover {
-            roots = read
-                .nodes
-                .iter()
-                .filter(|node| node.unnamed() && node.owners.iter().any(|o| o.uid == uid))
-                .map(|node| node.uid.clone())
-                .collect();
-        }
-        let found = read.owned_by(&roots);
-        let mut by_name = Vec::new();
-        if !handover {
-            by_name.extend(tokens.iter().filter_map(|token| read.by_uid(token)));
-        }
-        if (group, kind) == ("", "Service") {
-            by_name.extend(
-                read.nodes
-                    .iter()
-                    .filter(|node| node.is("", "Endpoints") && node.name == name),
-            );
-        }
-        Taken { found, by_name }
-    }
-}
-
 impl Kubernetes {
     pub(crate) async fn listing(&self, namespace: &str) -> Result<Arc<Listing>> {
         let session = self.session().await?;
@@ -1035,10 +1033,8 @@ impl Kubernetes {
         if !crate::object::owned(&live, owner.instance, attrs) {
             return Ok(Contents::default());
         }
-        let uid = live.metadata.uid.clone().unwrap_or_default();
         let own = manifest.key();
         let stack = owner.stack();
-        let mut spared = Vec::new();
         let found = if (group, kind) == ("apiextensions.k8s.io", "CustomResourceDefinition") {
             let instances = self
                 .instances(serde_json::from_value(manifest.as_json()["spec"].clone())?)
@@ -1051,54 +1047,12 @@ impl Kubernetes {
                 going.name(&read, read.nodes.iter().collect(), None)
             })
             .await?
-        } else if let Some(namespace) = manifest.namespace() {
-            let read = self.listing(namespace).await?;
-            let mut hidden = None;
-            let tokens = if (group, kind) == ("", "ServiceAccount") {
-                match self.tokens(namespace, manifest.name(), &uid).await? {
-                    Some(tokens) => tokens,
-                    None => {
-                        hidden = Some(Unseen {
-                            what: format!("the long-lived tokens of {own}"),
-                            why: "this identity may not list Secrets".into(),
-                        });
-                        Vec::new()
-                    }
-                }
-            } else {
-                Vec::new()
-            };
+        } else if manifest.namespace().is_some() {
             let handover =
                 crate::rollout::rolling_deployment(manifest) && reason == DeleteReason::MakingWay;
-            let claim = (group, kind) == ("", "PersistentVolumeClaim");
-            let volume = live.data["spec"]["volumeName"].as_str();
-            let content = live.data["status"]["boundVolumeSnapshotContentName"].as_str();
-            spared = read.blind.clone();
-            self.settle(&stack, |going| {
-                going.unseen.extend(hidden.clone());
-                let taken = Taken::of(
-                    &read,
-                    (group, kind, manifest.name(), &uid),
-                    &tokens,
-                    handover,
-                );
-                going.name(&read, taken.by_name, None)?;
-                going.name(&read, taken.found, Some(&BTreeSet::from([uid.clone()])))?;
-                if claim && let Some(volume) = volume {
-                    going.stored(true, volume, &own, false);
-                }
-                if (group, kind) == (SNAPSHOTS, "VolumeSnapshot")
-                    && let Some(content) = content
-                {
-                    going.stored(false, content, &own, false);
-                }
-                if claim {
-                    let waits = going.mounting(&read, manifest.name(), &BTreeSet::new())?;
-                    going.waits.extend(waits);
-                }
-                Ok(())
-            })
-            .await?
+            let root = Root::of(group, kind, &live.metadata, &live.data, handover);
+            let graph = Graph::read(self, &root).await?;
+            return Ok(graph.closure(&root, &stack)?.contents);
         } else if (group, kind) == ("", "PersistentVolume") {
             Found {
                 waits: self.bound_claim(&live).await?,
@@ -1125,7 +1079,7 @@ impl Kubernetes {
             recheck: false,
             objects,
             unseen: found.unseen,
-            spared,
+            spared: Vec::new(),
             waits: found.waits,
             acts: acting(
                 live.metadata.finalizers.as_deref().unwrap_or_default(),
@@ -1320,29 +1274,6 @@ impl Kubernetes {
         ))
     }
 
-    pub(crate) async fn owned_contents(
-        &self,
-        namespace: &str,
-        stack: String,
-        (uid, finalizers): (&str, &[String]),
-    ) -> Result<Contents> {
-        let read = self.listing(namespace).await?;
-        let roots = BTreeSet::from([uid.to_owned()]);
-        let found = self
-            .settle(&stack, |going| {
-                going.name(&read, read.owned_by(&roots), Some(&roots))
-            })
-            .await?;
-        Ok(Contents {
-            recheck: false,
-            objects: found.objects,
-            unseen: found.unseen,
-            spared: read.blind.clone(),
-            waits: found.waits,
-            acts: acting(finalizers, false),
-        })
-    }
-
     pub(crate) async fn delete_alone(
         &self,
         namespace: &str,
@@ -1358,12 +1289,28 @@ impl Kubernetes {
         } else {
             Vec::new()
         };
-        let taken = Taken::of(&read, (group, kind, name, uid), &tokens, false);
+        let root = Root {
+            node: Node {
+                uid: uid.to_owned(),
+                group: group.to_owned(),
+                kind: kind.to_owned(),
+                name: name.to_owned(),
+                ..Node::default()
+            },
+            namespace: Some(namespace.to_owned()),
+            takes: Takes::Owned,
+        };
+        let graph = Graph {
+            listings: vec![read.clone()],
+            tokens,
+            ..Graph::default()
+        };
+        let (by_name, found) = graph.taken(&read, &root);
         let mut going: BTreeSet<&str> = BTreeSet::from([uid]);
-        going.extend(taken.by_name.iter().map(|object| object.uid.as_str()));
+        going.extend(by_name.iter().map(|object| object.uid.as_str()));
         loop {
             let before = going.len();
-            for object in &taken.found {
+            for object in &found {
                 let all = object
                     .owners
                     .iter()
@@ -1381,10 +1328,9 @@ impl Kubernetes {
             .await?;
         delete().await?;
         let client = self.session().await?.client.clone();
-        let mut order: Vec<&Node> = taken
-            .by_name
+        let mut order: Vec<&Node> = by_name
             .iter()
-            .chain(&taken.found)
+            .chain(&found)
             .copied()
             .filter(|object| object.uid != uid && going.contains(object.uid.as_str()))
             .collect();
@@ -1648,7 +1594,6 @@ fn established_age(definition: &CustomResourceDefinition) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cascade::tests::{node, shop};
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::OwnerReference;
 
     fn controlled_by(kind: &str, api_version: &str, name: &str) -> OwnerReference {
@@ -1870,36 +1815,6 @@ mod tests {
     }
 
     #[test]
-    fn what_controllers_delete_by_name_is_apart() {
-        let mut read = shop();
-        read.nodes.extend([
-            node("db", "Endpoints", &["keep"], false),
-            node("builder-token", "Secret", &["keep"], false),
-            node("token-note", "ConfigMap", &["builder-token"], false),
-        ]);
-        let service = Taken::of(&read, ("", "Service", "db", "db-svc-uid"), &[], false);
-        assert_eq!(
-            service
-                .by_name
-                .iter()
-                .map(|o| o.name.as_str())
-                .collect::<Vec<_>>(),
-            ["db"]
-        );
-        assert!(service.found.is_empty());
-        let tokens = ["builder-token-uid".to_owned()];
-        let account = Taken::of(
-            &read,
-            ("", "ServiceAccount", "builder", "builder-uid"),
-            &tokens,
-            false,
-        );
-        let names = |list: &[&Node]| list.iter().map(|o| o.name.clone()).collect::<Vec<_>>();
-        assert_eq!(names(&account.by_name), ["builder-token"]);
-        assert_eq!(names(&account.found), ["token-note"]);
-    }
-
-    #[test]
     fn only_another_stacks_marks_hold() {
         assert_eq!(held(Some("shop/prod"), "shop/prod"), None);
         assert_eq!(held(None, "shop/prod"), None);
@@ -1932,25 +1847,6 @@ mod tests {
             ["finalizer ingress.k8s.aws/resources"]
         );
         assert!(acting(&finalizers, true).is_empty());
-    }
-
-    #[test]
-    fn a_handover_takes_only_what_its_replica_sets_take() {
-        let read = shop();
-        let names = |taken: Taken<'_>| -> Vec<String> {
-            taken.found.iter().map(|o| o.name.clone()).collect()
-        };
-        let removed = Taken::of(&read, ("apps", "Deployment", "web", "web-uid"), &[], false);
-        assert!(names(removed).contains(&"direct".to_owned()));
-        let handover = names(Taken::of(
-            &read,
-            ("apps", "Deployment", "web", "web-uid"),
-            &[],
-            true,
-        ));
-        assert!(!handover.contains(&"direct".to_owned()), "{handover:?}");
-        assert!(!handover.contains(&"shared".to_owned()), "{handover:?}");
-        assert!(handover.contains(&"note".to_owned()), "{handover:?}");
     }
 
     #[test]

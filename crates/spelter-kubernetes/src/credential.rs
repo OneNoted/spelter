@@ -307,10 +307,16 @@ impl Provider<RandomSecret> for Kubernetes {
         {
             return Ok(spelter::Contents::default());
         }
-        let finalizers = meta.metadata.finalizers.clone().unwrap_or_default();
+        let root = crate::cascade::Root::of(
+            "",
+            "Secret",
+            &meta.metadata,
+            &serde_json::Value::Null,
+            false,
+        );
         let stack = crate::object::Owner::from(target.identity).stack();
-        self.owned_contents(&target.props.namespace, stack, (&uid, &finalizers))
-            .await
+        let graph = crate::cascade::Graph::read(self, &root).await?;
+        Ok(graph.closure(&root, &stack)?.contents)
     }
 
     async fn delete(&self, req: Delete<'_, RandomSecret>) -> Result<()> {
