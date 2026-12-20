@@ -60,10 +60,14 @@ inductive Step : World → World → Prop
       w.store.owner = some x.owner → w.view = .either b x.data →
       Step w { w with store := { w.store with data := x.data },
                       flight := without w.flight (.write x), view := .known x.data }
-  | release {w o} : w.held = some o →
+  | release {w o} : o ∈ w.claimed →
       Step w { w with flight := .release o :: w.flight }
   | released {w o b s} : w.held = some o → w.store.owner = some o → w.view = .either b s →
       Step w { w with store := { w.store with owner := none }, held := none }
+  | abandon {w o} : w.held = some o → w.store.owner ≠ some o →
+      Step w { w with held := none }
+  | forget {w o d} : w.held = some o → w.view = .known d →
+      Step w { w with view := .unread }
   | arrive {w r} : r ∈ w.flight →
       Step w { w with store := arrive w.store r, flight := without w.flight r }
   | lose {w r} : r ∈ w.flight →
@@ -248,6 +252,19 @@ theorem soundStep {w w' : World} (h : Sound w) (step : Step w w') : Sound w' := 
       fun i t m => ?_, fun o e => by simp at e⟩
     obtain ⟨mine', _, _, noWrites, once⟩ := claims i t m
     exact ⟨mine', fun e => by simp at e, fun e => by simp at e, noWrites, once⟩
+  | @abandon o o' gone =>
+    refine ⟨ids, owner, fun x m => ⟨(writes x m).1, fun _ => ?_⟩, fun i t m => ?_,
+      fun o e => by simp at e⟩
+    · by_cases same : x.owner = o
+      · rw [same]; exact gone
+      · exact (writes x m).2 (by rw [o']; exact fun c => same (Option.some.inj c).symm)
+    · obtain ⟨mine', gone', _, noWrites, once⟩ := claims i t m
+      exact ⟨mine', gone', fun e => by simp at e, noWrites, once⟩
+  | @forget o d o' v =>
+    refine ⟨ids, owner, writes, claims, fun o e => ?_⟩
+    obtain ⟨mine, acc⟩ := held o e
+    rw [v] at acc
+    exact ⟨mine, acc.1⟩
   | @arrive r m =>
     cases r with
     | write x =>
@@ -418,8 +435,12 @@ theorem pathSound {R : World → World → Prop} (keeps : ∀ w v, Sound w → R
 theorem notLost {w : World} (h : Sound w) : ¬ Lost w :=
   fun ⟨_, m, changed, base⟩ => base (noLostUpdate h m changed)
 
-theorem keepsUpdates {w : World} (p : Path Step start w) : ¬ Lost w :=
-  notLost (pathSound (fun _ _ h s => soundStep h s) p startSound)
+theorem keepsUpdates {w u : World} (h : Sound w) (p : Path Step w u) : ¬ Lost u :=
+  notLost (pathSound (fun _ _ h s => soundStep h s) p h)
+
+theorem freshSound (s : Store) (n : Nat) (h : ∀ k, s.owner = some k → k < n) :
+    Sound ⟨s, [], none, .unread, [], n⟩ :=
+  ⟨by simp, h, by simp, by simp, by simp⟩
 
 inductive Twice : World → World → Prop
   | step {w v} : Step w v → Twice w v

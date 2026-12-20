@@ -39,12 +39,18 @@ are outside this proof. Simulation does not test concurrent deploys,
 delayed visibility of writes, secret handling or client wiring. Locks
 have separate tests. [Fence](Fence.lean) covers D1. Writes, claims and
 releases are requests that can land late or never, other clients claim,
-write and release, and an operator can unlock at any time. A deploy sends
-at most one claim per lock ID, writes only under an ID a read showed it
-holds, and after a write that got no answer releases that ID before it
-claims a new one. Every write that changes the stage was then computed
-from what the stage held. Two examples lose an update when an ID is read
-again without being released, and when an ID is claimed twice. A claim
-that lands after the deploy released its IDs and stopped leaves the stage
-locked under an ID nobody holds. Nothing is written under it, and the
-model says nothing about that lock.
+write and release, and an operator can unlock at any time. A deploy starts
+holding nothing and sends at most one claim per lock ID. It holds an ID
+only once a read under it found the stage as the deploy last knew it, and
+writes only under that ID. After a write that got no answer it releases
+the ID before it claims a new one. It may forget what it read and read
+again, give up an ID once a release shows the ID no longer holds the
+stage, and release any ID it claimed. Every request the D1 guard sends is
+a step of this deploy. Reads without a lock and creating the table are
+not modelled; neither changes the lock or the stage. Every write that
+changes the stage was then computed from what the stage held. Two
+examples lose an update when an ID is read again without being released,
+and when an ID is claimed twice. A claim that lands after the deploy
+released its IDs and stopped leaves the stage locked under an ID nobody
+holds. Nothing is written under it, and the model says nothing about that
+lock.
