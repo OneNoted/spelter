@@ -39,10 +39,10 @@ spelter::contribute!(spelter::AuthProvider {
 });
 
 #[cfg(not(spelter_function))]
-type PassCache<T> = Mutex<(u64, BTreeMap<String, Arc<OnceCell<T>>>)>;
+pub(crate) type PassCache<T> = Mutex<(u64, BTreeMap<String, Arc<OnceCell<T>>>)>;
 
 #[cfg(not(spelter_function))]
-async fn per_pass<T: Clone>(
+pub(crate) async fn per_pass<T: Clone>(
     cache: &PassCache<T>,
     key: &str,
     read: impl Future<Output = Result<T>>,
@@ -67,6 +67,7 @@ pub(crate) struct Session {
     requests: Arc<std::sync::atomic::AtomicU64>,
     discovery: PassCache<Arc<BTreeMap<String, (ApiResource, bool)>>>,
     namespaces: PassCache<bool>,
+    pub(crate) listings: PassCache<Arc<crate::cascade::Listing>>,
     kind_cluster: OnceCell<(Kind, String)>,
     kind_nodes: OnceCell<Vec<String>>,
     node_architectures: OnceCell<Vec<String>>,
@@ -82,8 +83,6 @@ pub struct Kubernetes {
     path: Option<PathBuf>,
     #[cfg(not(spelter_function))]
     session: Arc<OnceCell<Session>>,
-    #[cfg(not(spelter_function))]
-    pub(crate) reads: crate::contents::Reads,
     pub(crate) timeout: Duration,
     #[cfg(not(spelter_function))]
     pub(crate) dev_kind: Option<Kind>,
@@ -96,8 +95,6 @@ impl Default for Kubernetes {
             path: None,
             #[cfg(not(spelter_function))]
             session: Arc::default(),
-            #[cfg(not(spelter_function))]
-            reads: Arc::default(),
             timeout: Duration::from_secs(180),
             #[cfg(not(spelter_function))]
             dev_kind: None,
@@ -188,6 +185,7 @@ impl Kubernetes {
                     requests,
                     discovery: Mutex::default(),
                     namespaces: Mutex::default(),
+                    listings: Mutex::default(),
                     kind_cluster: OnceCell::new(),
                     kind_nodes: OnceCell::new(),
                     node_architectures: OnceCell::new(),
@@ -444,6 +442,7 @@ async fn outside_a_pass_a_kind_is_discovered_from_the_cluster_as_it_is_now() {
             requests: Arc::default(),
             discovery: Mutex::default(),
             namespaces: Mutex::default(),
+            listings: Mutex::default(),
             kind_cluster: OnceCell::new(),
             kind_nodes: OnceCell::new(),
             node_architectures: OnceCell::new(),

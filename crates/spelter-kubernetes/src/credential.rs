@@ -294,7 +294,6 @@ impl Provider<RandomSecret> for Kubernetes {
     /// A Secret's [dependents](https://kubernetes.io/docs/concepts/overview/working-with-objects/owners-dependents/#owner-references-in-object-specifications)
     /// can be collected recursively once they have no remaining owners.
     async fn contents(&self, target: Delete<'_, RandomSecret>) -> Result<spelter::Contents> {
-        let read = self.namespace_read(&target.props.namespace);
         let api = self.secret_api(target.props).await?;
         let Some(meta) = api.get_metadata_opt(&target.props.name).await? else {
             return Ok(spelter::Contents::default());
@@ -308,15 +307,9 @@ impl Provider<RandomSecret> for Kubernetes {
         {
             return Ok(spelter::Contents::default());
         }
-        let address = crate::manifest::key(
-            "",
-            "Secret",
-            Some(&target.props.namespace),
-            &target.props.name,
-        );
         let finalizers = meta.metadata.finalizers.clone().unwrap_or_default();
         let stack = crate::object::Owner::from(target.identity).stack();
-        self.owned_contents(read, stack, (&uid, &address, &finalizers))
+        self.owned_contents(&target.props.namespace, stack, (&uid, &finalizers))
             .await
     }
 
