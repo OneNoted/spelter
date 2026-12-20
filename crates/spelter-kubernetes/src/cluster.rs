@@ -47,9 +47,7 @@ pub(crate) async fn per_pass<T: Clone>(
     key: &str,
     read: impl Future<Output = Result<T>>,
 ) -> Result<T> {
-    let Some(pass) = spelter::pass_id() else {
-        return read.await;
-    };
+    let pass = spelter::pass_id().unwrap_or_default();
     let cell = {
         let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
         if cache.0 != pass {
@@ -57,7 +55,18 @@ pub(crate) async fn per_pass<T: Clone>(
         }
         cache.1.entry(key.to_owned()).or_default().clone()
     };
-    cell.get_or_try_init(|| read).await.cloned()
+    let found = cell.get_or_try_init(|| read).await.cloned();
+    if pass == 0 {
+        let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if cache
+            .1
+            .get(key)
+            .is_some_and(|held| Arc::ptr_eq(held, &cell))
+        {
+            cache.1.remove(key);
+        }
+    }
+    found
 }
 
 #[cfg(not(spelter_function))]
@@ -458,4 +467,23 @@ async fn outside_a_pass_a_kind_is_discovered_from_the_cluster_as_it_is_now() {
     kube.api(&manifest("Other")).await.unwrap();
     let api = kube.api(&manifest("Item")).await.unwrap();
     assert!(api.resource_url().ends_with("/newitems"));
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn outside_a_pass_only_a_read_still_in_flight_is_shared() {
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    let cache = PassCache::<u32>::default();
+    let reads = AtomicU32::new(0);
+    let read = || async {
+        let count = reads.fetch_add(1, Relaxed) + 1;
+        tokio::task::yield_now().await;
+        Ok(count)
+    };
+    let (first, second) = tokio::join!(
+        per_pass(&cache, "shop", read()),
+        per_pass(&cache, "shop", read())
+    );
+    assert_eq!((first.unwrap(), second.unwrap()), (1, 1));
+    assert_eq!(per_pass(&cache, "shop", read()).await.unwrap(), 2);
 }
