@@ -244,13 +244,10 @@ struct Held {
 enum Known {
     Unread,
     Is(StateArchive),
-    Either {
+    Unsettled {
         before: StateArchive,
         sent: StateArchive,
-    },
-    Released {
-        before: StateArchive,
-        sent: StateArchive,
+        released: bool,
     },
 }
 
@@ -293,7 +290,11 @@ impl Guard {
         } else {
             serde_json::to_string(&sent)?
         };
-        held.known = Known::Either { before, sent };
+        held.known = Known::Unsettled {
+            before,
+            sent,
+            released: false,
+        };
         let written = self
             .store
             .access
@@ -302,7 +303,7 @@ impl Guard {
         if written.len() != 1 {
             return Err(Error::conflict(format!("lost lock for {stack}/{stage}")));
         }
-        if let Known::Either { sent, .. } = std::mem::replace(&mut held.known, Known::Unread) {
+        if let Known::Unsettled { sent, .. } = std::mem::replace(&mut held.known, Known::Unread) {
             held.known = Known::Is(sent);
         }
         Ok(())
@@ -310,15 +311,19 @@ impl Guard {
 
     async fn settle(&self, held: &mut Held) -> Result<StateArchive> {
         let (stack, stage) = &self.key;
-        if matches!(held.known, Known::Either { .. }) {
+        let Known::Unsettled {
+            before,
+            sent,
+            released,
+        } = &mut held.known
+        else {
+            return Err(Error::msg("spelter bug: no D1 write to settle"));
+        };
+        if !*released {
             let next = lock_id()?;
             self.store.access.release(stack, stage, &held.owner).await?;
             held.owner = next;
-            if let Known::Either { before, sent } =
-                std::mem::replace(&mut held.known, Known::Unread)
-            {
-                held.known = Known::Released { before, sent };
-            }
+            *released = true;
         }
         let claimed = self
             .store
@@ -337,11 +342,6 @@ impl Guard {
             )));
         };
         let found = archive(stack, stage, row)?;
-        let Known::Released { before, sent } = &held.known else {
-            return Err(Error::msg(
-                "spelter bug: a D1 lock was taken again without being released",
-            ));
-        };
         if found != *before && found != *sent {
             return Err(Error::conflict(format!(
                 "{stack}/{stage} changed while this deploy took its lock again after a write that got no answer. Plan again"
@@ -361,7 +361,7 @@ impl Guard {
         self.finished = true;
         match result {
             Err(error)
-                if matches!(held.known, Known::Released { .. })
+                if matches!(held.known, Known::Unsettled { released: true, .. })
                     && error.kind() == spelter_core::ErrorKind::Conflict =>
             {
                 Ok(())
@@ -1013,7 +1013,8 @@ async fn a_d1_write_that_got_no_answer_cannot_land_after_a_later_one() {
         assert!(rest_rows(&db.lock().unwrap(), &sql, params.into_iter()).is_empty());
         assert_eq!(ids(&store, "app").await, ["A", "C"], "dropped: {dropped}");
         guard.release().await.unwrap();
-        assert!(store.lock("app", "prod").await.is_ok());
+        let next = store.lock("app", "prod").await.unwrap();
+        next.release().await.unwrap();
     }
 }
 
@@ -1071,54 +1072,61 @@ async fn an_unanswered_d1_write_for_one_resource_keeps_another_resources_record(
 #[tokio::test]
 async fn a_stage_changed_while_its_lock_was_taken_again_stops_the_deploy() {
     use std::sync::atomic::{AtomicBool, Ordering};
-    let db: Shared = Arc::new(std::sync::Mutex::new(
-        rusqlite::Connection::open_in_memory().unwrap(),
-    ));
-    let kept = Kept::default();
-    let (armed, other) = (
-        Arc::new(AtomicBool::new(false)),
-        Arc::new(AtomicBool::new(false)),
-    );
-    let theirs = serde_json::to_string(&stage_of(&["A", "Z"])).unwrap();
-    let (_server, store) = mock_d1(db.clone(), {
-        let (kept, armed, other) = (kept.clone(), armed.clone(), other.clone());
-        move |db, sql, params| {
-            if op(sql) == "write" && armed.swap(false, Ordering::SeqCst) {
-                *kept.lock().unwrap() = Some((sql.to_owned(), params));
-                return wiremock::ResponseTemplate::new(503);
-            }
-            if op(sql) == "claim" && other.swap(false, Ordering::SeqCst) {
-                let them = "b".repeat(32);
-                for (name, data) in [("claim", None), ("write", Some(&theirs)), ("release", None)] {
-                    let params = ["app", "prod", them.as_str()]
-                        .into_iter()
-                        .chain(data.map(String::as_str));
-                    assert_eq!(
-                        rest_rows(db, &QUERIES[name], params.map(str::to_owned)).len(),
-                        1
-                    );
+    for holding in [false, true] {
+        let db: Shared = Arc::new(std::sync::Mutex::new(
+            rusqlite::Connection::open_in_memory().unwrap(),
+        ));
+        let kept = Kept::default();
+        let (armed, other) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let theirs = serde_json::to_string(&stage_of(&["A", "Z"])).unwrap();
+        let (_server, store) = mock_d1(db.clone(), {
+            let (kept, armed, other) = (kept.clone(), armed.clone(), other.clone());
+            move |db, sql, params| {
+                if op(sql) == "write" && armed.swap(false, Ordering::SeqCst) {
+                    *kept.lock().unwrap() = Some((sql.to_owned(), params));
+                    return wiremock::ResponseTemplate::new(503);
                 }
+                if op(sql) == "claim" && other.swap(false, Ordering::SeqCst) {
+                    let them = "b".repeat(32);
+                    let steps = [("claim", None), ("write", Some(&theirs)), ("release", None)];
+                    for (name, data) in &steps[..if holding { 2 } else { 3 }] {
+                        let params = ["app", "prod", them.as_str()]
+                            .into_iter()
+                            .chain(data.map(String::as_str));
+                        let done = rest_rows(db, &QUERIES[*name], params.map(str::to_owned));
+                        assert_eq!(done.len(), 1);
+                    }
+                }
+                answered(rest_rows(db, sql, params.into_iter()))
             }
-            answered(rest_rows(db, sql, params.into_iter()))
+        })
+        .await;
+        let guard = store.lock("app", "prod").await.unwrap();
+        guard.replace_stage(&stage_of(&["A"])).await.unwrap();
+        armed.store(true, Ordering::SeqCst);
+        assert!(guard.put(&fencing::row("B")).await.is_err());
+        other.store(true, Ordering::SeqCst);
+        let error = guard.put(&fencing::row("C")).await.unwrap_err();
+        assert_eq!(error.kind(), spelter_core::ErrorKind::Conflict);
+        let expected = if holding {
+            "another deploy took app/prod after a write here got no answer. Plan again once it finishes"
+        } else {
+            "app/prod changed while this deploy took its lock again after a write that got no answer. Plan again"
+        };
+        assert!(error.to_string().contains(expected), "{error}");
+        let (sql, params) = kept.lock().unwrap().take().unwrap();
+        assert!(rest_rows(&db.lock().unwrap(), &sql, params.into_iter()).is_empty());
+        assert_eq!(ids(&store, "app").await, ["A", "Z"]);
+        guard.release().await.unwrap();
+        let next = store.lock("app", "prod").await;
+        assert_eq!(next.is_ok(), !holding);
+        if let Ok(next) = next {
+            next.release().await.unwrap();
         }
-    })
-    .await;
-    let guard = store.lock("app", "prod").await.unwrap();
-    guard.replace_stage(&stage_of(&["A"])).await.unwrap();
-    armed.store(true, Ordering::SeqCst);
-    assert!(guard.put(&fencing::row("B")).await.is_err());
-    other.store(true, Ordering::SeqCst);
-    let error = guard.put(&fencing::row("C")).await.unwrap_err();
-    assert_eq!(error.kind(), spelter_core::ErrorKind::Conflict);
-    assert!(
-        error.to_string().contains("app/prod changed while this deploy took its lock again after a write that got no answer. Plan again"),
-        "{error}"
-    );
-    let (sql, params) = kept.lock().unwrap().take().unwrap();
-    assert!(rest_rows(&db.lock().unwrap(), &sql, params.into_iter()).is_empty());
-    assert_eq!(ids(&store, "app").await, ["A", "Z"]);
-    guard.release().await.unwrap();
-    assert!(store.lock("app", "prod").await.is_ok());
+    }
 }
 
 #[cfg(feature = "testing")]
