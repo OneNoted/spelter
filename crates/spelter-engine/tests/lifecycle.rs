@@ -1900,6 +1900,31 @@ fn a_copy_with_this_resources_marks_needs_adopt_and_never_loops() {
 }
 
 #[test]
+fn an_object_that_cannot_be_made_again_says_whether_another_stands_in_its_place() {
+    for replaced in [false, true] {
+        let world = World::new();
+        world.cloud.state().irreplaceable = true;
+        world.deploy(&named("target")).unwrap();
+        if replaced {
+            world.cloud.replace_by_hand("target");
+        } else {
+            world.cloud.state().widgets.clear();
+        }
+        let occupied = if replaced {
+            ", and another object stands at its address"
+        } else {
+            ""
+        };
+        assert_eq!(
+            world.plan(&named("target")).unwrap_err().to_string(),
+            format!(
+                "Data: Data disappeared{occupied}. Restore the original object or rotate to a new name before deploying"
+            )
+        );
+    }
+}
+
+#[test]
 fn drift_reports_a_replaced_object_as_replaced() {
     let world = World::new();
     world.deploy(&named("target")).unwrap();

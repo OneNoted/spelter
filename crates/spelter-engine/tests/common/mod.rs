@@ -60,6 +60,9 @@ pub struct CloudState {
     pub waits: BTreeMap<String, Vec<String>>,
     pub destination: Option<String>,
     pub uids: u64,
+    /// The widget cannot be made again under its name, as a generated
+    /// credential cannot.
+    pub irreplaceable: bool,
     pub planned_adopting: Vec<String>,
     pub held: BTreeMap<String, String>,
     pub acts: BTreeMap<String, Vec<String>>,
@@ -204,6 +207,10 @@ fn unknown() -> Partial {
 }
 
 impl Provider for Cloud {
+    fn recreate_missing(&self) -> bool {
+        !self.state().irreplaceable
+    }
+
     fn destination(&self) -> BoxFuture<'_, Result<Option<String>>> {
         let destination = self.state().destination.clone();
         Box::pin(async move { Ok(destination) })
