@@ -443,27 +443,22 @@ impl<B: Bindings<Worker>> Provider<Worker<B>> for Cloudflare {
             return self.worker_observe(request.identity, request.props).await;
         }
         let name = local::name(request.identity);
-        let Some(digest) = LocalWorker::digest_on_disk(&name)? else {
+        let Some(on_disk) = LocalWorker::on_disk(&name)? else {
             return Ok(None);
         };
         let config = local::worker_config(&std::path::absolute(local::root())?, &name);
-        let ours = LocalWorker::name_on_disk(&name)?.as_deref() == Some(name.as_str());
-        let fixtures = if LocalWorker::uses_fixtures(&name)? {
-            local::fixtures_digest()?
-        } else {
-            None
-        };
+        let ours = on_disk.name.as_deref() == Some(name.as_str());
         let attrs = WorkerAttrs {
             service: crate::remote::service_name(&name, request.props),
             owner: crate::remote::owner_tag(request.identity),
             name,
             url: None,
-            digest,
+            digest: on_disk.digest,
             version: None,
             account_id: None,
             config: Some(config.to_string_lossy().into_owned()),
             public: request.props.public,
-            fixtures,
+            fixtures: on_disk.fixtures,
         };
         Ok(Some(if ours {
             Found::ours(attrs)
