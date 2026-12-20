@@ -35,92 +35,56 @@ enum When {
     Labeled(&'static str, &'static [&'static str]),
 }
 
+const fn row(group: &'static str, kind: &'static str, when: When) -> Unnamed {
+    Unnamed { group, kind, when }
+}
+
 pub(crate) static UNNAMED: &[Unnamed] = &[
-    Unnamed {
-        group: "",
-        kind: "Event",
-        when: When::Always,
-    },
-    Unnamed {
-        group: "events.k8s.io",
-        kind: "Event",
-        when: When::Always,
-    },
-    Unnamed {
-        group: "metrics.k8s.io",
-        kind: "*",
-        when: When::Always,
-    },
-    Unnamed {
-        group: "",
-        kind: "Endpoints",
-        when: When::Labeled(
+    row("", "Event", When::Always),
+    row("events.k8s.io", "Event", When::Always),
+    row("metrics.k8s.io", "*", When::Always),
+    row(
+        "",
+        "Endpoints",
+        When::Labeled(
             "endpoints.kubernetes.io/managed-by",
             &["endpoint-controller"],
         ),
-    },
-    Unnamed {
-        group: "discovery.k8s.io",
-        kind: "EndpointSlice",
-        when: When::Labeled(
+    ),
+    row(
+        "discovery.k8s.io",
+        "EndpointSlice",
+        When::Labeled(
             "endpointslice.kubernetes.io/managed-by",
             &[
                 "endpointslice-controller.k8s.io",
                 "endpointslicemirroring-controller.k8s.io",
             ],
         ),
-    },
-    Unnamed {
-        group: "networking.k8s.io",
-        kind: "IPAddress",
-        when: When::Labeled(
+    ),
+    row(
+        "networking.k8s.io",
+        "IPAddress",
+        When::Labeled(
             "ipaddress.kubernetes.io/managed-by",
             &["ipallocator.k8s.io"],
         ),
-    },
-    Unnamed {
-        group: "apiregistration.k8s.io",
-        kind: "APIService",
-        when: When::Labeled(
+    ),
+    row(
+        "apiregistration.k8s.io",
+        "APIService",
+        When::Labeled(
             "kube-aggregator.kubernetes.io/automanaged",
             &["true", "onstart"],
         ),
-    },
-    Unnamed {
-        group: "coordination.k8s.io",
-        kind: "Lease",
-        when: When::Controlled,
-    },
-    Unnamed {
-        group: "apps",
-        kind: "ControllerRevision",
-        when: When::Controlled,
-    },
-    Unnamed {
-        group: "",
-        kind: "ServiceAccount",
-        when: When::Named("default"),
-    },
-    Unnamed {
-        group: "",
-        kind: "ConfigMap",
-        when: When::Named("kube-root-ca.crt"),
-    },
-    Unnamed {
-        group: "",
-        kind: "Pod",
-        when: When::Controlled,
-    },
-    Unnamed {
-        group: "apps",
-        kind: "ReplicaSet",
-        when: When::Controlled,
-    },
-    Unnamed {
-        group: "batch",
-        kind: "Job",
-        when: When::Controlled,
-    },
+    ),
+    row("coordination.k8s.io", "Lease", When::Controlled),
+    row("apps", "ControllerRevision", When::Controlled),
+    row("", "ServiceAccount", When::Named("default")),
+    row("", "ConfigMap", When::Named("kube-root-ca.crt")),
+    row("", "Pod", When::Controlled),
+    row("apps", "ReplicaSet", When::Controlled),
+    row("batch", "Job", When::Controlled),
 ];
 
 /// Kubernetes' own finalizers: the API server, its controllers, and the
@@ -299,10 +263,45 @@ fn refused(error: kube::Error, what: String) -> std::result::Result<Unseen, Erro
 
 #[derive(Default)]
 pub(crate) struct Discovered {
-    kinds: Vec<ApiResource>,
-    cluster: Vec<ApiResource>,
+    kinds: BTreeMap<(String, String), ApiResource>,
+    cluster: BTreeMap<(String, String), ApiResource>,
     unseen: Vec<Unseen>,
     stale: BTreeSet<String>,
+}
+
+impl Discovered {
+    fn add(
+        &mut self,
+        (group, version): (&str, &str),
+        (kind, plural): (String, String),
+        namespaced: bool,
+        verbs: &[String],
+    ) {
+        let (found, needs) = if namespaced {
+            (&mut self.kinds, "list")
+        } else {
+            (&mut self.cluster, "get")
+        };
+        if verbs.iter().any(|verb| verb == needs) {
+            found
+                .entry((group.to_owned(), kind.clone()))
+                .or_insert_with(|| ApiResource {
+                    group: group.to_owned(),
+                    version: version.to_owned(),
+                    api_version: api_version(group, version),
+                    kind,
+                    plural,
+                });
+        }
+    }
+
+    fn stale(&mut self, group: &str, version: &str) {
+        self.unseen.push(Unseen {
+            what: format!("the objects of API {}", api_version(group, version)),
+            why: "its API service is not available, so its discovery is stale".into(),
+        });
+        self.stale.insert(group.to_owned());
+    }
 }
 
 pub(crate) fn node(group: &str, kind: &str, meta: &ObjectMeta, data: &serde_json::Value) -> Node {
@@ -375,57 +374,35 @@ pub(crate) async fn discover(client: &Client) -> Result<Discovered> {
     let (Ok(apis), Ok(core)) = (apis, core) else {
         return discover_by_group(client).await;
     };
-    let mut kinds = BTreeMap::new();
-    let mut cluster = BTreeMap::new();
-    let mut unseen = Vec::new();
-    let mut stale_groups = BTreeSet::new();
+    let mut found = Discovered::default();
     for group in core.items.into_iter().chain(apis.items) {
         let name = group
             .metadata
-            .as_ref()
-            .and_then(|meta| meta.name.clone())
+            .and_then(|meta| meta.name)
             .unwrap_or_default();
         for version in group.versions {
             let number = version.version.unwrap_or_default();
             if version.freshness.as_deref() == Some("Stale") {
-                unseen.push(stale(&name, &number));
-                stale_groups.insert(name.clone());
+                found.stale(&name, &number);
                 continue;
             }
             for resource in version.resources {
-                let (Some(plural), Some(kind)) = (
+                if let (Some(plural), Some(kind)) = (
                     resource.resource,
                     resource.response_kind.and_then(|kind| kind.kind),
-                ) else {
-                    continue;
-                };
-                let api = || ApiResource {
-                    group: name.clone(),
-                    version: number.clone(),
-                    api_version: api_version(&name, &number),
-                    kind: kind.clone(),
-                    plural: plural.clone(),
-                };
-                if resource.scope.as_deref() == Some("Namespaced") {
-                    if resource.verbs.iter().any(|verb| verb == "list") {
-                        kinds
-                            .entry((name.clone(), kind.clone()))
-                            .or_insert_with(api);
-                    }
-                } else if resource.verbs.iter().any(|verb| verb == "get") {
-                    cluster
-                        .entry((name.clone(), kind.clone()))
-                        .or_insert_with(api);
+                ) {
+                    let namespaced = resource.scope.as_deref() == Some("Namespaced");
+                    found.add(
+                        (&name, &number),
+                        (kind, plural),
+                        namespaced,
+                        &resource.verbs,
+                    );
                 }
             }
         }
     }
-    Ok(Discovered {
-        kinds: kinds.into_values().collect(),
-        cluster: cluster.into_values().collect(),
-        unseen,
-        stale: stale_groups,
-    })
+    Ok(found)
 }
 
 /// The aggregator returns 503 for an unavailable APIService.
@@ -449,50 +426,29 @@ async fn discover_by_group(client: &Client) -> Result<Discovered> {
                 .await
         }
     });
-    let mut kinds = BTreeMap::new();
-    let mut cluster = BTreeMap::new();
-    let mut unseen = Vec::new();
-    let mut stale_groups = BTreeSet::new();
+    let mut found = Discovered::default();
     for ((group, version), list) in versions.iter().zip(join_all(lists).await) {
         let list = match list {
             Ok(list) => list,
             Err(kube::Error::Api(status)) if status.code == 503 => {
-                unseen.push(stale(group, version));
-                stale_groups.insert(group.clone());
+                found.stale(group, version);
                 continue;
             }
             Err(error) => return Err(classify(error)),
         };
         for resource in list.resources {
-            if resource.name.contains('/') {
-                continue;
-            }
-            let api = ApiResource {
-                group: group.clone(),
-                version: version.clone(),
-                api_version: api_version(group, version),
-                kind: resource.kind.clone(),
-                plural: resource.name.clone(),
-            };
-            if resource.namespaced {
-                if resource.verbs.iter().any(|verb| verb == "list") {
-                    kinds
-                        .entry((group.clone(), resource.kind.clone()))
-                        .or_insert(api);
-                }
-            } else if resource.verbs.iter().any(|verb| verb == "get") {
-                cluster
-                    .entry((group.clone(), resource.kind.clone()))
-                    .or_insert(api);
+            if !resource.name.contains('/') {
+                let names = (resource.kind, resource.name);
+                found.add(
+                    (group, version),
+                    names,
+                    resource.namespaced,
+                    &resource.verbs,
+                );
             }
         }
     }
-    Ok(Discovered {
-        kinds: kinds.into_values().collect(),
-        cluster: cluster.into_values().collect(),
-        unseen,
-        stale: stale_groups,
-    })
+    Ok(found)
 }
 
 fn api_version(group: &str, version: &str) -> String {
@@ -500,13 +456,6 @@ fn api_version(group: &str, version: &str) -> String {
         version.to_owned()
     } else {
         format!("{group}/{version}")
-    }
-}
-
-fn stale(group: &str, version: &str) -> Unseen {
-    Unseen {
-        what: format!("the objects of API {}", api_version(group, version)),
-        why: "its API service is not available, so its discovery is stale".into(),
     }
 }
 
@@ -528,7 +477,7 @@ async fn read(client: Client, namespace: String) -> Result<Listing> {
     } = discover(&client).await?;
     let mut forbidden = BTreeSet::new();
     let kinds: Vec<ApiResource> = resources
-        .into_iter()
+        .into_values()
         .filter(|resource| listed(&resource.group, &resource.kind))
         .collect();
     let whole = |resource: &ApiResource| {
@@ -585,7 +534,7 @@ async fn read(client: Client, namespace: String) -> Result<Listing> {
         refused: forbidden,
         stale,
         kinds,
-        cluster,
+        cluster: cluster.into_values().collect(),
     })
 }
 
@@ -772,8 +721,8 @@ impl Deletion {
                 let discovered = discover(&client).await?;
                 discovered
                     .kinds
-                    .into_iter()
-                    .chain(discovered.cluster)
+                    .into_values()
+                    .chain(discovered.cluster.into_values())
                     .filter(|r| !builtin(&r.group))
                     .map(|r| (r, None))
                     .collect()
@@ -1304,12 +1253,12 @@ impl Kubernetes {
             };
             let group = if group == "core" { "" } else { group };
             let namespaced = namespace != "-";
-            let resource = discovered
-                .kinds
-                .iter()
-                .filter(|_| namespaced)
-                .chain(discovered.cluster.iter().filter(|_| !namespaced))
-                .find(|resource| resource.group == group && resource.kind == kind);
+            let known = if namespaced {
+                &discovered.kinds
+            } else {
+                &discovered.cluster
+            };
+            let resource = known.get(&(group.to_owned(), kind.to_owned()));
             let Some(resource) = resource else {
                 there.push(discovered.stale.contains(group));
                 continue;
