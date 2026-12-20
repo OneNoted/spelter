@@ -194,6 +194,7 @@ impl Engine<'_> {
         let row = rows
             .get(id)
             .ok_or_else(|| Error::invalid("no such resource in state"))?;
+        self.pinned(row).await?;
         let observation = self
             .provider_of(row, row.current().provider())?
             .observation();

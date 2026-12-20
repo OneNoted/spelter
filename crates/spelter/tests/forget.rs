@@ -257,3 +257,22 @@ async fn a_row_whose_parent_cannot_be_checked_stays_and_says_why() {
     );
     assert_eq!(app.resources(&options()).await.unwrap().len(), 3);
 }
+
+#[tokio::test]
+async fn a_row_read_through_another_destination_stays_and_says_where_it_belongs() {
+    let (cloud, state) = (Cloud::default(), MemoryState::new());
+    cloud.0.lock().unwrap().destination = Some("cluster-a".into());
+    let app = site(&cloud, &state, false);
+    app.deploy(&options()).await.unwrap();
+    let name = data_name(&app).await;
+    cloud.0.lock().unwrap().destination = Some("cluster-b".into());
+    taken(&cloud, &name);
+    let (result, asked) = forget(&app).await;
+    let refused = result.unwrap_err().to_string();
+    assert!(
+        refused.contains("Data belongs to destination \"cluster-a\""),
+        "{refused}"
+    );
+    assert_eq!(asked, None);
+    assert_eq!(app.resources(&options()).await.unwrap().len(), 2);
+}

@@ -707,26 +707,32 @@ impl<'e> Engine<'e> {
             if kinds.as_ref().is_some_and(|k| !k.contains(row.kind())) {
                 continue;
             }
-            let current = row.current();
-            let configurations = std::iter::once((current.provider(), current.destination()))
-                .chain(
-                    row.retired()
-                        .iter()
-                        .map(|old| (old.provider(), old.destination())),
-                );
-            for (config, pin) in configurations {
-                if let Some(pin) = pin
-                    && let Some(provider) = self.providers.select(row.kind(), config)
-                    && provider.destination().await?.as_deref() != Some(pin)
-                {
-                    return Err(Error::conflict(format!(
-                        "{} belongs to destination {pin:?}. Restore the original provider configuration before changing or deleting it",
-                        row.id()
-                    )));
-                }
-            }
+            self.pinned(row).await?;
         }
         Ok((rows, outputs))
+    }
+
+    /// Refuse a row whose current or retired generation was recorded at
+    /// another destination than its provider now points to.
+    pub(crate) async fn pinned(&self, row: &Row) -> Result<()> {
+        let current = row.current();
+        let configurations = std::iter::once((current.provider(), current.destination())).chain(
+            row.retired()
+                .iter()
+                .map(|old| (old.provider(), old.destination())),
+        );
+        for (config, pin) in configurations {
+            if let Some(pin) = pin
+                && let Some(provider) = self.providers.select(row.kind(), config)
+                && provider.destination().await?.as_deref() != Some(pin)
+            {
+                return Err(Error::conflict(format!(
+                    "{} belongs to destination {pin:?}. Restore the original provider configuration before changing or deleting it",
+                    row.id()
+                )));
+            }
+        }
+        Ok(())
     }
 
     pub(crate) async fn patiently<T, Fut>(
