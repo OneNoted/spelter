@@ -223,7 +223,7 @@ fn a_finished_saved_plan_applied_again_leaves_newer_outputs() {
 }
 
 #[test]
-fn a_saved_plan_whose_outputs_turn_out_different_keeps_outputs_written_since_review() {
+fn an_outputs_change_since_review_stops_a_saved_plan_before_any_write() {
     let w = World::new();
     let app = |size: u32, outputs: Value| {
         document_with(
@@ -235,13 +235,68 @@ fn a_saved_plan_whose_outputs_turn_out_different_keeps_outputs_written_since_rev
     w.cloud.state().forecasts_stale = true;
     let older = saved(&w, &app(2, json!({"size": reference("Box", "size")})));
     w.deploy(&app(1, json!({"size": 1}))).unwrap();
+    let rows = block_on(w.state.list("test", "unit")).unwrap();
     let error = applied(&w, &older).unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("the stack outputs changed since review. Plan again"),
-        "{error}"
+    assert_eq!(
+        error.to_string(),
+        "the stack outputs changed since review. Plan again"
     );
-    assert_eq!(w.cloud.get("box").unwrap().size, 2);
+    assert_eq!(w.cloud.get("box").unwrap().size, 1);
+    assert_eq!(block_on(w.state.list("test", "unit")).unwrap(), rows);
     assert_eq!(stored(&w)["size"], 1);
+}
+
+struct Counter(std::sync::Mutex<Vec<u64>>);
+
+impl spelter_core::Provider for Counter {
+    fn physical_key(
+        &self,
+        _: spelter_core::Identity<'_>,
+        _: &spelter_core::Sealed,
+    ) -> Result<String> {
+        Ok("count".into())
+    }
+    fn observe<'a>(&'a self, _: Observe<'a>) -> BoxFuture<'a, Result<Option<Observed>>> {
+        let mut left = self.0.lock().unwrap();
+        let n = if left.len() > 1 {
+            left.remove(0)
+        } else {
+            left[0]
+        };
+        Box::pin(async move {
+            Ok(Some(Observed {
+                attrs: json!({ "n": n }),
+                evidence: Default::default(),
+            }))
+        })
+    }
+    fn plan<'a>(&'a self, _: PlanRequest<'a>) -> BoxFuture<'a, Result<Planned>> {
+        Box::pin(async { Ok(Planned::new(spelter_core::Effect::None, Tree::Null)) })
+    }
+    fn apply<'a>(&'a self, _: Apply<'a>) -> BoxFuture<'a, Result<Data>> {
+        Box::pin(async { Ok(Tree::Null) })
+    }
+    fn delete<'a>(&'a self, _: Delete<'a>) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[test]
+fn outputs_that_change_after_preflight_are_not_written_over_newer_ones() {
+    let mut w = World::new();
+    let counter = std::sync::Arc::new(Counter(std::sync::Mutex::new(vec![1, 2, 3, 3, 4])));
+    w.providers.insert("Test.Counter", None, counter);
+    let app = document_with(
+        json!([{"id": "Count", "type": "Test.Counter", "lookup": true, "props": {}}]),
+        json!({"n": reference("Count", "n")}),
+    );
+    let older = saved(&w, &app);
+    applied(&w, &older).unwrap();
+    assert_eq!(stored(&w)["n"], 3);
+    let error = applied(&w, &older).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "the stack outputs changed since review. Plan again"
+    );
+    assert_eq!(stored(&w)["n"], 3);
 }

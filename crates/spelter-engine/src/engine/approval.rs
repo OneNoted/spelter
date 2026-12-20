@@ -697,11 +697,10 @@ impl Engine<'_> {
             return Err(Error::conflict("deployment context changed since review"));
         }
         let (previous, untouched) = saved.check_base(&work.rows)?;
-        if !saved.is_partial() {
-            let stored = fingerprint(&work.outputs)?;
-            if stored != review.outputs
-                && work.leaves.as_ref().map(fingerprint).transpose()? != Some(stored)
-            {
+        let stored = fingerprint(&work.outputs)?;
+        if !saved.is_partial() && stored != review.outputs {
+            let finished = plan.is_noop() && work.migration.is_none();
+            if !finished || work.leaves.as_ref().map(fingerprint).transpose()? != Some(stored) {
                 return Err(outputs_changed());
             }
         }
