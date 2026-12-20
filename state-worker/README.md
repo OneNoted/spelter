@@ -74,7 +74,10 @@ stopped before unlocking. A stale ID cannot release a newer lock.
 After a write that got no answer, the deploy gives up its lock ID and
 takes the stage under a new one before it writes again. If another
 deploy took or changed the stage meanwhile, the deploy stops. The lock
-ID in messages can change during a deploy.
+ID in messages can change during a deploy. A claim that lands after its
+deploy released its lock IDs and stopped leaves the stage locked under an
+ID nobody holds. Nothing was written under it; unlock it as above, with
+the ID a blocked local deployment reports.
 
 ```sh
 cargo spelter state unlock LOCK_ID --stage prod

@@ -181,47 +181,41 @@ impl D1State {
         Ok(true)
     }
 
-    async fn snapshot(
+    async fn snapshot(&self, stack: &str, stage: &str) -> Result<StateArchive> {
+        if !self.has_table().await? {
+            return Ok(StateArchive::empty(stack, stage));
+        }
+        match self.access.query("read", &[stack, stage]).await?.first() {
+            Some(row) => Ok(archive(stack, stage, row)?.0),
+            None => Ok(StateArchive::empty(stack, stage)),
+        }
+    }
+
+    async fn locked(
         &self,
         stack: &str,
         stage: &str,
-        owner: Option<&str>,
-    ) -> Result<StateArchive> {
-        if owner.is_none() && !self.has_table().await? {
-            return Ok(StateArchive::empty(stack, stage));
-        }
-        let result = match owner {
-            Some(id) => {
-                self.access
-                    .query("read_locked", &[stack, stage, id])
-                    .await?
-            }
-            None => self.access.query("read", &[stack, stage]).await?,
-        };
-        let Some(row) = result.first() else {
-            if owner.is_some() {
-                return Err(Error::conflict("the locked D1 record disappeared"));
-            }
-            return Ok(StateArchive::empty(stack, stage));
-        };
-        if let Some(owner) = owner
-            && row["owner"] != owner
-        {
-            return Err(Error::conflict(format!("lost lock for {stack}/{stage}")));
-        }
-        archive(stack, stage, row)
+        owner: &str,
+    ) -> Result<Option<(StateArchive, String)>> {
+        let rows = self
+            .access
+            .query("read_locked", &[stack, stage, owner])
+            .await?;
+        rows.first()
+            .map(|row| archive(stack, stage, row))
+            .transpose()
     }
 }
 
-fn archive(stack: &str, stage: &str, row: &Value) -> Result<StateArchive> {
+fn archive(stack: &str, stage: &str, row: &Value) -> Result<(StateArchive, String)> {
     match row.get("data") {
-        Some(Value::Null) => Ok(StateArchive::empty(stack, stage)),
+        Some(Value::Null) => Ok((StateArchive::empty(stack, stage), String::new())),
         Some(Value::String(data)) => {
             let archive: StateArchive = serde_json::from_str(data).map_err(|_| {
                 Error::invalid("invalid D1 state record. Restore a complete stage backup")
             })?;
             archive.check(stack, stage)?;
-            Ok(archive)
+            Ok((archive, data.clone()))
         }
         _ => Err(Error::invalid(
             "D1 returned a malformed state record. Restore a complete stage backup",
@@ -237,18 +231,15 @@ struct Guard {
 }
 
 struct Held {
-    owner: String,
+    owner: Option<String>,
+    pending: Vec<String>,
     known: Known,
 }
 
 enum Known {
     Unread,
-    Is(StateArchive),
-    Unsettled {
-        before: StateArchive,
-        sent: StateArchive,
-        released: bool,
-    },
+    Is(StateArchive, String),
+    Unsettled { before: String, sent: String },
 }
 
 fn lock_id() -> Result<String> {
@@ -263,7 +254,8 @@ impl Guard {
             store,
             key,
             held: AsyncMutex::new(Held {
-                owner,
+                owner: Some(owner),
+                pending: Vec::new(),
                 known: Known::Unread,
             }),
             finished: false,
@@ -274,100 +266,114 @@ impl Guard {
         let (stack, stage) = &self.key;
         let _writing = self.store.write.lock().await;
         let mut held = self.held.lock().await;
-        let before = match std::mem::replace(&mut held.known, Known::Unread) {
-            Known::Is(archive) => archive,
-            Known::Unread => self.store.snapshot(stack, stage, Some(&held.owner)).await?,
+        let (mut archive, before) = match std::mem::replace(&mut held.known, Known::Unread) {
+            Known::Is(archive, text) => (archive, text),
+            Known::Unread => {
+                let owner = held
+                    .owner
+                    .as_deref()
+                    .ok_or_else(|| Error::msg("spelter bug: a D1 read without a lock"))?;
+                self.store
+                    .locked(stack, stage, owner)
+                    .await?
+                    .ok_or_else(|| Error::conflict("the locked D1 record disappeared"))?
+            }
             unsettled => {
                 held.known = unsettled;
                 self.settle(&mut held).await?
             }
         };
-        let mut sent = before.clone();
-        change(&mut sent)?;
-        sent.check(stack, stage)?;
-        let data = if sent.is_empty() {
+        let Some(owner) = held.owner.clone() else {
+            return Err(Error::msg("spelter bug: a D1 write without a lock"));
+        };
+        change(&mut archive)?;
+        archive.check(stack, stage)?;
+        let sent = if archive.is_empty() {
             String::new()
         } else {
-            serde_json::to_string(&sent)?
+            serde_json::to_string(&archive)?
         };
         held.known = Known::Unsettled {
             before,
-            sent,
-            released: false,
+            sent: sent.clone(),
         };
         let written = self
             .store
             .access
-            .query("write", &[stack, stage, &held.owner, &data])
+            .query("write", &[stack, stage, &owner, &sent])
             .await?;
         if written.len() != 1 {
             return Err(Error::conflict(format!("lost lock for {stack}/{stage}")));
         }
-        if let Known::Unsettled { sent, .. } = std::mem::replace(&mut held.known, Known::Unread) {
-            held.known = Known::Is(sent);
-        }
+        held.known = Known::Is(archive, sent);
         Ok(())
     }
 
-    async fn settle(&self, held: &mut Held) -> Result<StateArchive> {
+    async fn settle(&self, held: &mut Held) -> Result<(StateArchive, String)> {
         let (stack, stage) = &self.key;
-        let Known::Unsettled {
-            before,
-            sent,
-            released,
-        } = &mut held.known
-        else {
+        let Known::Unsettled { before, sent } = &held.known else {
             return Err(Error::msg("spelter bug: no D1 write to settle"));
         };
-        if !*released {
-            let next = lock_id()?;
-            self.store.access.release(stack, stage, &held.owner).await?;
-            held.owner = next;
-            *released = true;
+        if let Some(owner) = &held.owner {
+            self.store.access.release(stack, stage, owner).await?;
+            held.owner = None;
         }
-        let claimed = self
-            .store
-            .access
-            .query("claim", &[stack, stage, &held.owner])
-            .await;
-        let rows = self
-            .store
-            .access
-            .query("read_locked", &[stack, stage, &held.owner])
-            .await?;
-        let Some(row) = rows.first() else {
-            claimed?;
-            return Err(Error::conflict(format!(
-                "another deploy took {stack}/{stage} after a write here got no answer. Plan again once it finishes"
-            )));
+        let mut found = self.adopt(&mut held.owner, &mut held.pending).await?;
+        if found.is_none() {
+            let id = lock_id()?;
+            held.pending.push(id.clone());
+            let claimed = self.store.access.query("claim", &[stack, stage, &id]).await;
+            found = self.adopt(&mut held.owner, &mut held.pending).await?;
+            if found.is_none() {
+                claimed?;
+                return Err(Error::conflict(format!(
+                    "another deploy took {stack}/{stage} after a write here got no answer. Plan again once it finishes"
+                )));
+            }
+        }
+        let Some((archive, text)) = found else {
+            return Err(Error::msg("spelter bug: an unsettled D1 lock"));
         };
-        let found = archive(stack, stage, row)?;
-        if found != *before && found != *sent {
+        if text != *before && text != *sent {
             return Err(Error::conflict(format!(
                 "{stack}/{stage} changed while this deploy took its lock again after a write that got no answer. Plan again"
             )));
         }
-        held.known = Known::Unread;
-        Ok(found)
+        Ok((archive, text))
+    }
+
+    async fn adopt(
+        &self,
+        owner: &mut Option<String>,
+        pending: &mut Vec<String>,
+    ) -> Result<Option<(StateArchive, String)>> {
+        let (stack, stage) = &self.key;
+        for index in 0..pending.len() {
+            if let Some(found) = self.store.locked(stack, stage, &pending[index]).await? {
+                *owner = Some(pending.remove(index));
+                return Ok(Some(found));
+            }
+        }
+        Ok(None)
     }
 
     async fn finish(mut self) -> Result<()> {
+        let (stack, stage) = &self.key;
         let held = self.held.get_mut();
-        let result = self
-            .store
-            .access
-            .release(&self.key.0, &self.key.1, &held.owner)
-            .await;
-        self.finished = true;
-        match result {
-            Err(error)
-                if matches!(held.known, Known::Unsettled { released: true, .. })
-                    && error.kind() == spelter_core::ErrorKind::Conflict =>
-            {
-                Ok(())
-            }
-            result => result,
+        let mut result = Ok(());
+        if let Some(owner) = &held.owner {
+            result = self.store.access.release(stack, stage, owner).await;
         }
+        for id in &held.pending {
+            match self.store.access.release(stack, stage, id).await {
+                Err(error) if error.kind() != spelter_core::ErrorKind::Conflict => {
+                    result = result.and(Err(error));
+                }
+                _ => {}
+            }
+        }
+        self.finished = true;
+        result
     }
 }
 
@@ -378,9 +384,12 @@ impl Drop for Guard {
         {
             let access = self.store.access.clone();
             let (stack, stage) = self.key.clone();
-            let owner = self.held.get_mut().owner.clone();
+            let held = self.held.get_mut();
+            let ids: Vec<String> = held.owner.iter().chain(&held.pending).cloned().collect();
             rt.spawn(async move {
-                let _ = access.release(&stack, &stage, &owner).await;
+                for id in ids {
+                    let _ = access.release(&stack, &stage, &id).await;
+                }
             });
         }
     }
@@ -392,7 +401,7 @@ impl StateStore for D1State {
         stack: &'a str,
         stage: &'a str,
     ) -> BoxFuture<'a, Result<Option<WrappedKey>>> {
-        Box::pin(async move { Ok(self.snapshot(stack, stage, None).await?.key) })
+        Box::pin(async move { Ok(self.snapshot(stack, stage).await?.key) })
     }
 
     fn address(&self) -> Result<String> {
@@ -415,7 +424,17 @@ impl StateStore for D1State {
             let owner = lock_id()?;
             let key = (stack.to_owned(), stage.to_owned());
             let mut guard = Guard::new(self.clone(), key, owner.clone());
-            let claim = self.access.query("claim", &[stack, stage, &owner]).await?;
+            let claim = match self.access.query("claim", &[stack, stage, &owner]).await {
+                Ok(rows) => rows,
+                Err(error) => match self
+                    .access
+                    .query("read_locked", &[stack, stage, &owner])
+                    .await
+                {
+                    Ok(rows) if !rows.is_empty() => rows,
+                    _ => return Err(error),
+                },
+            };
             if !matches!(claim.as_slice(), [row] if row["owner"]==owner) {
                 guard.finished = true;
                 if matches!(*self.access, Access::Github(_)) {
@@ -458,7 +477,7 @@ impl StateStore for D1State {
     fn list<'a>(&'a self, stack: &'a str, stage: &'a str) -> BoxFuture<'a, Result<Vec<Row>>> {
         Box::pin(async move {
             Ok(self
-                .snapshot(stack, stage, None)
+                .snapshot(stack, stage)
                 .await?
                 .rows
                 .into_values()
@@ -471,7 +490,7 @@ impl StateStore for D1State {
         stack: &'a str,
         stage: &'a str,
     ) -> BoxFuture<'a, Result<Option<Sealed>>> {
-        Box::pin(async move { Ok(self.snapshot(stack, stage, None).await?.outputs) })
+        Box::pin(async move { Ok(self.snapshot(stack, stage).await?.outputs) })
     }
 
     fn stages<'a>(&'a self, stack: &'a str) -> BoxFuture<'a, Result<Vec<String>>> {
@@ -1068,65 +1087,205 @@ async fn an_unanswered_d1_write_for_one_resource_keeps_another_resources_record(
     );
 }
 
+#[cfg(all(test, feature = "testing"))]
+#[derive(Default)]
+struct Script {
+    hold: std::collections::VecDeque<&'static str>,
+    lose: std::collections::VecDeque<&'static str>,
+    first: Vec<(&'static str, Vec<String>)>,
+    kept: Vec<(String, Vec<String>)>,
+    ops: Vec<&'static str>,
+}
+
+#[cfg(all(test, feature = "testing"))]
+#[derive(Clone, Default)]
+struct Rig(Arc<std::sync::Mutex<Script>>);
+
+#[cfg(all(test, feature = "testing"))]
+impl Rig {
+    async fn store(&self, db: &Shared) -> (wiremock::MockServer, D1State) {
+        let rig = self.clone();
+        mock_d1(db.clone(), move |db, sql, params| {
+            let mut script = rig.0.lock().unwrap();
+            let op = op(sql);
+            script.ops.push(op);
+            if op == "claim" {
+                for (name, params) in std::mem::take(&mut script.first) {
+                    assert_eq!(rest_rows(db, &QUERIES[name], params.into_iter()).len(), 1);
+                }
+            }
+            if script.hold.front() == Some(&op) {
+                script.hold.pop_front();
+                script.kept.push((sql.to_owned(), params));
+                return wiremock::ResponseTemplate::new(503);
+            }
+            let results = rest_rows(db, sql, params.into_iter());
+            if script.lose.front() == Some(&op) {
+                script.lose.pop_front();
+                return wiremock::ResponseTemplate::new(503);
+            }
+            answered(results)
+        })
+        .await
+    }
+
+    fn hold(&self, ops: &[&'static str]) {
+        self.0.lock().unwrap().hold = ops.iter().copied().collect();
+    }
+
+    fn ops(&self) -> Vec<&'static str> {
+        self.0.lock().unwrap().ops.clone()
+    }
+
+    fn land(&self, db: &Shared) -> Vec<usize> {
+        let kept = std::mem::take(&mut self.0.lock().unwrap().kept);
+        let db = db.lock().unwrap();
+        kept.into_iter()
+            .map(|(sql, params)| rest_rows(&db, &sql, params.into_iter()).len())
+            .collect()
+    }
+}
+
+#[cfg(all(test, feature = "testing"))]
+fn another_deploy(data: &StateArchive, release: bool) -> Vec<(&'static str, Vec<String>)> {
+    let params = |more: Option<String>| {
+        ["app", "prod", &"b".repeat(32)]
+            .map(str::to_owned)
+            .into_iter()
+            .chain(more)
+            .collect()
+    };
+    let mut ops = vec![
+        ("claim", params(None)),
+        ("write", params(Some(serde_json::to_string(data).unwrap()))),
+    ];
+    if release {
+        ops.push(("release", params(None)));
+    }
+    ops
+}
+
+#[cfg(all(test, feature = "testing"))]
+fn held_by(db: &Shared) -> Option<String> {
+    let rows = rest_rows(
+        &db.lock().unwrap(),
+        "SELECT owner FROM spelter_v1 WHERE stack='app' AND stage='prod'",
+        std::iter::empty(),
+    );
+    rows.first()?["owner"].as_str().map(str::to_owned)
+}
+
+#[cfg(all(test, feature = "testing"))]
+fn shared() -> Shared {
+    Arc::new(std::sync::Mutex::new(
+        rusqlite::Connection::open_in_memory().unwrap(),
+    ))
+}
+
 #[cfg(feature = "testing")]
 #[tokio::test]
 async fn a_stage_changed_while_its_lock_was_taken_again_stops_the_deploy() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    for holding in [false, true] {
-        let db: Shared = Arc::new(std::sync::Mutex::new(
-            rusqlite::Connection::open_in_memory().unwrap(),
-        ));
-        let kept = Kept::default();
-        let (armed, other) = (
-            Arc::new(AtomicBool::new(false)),
-            Arc::new(AtomicBool::new(false)),
-        );
-        let theirs = serde_json::to_string(&stage_of(&["A", "Z"])).unwrap();
-        let (_server, store) = mock_d1(db.clone(), {
-            let (kept, armed, other) = (kept.clone(), armed.clone(), other.clone());
-            move |db, sql, params| {
-                if op(sql) == "write" && armed.swap(false, Ordering::SeqCst) {
-                    *kept.lock().unwrap() = Some((sql.to_owned(), params));
-                    return wiremock::ResponseTemplate::new(503);
-                }
-                if op(sql) == "claim" && other.swap(false, Ordering::SeqCst) {
-                    let them = "b".repeat(32);
-                    let steps = [("claim", None), ("write", Some(&theirs)), ("release", None)];
-                    for (name, data) in &steps[..if holding { 2 } else { 3 }] {
-                        let params = ["app", "prod", them.as_str()]
-                            .into_iter()
-                            .chain(data.map(String::as_str));
-                        let done = rest_rows(db, &QUERIES[*name], params.map(str::to_owned));
-                        assert_eq!(done.len(), 1);
-                    }
-                }
-                answered(rest_rows(db, sql, params.into_iter()))
-            }
-        })
-        .await;
+    let signed = |zero: f64| {
+        let mut stage = stage_of(&["A"]);
+        stage.outputs = Some(serde_json::from_value(json!({ "n": zero })).unwrap());
+        stage
+    };
+    let changed = "app/prod changed while this deploy took its lock again after a write that got no answer. Plan again";
+    let taken = "another deploy took app/prod after a write here got no answer. Plan again once it finishes";
+    for (ours, theirs, release, expected) in [
+        (stage_of(&["A"]), stage_of(&["A", "Z"]), true, changed),
+        (stage_of(&["A"]), stage_of(&["A", "Z"]), false, taken),
+        (signed(0.0), signed(-0.0), true, changed),
+    ] {
+        let (db, rig) = (shared(), Rig::default());
+        let (_server, store) = rig.store(&db).await;
         let guard = store.lock("app", "prod").await.unwrap();
-        guard.replace_stage(&stage_of(&["A"])).await.unwrap();
-        armed.store(true, Ordering::SeqCst);
+        guard.replace_stage(&ours).await.unwrap();
+        rig.hold(&["write"]);
         assert!(guard.put(&fencing::row("B")).await.is_err());
-        other.store(true, Ordering::SeqCst);
+        rig.0.lock().unwrap().first = another_deploy(&theirs, release);
         let error = guard.put(&fencing::row("C")).await.unwrap_err();
         assert_eq!(error.kind(), spelter_core::ErrorKind::Conflict);
-        let expected = if holding {
-            "another deploy took app/prod after a write here got no answer. Plan again once it finishes"
-        } else {
-            "app/prod changed while this deploy took its lock again after a write that got no answer. Plan again"
-        };
         assert!(error.to_string().contains(expected), "{error}");
-        let (sql, params) = kept.lock().unwrap().take().unwrap();
-        assert!(rest_rows(&db.lock().unwrap(), &sql, params.into_iter()).is_empty());
-        assert_eq!(ids(&store, "app").await, ["A", "Z"]);
+        assert_eq!(rig.land(&db), [0]);
+        assert_eq!(
+            StateArchive::read(&store, "app", "prod").await.unwrap(),
+            theirs
+        );
         guard.release().await.unwrap();
         let next = store.lock("app", "prod").await;
-        assert_eq!(next.is_ok(), !holding);
+        assert_eq!(next.is_ok(), release);
         if let Ok(next) = next {
             next.release().await.unwrap();
         }
     }
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn a_claim_that_lands_late_cannot_bring_back_a_lock_id() {
+    let (db, rig) = (shared(), Rig::default());
+    let (_server, store) = rig.store(&db).await;
+    let guard = store.lock("app", "prod").await.unwrap();
+    guard.replace_stage(&stage_of(&["A"])).await.unwrap();
+    rig.hold(&["write", "claim"]);
+    assert!(guard.put(&fencing::row("B")).await.is_err());
+    assert!(guard.put(&fencing::row("C")).await.is_err());
+    rig.hold(&["write"]);
+    assert!(guard.put(&fencing::row("D")).await.is_err());
+    guard.put(&fencing::row("E")).await.unwrap();
+    guard.release().await.unwrap();
+    {
+        let db = db.lock().unwrap();
+        for (name, params) in another_deploy(&stage_of(&["Z"]), true) {
+            assert_eq!(rest_rows(&db, &QUERIES[name], params.into_iter()).len(), 1);
+        }
+    }
+    assert_eq!(rig.land(&db), [0, 1, 0]);
+    assert_eq!(ids(&store, "app").await, ["Z"]);
+    let stranded = held_by(&db).unwrap();
+    let error = store.lock("app", "prod").await.err().unwrap().to_string();
+    assert!(
+        error.contains(&format!("state unlock {stranded} --stage prod")),
+        "{error}"
+    );
+    store.unlock("app", "prod", &stranded).await.unwrap();
+    let next = store.lock("app", "prod").await.unwrap();
+    next.release().await.unwrap();
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn a_pending_claim_that_landed_is_taken_over_and_never_sent_again() {
+    let (db, rig) = (shared(), Rig::default());
+    let (_server, store) = rig.store(&db).await;
+    let guard = store.lock("app", "prod").await.unwrap();
+    guard.replace_stage(&stage_of(&["A"])).await.unwrap();
+    rig.hold(&["write", "claim"]);
+    assert!(guard.put(&fencing::row("B")).await.is_err());
+    assert!(guard.put(&fencing::row("C")).await.is_err());
+    assert_eq!(rig.land(&db), [0, 1]);
+    let mark = rig.ops().len();
+    guard.put(&fencing::row("D")).await.unwrap();
+    assert_eq!(rig.ops()[mark..], ["read_locked", "write"]);
+    assert_eq!(ids(&store, "app").await, ["A", "D"]);
+    guard.release().await.unwrap();
+    assert_eq!(held_by(&db), None);
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn a_claim_at_lock_time_whose_answer_was_lost_is_read_and_not_sent_again() {
+    let (db, rig) = (shared(), Rig::default());
+    let (_server, store) = rig.store(&db).await;
+    rig.0.lock().unwrap().lose = ["claim"].into();
+    let lock = store.lock("app", "prod").await;
+    let owner = held_by(&db);
+    let guard = lock.unwrap_or_else(|e| panic!("the claim landed for {owner:?}, but: {e}"));
+    assert_eq!(rig.ops().iter().filter(|op| **op == "claim").count(), 1);
+    guard.replace_stage(&stage_of(&["A"])).await.unwrap();
+    guard.release().await.unwrap();
+    assert_eq!(held_by(&db), None);
 }
 
 #[cfg(feature = "testing")]
