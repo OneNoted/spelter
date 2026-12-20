@@ -6,7 +6,7 @@ pub(crate) use components::log_group_name;
 use release::ALIAS;
 
 use crate::ownership::INSTANCE;
-use components::{Components, OwnedParameter};
+use components::Components;
 use release::{Draining, LONGEST_TIMEOUT};
 use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, SystemTime};
@@ -360,7 +360,7 @@ async fn sync_secrets(
     function: &str,
     secrets: &BTreeMap<String, serde_json::Value>,
     instance: &str,
-    owned: Option<&OwnedParameter>,
+    exists: bool,
 ) -> Result<Option<i64>> {
     let parameter = secrets_parameter(function);
     if secrets.is_empty() {
@@ -373,30 +373,29 @@ async fn sync_secrets(
         .description("Secrets of a Lambda function deployed with spelter")
         .value(&desired)
         .r#type(ParameterType::SecureString);
-    let store = match owned {
-        Some(_) => {
-            let live = ssm
-                .get_parameter()
-                .name(&parameter)
-                .with_decryption(true)
-                .send()
-                .await
-                .map_err(|error| {
-                    describe(&error).context(format!("reading the secrets of {function}"))
-                })?
-                .parameter
-                .ok_or_else(|| Error::invalid("SSM omitted the parameter"))?;
-            if live.value() == Some(desired.as_str()) {
-                return Ok(Some(live.version()));
-            }
-            store.overwrite(true)
+    let store = if exists {
+        let live = ssm
+            .get_parameter()
+            .name(&parameter)
+            .with_decryption(true)
+            .send()
+            .await
+            .map_err(|error| {
+                describe(&error).context(format!("reading the secrets of {function}"))
+            })?
+            .parameter
+            .ok_or_else(|| Error::invalid("SSM omitted the parameter"))?;
+        if live.value() == Some(desired.as_str()) {
+            return Ok(Some(live.version()));
         }
-        None => store.overwrite(false).tags(
+        store.overwrite(true)
+    } else {
+        store.overwrite(false).tags(
             aws_sdk_ssm::types::Tag::builder()
                 .key(INSTANCE)
                 .value(instance)
                 .build()?,
-        ),
+        )
     };
     let stored = store
         .send()
@@ -830,27 +829,17 @@ where
         request: Observe<'_, Function<B, E, R>>,
     ) -> Result<Option<Found<FunctionAttrs>>> {
         let parts = Components::read(self, request.identity).await?;
-        let Some(live) = parts.function else {
+        let evidence = parts.evidence(request.identity.instance);
+        let (Some(live), Some(evidence)) = (&parts.function, evidence) else {
             return Ok(None);
         };
         let lambda = aws_sdk_lambda::Client::new(self.config().await);
-        let attrs = live_attrs(&lambda, &live).await?;
+        let attrs = live_attrs(&lambda, live).await?;
         if parts.role.as_deref() != Some(&attrs.role_arn) {
             return Err(Error::conflict(
                 "the function no longer uses its managed execution role",
             ));
         }
-        let evidence = spelter::Evidence {
-            mark: spelter::Mark {
-                instance: Some(request.identity.instance.to_owned()),
-                ..spelter::Mark::default()
-            },
-            writes: spelter::Marks {
-                instance: true,
-                ..spelter::Marks::NONE
-            },
-            ..spelter::Evidence::default()
-        };
         Ok(Some(Found::new(attrs, evidence)))
     }
 
@@ -962,6 +951,7 @@ where
         let role = name;
 
         let parts = Components::read(self, request.identity).await?;
+        parts.check(|found| request.may_write(found))?;
         if parts.function.is_some() {
             remove_url(&lambda, name).await?;
             match lambda.delete_function().function_name(name).send().await {
@@ -972,7 +962,7 @@ where
                 }
             }
         }
-        if parts.parameter.is_some() {
+        if parts.parameter {
             delete_secrets(&ssm, name).await?;
         }
         crate::logs::delete_unclaimed(&logs, name).await?;
@@ -1054,6 +1044,7 @@ impl<'a> Deploy<'a> {
         if request.prior.is_some() && parts.function.is_none() {
             return Err(Error::conflict("the function disappeared during update"));
         }
+        parts.check(|found| request.may_write(found))?;
         let (partition, region, account) =
             (&identity.partition, &identity.region, &identity.account_id);
         needed.push(logging_policy(partition, region, account, &name));
@@ -1091,8 +1082,8 @@ impl<'a> Deploy<'a> {
     }
 
     async fn store_secrets(&mut self) -> Result<()> {
-        let owned = self.parts.parameter.as_ref();
-        let stored = sync_secrets(&self.ssm, &self.name, &self.secrets, self.instance, owned);
+        let exists = self.parts.parameter;
+        let stored = sync_secrets(&self.ssm, &self.name, &self.secrets, self.instance, exists);
         if let Some(version) = stored.await? {
             self.env
                 .insert(SECRETS_VERSION_ENV.to_string(), version.to_string());
@@ -1243,7 +1234,7 @@ impl<'a> Deploy<'a> {
                 Error::not_ready(format!("the alias of {name} changed during the deploy"))
             })?;
         let shrink = policy_document(&self.widened.statements) != policy_document(&self.needed);
-        let unneeded = self.secrets.is_empty() && self.parts.parameter.is_some();
+        let unneeded = self.secrets.is_empty() && self.parts.parameter;
         let drained = alias
             .draining
             .as_ref()
