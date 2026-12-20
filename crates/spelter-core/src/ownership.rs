@@ -136,12 +136,10 @@ pub fn judge(
     confirmed: bool,
     parent_ours: Option<bool>,
 ) -> Verdict {
-    let parent = evidence.parent.as_ref();
-    let claimed = |mark: &Mark, writes| mark.held_by_another(writes, me.stack, me.stage);
-    let parent_claimed = || claimed(&parent?.mark, Marks::NONE);
-    if let Some(by) = claimed(&evidence.mark, evidence.writes).or_else(parent_claimed) {
+    if let Some(by) = marked_elsewhere(evidence, me) {
         return Verdict::Claimed(by);
     }
+    let parent = evidence.parent.as_ref();
     let replaced = evidence.recorded == AsRecorded::Different;
     let another = evidence
         .mark
@@ -181,14 +179,7 @@ pub fn may_write(
     confirmed: bool,
     parent_ours: Option<bool>,
 ) -> bool {
-    let parent = fresh
-        .parent
-        .as_ref()
-        .map(|parent| (&parent.mark, Marks::NONE));
-    let claimed = [Some((&fresh.mark, fresh.writes)), parent]
-        .into_iter()
-        .flatten()
-        .any(|(mark, writes)| mark.held_by_another(writes, me.stack, me.stage).is_some());
+    let claimed = marked_elsewhere(fresh, me).is_some();
     let unchanged = |expected: &Evidence| {
         fresh.recorded != AsRecorded::Different
             && *expected
@@ -201,6 +192,12 @@ pub fn may_write(
     matches!(verdict, Verdict::Ours | Verdict::Made) || !claimed && expected.is_some_and(unchanged)
 }
 
+fn marked_elsewhere(evidence: &Evidence, me: Identity<'_>) -> Option<String> {
+    let held = |mark: &Mark, writes| mark.held_by_another(writes, me.stack, me.stage);
+    let parent = evidence.parent.as_ref();
+    held(&evidence.mark, evidence.writes).or_else(|| held(&parent?.mark, Marks::NONE))
+}
+
 fn agrees(mark: &Mark, me: Identity<'_>, marks: Marks) -> bool {
     let id = |id: &str| id == me.id || Some(id) == me.naming_id;
     (!marks.stack || mark.stack.as_deref() == Some(me.stack))
@@ -210,19 +207,16 @@ fn agrees(mark: &Mark, me: Identity<'_>, marks: Marks) -> bool {
 
 fn by_marks(evidence: &Evidence, me: Identity<'_>, confirmed: bool) -> Verdict {
     let Evidence { mark, writes, .. } = evidence;
+    let stack_and_stage = Marks {
+        id: false,
+        ..*writes
+    };
     match &mark.instance {
         Some(instance) if instance == me.instance && agrees(mark, me, *writes) => Verdict::Ours,
         Some(instance)
             if instance != me.instance
                 && mark.written_by_spelter
-                && agrees(
-                    mark,
-                    me,
-                    Marks {
-                        id: false,
-                        ..*writes
-                    },
-                ) =>
+                && agrees(mark, me, stack_and_stage) =>
         {
             Verdict::Generation(instance.clone())
         }

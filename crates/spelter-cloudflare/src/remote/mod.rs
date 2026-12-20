@@ -454,10 +454,6 @@ impl Service {
         }
     }
 
-    fn carries(&self, evidence: &Evidence) -> bool {
-        self.carries_mark(&evidence.mark)
-    }
-
     fn carries_mark(&self, mark: &Mark) -> bool {
         mark.instance.as_deref() == self.owner.strip_prefix(OWNER_TAG)
     }
