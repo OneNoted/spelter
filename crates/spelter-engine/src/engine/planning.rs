@@ -49,22 +49,20 @@ impl Engine<'_> {
                     .get(&change.id)
                     .ok_or_else(|| Error::invalid("no such resource for cleanup"))?;
                 let old = removal.generation(row)?;
-                if old.attrs().is_some() {
-                    let removed = change.action == Action::Delete;
-                    self.check_removal(document, row, &old, removed).await?;
+                if old.attrs().is_some() && self.held(document, row, &old).await? {
+                    return Err(self.lost(row, change.action == Action::Delete));
                 }
             }
         }
         Ok(())
     }
 
-    pub(super) async fn check_removal(
+    pub(super) async fn held(
         &self,
         document: &Document,
         row: &Row,
         old: &spelter_core::Retired,
-        removed: bool,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let provider = self.provider_of(row, old.provider())?;
         let identity = Identity {
             stack: &document.stack,
@@ -82,10 +80,7 @@ impl Engine<'_> {
                 })
             })
             .await?;
-        if live.is_some_and(|object| !object.is_ours()) {
-            return Err(self.lost(row, removed));
-        }
-        Ok(())
+        Ok(live.is_some_and(|object| !object.is_ours()))
     }
 
     fn observe_early(&self, row: &Row, resource: &Resource) -> Result<bool> {
@@ -129,11 +124,8 @@ impl Engine<'_> {
         } else {
             (inputs.await?, None)
         };
-        let reviewed = resolver.approval.and_then(|a| a.instance(&resource.id));
-        let current = row
-            .map(|r| r.current().instance())
-            .or(reviewed)
-            .unwrap_or(&resource.id);
+        let approved = resolver.approved.and_then(|steps| steps.get(&resource.id));
+        let current = row.map_or(resource.id.as_str(), |r| r.current().instance());
         let veiled = seal_inputs(&inputs, self.runtime, &resource.id, current)?;
         let expect = |instance: &str| {
             settled_inputs(&veiled)
@@ -256,8 +248,8 @@ impl Engine<'_> {
             }
             Some(row) if interrupted(row) => {
                 fresh(if row.status() == Status::Pending(Step::Replace) {
-                    delete_first = resolver.approval.is_some_and(|plan| {
-                        plan.delete_first(&resource.id, row.current().instance())
+                    delete_first = approved.is_some_and(|step| {
+                        step.instance == row.current().instance() && step.delete_first
                     });
                     Action::Replace
                 } else {
@@ -338,8 +330,9 @@ impl Engine<'_> {
             }
         };
 
-        let mut instance = match reservation {
-            Some(r)
+        let mut instance = match (approved, reservation) {
+            (Some(step), _) => step.instance.clone(),
+            (None, Some(r))
                 if !row.is_some_and(|row| {
                     row.current().instance() == r.instance
                         && (!interrupted(row)
@@ -349,13 +342,7 @@ impl Engine<'_> {
             {
                 r.instance.clone()
             }
-            _ => match resolver
-                .approval
-                .and_then(|approval| approval.instance(&resource.id))
-            {
-                Some(instance) => instance.to_owned(),
-                None => self.runtime.random_hex(16)?,
-            },
+            _ => self.runtime.random_hex(16)?,
         };
         let candidate = identity(&instance);
         let mut takes = spelter_core::Contents::default();
@@ -494,15 +481,15 @@ impl Engine<'_> {
     pub(super) async fn plan_pinned(
         &self,
         document: &Document,
-        approval: Option<&crate::SavedPlan>,
+        approved: Option<&BTreeMap<String, Decided>>,
     ) -> Result<Plan> {
-        crate::in_pass(self.plan_in_pass(document, approval)).await
+        crate::in_pass(self.plan_in_pass(document, approved)).await
     }
 
     async fn plan_in_pass(
         &self,
         document: &Document,
-        approval: Option<&crate::SavedPlan>,
+        approved: Option<&BTreeMap<String, Decided>>,
     ) -> Result<Plan> {
         document.check()?;
         if let Some(selection) = &self.options.selection {
@@ -538,12 +525,11 @@ impl Engine<'_> {
         }
         let generations = &super::generations(rows.values(), document);
         let secrets = self.secrets(document).await?;
-        let secret_pins =
-            self.pin_secrets(&secrets, approval.map(crate::SavedPlan::secret_pins))?;
+        let secret_pins = self.pin_secrets(&secrets)?;
         let imports = crate::imports::read(document, self.state).await?;
-        let reserved = RefCell::new(graph.reserve(document, rows, self, approval)?);
+        let reserved = RefCell::new(graph.reserve(document, rows, self)?);
         let resolver = Resolver {
-            approval,
+            approved,
             program: self.program,
             imports: &imports,
             secrets: &secrets,

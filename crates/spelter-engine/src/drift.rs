@@ -345,7 +345,7 @@ impl Engine<'_> {
             });
         }
         let graph = Graph::recorded(&document, &rows)?;
-        let reserved = graph.reserve(&document, &rows, self, None)?;
+        let reserved = graph.reserve(&document, &rows, self)?;
         for (id, slot) in &reserved {
             for link in rows[id].links() {
                 let source = &link.source;

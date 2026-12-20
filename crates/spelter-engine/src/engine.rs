@@ -685,23 +685,15 @@ impl<'e> Engine<'e> {
         }
     }
 
-    fn pin_secrets(
-        &self,
-        values: &BTreeMap<String, Hidden>,
-        expected: Option<&BTreeMap<String, Sealed>>,
-    ) -> Result<BTreeMap<String, Sealed>> {
-        let mut pins = BTreeMap::new();
-        for (name, value) in values {
-            let location = crate::seal::Location::Source(name);
-            let pin = Tree::Leaf(self.runtime.fingerprint(value.expose(), location, &[])?);
-            if expected.is_some_and(|p| p.get(name) != Some(&pin)) {
-                return Err(Error::conflict(format!(
-                    "secret {name} has changed since review. Plan again"
-                )));
-            }
-            pins.insert(name.clone(), pin);
-        }
-        Ok(pins)
+    fn pin_secrets(&self, values: &BTreeMap<String, Hidden>) -> Result<BTreeMap<String, Sealed>> {
+        values
+            .iter()
+            .map(|(name, value)| {
+                let location = crate::seal::Location::Source(name);
+                let pin = self.runtime.fingerprint(value.expose(), location, &[])?;
+                Ok((name.clone(), Tree::Leaf(pin)))
+            })
+            .collect()
     }
 
     pub(crate) async fn repair_action(

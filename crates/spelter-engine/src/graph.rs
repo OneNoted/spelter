@@ -162,7 +162,6 @@ impl Graph {
         doc: &Document,
         rows: &BTreeMap<String, Row>,
         engine: &Engine<'_>,
-        approval: Option<&crate::SavedPlan>,
     ) -> Result<Reservations> {
         let mut reserved = Reservations::new();
         for group in self.groups.iter().filter(|g| g.len() > 1) {
@@ -172,10 +171,7 @@ impl Graph {
                 let prior = rows.get(&r.id);
                 let instance = match prior {
                     Some(row) => row.current().instance().to_owned(),
-                    None => match approval.and_then(|saved| saved.instance(&r.id)) {
-                        Some(instance) => instance.into(),
-                        None => engine.runtime.random_hex(16)?,
-                    },
+                    None => engine.runtime.random_hex(16)?,
                 };
                 let identity = Identity {
                     stack: &doc.stack,

@@ -1,4 +1,4 @@
-use std::{borrow::Cow, cell::RefCell, collections::BTreeMap, io::Read};
+use std::{cell::RefCell, collections::BTreeMap, io::Read};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -6,13 +6,16 @@ use spelter_core::{
     Document, Error, Inputs, Provider, ProviderConfig, Result, Retired, Row, Seal, Sealed,
 };
 
+use super::admit::admit;
 use super::{Action, ApprovePlanned, Change, Deployment, Engine, Plan};
 use crate::plan::Decided;
+use crate::plan::{Going, Gone, Line};
 use crate::{
     Disposition, Permissions,
     inspection::{self, AccessReport, Details, Graph, Sources},
     runtime::hex,
 };
+use std::collections::BTreeSet;
 
 const FORMAT: &str = "spelter.approval.v1";
 
@@ -384,22 +387,6 @@ impl SavedPlan {
     pub fn state(&self) -> &str {
         &self.review.state
     }
-    pub(crate) fn instance(&self, id: &str) -> Option<&str> {
-        self.review
-            .steps
-            .get(id)
-            .map(|reviewed| reviewed.step.instance.as_str())
-    }
-    pub(super) fn delete_first(&self, id: &str, instance: &str) -> bool {
-        self.review.steps.get(id).is_some_and(|reviewed| {
-            reviewed.step.instance == instance && reviewed.step.delete_first
-        })
-    }
-
-    pub(super) fn secret_pins(&self) -> &BTreeMap<String, Sealed> {
-        &self.review.secrets
-    }
-
     pub fn expect(&self, digest: &str) -> Result<()> {
         if self.digest() == digest {
             Ok(())
@@ -548,12 +535,12 @@ impl Engine<'_> {
             .transpose()
     }
 
-    fn deletions<'r>(
+    fn deletions(
         &self,
         document: &Document,
-        row: &'r Row,
+        row: &Row,
         change: &Change,
-    ) -> Result<Vec<(AuthorizedEffect, Removed, Cow<'r, Retired>)>> {
+    ) -> Result<Vec<(AuthorizedEffect, Removed)>> {
         deleting(change)
             .map(|removal| {
                 let old = removal.generation(row)?;
@@ -564,7 +551,7 @@ impl Engine<'_> {
                     removal,
                     &removed,
                 )?;
-                Ok((effect, removed, old))
+                Ok((effect, removed))
             })
             .collect()
     }
@@ -591,6 +578,10 @@ impl Engine<'_> {
     }
 
     pub(crate) fn ledger(&self, plan: &Plan) -> Result<Ledger> {
+        Ok(Ledger::new(None, Vec::new(), self.effects(plan)?))
+    }
+
+    fn effects(&self, plan: &Plan) -> Result<Vec<AuthorizedEffect>> {
         let work = &plan.work;
         let rows = work.migration.as_ref().map_or(&work.rows, |m| &m.rows);
         let mut effects = Vec::new();
@@ -607,7 +598,7 @@ impl Engine<'_> {
                 declared,
             )?);
         }
-        Ok(Ledger::new(None, Vec::new(), effects))
+        Ok(effects)
     }
 
     async fn review(&self, plan: &Plan) -> Result<Review> {
@@ -660,11 +651,7 @@ impl Engine<'_> {
             let Some(row) = rows.get(&change.id) else {
                 continue;
             };
-            for (op, facts, old) in self.deletions(document, row, change)? {
-                if old.attrs().is_none() {
-                    let removed = change.action == Action::Delete;
-                    self.check_removal(document, row, &old, removed).await?;
-                }
+            for (op, facts) in self.deletions(document, row, change)? {
                 if op.target.is_empty() || op.target == op.instance {
                     return Err(Error::invalid(format!(
                         "{} has no physical key for reviewed deletion",
@@ -723,8 +710,9 @@ impl Engine<'_> {
         Ok((plan, SavedPlan::read(serde_json::to_value(&saved)?)?))
     }
 
-    /// Replan inside the stage lock. A retry can finish outstanding work,
-    /// but changing inputs, a destination or the executable needs new review.
+    /// Check the approved steps again inside the stage lock, then run them.
+    /// A retry can finish outstanding work, but changing inputs, a
+    /// destination or the executable needs new review.
     pub async fn apply_saved(
         &self,
         saved: &SavedPlan,
@@ -752,13 +740,15 @@ impl Engine<'_> {
                 .await?;
             let mut engine = outer.scoped(&runtime).reviewing();
             engine.options.selection = saved.review.selection.clone();
-            let plan = engine.plan_pinned(&document, Some(saved)).await?;
-            let previous = saved.check_base(&plan.work.rows)?;
-            let candidate = engine.review(&plan).await?;
-            let ledger = saved.authorize(&candidate, previous, proof, self.options.advise)?;
-            engine
-                .gone_already(&saved.review.changes, &candidate.changes)
-                .await?;
+            let steps = saved
+                .review
+                .steps
+                .iter()
+                .map(|(id, reviewed)| (id.clone(), reviewed.step.clone()))
+                .collect();
+            let mut plan = engine.plan_pinned(&document, Some(&steps)).await?;
+            let ledger = engine.preflight(saved, &plan, proof).await?;
+            plan.work.secret_pins = saved.review.secrets.clone();
             let deployed = engine
                 .execute(writer, plan, &ApprovePlanned, &ledger)
                 .await?;
@@ -780,107 +770,148 @@ impl Engine<'_> {
         });
         crate::with_pass(0, applied).await
     }
-}
 
-impl Engine<'_> {
-    async fn gone_already(&self, saved: &[Change], candidate: &[Change]) -> Result<()> {
-        use crate::plan::Going;
-        for old in saved {
-            let Some(new) = candidate.iter().find(|change| change.id == old.id) else {
-                continue;
-            };
-            let mut left: BTreeMap<&str, Vec<Going>> = BTreeMap::new();
-            for (line, generation, loss) in old.losses() {
-                if matches!(loss, Going::Object(..)) && !new.lines.contains(line) {
-                    left.entry(generation).or_default().push(loss);
-                }
+    async fn preflight(&self, saved: &SavedPlan, plan: &Plan, proof: bool) -> Result<Ledger> {
+        let (review, work) = (&saved.review, &plan.work);
+        if fingerprint(&work.imports.iter().collect::<Vec<_>>())? != review.imports
+            || (plan.first_key && !review.first_key)
+        {
+            return Err(Error::conflict("deployment context changed since review"));
+        }
+        let previous = saved.check_base(&work.rows)?;
+        let base = work
+            .rows
+            .iter()
+            .map(|(id, row)| Ok((id.clone(), Baseline::of(row)?)))
+            .collect::<Result<BTreeMap<_, _>>>()?;
+        let untouched = base == review.base;
+        if untouched && plan.changes.len() != review.changes.len() {
+            return Err(Error::conflict(
+                "the locked plan has a different set of changes",
+            ));
+        }
+        let shown: BTreeSet<Going> = review.changes.iter().flat_map(Change::going).collect();
+        for (index, is) in plan.changes.iter().enumerate() {
+            if let Some(going) = is.going().find(|going| !shown.contains(going)) {
+                return Err(Error::conflict(format!(
+                    "{} would now also delete {going}, which the review did not show. Plan again",
+                    is.id
+                )));
             }
-            for (generation, addresses) in left {
-                let config = old
-                    .removals
-                    .iter()
-                    .find(|removal| removal.instance == generation)
-                    .map_or(&old.provider, |removal| &removal.provider);
-                let provider = self.provider(&old.kind, config)?;
-                let place = old.generation(generation).0;
-                let stays = self
-                    .still_there(&old.id, provider, place.as_deref(), &addresses)
-                    .await?;
-                if !stays.is_empty() {
-                    return Err(Error::conflict(format!(
-                        "{} would now leave {}, which the review showed going with it. Plan again",
-                        old.id,
-                        stays.join(", ")
-                    )));
-                }
+            let Some(was) = review.changes.iter().find(|was| was.id == is.id) else {
+                return Err(Error::conflict(format!(
+                    "{} is not in the review. Plan again",
+                    is.id
+                )));
+            };
+            if let (Some(step), Some(reviewed)) =
+                (work.decided.get(index), review.steps.get(&is.id))
+                && let Some(more) = admit((was, &reviewed.step), (is, step))
+            {
+                return Err(more.refusal(was, is).context(&is.id));
+            }
+            if untouched && !displayed(was, is) {
+                return Err(Error::conflict(format!(
+                    "{} differs from the displayed review. Plan again",
+                    is.id
+                )));
+            }
+            self.still_going(was, is).await?;
+        }
+        let requested = self.requested(plan).await?;
+        check_resume(&saved.effects, &previous, &requested)?;
+        if proof {
+            prove(
+                saved.digest(),
+                saved.digest(),
+                &saved.effects,
+                &previous,
+                &requested,
+                false,
+                self.options.advise,
+            )?;
+        }
+        Ok(Ledger::new(Some(saved.sha256.clone()), previous, requested))
+    }
+
+    async fn still_going(&self, was: &Change, is: &Change) -> Result<()> {
+        let mut left: BTreeMap<&str, Vec<Going>> = BTreeMap::new();
+        for (line, generation, loss) in was.losses() {
+            if matches!(loss, Going::Object(..)) && !is.lines.contains(line) {
+                left.entry(generation).or_default().push(loss);
+            }
+        }
+        for (generation, addresses) in left {
+            let config = was
+                .removals
+                .iter()
+                .find(|removal| removal.instance == generation)
+                .map_or(&was.provider, |removal| &removal.provider);
+            let provider = self.provider(&was.kind, config)?;
+            let place = was.generation(generation).0;
+            let stays = self
+                .still_there(&was.id, provider, place.as_deref(), &addresses)
+                .await?;
+            if !stays.is_empty() {
+                return Err(Error::conflict(format!(
+                    "{} would now leave {}, which the review showed going with it. Plan again",
+                    was.id,
+                    stays.join(", ")
+                )));
             }
         }
         Ok(())
     }
+
+    async fn requested(&self, plan: &Plan) -> Result<Vec<AuthorizedEffect>> {
+        let work = &plan.work;
+        let rows = work.migration.as_ref().map_or(&work.rows, |m| &m.rows);
+        let mut effects = self.effects(plan)?;
+        for change in &plan.changes {
+            let Some(row) = rows.get(&change.id) else {
+                continue;
+            };
+            for removal in deleting(change) {
+                let old = removal.generation(row)?;
+                if old.attrs().is_none() && self.held(&work.document, row, &old).await? {
+                    effects.retain(|effect| {
+                        effect.action != Action::Delete
+                            || effect.id != change.id
+                            || effect.instance != removal.instance
+                    });
+                }
+            }
+        }
+        Ok(effects)
+    }
 }
 
-impl SavedPlan {
-    fn authorize(
-        &self,
-        candidate: &Review,
-        previous: Vec<AuthorizedEffect>,
-        proof: bool,
-        advise: fn(&crate::Advice) -> String,
-    ) -> Result<Ledger> {
-        let saved = &self.review;
-        if candidate.state != saved.state
-            || candidate.imports != saved.imports
-            || candidate.document != saved.document
-            || candidate.selection != saved.selection
-            || candidate.destroy != saved.destroy
-            || candidate.executable != saved.executable
-            || candidate.key != saved.key
-            || (candidate.first_key && !saved.first_key)
-        {
-            return Err(Error::conflict("deployment context changed since review"));
-        }
-        let shown: std::collections::BTreeSet<crate::plan::Going> =
-            saved.changes.iter().flat_map(Change::going).collect();
-        for change in &candidate.changes {
-            if let Some(going) = change.going().find(|going| !shown.contains(going)) {
-                return Err(Error::conflict(format!(
-                    "{} would now also delete {going}, which the review did not show. Plan again",
-                    change.id
-                )));
-            }
-        }
-        saved.check_display(candidate)?;
-        let (pins, allowed) = candidate.derive()?;
-        for (id, new) in &pins {
-            let Some(pin) = self.pins.get(id) else {
-                return Err(Error::conflict("unapproved resource"));
-            };
-            let mut expected = pin.clone();
-            if new.effect.action == Action::Noop {
-                expected.effect.action = Action::Noop;
-                expected.effect.delete_first = false;
-            }
-            if *new != expected {
-                return Err(Error::conflict(format!(
-                    "{id} changed target, action, permissions or inputs since review"
-                )));
-            }
-        }
-        let approved = self.effects();
-        check_resume(&approved, &previous, &allowed)?;
-        if proof {
-            prove(
-                self.digest(),
-                self.digest(),
-                &approved,
-                &previous,
-                &allowed,
-                false,
-                advise,
-            )?;
-        }
-        Ok(Ledger::new(Some(self.sha256.clone()), previous, allowed))
+fn displayed(was: &Change, is: &Change) -> bool {
+    if is.action == Action::Noop && was.action != Action::Noop {
+        return is.renamed_from == was.renamed_from
+            && is.protect == was.protect
+            && is.on_removal == was.on_removal
+            && is.removals == was.removals;
     }
+    let optional = |line: &Line| {
+        matches!(
+            line,
+            Line::Goes {
+                what: Gone::Object(_) | Gone::Unseen(_),
+                ..
+            } | Line::OnRemoval(Gone::Object(_) | Gone::Unseen(_))
+        )
+    };
+    let (mut is, mut was) = (is.compared(), was.compared());
+    let (lines, shown) = (
+        std::mem::take(&mut is.lines),
+        std::mem::take(&mut was.lines),
+    );
+    is == was
+        && lines.iter().all(|line| shown.contains(line))
+        && shown
+            .iter()
+            .all(|line| lines.contains(line) || optional(line))
 }
 
 pub(crate) struct Ledger {
@@ -1063,7 +1094,7 @@ mod key_tests {
             let runtime = engine.stage_runtime("shop", "prod", None).await.unwrap();
             let value = Value::from("private");
             let values = BTreeMap::from([("token".into(), Hidden::new(value.clone()))]);
-            let pins = engine.scoped(&runtime).pin_secrets(&values, None).unwrap();
+            let pins = engine.scoped(&runtime).pin_secrets(&values).unwrap();
             let Tree::Leaf(seal) = &pins["token"] else {
                 panic!()
             };
@@ -1098,13 +1129,26 @@ mod key_tests {
             };
             let doc = Document::empty("shop", "prod");
             let (plan, saved) = engine.save(&doc).await.unwrap();
-            let mut candidate = saved.review.clone();
-            candidate.key = None;
-            assert!(
-                saved
-                    .authorize(&candidate, vec![], false, crate::Advice::plain)
-                    .is_err()
-            );
+            let rotated = Runtime::instant()
+                .state_key([4; 32])
+                .generate("shop", "prod")
+                .await
+                .unwrap();
+            let other = MemoryState::new();
+            let elsewhere = Engine {
+                state: &other,
+                ..engine.clone()
+            };
+            let (_, approval) = elsewhere.save(&doc).await.unwrap();
+            other
+                .lock("shop", "prod")
+                .await
+                .unwrap()
+                .put_key(rotated.record.as_ref().unwrap())
+                .await
+                .unwrap();
+            let refused = elsewhere.apply_saved(&approval, approval.digest(), false);
+            assert!(refused.await.is_err());
             state
                 .lock("shop", "prod")
                 .await

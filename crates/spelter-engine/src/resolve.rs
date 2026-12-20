@@ -93,7 +93,7 @@ fn plain_text(value: &Value) -> Result<String> {
 }
 
 pub(crate) struct Resolver<'a> {
-    pub(crate) approval: Option<&'a crate::SavedPlan>,
+    pub(crate) approved: Option<&'a BTreeMap<String, crate::plan::Decided>>,
     pub(crate) imports: &'a crate::imports::Imports,
     pub(crate) program: &'a dyn Program,
     pub(crate) secrets: &'a BTreeMap<String, Hidden>,
@@ -284,7 +284,7 @@ mod tests {
     fn resolve(expr: Value, attrs: &Attrs) -> Partial {
         let secrets = BTreeMap::from([("named:TOKEN".to_string(), Hidden::new(json!("hunter2")))]);
         let resolver = Resolver {
-            approval: None,
+            approved: None,
             imports: &BTreeMap::new(),
             program: &Doubler,
             secrets: &secrets,

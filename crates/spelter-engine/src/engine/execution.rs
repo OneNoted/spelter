@@ -557,9 +557,18 @@ impl Engine<'_> {
             Graph::new(document)?
         };
         let secrets = self.secrets(document).await?;
-        self.pin_secrets(&secrets, Some(&work.secret_pins))?;
+        let pins = self.pin_secrets(&secrets)?;
+        if let Some(name) = pins
+            .keys()
+            .chain(work.secret_pins.keys())
+            .find(|name| pins.get(*name) != work.secret_pins.get(*name))
+        {
+            return Err(Error::conflict(format!(
+                "secret {name} has changed since review. Plan again"
+            )));
+        }
         let resolver = Resolver {
-            approval: None,
+            approved: None,
             program: self.program,
             imports: &work.imports,
             secrets: &secrets,
