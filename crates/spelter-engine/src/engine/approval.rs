@@ -6,12 +6,14 @@ use spelter_core::{
     Document, Error, Identity, Inputs, Provider, ProviderConfig, Result, Retired, Row, Seal, Sealed,
 };
 
-use super::{Action, ApprovePlanned, Change, Deployment, Engine, Plan, naming_id};
+use super::{Action, ApprovePlanned, Change, Claims, Deployment, Engine, Plan, naming_id};
+use crate::plan::Decided;
 use crate::{
     Disposition, Permissions,
     inspection::{self, AccessReport, Details, Graph, Sources},
     runtime::hex,
 };
+use std::borrow::Cow;
 
 const FORMAT: &str = "spelter.approval.v1";
 
@@ -119,12 +121,6 @@ impl AuthorizedEffect {
     ) -> Result<(Self, spelter_core::Description)> {
         let target = provider.physical_key(identity, &inputs.props)?;
         let description = inspection::inspect(provider, inputs, &target, destination.as_deref());
-        if let Some(field) = private_permission(resource, inputs) {
-            return Err(Error::invalid(format!(
-                "{} has private permission statements in {field}. Only public permissions and named secrets can be approved",
-                resource.id
-            )));
-        }
         let permissions = AccessReport::new(resource, inputs, &description);
         Ok((
             Self {
@@ -447,6 +443,120 @@ impl Engine<'_> {
         engine
     }
 
+    fn pin(
+        &self,
+        document: &Document,
+        claims: &Claims,
+        row: Option<&Row>,
+        resource: &spelter_core::Resource,
+        (change, decided): (&Change, &Decided),
+    ) -> Result<Option<Pin>> {
+        let Some(inputs) = decided
+            .expect
+            .as_ref()
+            .filter(|_| !change.conditional && resource.kind != spelter_core::ACTION)
+        else {
+            return Ok(None);
+        };
+        let identity = Identity {
+            stack: &document.stack,
+            stage: &document.stage,
+            id: &resource.id,
+            instance: &decided.instance,
+            naming_id: naming_id(row, &decided.instance),
+        };
+        let (effect, description) = AuthorizedEffect::write(
+            self.provider(&resource.kind, &resource.provider)?,
+            claims.destination(&resource.kind, &resource.provider),
+            identity,
+            resource,
+            change.action,
+            inputs,
+            decided.delete_first,
+        )?;
+        Ok(Some(Pin {
+            effect,
+            description,
+            inputs: inputs.clone(),
+        }))
+    }
+
+    fn deletions<'r>(
+        &self,
+        document: &Document,
+        claims: &Claims,
+        row: &'r Row,
+        change: &Change,
+    ) -> Result<Vec<(AuthorizedEffect, Cow<'r, Retired>)>> {
+        let mut deletions = Vec::new();
+        for removal in &change.removals {
+            if removal.disposition == Disposition::Retain {
+                continue;
+            }
+            let old = removal.generation(row)?;
+            let identity = Identity {
+                stack: &document.stack,
+                stage: &document.stage,
+                id: row.id(),
+                instance: old.instance(),
+                naming_id: old.naming_id(),
+            };
+            let effect = AuthorizedEffect::delete(
+                self.provider_of(row, old.provider())?,
+                claims.destination(row.kind(), old.provider()),
+                identity,
+                row.kind(),
+                &old,
+                removal.disposition == Disposition::BeforeReplacement,
+            )?;
+            deletions.push((effect, old));
+        }
+        Ok(deletions)
+    }
+
+    pub(super) fn effects_of(
+        &self,
+        document: &Document,
+        claims: &Claims,
+        row: Option<&Row>,
+        change: &Change,
+        declared: Option<(&spelter_core::Resource, &Decided)>,
+    ) -> Result<Vec<AuthorizedEffect>> {
+        let mut effects = Vec::new();
+        if let Some((resource, decided)) = declared
+            && let Some(pin) = self.pin(document, claims, row, resource, (change, decided))?
+        {
+            effects.push(pin.effect);
+        }
+        if let Some(row) = row {
+            let deletions = self.deletions(document, claims, row, change)?;
+            effects.extend(deletions.into_iter().map(|(effect, _)| effect));
+        }
+        effects.retain(|effect| !matches!(effect.action, Action::Read | Action::Noop));
+        Ok(effects)
+    }
+
+    pub(crate) fn ledger(&self, plan: &Plan) -> Result<Ledger> {
+        let work = &plan.work;
+        let rows = work.migration.as_ref().map_or(&work.rows, |m| &m.rows);
+        let mut effects = Vec::new();
+        for (index, change) in plan.changes.iter().enumerate() {
+            let declared = work
+                .document
+                .resources
+                .get(index)
+                .zip(work.decided.get(index));
+            effects.extend(self.effects_of(
+                &work.document,
+                &work.claims,
+                rows.get(&change.id),
+                change,
+                declared,
+            )?);
+        }
+        Ok(Ledger::new(None, Vec::new(), effects))
+    }
+
     async fn review(&self, plan: &Plan) -> Result<Review> {
         let work = &plan.work;
         let document = &work.document;
@@ -459,7 +569,9 @@ impl Engine<'_> {
             .zip(&work.decided)
             .zip(&plan.changes)
         {
-            let Some(inputs) = decision.expect.as_ref().filter(|_| !change.conditional) else {
+            let row = rows.get(&resource.id);
+            let Some(pin) = self.pin(document, &work.claims, row, resource, (change, decision))?
+            else {
                 return Err(Error::invalid(format!(
                     "{} has unresolved inputs. Deploy prerequisites or forecast those outputs before saving",
                     resource.id
@@ -471,69 +583,36 @@ impl Engine<'_> {
                     resource.id
                 )));
             }
-            let identity = Identity {
-                stack: &plan.stack,
-                stage: &plan.stage,
-                id: &resource.id,
-                instance: &decision.instance,
-                naming_id: naming_id(rows.get(&resource.id), &decision.instance),
-            };
-            let provider = self.provider(&resource.kind, &resource.provider)?;
-            let destination = work.claims.destination(&resource.kind, &resource.provider);
-            let (effect, description) = AuthorizedEffect::write(
-                provider,
-                destination,
-                identity,
-                resource,
-                change.action,
-                inputs,
-                decision.delete_first,
-            )?;
-            if !description.unpinned.is_empty() && !resource.lookup {
+            if let Some(field) = private_permission(resource, &pin.inputs) {
+                return Err(Error::invalid(format!(
+                    "{} has private permission statements in {field}. Only public permissions and named secrets can be approved",
+                    resource.id
+                )));
+            }
+            if !pin.description.unpinned.is_empty() && !resource.lookup {
                 return Err(Error::invalid(format!(
                     "{} needs pinned artifact digests for a saved plan ({})",
                     resource.id,
-                    description.unpinned.join(", ")
+                    pin.description.unpinned.join(", ")
                 )));
             }
-            if effect.target.is_empty() || effect.target == effect.instance {
+            if pin.effect.target.is_empty() || pin.effect.target == pin.effect.instance {
                 return Err(Error::invalid(format!(
                     "{} needs a provider physical_key for saved plans",
                     resource.id
                 )));
             }
-            resources.insert(
-                resource.id.clone(),
-                Pin {
-                    effect,
-                    description,
-                    inputs: inputs.clone(),
-                },
-            );
+            resources.insert(resource.id.clone(), pin);
         }
         for change in &plan.changes {
-            for removal in &change.removals {
-                if removal.disposition == Disposition::Retain {
-                    continue;
-                }
-                let row = &rows[&change.id];
-                let first = removal.disposition == Disposition::BeforeReplacement;
-                let old = removal.generation(row)?;
+            let Some(row) = rows.get(&change.id) else {
+                continue;
+            };
+            for (op, old) in self.deletions(document, &work.claims, row, change)? {
                 if old.attrs().is_none() {
                     let removed = change.action == Action::Delete;
                     self.check_removal(document, row, &old, removed).await?;
                 }
-                let identity = Identity {
-                    stack: &plan.stack,
-                    stage: &plan.stage,
-                    id: row.id(),
-                    instance: old.instance(),
-                    naming_id: old.naming_id(),
-                };
-                let provider = self.provider_of(row, old.provider())?;
-                let dest = work.claims.destination(row.kind(), old.provider());
-                let op =
-                    AuthorizedEffect::delete(provider, dest, identity, row.kind(), &old, first)?;
                 if op.target.is_empty() || op.target == op.instance {
                     return Err(Error::invalid(format!(
                         "{} has no physical key for reviewed deletion",
@@ -623,19 +702,14 @@ impl Engine<'_> {
             let plan = engine.plan_pinned(&document, Some(saved)).await?;
             let previous = saved.check_base(&plan.work.rows)?;
             let candidate = engine.review(&plan).await?;
-            let guard = saved.authorize(&candidate, previous, proof, self.options.advise)?;
+            let ledger = saved.authorize(&candidate, previous, proof, self.options.advise)?;
             engine
                 .gone_already(&saved.review.changes, &candidate.changes)
                 .await?;
             let deployed = engine
-                .execute(writer, plan, &ApprovePlanned, Some(&guard))
+                .execute(writer, plan, &ApprovePlanned, &ledger)
                 .await?;
-            let receipt = Receipt {
-                approval: saved.sha256.clone(),
-                previous: guard.previous,
-                requested: guard.allowed,
-                effects: guard.completed.into_inner(),
-            };
+            let receipt = ledger.receipt(saved.sha256.clone());
             saved.verify_receipt(&receipt)?;
             if proof {
                 prove(
@@ -699,7 +773,7 @@ impl SavedPlan {
         previous: Vec<AuthorizedEffect>,
         proof: bool,
         advise: fn(&crate::Advice) -> String,
-    ) -> Result<Guard<'_>> {
+    ) -> Result<Ledger> {
         let saved = &self.review;
         if candidate.state != saved.state
             || candidate.imports != saved.imports
@@ -752,25 +826,43 @@ impl SavedPlan {
                 advise,
             )?;
         }
-        Ok(Guard {
-            saved: self,
-            previous,
-            allowed,
-            completed: RefCell::default(),
-        })
+        Ok(Ledger::new(Some(self.sha256.clone()), previous, allowed))
     }
 }
 
-pub(crate) struct Guard<'a> {
-    saved: &'a SavedPlan,
+pub(crate) struct Ledger {
+    approval: Option<String>,
     previous: Vec<AuthorizedEffect>,
-    allowed: Vec<AuthorizedEffect>,
+    allowed: RefCell<Vec<AuthorizedEffect>>,
     completed: RefCell<Vec<AuthorizedEffect>>,
 }
 
-impl Guard<'_> {
+impl Ledger {
+    fn new(
+        approval: Option<String>,
+        previous: Vec<AuthorizedEffect>,
+        allowed: Vec<AuthorizedEffect>,
+    ) -> Self {
+        Self {
+            approval,
+            previous,
+            allowed: RefCell::new(allowed),
+            completed: RefCell::default(),
+        }
+    }
+
+    pub(super) fn allow(&self, effects: Vec<AuthorizedEffect>) {
+        let mut allowed = self.allowed.borrow_mut();
+        for effect in effects {
+            if !allowed.contains(&effect) {
+                allowed.push(effect);
+            }
+        }
+    }
+
     pub(super) fn check(&self, requested: &AuthorizedEffect) -> Result<()> {
-        if self.allowed.contains(requested) && !self.completed.borrow().contains(requested) {
+        if self.allowed.borrow().contains(requested) && !self.completed.borrow().contains(requested)
+        {
             Ok(())
         } else {
             Err(Error::conflict(format!(
@@ -781,6 +873,9 @@ impl Guard<'_> {
     }
 
     pub(super) fn checkpoint(&self, row: &mut Row) -> Result<()> {
+        let Some(digest) = &self.approval else {
+            return Ok(());
+        };
         let confirmed = self
             .previous
             .iter()
@@ -790,7 +885,7 @@ impl Guard<'_> {
                     && e.instance == row.current().instance()
                     && e.action != Action::Delete
             });
-        let approval = Some(stamp(self.saved.digest(), row, confirmed)?);
+        let approval = Some(stamp(digest, row, confirmed)?);
         *row = spelter_core::step(Some(row), spelter_core::Transition::Checkpoint { approval })?
             .unwrap();
         Ok(())
@@ -798,6 +893,15 @@ impl Guard<'_> {
 
     pub(super) fn record(&self, operation: AuthorizedEffect) {
         self.completed.borrow_mut().push(operation);
+    }
+
+    fn receipt(self, approval: String) -> Receipt {
+        Receipt {
+            approval,
+            previous: self.previous,
+            requested: self.allowed.into_inner(),
+            effects: self.completed.into_inner(),
+        }
     }
 }
 

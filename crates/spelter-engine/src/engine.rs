@@ -1221,7 +1221,8 @@ impl<'e> Engine<'e> {
                     "the plan was not approved; nothing was changed",
                 ));
             }
-            engine.execute(writer, plan, approver, None).await
+            let ledger = engine.ledger(&plan)?;
+            engine.execute(writer, plan, approver, &ledger).await
         })
         .await
     }
@@ -1250,7 +1251,16 @@ impl<'e> Engine<'e> {
                     "state has changed since this plan was made; plan again",
                 ));
             }
-            engine.execute(writer, plan, approver, None).await
+            let rows = plan
+                .work
+                .migration
+                .as_ref()
+                .map_or(&plan.work.rows, |m| &m.rows);
+            engine
+                .check_removals(&plan.work.document, rows, &plan.changes)
+                .await?;
+            let ledger = engine.ledger(&plan)?;
+            engine.execute(writer, plan, approver, &ledger).await
         })
         .await
     }

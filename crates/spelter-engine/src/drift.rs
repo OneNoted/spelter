@@ -385,8 +385,9 @@ impl Engine<'_> {
                 secret_pins: Default::default(),
             },
         };
+        let ledger = self.ledger(&plan)?;
         let deployment = self
-            .execute(writer, plan, &crate::ApprovePlanned, None)
+            .execute(writer, plan, &crate::ApprovePlanned, &ledger)
             .await?;
         for (id, action) in deployment.changes {
             if action != Action::Noop {

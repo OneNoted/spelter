@@ -111,7 +111,7 @@ impl Engine<'_> {
             })
             .await?;
         if observed.as_ref().is_some_and(|found| !found.is_ours()) {
-            if before_replacement || old.attrs().is_some() || rows.guard.is_some() {
+            if before_replacement || old.attrs().is_some() {
                 return Err(self.lost(row, reason == DeleteReason::Removed));
             }
             return Ok(());
@@ -119,32 +119,25 @@ impl Engine<'_> {
         if observed.is_some() {
             self.recheck_contents(rows, row, request).await?;
         }
+        let destination = rows.claims.borrow().destination(row.kind(), old.provider());
+        let effect = approval::AuthorizedEffect::delete(
+            provider,
+            destination,
+            request.identity,
+            row.kind(),
+            old,
+            before_replacement,
+        )?;
+        rows.ledger.check(&effect)?;
         self.patiently(row.id(), || async {
-            let effect = if let Some(guard) = rows.guard {
-                let effect = approval::AuthorizedEffect::delete(
-                    provider,
-                    provider.destination().await?,
-                    request.identity,
-                    row.kind(),
-                    old,
-                    before_replacement,
-                )?;
-                guard.check(&effect)?;
-                Some((guard, effect))
-            } else {
-                None
-            };
             match provider.delete(request).await {
                 Err(error) if error.kind() != ErrorKind::NotFound => Err(error),
-                _ => {
-                    if let Some((guard, effect)) = effect {
-                        guard.record(effect);
-                    }
-                    Ok(())
-                }
+                _ => Ok(()),
             }
         })
-        .await
+        .await?;
+        rows.ledger.record(effect);
+        Ok(())
     }
 
     pub(super) async fn delete_all(

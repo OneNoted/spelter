@@ -77,11 +77,6 @@ impl Engine<'_> {
             instance,
             naming_id: naming_id(row.as_ref(), instance),
         };
-        if rows.guard.is_some() && decided.expect.as_ref() != Some(&sealed) {
-            return Err(Error::conflict(
-                "actual inputs differ from the approved inputs",
-            ));
-        }
         if rows.repair.is_none()
             && reservation.is_some()
             && decided.expect.as_ref() != Some(&sealed)
@@ -345,24 +340,19 @@ impl Engine<'_> {
                     (self.options.advise)(&crate::Advice::Adopt { kept })
                 )));
             }
-            if rows.guard.is_some()
-                && (now.action != planned.action
-                    || target.instance != decided.instance
-                    || delete_first != decided.delete_first
-                    || now.adopting)
-            {
-                return Err(Error::conflict("target changed between approval and apply"));
-            }
         }
+        let fresh = target
+            .as_ref()
+            .map_or_else(|| instance.clone(), |target| target.instance.clone());
+        let sealed = self.runtime.rebind(&resource.id, sealed, bound, &fresh)?;
         let step = Decided {
-            instance: target
-                .as_ref()
-                .map_or_else(|| instance.clone(), |target| target.instance.clone()),
+            instance: fresh,
             delete_first,
             expect: Some(sealed.clone()),
             ..decided.clone()
         };
-        if let Some(more) = admit((planned, decided), (&now, &step)) {
+        let more = admit((planned, decided), (&now, &step));
+        if more.is_some() || planned.conditional || decided.expect.is_none() {
             let key = provider.physical_key(identity(&step.instance), &sealed.props)?;
             if let Some(row) = &row {
                 let description = crate::inspection::inspect(
@@ -389,16 +379,24 @@ impl Engine<'_> {
             }
             now.target = (key != step.instance).then_some(key);
             now.describe_generation(provider);
-            if !approver
-                .amendment(Amendment {
-                    planned,
-                    now: &now,
-                    more,
-                })
-                .await
+            if let Some(more) = more
+                && !approver
+                    .amendment(Amendment {
+                        planned,
+                        now: &now,
+                        more,
+                    })
+                    .await
             {
                 return Err(more.refusal(planned, &now));
             }
+            rows.ledger.allow(self.effects_of(
+                document,
+                &rows.claims.borrow(),
+                row.as_ref(),
+                &now,
+                Some((resource, &step)),
+            )?);
         }
         let (action, adopting) = (now.action, now.adopting);
         if let Some(target) = &target {
@@ -428,9 +426,6 @@ impl Engine<'_> {
                 )
                 .await?;
             }
-            let sealed = self
-                .runtime
-                .rebind(&resource.id, sealed, bound, &target.instance)?;
             let since = self.started(resource, action);
             let generation = Attempt {
                 secret_inputs: resource.secret_inputs(),
@@ -494,9 +489,6 @@ impl Engine<'_> {
         let row = row
             .as_ref()
             .ok_or_else(|| Error::msg("spelter bug: missing row for an existing resource"))?;
-        let sealed = self
-            .runtime
-            .rebind(&resource.id, sealed, bound, row.current().instance())?;
         match action {
             Action::Update => {
                 if let Some(attrs) = row.current().attrs() {

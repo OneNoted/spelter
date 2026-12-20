@@ -29,7 +29,7 @@ struct CyclePlan<'a> {
 struct Rows<'a> {
     repair: Option<&'a BTreeMap<String, Row>>,
     writer: &'a dyn spelter_core::StateWriter,
-    guard: Option<&'a approval::Guard<'a>>,
+    ledger: &'a approval::Ledger,
     engine: &'a Engine<'a>,
     stack: &'a str,
     stage: &'a str,
@@ -157,21 +157,22 @@ impl Rows<'_> {
                 ));
             }
         }
-        let Some(guard) = self.guard else {
-            return provider.apply(request).await;
-        };
+        let destination = self
+            .claims
+            .borrow()
+            .destination(&resource.kind, &resource.provider);
         let (effect, _) = approval::AuthorizedEffect::write(
             provider,
-            provider.destination().await?,
+            destination,
             request.identity,
             resource,
             action,
             inputs,
             delete_first,
         )?;
-        guard.check(&effect)?;
+        self.ledger.check(&effect)?;
         let result = provider.apply(request).await?;
-        guard.record(effect);
+        self.ledger.record(effect);
         Ok(result)
     }
 
@@ -315,8 +316,8 @@ impl Rows<'_> {
 
     async fn save(&self, id: &str, transition: Transition) -> Result<Option<Row>> {
         let mut next = step(self.rows.borrow().get(id), transition)?;
-        if let (Some(guard), Some(row)) = (self.guard, &mut next) {
-            guard.checkpoint(row)?;
+        if let Some(row) = &mut next {
+            self.ledger.checkpoint(row)?;
         }
         match &next {
             Some(row) => self
@@ -503,6 +504,13 @@ impl Engine<'_> {
                         resource.id
                     )));
                 }
+                rows.ledger.allow(self.effects_of(
+                    plan.document,
+                    &rows.claims.borrow(),
+                    prior,
+                    &result.change,
+                    Some((resource, &result.decided)),
+                )?);
                 let settled = resolved.entry(i).or_insert(result);
                 (&settled.decided, settled.change.action)
             };
@@ -533,9 +541,9 @@ impl Engine<'_> {
         writer: &dyn spelter_core::StateWriter,
         plan: Plan,
         approver: &dyn Approver,
-        guard: Option<&approval::Guard<'_>>,
+        ledger: &approval::Ledger,
     ) -> Result<Deployment> {
-        crate::with_pass(0, self.execute_in_pass(writer, plan, approver, guard)).await
+        crate::with_pass(0, self.execute_in_pass(writer, plan, approver, ledger)).await
     }
 
     async fn execute_in_pass(
@@ -543,7 +551,7 @@ impl Engine<'_> {
         writer: &dyn spelter_core::StateWriter,
         plan: Plan,
         approver: &dyn Approver,
-        guard: Option<&approval::Guard<'_>>,
+        ledger: &approval::Ledger,
     ) -> Result<Deployment> {
         let Plan {
             stack,
@@ -580,9 +588,6 @@ impl Engine<'_> {
                 "physical targets changed since planning. Plan again before applying",
             ));
         }
-        if guard.is_none() {
-            self.check_removals(document, &initial, &planned).await?;
-        }
         let mut deferred = BTreeSet::new();
         for (i, decision) in work.decided.iter().enumerate() {
             if decision.expect.is_none() && graph.group(i).len() > 1 {
@@ -611,12 +616,12 @@ impl Engine<'_> {
                 checkpoint = true;
             }
         }
-        if checkpoint && let Some(guard) = guard {
+        if checkpoint {
             for row in initial
                 .values_mut()
                 .filter(|row| selection.as_ref().is_none_or(|s| s.contains(row.id())))
             {
-                guard.checkpoint(row)?;
+                ledger.checkpoint(row)?;
             }
         }
         if self.runtime.installing {
@@ -636,7 +641,7 @@ impl Engine<'_> {
         let rows = Rows {
             repair: repair.as_ref(),
             writer,
-            guard,
+            ledger,
             engine: self,
             stack: &stack,
             stage: &stage,
