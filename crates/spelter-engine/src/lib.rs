@@ -64,10 +64,10 @@ pub use runtime::Runtime;
 pub use seal::{SECRET, UNKNOWN};
 pub use selection::Selection;
 pub use spelter_core::{
-    Apply, Contents, Delete, Difference, Effect, Generation, Holder, Identity, Inside, LocalState,
-    Lock, MemoryState, NameOptions, Observe, Observed, Opaque, Partial, PlanRequest, Planned,
-    Prior, Program, Provider, Retired, Row, Seal, Sealed, StateStore, StateWriter, Status, Step,
-    Transition, Unseen, Veil, physical_name, step,
+    Apply, AsRecorded, Contents, Delete, Difference, Effect, Evidence, Generation, Identity,
+    Inside, LocalState, Lock, Mark, Marks, MemoryState, NameOptions, Observe, Observed, Opaque,
+    Partial, PlanRequest, Planned, Prior, Program, Provider, Retired, Row, Seal, Sealed,
+    StateStore, StateWriter, Status, Step, Transition, Unseen, Veil, physical_name, step,
 };
 
 std::thread_local! {

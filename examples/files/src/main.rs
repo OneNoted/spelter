@@ -76,13 +76,15 @@ impl Provider<File> for Files {
                     bytes: metadata.len(),
                     sha256: spelter::Artifact::content_digest(&std::fs::read(path)?),
                 };
-                Ok(Some(
-                    if request.attrs.is_some_and(|prior| prior.path == found.path) {
-                        Found::ours(found)
-                    } else {
-                        Found::foreign(found)
-                    },
-                ))
+                let recorded = match request.attrs {
+                    Some(prior) if prior.path == found.path => spelter::AsRecorded::Same,
+                    _ => spelter::AsRecorded::Unknown,
+                };
+                let evidence = spelter::Evidence {
+                    recorded,
+                    ..spelter::Evidence::default()
+                };
+                Ok(Some(Found::new(found, evidence)))
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error.into()),

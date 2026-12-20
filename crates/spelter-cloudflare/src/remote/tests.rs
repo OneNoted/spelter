@@ -879,10 +879,7 @@ async fn authentication_failure_and_unknown_errors_are_never_absence() {
             name: "demo".into(),
             owner: "mine".into(),
         };
-        let err = service
-            .observe(client.api().await.unwrap())
-            .await
-            .unwrap_err();
+        let err = service.read(client.api().await.unwrap()).await.unwrap_err();
         assert_ne!(err.kind(), ErrorKind::NotFound);
         assert!(!err.to_string().contains("do not echo"));
     }

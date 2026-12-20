@@ -41,6 +41,7 @@ impl Providers {
             query.limit = Some(limit);
         }
         let rows = Row::index(rows)?;
+        let generations = crate::engine::generations(rows.values(), None);
         let mut sources = Vec::new();
         for row in rows.values() {
             if row.kind() == spelter_core::ACTION {
@@ -77,10 +78,9 @@ impl Providers {
             };
             if row.status() != Status::Live
                 || generation.destination() != provider.destination().await?.as_deref()
-                || !provider
-                    .observe(target)
-                    .await?
-                    .is_some_and(|live| live.is_ours())
+                || !self
+                    .judged(provider.observe(target).await?, target, &generations)?
+                    .is_some_and(|found| found.verdict == spelter_core::Verdict::Ours)
             {
                 return Err(Error::conflict(format!(
                     "cannot confirm ownership and destination of {} for logs",

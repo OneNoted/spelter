@@ -2,8 +2,8 @@ use aws_sdk_lambda::types::FunctionResponseType::ReportBatchItemFailures;
 use aws_sdk_lambda::types::ScalingConfig;
 use aws_sdk_sqs::types::QueueAttributeName as Attribute;
 use spelter::{
-    Apply, Delete, Error, Forecast, Found, Holder, Identity, NameOptions, Observe, Planning,
-    Provider, Result,
+    Apply, AsRecorded, Delete, Error, Evidence, Forecast, Found, Identity, NameOptions, Observe,
+    Planning, Provider, Result, Verdict, judge,
 };
 use std::collections::HashMap;
 
@@ -16,32 +16,32 @@ fn tags(id: Identity<'_>) -> HashMap<String, String> {
     crate::ownership::tags(id).collect()
 }
 
-async fn queue_holder(
-    client: &aws_sdk_sqs::Client,
-    url: &str,
-    id: Identity<'_>,
-    recorded: bool,
-) -> Result<Holder> {
+async fn queue_evidence(client: &aws_sdk_sqs::Client, url: &str) -> Result<Evidence> {
     let resp = client
         .list_queue_tags()
         .queue_url(url)
         .send()
         .await
         .map_err(|e| describe(&e))?;
-    Ok(crate::ownership::holder(id, recorded, |key| {
+    Ok(crate::ownership::evidence(|key| {
         resp.tags()?.get(key).map(String::as_str)
     }))
 }
 
-async fn owns_mapping(
+async fn mapping_evidence(
     client: &aws_sdk_lambda::Client,
     current: &aws_sdk_lambda::types::EventSourceMappingConfiguration,
-    id: Identity<'_>,
     known: Option<&SubscriptionAttrs>,
-) -> Result<bool> {
-    let recorded = known.is_some_and(|old| Some(old.uuid.as_str()) == current.uuid());
+) -> Result<Evidence> {
+    let recorded = match known {
+        Some(old) if Some(old.uuid.as_str()) == current.uuid() => AsRecorded::Same,
+        _ => AsRecorded::Unknown,
+    };
     let Some(arn) = current.event_source_mapping_arn() else {
-        return Ok(recorded);
+        return Ok(Evidence {
+            recorded,
+            ..Evidence::default()
+        });
     };
     let resp = client
         .list_tags()
@@ -49,9 +49,10 @@ async fn owns_mapping(
         .send()
         .await
         .map_err(|e| describe(&e))?;
-    Ok(crate::ownership::owns(id, recorded, |key| {
-        resp.tags()?.get(key).map(String::as_str)
-    }))
+    Ok(Evidence {
+        recorded,
+        ..crate::ownership::evidence(|key| resp.tags()?.get(key).map(String::as_str))
+    })
 }
 
 fn name(id: Identity<'_>, props: &QueueProps) -> String {
@@ -198,9 +199,9 @@ impl<T: 'static> Provider<Queue<T>> for Aws {
         let Some(url) = url(&client, &name).await? else {
             return Ok(None);
         };
-        let holder = queue_holder(&client, &url, request.identity, request.attrs.is_some()).await?;
+        let evidence = queue_evidence(&client, &url).await?;
         let attrs = attributes(&client, name, url).await?;
-        Ok(Some(Found { attrs, holder }))
+        Ok(Some(Found::new(attrs, evidence)))
     }
 
     async fn apply(&self, request: Apply<'_, Queue<T>>) -> Result<QueueAttrs> {
@@ -222,9 +223,8 @@ impl<T: 'static> Provider<Queue<T>> for Aws {
                 .queue_url
                 .ok_or_else(|| Error::not_ready("waiting for SQS queue URL"))?,
             Some(url) => {
-                let holder =
-                    queue_holder(&client, &url, request.identity, request.attrs.is_some()).await?;
-                if !crate::ownership::may_write(holder, request.adopting) {
+                let found = queue_evidence(&client, &url).await?;
+                if !request.may_write(&found) {
                     return Err(Error::conflict("the queue changed ownership"));
                 }
                 client
@@ -251,7 +251,8 @@ impl<T: 'static> Provider<Queue<T>> for Aws {
             }
         };
         // CreateQueue may return an existing queue for matching attributes.
-        if queue_holder(&client, &url, request.identity, false).await? != Holder::Ours {
+        let made = queue_evidence(&client, &url).await?;
+        if judge(&made, request.identity, false, None) != Verdict::Ours {
             return Err(Error::conflict(
                 "SQS returned a queue without the expected ownership tags",
             ));
@@ -264,9 +265,8 @@ impl<T: 'static> Provider<Queue<T>> for Aws {
     async fn delete(&self, request: Delete<'_, Queue<T>>) -> Result<()> {
         let client = aws_sdk_sqs::Client::new(self.config().await);
         if let Some(url) = url(&client, &name(request.identity, request.props)).await? {
-            if queue_holder(&client, &url, request.identity, request.attrs.is_some()).await?
-                != Holder::Ours
-            {
+            let found = queue_evidence(&client, &url).await?;
+            if !request.may_write(&found) {
                 return Err(Error::conflict("the queue changed ownership"));
             }
             client
@@ -310,7 +310,8 @@ async fn mapping(
         );
     }
     for candidate in &found {
-        if owns_mapping(client, candidate, id, None).await? {
+        let evidence = mapping_evidence(client, candidate, None).await?;
+        if judge(&evidence, id, false, None) == Verdict::Ours {
             return Ok(Some(candidate.clone()));
         }
     }
@@ -524,12 +525,8 @@ impl Provider<Subscription> for Aws {
             ));
         }
         let attrs = subscription_attrs(&m)?;
-        let ours = owns_mapping(&client, &m, request.identity, request.attrs).await?;
-        Ok(Some(if ours {
-            Found::ours(attrs)
-        } else {
-            Found::foreign(attrs)
-        }))
+        let evidence = mapping_evidence(&client, &m, request.attrs).await?;
+        Ok(Some(Found::new(attrs, evidence)))
     }
 
     async fn apply(&self, request: Apply<'_, Subscription>) -> Result<SubscriptionAttrs> {
@@ -548,14 +545,13 @@ impl Provider<Subscription> for Aws {
                 .uuid()
                 .ok_or_else(|| Error::invalid("Lambda omitted the mapping UUID"))?
                 .to_owned();
-            if request.adopting {
-                if request.attrs.is_none_or(|old| old.uuid != uuid) {
-                    return Err(Error::conflict(
-                        "the queue subscription changed before adoption",
-                    ));
-                }
-            } else if !owns_mapping(&client, &existing, request.identity, request.attrs).await? {
-                return Err(not_ours(&existing));
+            let found = mapping_evidence(&client, &existing, request.attrs).await?;
+            if !request.may_write(&found) {
+                return Err(if request.adopting {
+                    Error::conflict("the queue subscription changed before adoption")
+                } else {
+                    not_ours(&existing)
+                });
             }
             if let Some(arn) = existing.event_source_mapping_arn() {
                 client
@@ -626,7 +622,8 @@ impl Provider<Subscription> for Aws {
             let uuid = existing
                 .uuid()
                 .ok_or_else(|| Error::invalid("Lambda omitted the mapping UUID"))?;
-            if !owns_mapping(&client, &existing, request.identity, request.attrs).await? {
+            let found = mapping_evidence(&client, &existing, request.attrs).await?;
+            if !request.may_write(&found) {
                 return Err(not_ours(&existing));
             }
             if existing.state() == Some("Deleting") {

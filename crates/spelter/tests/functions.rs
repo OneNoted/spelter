@@ -176,7 +176,13 @@ impl<B: Bindings<Func>, E: Event> Provider<Func<B, E>> for Platform {
                 .unwrap()
                 .get(&req.identity.physical_name())
                 .cloned()
-                .map(Found::ours)
+                .map(|attrs| {
+                    let named = spelter::Evidence {
+                        named_for_instance: true,
+                        ..spelter::Evidence::default()
+                    };
+                    Found::new(attrs, named)
+                })
         }))
     }
 

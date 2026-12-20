@@ -2,8 +2,8 @@ use reqwest::Method;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use spelter::{
-    Apply, Contents, Delete, Error, ErrorKind, Forecast, Found, Identity, Inside, Observe,
-    Planning, Result,
+    Apply, AsRecorded, Contents, Delete, Error, ErrorKind, Evidence, Forecast, Found, Identity,
+    Inside, Observe, Planning, Result,
 };
 
 use super::Cloudflare;
@@ -87,7 +87,7 @@ async fn stack_worker(
     let tagged = worker["tags"].as_array().is_some_and(|tags| {
         tags.iter().any(|tag| {
             tag.as_str()
-                .is_some_and(|tag| tag.starts_with("spelter-owner-"))
+                .is_some_and(|tag| tag.starts_with(super::OWNER_TAG))
         })
     });
     if !tagged {
@@ -106,6 +106,17 @@ async fn stack_worker(
         return Ok(None);
     }
     Ok(text("SPELTER_FUNCTION").map(str::to_owned))
+}
+
+fn evidence(recorded: Option<&ConsumerAttrs>, consumer: &ConsumerRecord) -> Evidence {
+    Evidence {
+        recorded: match recorded.map(|recorded| recorded.consumer_id.as_ref()) {
+            None => AsRecorded::Unknown,
+            Some(id) if id == Some(&consumer.consumer_id) => AsRecorded::Same,
+            Some(_) => AsRecorded::Different,
+        },
+        ..Evidence::default()
+    }
 }
 
 fn held_by(queue: &str, worker: &str) -> Error {
@@ -207,14 +218,11 @@ impl Cloudflare {
             return Ok(Contents::default());
         }
         let current = self
-            .consumer_observe(Observe {
-                identity: request.identity,
-                props: request.props,
-                attrs: request.attrs,
-            })
+            .consumer(request.identity, request.props, request.attrs)
             .await?;
         Ok(current
-            .map(|found| ends_delivery(&found.attrs))
+            .filter(|(_, evidence)| evidence.recorded == AsRecorded::Same)
+            .map(|(attrs, _)| ends_delivery(&attrs))
             .unwrap_or_default())
     }
 
@@ -233,16 +241,13 @@ impl Cloudflare {
         if let (Some(prior), Some(props)) = (request.prior, request.props)
             && props.queue == prior.props.queue
         {
-            if let Some(current) = self
-                .consumer_observe(Observe {
-                    identity: request.identity,
-                    props: prior.props,
-                    attrs: Some(prior.attrs),
-                })
+            if let Some((current, evidence)) = self
+                .consumer(request.identity, prior.props, Some(prior.attrs))
                 .await?
-                && current.attrs.script != props.script
+                && evidence.recorded == AsRecorded::Same
+                && current.script != props.script
             {
-                forecast = forecast.takes(ends_delivery(&current.attrs));
+                forecast = forecast.takes(ends_delivery(&current));
             }
             forecast = forecast
                 .know(|c| &c.consumer_id, &prior.attrs.consumer_id)
@@ -255,28 +260,35 @@ impl Cloudflare {
         &self,
         request: Observe<'_, Consumer>,
     ) -> Result<Option<Found<ConsumerAttrs>>> {
+        let found = self
+            .consumer(request.identity, request.props, request.attrs)
+            .await?;
+        Ok(found.map(|(attrs, evidence)| Found::new(attrs, evidence)))
+    }
+
+    async fn consumer(
+        &self,
+        identity: Identity<'_>,
+        props: &ConsumerProps,
+        recorded: Option<&ConsumerAttrs>,
+    ) -> Result<Option<(ConsumerAttrs, Evidence)>> {
         let account = self.account_id()?;
         let api = self.api().await?;
-        let Some(queue) = find_queue(api, &account, &request.props.queue).await? else {
+        let Some(queue) = find_queue(api, &account, &props.queue).await? else {
             return Ok(None);
         };
         let Some(consumer) = worker_consumer(api, &account, &queue).await? else {
             return Ok(None);
         };
-        let found = attrs(&account, &queue, &consumer);
-        if let Some(recorded) = request.attrs {
-            return Ok(
-                (recorded.consumer_id.as_ref() == Some(&consumer.consumer_id))
-                    .then(|| Found::ours(found)),
-            );
-        }
-        if consumer.script_name.as_deref() != Some(request.props.script.as_str())
+        if recorded.is_none()
+            && consumer.script_name.as_deref() != Some(props.script.as_str())
             && let Some(script) = &consumer.script_name
-            && let Some(worker) = stack_worker(api, &account, script, request.identity).await?
+            && let Some(worker) = stack_worker(api, &account, script, identity).await?
         {
-            return Err(held_by(&request.props.queue, &worker));
+            return Err(held_by(&props.queue, &worker));
         }
-        Ok(Some(Found::foreign(found)))
+        let evidence = evidence(recorded, &consumer);
+        Ok(Some((attrs(&account, &queue, &consumer), evidence)))
     }
 
     pub(crate) async fn consumer_apply(
@@ -295,30 +307,12 @@ impl Cloudflare {
                 ))
             })?;
         let path = format!("/accounts/{account}/queues/{}/consumers", queue.queue_id);
-        let recorded = request.attrs.and_then(|a| a.consumer_id.as_ref());
         let saved: ConsumerRecord = match worker_consumer(api, &account, &queue).await? {
             None => {
                 api.send(api.request(Method::POST, &path).json(&body(props)))
                     .await?
             }
-            Some(existing)
-                if existing.script_name.as_deref() == Some(props.script.as_str())
-                    && recorded == Some(&existing.consumer_id)
-                    && request.prior.is_some()
-                    && !CONSUMER_PROPS.iter().any(|prop| request.changes.prop(prop)) =>
-            {
-                existing
-            }
-            Some(existing) if recorded == Some(&existing.consumer_id) => {
-                // The API replaces the consumer by ID in one request.
-                // https://developers.cloudflare.com/api/queues/consumers/methods/replace/
-                api.send(
-                    api.request(Method::PUT, &format!("{path}/{}", existing.consumer_id))
-                        .json(&body(props)),
-                )
-                .await?
-            }
-            Some(existing) => {
+            Some(existing) if !request.may_write(&evidence(request.attrs, &existing)) => {
                 return Err(Error::conflict(format!(
                     "the queue {} already delivers to the Worker {}, and a queue has one consumer. Remove that consumer, or adopt it with --adopt",
                     props.queue,
@@ -327,6 +321,22 @@ impl Cloudflare {
                         .as_deref()
                         .unwrap_or("of another stack"),
                 )));
+            }
+            Some(existing)
+                if existing.script_name.as_deref() == Some(props.script.as_str())
+                    && request.prior.is_some()
+                    && !CONSUMER_PROPS.iter().any(|prop| request.changes.prop(prop)) =>
+            {
+                existing
+            }
+            Some(existing) => {
+                // The API replaces the consumer by ID in one request.
+                // https://developers.cloudflare.com/api/queues/consumers/methods/replace/
+                api.send(
+                    api.request(Method::PUT, &format!("{path}/{}", existing.consumer_id))
+                        .json(&body(props)),
+                )
+                .await?
             }
         };
         Ok(ConsumerAttrs {
@@ -344,9 +354,11 @@ impl Cloudflare {
         let Some(consumer) = worker_consumer(api, &account, &queue).await? else {
             return Ok(());
         };
-        if request.attrs.and_then(|attrs| attrs.consumer_id.as_ref()) != Some(&consumer.consumer_id)
-        {
-            return Ok(());
+        if !request.may_write(&evidence(request.attrs, &consumer)) {
+            return Err(Error::conflict(format!(
+                "the consumer {} of queue {} is not the one this stack created, so Spelter does not delete it",
+                consumer.consumer_id, request.props.queue
+            )));
         }
         let path = format!(
             "/accounts/{account}/queues/{}/consumers/{}",

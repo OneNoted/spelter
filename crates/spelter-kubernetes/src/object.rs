@@ -10,8 +10,8 @@ use kube::{
 };
 use serde_json::{Value, json};
 use spelter::{
-    Apply, Delete, Error, Forecast, Found, Holder, Identity, Observe, Planning, Provider, Result,
-    bail,
+    Apply, AsRecorded, Delete, Error, Evidence, Forecast, Found, Identity, Mark, Marks, Observe,
+    Planning, Provider, Result, Verdict, bail, judge,
 };
 use tokio::time::{Instant, sleep};
 
@@ -443,9 +443,76 @@ fn readiness(manifest: &Manifest, object: &DynamicObject) -> Result<bool> {
     Ok(ready)
 }
 
-pub(crate) fn owned(object: &DynamicObject, owner: &str, attrs: Option<&ObjectAttrs>) -> bool {
-    object.annotations().get(OWNER).is_some_and(|o| o == owner)
-        && attrs.is_none_or(|a| object.metadata.uid.as_deref() == Some(&a.uid))
+pub(crate) const WRITES: Marks = Marks {
+    id: false,
+    ..Marks::ALL
+};
+
+pub(crate) fn stack_mark(annotation: Option<&str>) -> Mark {
+    let (stack, stage) = match annotation.map(|value| value.rsplit_once('/').ok_or(value)) {
+        Some(Ok((stack, stage))) => (Some(stack), Some(stage)),
+        Some(Err(stack)) => (Some(stack), None),
+        None => (None, None),
+    };
+    Mark {
+        stack: stack.map(str::to_owned),
+        stage: stage.map(str::to_owned),
+        ..Mark::default()
+    }
+}
+
+pub(crate) fn annotated(object: &DynamicObject, uid: Option<&str>) -> Evidence {
+    let annotations = object.annotations();
+    let stack = annotations.get(STACK).map(String::as_str);
+    let instance = annotations.get(OWNER);
+    Evidence {
+        mark: Mark {
+            instance: instance.cloned(),
+            written_by_spelter: stack.is_some()
+                && instance.is_some_and(|instance| written_by(object, instance)),
+            ..stack_mark(stack)
+        },
+        writes: WRITES,
+        recorded: match uid {
+            None => AsRecorded::Unknown,
+            Some(uid) if object.metadata.uid.as_deref() == Some(uid) => AsRecorded::Same,
+            Some(_) => AsRecorded::Different,
+        },
+        ..Evidence::default()
+    }
+}
+
+pub(crate) fn evidence(
+    manifest: &Manifest,
+    object: &DynamicObject,
+    attrs: Option<&ObjectAttrs>,
+) -> Evidence {
+    let evidence = annotated(object, attrs.map(|attrs| attrs.uid.as_str()));
+    let namespace = manifest.kind() == "Namespace" && manifest.group_version().0.is_empty();
+    Evidence {
+        never_taken: (namespace && !evidence.mark.written_by_spelter).then(|| {
+            format!(
+                "whoever made namespace {}: a namespace takes everything in it with it, so \
+                 Spelter takes over only one it wrote",
+                manifest.name()
+            )
+        }),
+        ..evidence
+    }
+}
+
+pub(crate) fn verdict(
+    manifest: &Manifest,
+    object: &DynamicObject,
+    identity: Identity<'_>,
+    attrs: Option<&ObjectAttrs>,
+) -> Verdict {
+    judge(
+        &evidence(manifest, object, attrs),
+        identity,
+        attrs.is_some(),
+        None,
+    )
 }
 
 /// An update can supply managed fields. The writer takes ownership of added or
@@ -468,43 +535,6 @@ fn written_by(object: &DynamicObject, instance: &str) -> bool {
                         .is_some()
                 })
         })
-}
-
-fn holder(
-    manifest: &Manifest,
-    object: &DynamicObject,
-    owner: Owner<'_>,
-    attrs: Option<&ObjectAttrs>,
-) -> Holder {
-    if owned(object, owner.instance, attrs) {
-        return Holder::Ours;
-    }
-    let annotations = object.annotations();
-    if let Some(stack) = annotations.get(STACK)
-        && *stack != owner.stack()
-    {
-        return Holder::Claimed(match stack.rsplit_once('/') {
-            Some((stack, stage)) => format!("stack {stack}, stage {stage}"),
-            None => format!("stack {stack}"),
-        });
-    }
-    match annotations.get(OWNER) {
-        Some(instance) if annotations.contains_key(STACK) && written_by(object, instance) => {
-            if instance == owner.instance {
-                Holder::Foreign
-            } else {
-                Holder::Generation(instance.clone())
-            }
-        }
-        _ if manifest.kind() == "Namespace" && manifest.group_version().0.is_empty() => {
-            Holder::Claimed(format!(
-                "whoever made namespace {}: a namespace takes everything in it with it, so \
-                 Spelter takes over only one it wrote",
-                manifest.name()
-            ))
-        }
-        _ => Holder::Foreign,
-    }
 }
 
 async fn take_back(
@@ -875,13 +905,14 @@ async fn validate_fresh(
 async fn finish_create(
     api: &Api<DynamicObject>,
     manifest: &Manifest,
-    owner: &str,
+    identity: Identity<'_>,
     mut object: DynamicObject,
 ) -> Result<DynamicObject> {
-    let manager = format!("spelter-{owner}");
+    let manager = format!("spelter-{}", identity.instance);
     let uid = object.metadata.uid.clone();
     for _ in 0..8 {
-        if object.metadata.uid != uid || !owned(&object, owner, None) {
+        if object.metadata.uid != uid || verdict(manifest, &object, identity, None) != Verdict::Ours
+        {
             return Err(Error::conflict(format!(
                 "{} changed ownership during creation",
                 manifest.key()
@@ -1117,15 +1148,16 @@ impl Kubernetes {
         api: &Api<DynamicObject>,
         manifest: &Manifest,
         mut object: DynamicObject,
-        owner: &str,
+        identity: Identity<'_>,
         secrets: Option<&str>,
         restarts: Option<&Restarts>,
     ) -> Result<ObjectAttrs> {
+        let owner = identity.instance;
         let start = Instant::now();
         let uid = object.metadata.uid.clone();
         loop {
             if object.metadata.uid != uid
-                || !owned(&object, owner, None)
+                || verdict(manifest, &object, identity, None) != Verdict::Ours
                 || (object.metadata.deletion_timestamp.is_some() && ttl(manifest).is_none())
             {
                 return Err(Error::conflict(format!(
@@ -1246,7 +1278,7 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
     async fn contents(&self, request: Delete<'_, R>) -> Result<spelter::Contents> {
         self.contents_of(
             request.props,
-            request.identity.into(),
+            request.identity,
             request.attrs,
             request.reason,
         )
@@ -1265,10 +1297,10 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
         let secrets = self.secret_versions(manifest).await?;
         let holds = admission_holds(&api, manifest, req.identity.instance, &object).await?;
         let attrs = attributes(manifest, &object, secrets.as_deref(), holds)?;
-        Ok(Some(Found {
+        Ok(Some(Found::new(
             attrs,
-            holder: holder(manifest, &object, req.identity.into(), req.attrs),
-        }))
+            evidence(manifest, &object, req.attrs),
+        )))
     }
 
     async fn plan(&self, req: Planning<'_, R>) -> Result<Forecast<R>> {
@@ -1290,14 +1322,6 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
         }
         let api = self.api(manifest).await?;
         let current = existing(&api, &name).await?;
-        if let (Some(prior), Some(current)) = (req.prior, &current)
-            && holder(manifest, current, req.identity.into(), Some(prior.attrs)) != Holder::Ours
-        {
-            return Err(Error::conflict(format!(
-                "{} changed ownership or UID",
-                manifest.key()
-            )));
-        }
         // A planned namespace is not created by dry-run.
         // https://kubernetes.io/docs/reference/using-api/api-concepts/#dry-run
         let waiting_for_ns = current.is_none()
@@ -1313,12 +1337,10 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
                     .is_some_and(|owner| owner != req.identity.instance)
             });
         let manager = match &current {
-            Some(object) if req.adopting => {
-                match holder(manifest, object, req.identity.into(), None) {
-                    Holder::Generation(earlier) => earlier,
-                    _ => req.identity.instance.to_owned(),
-                }
-            }
+            Some(object) if req.adopting => match verdict(manifest, object, req.identity, None) {
+                Verdict::Generation(earlier) => earlier,
+                _ => req.identity.instance.to_owned(),
+            },
             _ => req.identity.instance.to_owned(),
         };
         let mut dry = None;
@@ -1428,19 +1450,17 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
         let secrets = self.secret_versions(manifest).await?;
         let secrets = secrets.as_deref();
         if let Some(object) = &current {
-            let unchanged = req
-                .attrs
-                .is_some_and(|attrs| object.metadata.uid.as_deref() == Some(&attrs.uid));
-            let holder = holder(manifest, object, req.identity.into(), req.attrs);
-            let taking_back = matches!(holder, Holder::Generation(_));
-            let adopting = req.adopting && unchanged && (holder == Holder::Foreign || taking_back);
-            if !adopting && holder != Holder::Ours {
+            let evidence = evidence(manifest, object, req.attrs);
+            if !req.may_write(&evidence) {
                 return Err(Error::conflict(format!(
                     "{} changed ownership or UID",
                     manifest.key()
                 )));
             }
-            if adopting && let Holder::Generation(earlier) = &holder {
+            let verdict = judge(&evidence, req.identity, req.attrs.is_some(), None);
+            if req.adopting
+                && let Verdict::Generation(earlier) = &verdict
+            {
                 submit(
                     &api,
                     manifest,
@@ -1499,13 +1519,13 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
                 .map_err(classify)?;
             object = api.get(manifest.name()).await.map_err(classify)?;
         }
-        let object = finish_create(&api, manifest, req.identity.instance, object).await?;
+        let object = finish_create(&api, manifest, req.identity, object).await?;
         let attrs = self
             .wait_ready(
                 &api,
                 manifest,
                 object,
-                req.identity.instance,
+                req.identity,
                 secrets,
                 restarts.as_ref(),
             )
@@ -1526,7 +1546,7 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
         let handover =
             rolling_deployment(manifest) && req.reason == spelter::DeleteReason::MakingWay;
         if let Some(object) = existing(&api, manifest.name()).await? {
-            if holder(manifest, &object, req.identity.into(), req.attrs) != Holder::Ours {
+            if !req.may_write(&evidence(manifest, &object, req.attrs)) {
                 return Err(Error::conflict(format!(
                     "refusing to delete {} after an ownership or UID change",
                     manifest.key()

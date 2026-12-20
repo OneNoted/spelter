@@ -7,9 +7,9 @@ use futures::future::BoxFuture;
 use serde_json::{Value, json};
 use spelter_core::{Data, Document, Error, Result, SecretRef, Tree};
 use spelter_engine::{
-    Action, Amendment, Apply, Approver, Change, Delete, Deployment, Effect, Engine, Holder,
-    Identity, Lock, Observe, Observed, Opaque, Options, Partial, Plan, PlanRequest, Planned,
-    Program, Provider, Providers, Row, Runtime, Sealed, Silent, StateStore, Status,
+    Action, Amendment, Apply, Approver, Change, Delete, Deployment, Effect, Engine, Evidence,
+    Identity, Lock, Mark, Marks, Observe, Observed, Opaque, Options, Partial, Plan, PlanRequest,
+    Planned, Program, Provider, Providers, Row, Runtime, Sealed, Silent, StateStore, Status,
 };
 
 #[path = "simulation/checkpoints.rs"]
@@ -233,13 +233,20 @@ impl Sim {
     }
 }
 
-fn holder(object: &Object, identity: &Identity<'_>) -> Holder {
-    if object.owner.is_empty() {
-        Holder::Foreign
-    } else if object.instance == identity.instance {
-        Holder::Ours
-    } else {
-        Holder::Generation(object.instance.clone())
+fn evidence(object: &Object, identity: &Identity<'_>) -> Evidence {
+    Evidence {
+        mark: Mark {
+            stack: (!object.owner.is_empty()).then(|| identity.stack.to_owned()),
+            instance: (!object.owner.is_empty()).then(|| object.instance.clone()),
+            written_by_spelter: true,
+            ..Mark::default()
+        },
+        writes: Marks {
+            stack: true,
+            instance: true,
+            ..Marks::NONE
+        },
+        ..Evidence::default()
     }
 }
 
@@ -314,7 +321,7 @@ impl Provider for Sim {
                         }
                         result
                     },
-                    holder: holder(object, &request.identity),
+                    evidence: evidence(object, &request.identity),
                 }
             }))
         })

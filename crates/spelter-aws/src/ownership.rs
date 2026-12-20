@@ -1,4 +1,4 @@
-use spelter::{Holder, Identity};
+use spelter::{Evidence, Identity, Mark, Marks};
 
 pub(crate) const INSTANCE: &str = "spelter:instance";
 const STACK: &str = "spelter:stack";
@@ -17,47 +17,25 @@ pub(crate) fn tags(id: Identity<'_>) -> impl Iterator<Item = (String, String)> {
     .map(|(key, value)| (key.to_owned(), value.to_owned()))
 }
 
-pub(crate) fn owns<'a>(
-    id: Identity<'_>,
-    recorded: bool,
-    tag: impl Fn(&str) -> Option<&'a str>,
-) -> bool {
-    tag(STACK) == Some(id.stack)
-        && tag(STAGE) == Some(id.stage)
-        && (tag(ID) == Some(id.id) || tag(ID).is_some_and(|v| Some(v) == id.naming_id))
-        && tag(INSTANCE).map_or(recorded, |value| value == id.instance)
-}
-
-pub(crate) fn claim<'a>(id: Identity<'_>, tag: impl Fn(&str) -> Option<&'a str>) -> Option<Holder> {
-    Some(Holder::Claimed(match (tag(STACK), tag(STAGE)) {
-        (Some(stack), Some(stage)) if stack != id.stack || stage != id.stage => {
-            format!("stack {stack}, stage {stage}")
-        }
-        (Some(stack), None) if stack != id.stack => format!("stack {stack}"),
-        (None, Some(stage)) if stage != id.stage => format!("stage {stage}"),
-        _ => return None,
-    }))
-}
-
-pub(crate) fn holder<'a>(
-    id: Identity<'_>,
-    recorded: bool,
-    tag: impl Fn(&str) -> Option<&'a str>,
-) -> Holder {
-    if owns(id, recorded, &tag) {
-        Holder::Ours
-    } else {
-        claim(id, tag).unwrap_or(Holder::Foreign)
+pub(crate) fn evidence<'a>(tag: impl Fn(&str) -> Option<&'a str>) -> Evidence {
+    let read = |key| tag(key).map(str::to_owned);
+    Evidence {
+        mark: Mark {
+            stack: read(STACK),
+            stage: read(STAGE),
+            id: read(ID),
+            instance: read(INSTANCE),
+            written_by_spelter: false,
+        },
+        writes: Marks::ALL,
+        ..Evidence::default()
     }
-}
-
-pub(crate) fn may_write(holder: Holder, adopting: bool) -> bool {
-    holder == Holder::Ours || adopting && holder == Holder::Foreign
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use spelter::{Verdict, judge};
     use std::collections::BTreeMap;
 
     #[test]
@@ -75,8 +53,9 @@ mod tests {
             ..first
         };
         let mut current: BTreeMap<_, _> = tags(first).collect();
-        let check = |id, recorded, current: &BTreeMap<String, String>| {
-            owns(id, recorded, |key| current.get(key).map(String::as_str))
+        let check = |id, confirmed, current: &BTreeMap<String, String>| {
+            let evidence = evidence(|key| current.get(key).map(String::as_str));
+            judge(&evidence, id, confirmed, None) == Verdict::Ours
         };
         assert!(check(moved, false, &current));
         assert!(!check(

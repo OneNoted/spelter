@@ -8,7 +8,8 @@ use crate::resolve::{Attrs, Resolver};
 use crate::seal::{seal_inputs, settled, settled_inputs};
 use futures_util::future::LocalBoxFuture;
 use spelter_core::{
-    Document, Error, Identity, Inputs, Opaque, Resource, Result, ResultExt, Row, Status, Step, Tree,
+    Document, Error, Identity, Inputs, Opaque, Resource, Result, ResultExt, Row, Status, Step,
+    Tree, Verdict,
 };
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -40,6 +41,7 @@ impl Engine<'_> {
         rows: &BTreeMap<String, Row>,
         changes: &[Change],
     ) -> Result<()> {
+        let generations = super::generations(rows.values(), Some(document));
         for change in changes {
             for removal in &change.removals {
                 if removal.disposition == crate::Disposition::Retain {
@@ -49,7 +51,7 @@ impl Engine<'_> {
                     .get(&change.id)
                     .ok_or_else(|| Error::invalid("no such resource for cleanup"))?;
                 let old = removal.generation(row)?;
-                if old.attrs().is_some() && self.held(document, row, &old).await? {
+                if old.attrs().is_some() && self.held(document, row, &old, &generations).await? {
                     return Err(self.lost(row, change.action == Action::Delete));
                 }
             }
@@ -62,25 +64,25 @@ impl Engine<'_> {
         document: &Document,
         row: &Row,
         old: &spelter_core::Retired,
+        generations: &Generations,
     ) -> Result<bool> {
         let provider = self.provider_of(row, old.provider())?;
-        let identity = Identity {
-            stack: &document.stack,
-            stage: &document.stage,
-            id: row.id(),
-            instance: old.instance(),
-            naming_id: old.naming_id(),
+        let request = spelter_core::Observe {
+            identity: Identity {
+                stack: &document.stack,
+                stage: &document.stage,
+                id: row.id(),
+                instance: old.instance(),
+                naming_id: old.naming_id(),
+            },
+            props: old.props(),
+            attrs: old.attrs(),
         };
         let live = self
-            .patiently(row.id(), || {
-                provider.observe(spelter_core::Observe {
-                    identity,
-                    props: old.props(),
-                    attrs: old.attrs(),
-                })
-            })
+            .patiently(row.id(), || provider.observe(request))
             .await?;
-        Ok(live.is_some_and(|object| !object.is_ours()))
+        let found = self.providers.judged(live, request, generations)?;
+        Ok(found.is_some_and(|found| !matches!(found.verdict, Verdict::Ours | Verdict::Made)))
     }
 
     fn observe_early(&self, row: &Row, resource: &Resource) -> Result<bool> {
@@ -118,7 +120,7 @@ impl Engine<'_> {
         let (inputs, checked) = if let Some(row) = row
             && self.observe_early(row, resource)?
         {
-            let read = self.current_drift(&document.stack, &document.stage, row);
+            let read = self.current_drift((&document.stack, &document.stage), row, generations);
             let (inputs, drift) = futures_util::future::join(inputs, read).await;
             (inputs?, Some(drift?))
         } else {
@@ -259,7 +261,13 @@ impl Engine<'_> {
             Some(row) => {
                 let current = identity(row.current().instance());
                 let mut result = self
-                    .settle(current, provider, row, &veiled, resource, checked)
+                    .settle(
+                        (current, provider),
+                        row,
+                        (&veiled, resource),
+                        checked,
+                        generations,
+                    )
                     .await?;
                 let mut adopting = false;
                 if result.action == Action::Create
@@ -277,8 +285,8 @@ impl Engine<'_> {
                             None,
                         )
                         .await?;
-                    if let Some(found) = target.observed {
-                        adoption = Some(found.attrs);
+                    if let Some(found) = target.observed() {
+                        adoption = Some(found.attrs.clone());
                         adopting = true;
                         let forecast = self.foresee(current, provider, &veiled, true).await?;
                         result.attrs = forecast.attrs;
@@ -360,11 +368,14 @@ impl Engine<'_> {
                 )
                 .await?;
             delete_first |= target.delete_first;
-            if row.is_none() && target.observed.is_some() {
+            adoption = target
+                .observed()
+                .filter(|found| found.verdict != Verdict::Ours)
+                .map(|found| found.attrs.clone());
+            change.adopting = adoption.is_some();
+            if row.is_none() && change.adopting {
                 change.action = Action::Adopt;
             }
-            adoption = target.observed.filter(|o| !o.is_ours()).map(|o| o.attrs);
-            change.adopting = adoption.is_some();
             let forecast = self
                 .foresee(
                     identity(&target.instance),
@@ -523,7 +534,7 @@ impl Engine<'_> {
         if self.runtime.record.is_some() {
             self.check_missing_generators(document, rows)?;
         }
-        let generations = &super::generations(rows.values(), document);
+        let generations = &super::generations(rows.values(), Some(document));
         let secrets = self.secrets(document).await?;
         let secret_pins = self.pin_secrets(&secrets)?;
         let imports = crate::imports::read(document, self.state).await?;

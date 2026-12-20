@@ -133,11 +133,12 @@ pub(crate) fn acting(finalizers: &[String], deleting: bool) -> Vec<String> {
 }
 
 pub(crate) fn held(marks: Option<&str>, ours: &str) -> Option<String> {
-    let marks = marks.filter(|marks| *marks != ours)?;
-    Some(match marks.rsplit_once('/') {
-        Some((stack, stage)) => format!("stack {stack}, stage {stage}"),
-        None => format!("stack {marks}"),
-    })
+    let ours = crate::object::stack_mark(Some(ours));
+    crate::object::stack_mark(marks).held_by_another(
+        crate::object::WRITES,
+        ours.stack.as_deref().unwrap_or_default(),
+        ours.stage.as_deref().unwrap_or_default(),
+    )
 }
 
 impl Unnamed {
@@ -1043,10 +1044,11 @@ impl Kubernetes {
     pub(crate) async fn contents_of(
         &self,
         props: &ObjectProps,
-        owner: crate::object::Owner<'_>,
+        identity: spelter::Identity<'_>,
         attrs: Option<&ObjectAttrs>,
         reason: DeleteReason,
     ) -> Result<Contents> {
+        let owner = crate::object::Owner::from(identity);
         let manifest = &props.manifest;
         let (group, kind) = (manifest.group_version().0, manifest.kind());
         if !self.definition_present(props).await? {
@@ -1056,7 +1058,7 @@ impl Kubernetes {
         let Some(live) = crate::object::existing(&api, manifest.name()).await? else {
             return Ok(Contents::default());
         };
-        if !crate::object::owned(&live, owner.instance, attrs) {
+        if crate::object::verdict(manifest, &live, identity, attrs) != spelter::Verdict::Ours {
             return Ok(Contents::default());
         }
         let handover =

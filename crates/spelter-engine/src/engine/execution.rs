@@ -10,7 +10,7 @@ use futures_util::future::LocalBoxFuture;
 use serde_json::Value;
 use spelter_core::{
     Apply, Attempt, Data, Document, Error, Identity, Observe, Provider, Resource, Result,
-    ResultExt, Row, Sealed, Transition, Tree, step,
+    ResultExt, Row, Sealed, Transition, Tree, Verdict, step,
 };
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -137,23 +137,33 @@ impl Rows<'_> {
         effect: &approval::AuthorizedEffect,
         request: Apply<'_>,
     ) -> Result<Data> {
+        let mut current = None;
         if effect.action == Action::Update
             && let Some(previous) = request.prior
             && provider.observation() != spelter_core::Observation::StateOnly
         {
-            let current = provider
-                .observe(Observe {
-                    identity: request.identity,
-                    props: &previous.inputs.props,
-                    attrs: Some(previous.attrs),
-                })
-                .await?;
-            if !current.is_some_and(|object| object.is_ours()) {
+            let target = Observe {
+                identity: request.identity,
+                props: &previous.inputs.props,
+                attrs: Some(previous.attrs),
+            };
+            let generations = super::generations(self.rows.borrow().values(), None);
+            current = self
+                .engine
+                .providers
+                .judged(provider.observe(target).await?, target, &generations)?
+                .filter(|found| found.verdict == Verdict::Ours);
+            if current.is_none() {
                 return Err(Error::conflict(
                     "the update lost its target or ownership. Plan again",
                 ));
             }
         }
+        let expected = current.as_ref().map(|found| &found.evidence);
+        let request = Apply {
+            expected: expected.or(request.expected),
+            ..request
+        };
         self.ledger.check(effect)?;
         let result = provider.apply(request).await?;
         self.ledger.record(effect.clone());
@@ -474,7 +484,7 @@ impl Engine<'_> {
                         resolver,
                         &known,
                         plan.reserved.get(&resource.id),
-                        &super::generations(snapshot.values(), plan.document),
+                        &super::generations(snapshot.values(), Some(plan.document)),
                     )
                     .await
                     .with_context(|| resource.id.clone())?;
@@ -498,7 +508,7 @@ impl Engine<'_> {
                     decision,
                     action,
                     prior,
-                    &super::generations(snapshot.values(), plan.document),
+                    &super::generations(snapshot.values(), Some(plan.document)),
                 )
                 .await?
             {
@@ -589,7 +599,7 @@ impl Engine<'_> {
                     &work.decided[i],
                     planned[i].action,
                     initial.get(&resource.id),
-                    &super::generations(initial.values(), document),
+                    &super::generations(initial.values(), Some(document)),
                 )
                 .await?
             {

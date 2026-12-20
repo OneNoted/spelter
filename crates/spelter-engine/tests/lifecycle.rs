@@ -1202,7 +1202,7 @@ fn a_resource_whose_state_was_lost_is_found_again_not_duplicated() {
     let again = World::on(world.cloud.clone(), MemoryState::new());
     world.cloud.clear_log();
     let deployment = again.deploy(&app).unwrap();
-    assert_eq!(deployment.action("Named"), Some(Action::Adopt));
+    assert_eq!(deployment.action("Named"), Some(Action::Create));
     assert_eq!(world.cloud.log(), ["observe Named"]);
     assert_eq!(world.cloud.names(), ["fixed-name"]);
 }

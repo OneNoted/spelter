@@ -29,13 +29,13 @@ pub struct GroupAttrs {
 ///
 /// A group is this stack's by evidence, never by its name alone:
 ///
-/// - It carries this instance's tag.
-/// - It carries no instance tag and was applied as this instance's
-///   before. A group that is not a function's must then still carry this
-///   stack's, stage's and resource's tags.
-/// - Its function's deploy made it a moment before, and tagged it as made
-///   for that function. Its resource then creates it, as its plan said, by
-///   taking it over.
+/// - It carries this instance's tag, with this stack's, stage's and
+///   resource's.
+/// - It carries no instance tag, was applied as this instance's before,
+///   and still carries this stack's, stage's and resource's tags.
+/// - It carries no instance tag and its function's deploy made it, tagged
+///   as made for that function, which is this stage's function. Its
+///   resource then creates it, as its plan said, by taking it over.
 ///
 /// Any other group of the same name is someone else's: one tagged by
 /// another instance, even under the name of this stack's function, one

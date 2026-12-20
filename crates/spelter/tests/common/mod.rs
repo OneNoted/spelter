@@ -173,11 +173,18 @@ impl Provider<Widget> for Cloud {
         let mut cloud = self.0.lock().unwrap();
         cloud.observations.push(name.clone());
         Ok(cloud.widgets.get(&name).map(|live| {
-            if live.owner.as_deref() == Some(request.identity.instance) {
-                Found::ours(attrs(&name, live.size))
-            } else {
-                Found::foreign(attrs(&name, live.size))
-            }
+            let evidence = spelter::Evidence {
+                mark: spelter::Mark {
+                    instance: live.owner.clone(),
+                    ..spelter::Mark::default()
+                },
+                writes: spelter::Marks {
+                    instance: true,
+                    ..spelter::Marks::NONE
+                },
+                ..spelter::Evidence::default()
+            };
+            Found::new(attrs(&name, live.size), evidence)
         }))
     }
 

@@ -9,7 +9,7 @@ use crate::resolve::{Attrs, Resolver, complete_inputs};
 use crate::seal::{seal_inputs, settled_inputs};
 use spelter_core::{
     Apply, Attempt, Data, Document, Error, Identity, Prior, Provider, Resource, Result, Status,
-    Transition,
+    Transition, Verdict,
 };
 use std::time::Instant;
 
@@ -236,7 +236,8 @@ impl Engine<'_> {
                 } else {
                     crate::Drift::Changed
                 };
-                self.repair_action(current, old, resource, &veiled, drift)
+                let generations = super::super::generations(before.values(), None);
+                self.repair_action(current, old, resource, &veiled, drift, &generations)
                     .await?
             } else {
                 planned.action
@@ -246,14 +247,14 @@ impl Engine<'_> {
             && can_settle(row, resource)
             && decided.expect.as_ref() != Some(&sealed)
         {
+            let generations = super::super::generations(rows.rows.borrow().values(), None);
             let settled = self
                 .settle(
-                    identity(row.current().instance()),
-                    provider,
+                    (identity(row.current().instance()), provider),
                     row,
-                    &veiled,
-                    resource,
+                    (&veiled, resource),
                     (planned.action == Action::Create).then_some(crate::Drift::Missing),
+                    &generations,
                 )
                 .await?;
             if settled.action == Action::Replace
@@ -293,7 +294,8 @@ impl Engine<'_> {
             now.grants = diff.grants;
         }
         let target = if matches!(action, Action::Create | Action::Adopt | Action::Replace) {
-            let generations = super::super::generations(rows.rows.borrow().values(), document);
+            let generations =
+                super::super::generations(rows.rows.borrow().values(), Some(document));
             Some(
                 self.target(
                     provider,
@@ -322,19 +324,18 @@ impl Engine<'_> {
                 provider.physical_key(identity(&target.instance), &sealed.props)?,
                 &resource.id,
             )?;
-            now.action = match (&row, &target.observed) {
-                (None, Some(_)) => Action::Adopt,
-                (None, None) => Action::Create,
+            let verdict = target.observed().map(|found| &found.verdict);
+            now.adopting = verdict.is_some_and(|verdict| *verdict != Verdict::Ours);
+            now.action = match (&row, now.adopting) {
+                (None, true) => Action::Adopt,
+                (None, false) => Action::Create,
                 _ => action,
             };
-            now.adopting = target.observed.as_ref().is_some_and(|obj| !obj.is_ours());
             if decided.adoption.is_some() && !now.adopting {
                 return Err(Error::conflict("the adoption target changed. Plan again"));
             }
             if now.adopting && rows.repair.is_some() {
-                let kept = target.observed.as_ref().is_some_and(|found| {
-                    matches!(found.holder, spelter_core::Holder::Generation(_))
-                });
+                let kept = matches!(verdict, Some(Verdict::Generation(_)));
                 return Err(Error::conflict(format!(
                     "its recorded object is gone and another is in its place, and a repair takes over nothing; {}",
                     (self.options.advise)(&crate::Advice::Adopt { kept })
@@ -428,7 +429,7 @@ impl Engine<'_> {
         let recheck = match &target {
             Some(target) => {
                 (action != Action::Replace || !decided.delete_first)
-                    && (target.observed.is_some()
+                    && (target.observed().is_some()
                         || decided.takes.recheck
                         || !decided.takes.is_empty())
             }
@@ -472,6 +473,9 @@ impl Engine<'_> {
         let since = self.started(resource, action);
         let (transition, attrs) = match &target {
             Some(target) => {
+                let ours = target
+                    .observed()
+                    .filter(|found| found.verdict == Verdict::Ours);
                 let generation = Attempt {
                     secret_inputs: resource.secret_inputs(),
                     instance: instance.to_owned(),
@@ -480,15 +484,11 @@ impl Engine<'_> {
                     destination: planned.destination.clone(),
                     version: provider.version(),
                     inputs: sealed.clone(),
-                    attrs: target
-                        .observed
-                        .as_ref()
-                        .filter(|found| found.is_ours())
-                        .map(|found| found.attrs.clone()),
+                    attrs: ours.map(|found| found.attrs.clone()),
                     upstream: upstream.clone(),
                 };
                 let attrs = (decided.adoption.as_ref())
-                    .or_else(|| target.observed.as_ref().map(|found| &found.attrs));
+                    .or_else(|| target.observed().map(|found| &found.attrs));
                 let intent = self.intent(action, resource, row.as_ref(), generation, delete_first);
                 (intent, attrs)
             }
@@ -522,6 +522,7 @@ impl Engine<'_> {
                         inputs: &inputs,
                         prior,
                         attrs,
+                        expected: target.as_ref().and_then(|target| target.expected()),
                     },
                 )
             })

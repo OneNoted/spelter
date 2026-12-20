@@ -618,6 +618,7 @@ pub struct WorkerProps {
     pub subrequests: Option<u32>,
 }
 
+pub(crate) const TYPE: &str = "Cloudflare.Worker";
 pub(crate) const DELIVERY_FIELD: &str = "@trigger";
 const HANDLER_FIELD: &str = "@handler";
 
@@ -625,7 +626,7 @@ impl<B> Resource for Worker<B>
 where
     B: Bindings<Worker>,
 {
-    const TYPE: &'static str = "Cloudflare.Worker";
+    const TYPE: &'static str = TYPE;
     const ORIGIN: &'static str = env!("CARGO_PKG_NAME");
     type Props = WorkerProps;
     type Secrets = ();

@@ -263,13 +263,22 @@ impl Provider<Access> for Issuer {
     async fn observe(&self, req: Observe<'_, Access>) -> Result<Option<Found<PublicIssued>>> {
         let issued = self.0.lock().unwrap();
         Ok(issued.clone().map(|value| {
-            if req.identity.instance == value.owner
-                && req.attrs.is_none_or(|a| a.owner == value.owner)
-            {
-                Found::ours(value)
-            } else {
-                Found::foreign(value)
-            }
+            let evidence = spelter::Evidence {
+                mark: spelter::Mark {
+                    instance: Some(value.owner.clone()),
+                    ..spelter::Mark::default()
+                },
+                writes: spelter::Marks {
+                    instance: true,
+                    ..spelter::Marks::NONE
+                },
+                recorded: match req.attrs {
+                    Some(a) if a.owner != value.owner => spelter::AsRecorded::Different,
+                    _ => spelter::AsRecorded::Unknown,
+                },
+                ..spelter::Evidence::default()
+            };
+            Found::new(value, evidence)
         }))
     }
 
@@ -1715,11 +1724,18 @@ impl Provider<AccountKey> for Keyring {
                     id: format!("public-{owner}"),
                     owner: owner.clone(),
                 };
-                if owner == req.identity.instance {
-                    Found::ours(attrs)
-                } else {
-                    Found::foreign(attrs)
-                }
+                let evidence = spelter::Evidence {
+                    mark: spelter::Mark {
+                        instance: Some(owner.clone()),
+                        ..spelter::Mark::default()
+                    },
+                    writes: spelter::Marks {
+                        instance: true,
+                        ..spelter::Marks::NONE
+                    },
+                    ..spelter::Evidence::default()
+                };
+                Found::new(attrs, evidence)
             }))
     }
 

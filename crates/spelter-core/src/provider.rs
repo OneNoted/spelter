@@ -113,60 +113,13 @@ pub struct Observe<'a> {
     pub attrs: Option<&'a Value>,
 }
 
-/// What [`Provider::observe`] found.
+/// What [`Provider::observe`] found: the object, and what it says about
+/// who holds it. The engine decides from that with [`crate::judge`].
 #[derive(Clone, Debug)]
 pub struct Observed {
     /// The resource's attributes as they are now.
     pub attrs: Value,
-    /// Who holds it, as far as the object itself says.
-    pub holder: Holder,
-}
-
-impl Observed {
-    /// An object the requested generation holds.
-    pub fn ours(attrs: Value) -> Self {
-        Self {
-            attrs,
-            holder: Holder::Ours,
-        }
-    }
-
-    /// An object nobody Spelter knows of holds.
-    pub fn foreign(attrs: Value) -> Self {
-        Self {
-            attrs,
-            holder: Holder::Foreign,
-        }
-    }
-
-    /// Whether the requested generation holds it.
-    pub fn is_ours(&self) -> bool {
-        self.holder == Holder::Ours
-    }
-}
-
-/// Who holds an object that a provider found, as far as the object says.
-///
-/// A provider reports what it can read from the object. The engine, which
-/// has the state rows, decides the rest: whether another generation belongs
-/// to another resource of the stage, or to none, so that this stack let the
-/// object go. A provider that can only tell "mine or not" answers
-/// [`Holder::Ours`] or [`Holder::Foreign`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Holder {
-    /// The generation the request named.
-    Ours,
-    /// Another generation of this stack and stage, by its instance, with
-    /// evidence the provider trusts that Spelter wrote it: a mark that a
-    /// person can copy onto another object is not enough.
-    Generation(String),
-    /// Nobody Spelter knows of: made by hand, by another tool, or carrying
-    /// marks the provider cannot verify. Adoption takes it over.
-    Foreign,
-    /// Someone who must not be displaced, with adoption or without, such
-    /// as another stack's live object. The words finish "it is held by
-    /// ...": "stack shop, stage prod".
-    Claimed(String),
+    pub evidence: crate::Evidence,
 }
 
 /// A request for recent application logs or an ongoing stream. History
@@ -295,6 +248,9 @@ pub struct Apply<'a> {
     pub prior: Option<Prior<'a>>,
     /// The attributes last reported or observed for this instance, if any.
     pub attrs: Option<&'a Value>,
+    /// What the engine found on the object when it decided to write, if it
+    /// found one: the write may go to it as it was. See [`crate::may_write`].
+    pub expected: Option<&'a crate::Evidence>,
 }
 
 /// Why the engine deletes one generation of a resource.
@@ -324,6 +280,9 @@ pub struct Delete<'a> {
     /// The attributes last reported for it. Missing if the create was
     /// never confirmed, so deleting must not depend on them.
     pub attrs: Option<&'a Value>,
+    /// What the engine found on the object when it decided to delete it.
+    /// See [`crate::may_write`].
+    pub expected: Option<&'a crate::Evidence>,
 }
 
 /// What the service deletes along with a generation, besides the object

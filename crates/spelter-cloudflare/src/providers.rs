@@ -147,10 +147,8 @@ async fn local_plan<R: Standing>(request: Planning<'_, R>) -> Result<Forecast<R>
 
 fn local_observe<R: Standing>(request: Observe<'_, R>) -> Result<Option<Found<PublicAttrs<R>>>> {
     if R::LOOKUP {
-        return Ok(Some(Found::foreign(R::local_attrs(
-            request.identity,
-            request.props,
-        ))));
+        let attrs = R::local_attrs(request.identity, request.props);
+        return Ok(Some(Found::new(attrs, spelter::Evidence::default())));
     }
     local::observe(R::KIND, request.identity)
 }
@@ -434,7 +432,10 @@ impl<B: Bindings<Worker>> Provider<Worker<B>> for Cloudflare {
             return Ok(None);
         };
         let config = local::worker_config(&std::path::absolute(local::root())?, &name);
-        let ours = on_disk.name.as_deref() == Some(name.as_str());
+        let evidence = spelter::Evidence {
+            named_for_instance: on_disk.name.as_deref() == Some(name.as_str()),
+            ..spelter::Evidence::default()
+        };
         let attrs = WorkerAttrs {
             service: crate::remote::service_name(&name, request.props),
             owner: crate::remote::owner_tag(request.identity),
@@ -447,11 +448,7 @@ impl<B: Bindings<Worker>> Provider<Worker<B>> for Cloudflare {
             public: request.props.public,
             fixtures: on_disk.fixtures,
         };
-        Ok(Some(if ours {
-            Found::ours(attrs)
-        } else {
-            Found::foreign(attrs)
-        }))
+        Ok(Some(Found::new(attrs, evidence)))
     }
 
     async fn apply(&self, request: Apply<'_, Worker<B>>) -> Result<WorkerAttrs> {
@@ -464,6 +461,7 @@ impl<B: Bindings<Worker>> Provider<Worker<B>> for Cloudflare {
                     allow,
                     &secrets,
                     request.changes.given(),
+                    |evidence| request.may_write(evidence),
                 )
                 .await;
         }
@@ -485,7 +483,8 @@ impl<B: Bindings<Worker>> Provider<Worker<B>> for Cloudflare {
 
     async fn delete(&self, request: Delete<'_, Worker<B>>) -> Result<()> {
         if !self.is_local() {
-            return self.worker_delete(request.identity).await;
+            let may_write = |evidence: &spelter::Evidence| request.may_write(evidence);
+            return self.worker_delete(request.identity, may_write).await;
         }
         LocalWorker::delete(&local::name(request.identity))
     }

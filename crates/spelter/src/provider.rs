@@ -78,37 +78,19 @@ pub struct Observe<'a, R: Resource> {
 }
 
 /// What [`Provider::observe`] found in the cloud: the object's attributes,
-/// and who holds it, as far as the object says.
-///
-/// Most providers can tell only "mine or not", and say it with
-/// [`Found::ours`] or [`Found::foreign`]. One that can tell more names the
-/// [`Holder`](spelter_core::Holder): another generation of this stack and
-/// stage, or a holder that must not be displaced. The engine decides from
-/// its state what that means and words the refusal.
+/// and what the object says about who holds it. Report facts only; the
+/// engine decides from them with [`judge`](crate::judge).
 #[derive(Clone, Debug)]
 pub struct Found<A> {
     /// The object's attributes as they are now.
     pub attrs: A,
-    /// Who holds it.
-    pub holder: spelter_core::Holder,
+    pub evidence: spelter_core::Evidence,
 }
 
 impl<A> Found<A> {
-    /// An object the requested generation holds.
-    pub fn ours(attrs: A) -> Self {
-        Found {
-            attrs,
-            holder: spelter_core::Holder::Ours,
-        }
-    }
-
-    /// An object this stack did not create. The engine refuses to take it
-    /// over unless adoption was asked for.
-    pub fn foreign(attrs: A) -> Self {
-        Found {
-            attrs,
-            holder: spelter_core::Holder::Foreign,
-        }
+    /// An object and what it says about who holds it.
+    pub fn new(attrs: A, evidence: spelter_core::Evidence) -> Self {
+        Found { attrs, evidence }
     }
 }
 
@@ -321,6 +303,9 @@ pub struct Apply<'a, R: Resource> {
     pub prior: Option<Prior<'a, R>>,
     /// The attributes last reported or observed for this instance, if any.
     pub attrs: Option<&'a PublicAttrs<R>>,
+    /// What the engine found on the object when it decided to write, if it
+    /// found one. Check the object again with [`may_write`](crate::may_write).
+    pub expected: Option<&'a spelter_core::Evidence>,
     /// Which props differ from `prior`.
     pub changes: &'a Changes,
 }
@@ -337,6 +322,39 @@ pub struct Delete<'a, R: Resource> {
     /// The attributes last reported for it. Missing if its create was
     /// never confirmed: deleting must not depend on them.
     pub attrs: Option<&'a PublicAttrs<R>>,
+    /// What the engine found on the object when it decided to delete it.
+    /// Check the object again with [`may_write`](crate::may_write).
+    pub expected: Option<&'a spelter_core::Evidence>,
+}
+
+impl<R: Resource> Apply<'_, R> {
+    /// Whether this write may go to the object `fresh` describes, read just
+    /// before the write. See [`may_write`](crate::may_write).
+    pub fn may_write(&self, fresh: &spelter_core::Evidence) -> bool {
+        self.may_write_under(fresh, None)
+    }
+
+    /// [`Apply::may_write`], for an object whose parent the provider knows
+    /// is, or is not, the one its declaration names.
+    pub fn may_write_under(&self, fresh: &spelter_core::Evidence, parent: Option<bool>) -> bool {
+        let confirmed = self.attrs.is_some();
+        spelter_core::may_write(fresh, self.expected, self.identity, confirmed, parent)
+    }
+}
+
+impl<R: Resource> Delete<'_, R> {
+    /// Whether this deletion may go to the object `fresh` describes, read
+    /// just before it. See [`may_write`](crate::may_write).
+    pub fn may_write(&self, fresh: &spelter_core::Evidence) -> bool {
+        self.may_write_under(fresh, None)
+    }
+
+    /// [`Delete::may_write`], for an object whose parent the provider knows
+    /// is, or is not, the one its declaration names.
+    pub fn may_write_under(&self, fresh: &spelter_core::Evidence, parent: Option<bool>) -> bool {
+        let confirmed = self.attrs.is_some();
+        spelter_core::may_write(fresh, self.expected, self.identity, confirmed, parent)
+    }
 }
 
 /// The lifecycle of one kind of resource.

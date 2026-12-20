@@ -271,6 +271,7 @@ impl<R: Resource> spelter_core::Provider for Typed<R> {
                     identity: request.identity,
                     props: &props,
                     attrs: known.as_ref(),
+                    expected: request.expected,
                 })
                 .await
         })
@@ -305,12 +306,12 @@ impl<R: Resource> spelter_core::Provider for Typed<R> {
                 props: &props,
                 attrs: known.as_ref(),
             };
-            let Some(Found { attrs, holder }) = self.provider.observe(observe()).await? else {
+            let Some(Found { attrs, evidence }) = self.provider.observe(observe()).await? else {
                 return Ok(None);
             };
             Ok(Some(spelter_core::Observed {
                 attrs: observed::<R>(attrs, request.attrs)?,
-                holder,
+                evidence,
             }))
         })
     }
@@ -441,6 +442,7 @@ impl<R: Resource> spelter_core::Provider for Typed<R> {
                         given,
                     }),
                     attrs: known.as_ref(),
+                    expected: request.expected,
                     changes: &changes,
                 })
                 .await?;
@@ -458,6 +460,7 @@ impl<R: Resource> spelter_core::Provider for Typed<R> {
                     identity: request.identity,
                     props: &props,
                     attrs: known.as_ref(),
+                    expected: request.expected,
                 })
                 .await
         })
