@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -172,17 +170,6 @@ pub async fn granted(iam: &aws_sdk_iam::Client, role: &str) -> BTreeSet<(String,
         }
     }
     pairs
-}
-
-pub async fn managed_logging(iam: &aws_sdk_iam::Client, role: &str) -> Result<bool> {
-    let attached = iam
-        .list_attached_role_policies()
-        .role_name(role)
-        .send()
-        .await?;
-    Ok(attached.attached_policies().iter().any(|p| {
-        p.policy_arn() == Some("arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole")
-    }))
 }
 
 // IAM percent-encodes the policy document in GetRolePolicy responses.

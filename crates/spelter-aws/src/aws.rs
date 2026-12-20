@@ -108,16 +108,11 @@ impl Aws {
     #[cfg(not(spelter_function))]
     pub(crate) async fn destination_id(&self) -> Result<Option<String>> {
         let id = self.identity().await?;
-        let mut destination = format!("{}:{}:{}", id.partition, id.account_id, id.region);
-        if let Some(endpoint) = self.config().await.endpoint_url() {
-            use sha2::{Digest, Sha256};
-            use std::fmt::Write;
-            destination.push(':');
-            for byte in Sha256::digest(endpoint.as_bytes()) {
-                write!(destination, "{byte:02x}").unwrap();
-            }
-        }
-        Ok(Some(destination))
+        let place = format!("{}:{}:{}", id.partition, id.account_id, id.region);
+        Ok(Some(match self.config().await.endpoint_url() {
+            Some(endpoint) => format!("{place}:{}", endpoint_fingerprint(endpoint)),
+            None => place,
+        }))
     }
 
     /// Verify the caller and report the account, region and endpoint
@@ -354,6 +349,11 @@ where
             Error::new(kind, message)
         }
     }
+}
+
+#[cfg(not(spelter_function))]
+fn endpoint_fingerprint(endpoint: &str) -> String {
+    spelter::Artifact::content_digest(endpoint)
 }
 
 #[cfg(test)]

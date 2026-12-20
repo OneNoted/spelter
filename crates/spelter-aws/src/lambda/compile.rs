@@ -108,7 +108,7 @@ async fn compile(
     bin: &str,
     architecture: Architecture,
     tool: Tool,
-) -> Result<PathBuf> {
+) -> Result<Vec<u8>> {
     let triple = match architecture {
         Architecture::X86_64 => "x86_64-unknown-linux-gnu",
         Architecture::Arm64 => "aarch64-unknown-linux-gnu",
@@ -153,7 +153,21 @@ async fn compile(
             "building `{bin}` for {triple} failed; the compiler output is above"
         )));
     }
-    Ok(executable)
+    let bytes = read_executable(&executable).await?;
+    if carries_the_deployer(&bytes) {
+        return Err(Error::msg(format!(
+            "{} was built with the deployer inside it, so `{}` did not reach the compiler. cargo takes compiler flags from one place only: if you set `target.<triple>.rustflags` for the function's target, add the flag there",
+            executable.display(),
+            spelter::RUNTIME_FLAGS.join(" ")
+        )));
+    }
+    Ok(bytes)
+}
+
+async fn read_executable(path: &Path) -> Result<Vec<u8>> {
+    tokio::fs::read(path)
+        .await
+        .with_context(|| format!("reading the built function {}", path.display()))
 }
 
 const DEPLOYER: &[u8] = spelter::DEPLOYER.as_bytes();
@@ -181,11 +195,9 @@ tokio::task_local! {
 }
 
 async fn build(build: &Build, architecture: Architecture) -> Result<CodeArtifact> {
-    if let Ok(path) = LOCAL_BOOTSTRAP.try_with(Clone::clone) {
-        return package(&path, false).await;
-    }
-    let executable = match &build.prebuilt {
-        Some(executable) => executable.clone(),
+    let given = LOCAL_BOOTSTRAP.try_with(Clone::clone).ok();
+    let executable = match given.as_ref().or(build.prebuilt.as_ref()) {
+        Some(executable) => read_executable(executable).await?,
         None => {
             let manifest_dir = match &build.manifest_dir {
                 Some(directory) => directory.clone(),
@@ -198,10 +210,7 @@ async fn build(build: &Build, architecture: Architecture) -> Result<CodeArtifact
                 Some(bin) => bin.clone(),
                 None => std::env::current_exe()
                     .ok()
-                    .and_then(|path| {
-                        path.file_stem()
-                            .map(|stem| stem.to_string_lossy().into_owned())
-                    })
+                    .and_then(|path| Some(path.file_stem()?.to_string_lossy().into_owned()))
                     .ok_or_else(|| {
                         Error::msg("could not determine the name of the running binary")
                     })?,
@@ -210,20 +219,10 @@ async fn build(build: &Build, architecture: Architecture) -> Result<CodeArtifact
             compile(&manifest_dir, &bin, architecture, tool).await?
         }
     };
-    package(&executable, build.prebuilt.is_none()).await
+    package(executable).await
 }
 
-async fn package(executable: &Path, built: bool) -> Result<CodeArtifact> {
-    let bytes = tokio::fs::read(executable)
-        .await
-        .with_context(|| format!("reading the built function {}", executable.display()))?;
-    if built && carries_the_deployer(&bytes) {
-        return Err(Error::msg(format!(
-            "{} was built with the deployer inside it, so `{}` did not reach the compiler. cargo takes compiler flags from one place only: if you set `target.<triple>.rustflags` for the function's target, add the flag there",
-            executable.display(),
-            spelter::RUNTIME_FLAGS.join(" ")
-        )));
-    }
+async fn package(bytes: Vec<u8>) -> Result<CodeArtifact> {
     let zipped = tokio::task::spawn_blocking(move || zip_bootstrap(&bytes))
         .await
         .map_err(|error| Error::msg(format!("zipping the function failed: {error}")))??;

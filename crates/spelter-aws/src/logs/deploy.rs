@@ -91,41 +91,31 @@ enum Owner {
     Other,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum Evidence {
-    Is(Owner),
-    /// Lambda makes a function's group when the function first logs, and
-    /// tags nothing it makes.
-    MadeByLambda,
-}
-
 fn evidence(
     identity: Identity<'_>,
     function: Option<&str>,
     recorded: bool,
     tags: &HashMap<String, String>,
-) -> Evidence {
+) -> Owner {
     let tag = |key: &str| tags.get(key).map(String::as_str);
     match tag(ownership::INSTANCE) {
-        Some(tagged) if tagged == identity.instance => return Evidence::Is(Owner::This),
-        Some(_) => return Evidence::Is(Owner::Other),
+        Some(tagged) if tagged == identity.instance => return Owner::This,
+        Some(_) => return Owner::Other,
         None => {}
     }
     let Some(function) = function else {
-        return Evidence::Is(if ownership::owns(identity, recorded, tag) {
+        return if ownership::owns(identity, recorded, tag) {
             Owner::This
         } else {
             Owner::Other
-        });
+        };
     };
     match tag(MADE_FOR) {
-        Some(made_for) if made_for == function => {
-            Evidence::Is(if recorded { Owner::This } else { Owner::Made })
-        }
-        Some(_) => Evidence::Is(Owner::Other),
-        None if recorded => Evidence::Is(Owner::This),
-        None if tags.is_empty() => Evidence::MadeByLambda,
-        None => Evidence::Is(Owner::Other),
+        Some(made_for) if made_for == function && recorded => Owner::This,
+        Some(made_for) if made_for == function => Owner::Made,
+        Some(_) => Owner::Other,
+        None if recorded => Owner::This,
+        None => Owner::Other,
     }
 }
 
@@ -176,18 +166,18 @@ async fn owner(
         return Ok(Some(claim));
     }
     let function = props.function.as_deref();
-    let evidence = evidence(identity, function, recorded, tags);
-    let ours = match evidence {
-        Evidence::Is(Owner::This) => true,
-        Evidence::Is(Owner::Other) => false,
-        Evidence::Is(Owner::Made) | Evidence::MadeByLambda => {
-            this_stacks_function(aws.config().await, identity, function.unwrap_or_default()).await?
+    Ok(match evidence(identity, function, recorded, tags) {
+        Owner::This => Some(Holder::Ours),
+        Owner::Other => Some(Holder::Foreign),
+        Owner::Made => {
+            let made = function.unwrap_or_default();
+            if this_stacks_function(aws.config().await, identity, made).await? {
+                None
+            } else {
+                Some(Holder::Foreign)
+            }
         }
-    };
-    if ours && evidence == Evidence::Is(Owner::Made) {
-        return Ok(None);
-    }
-    Ok(Some(if ours { Holder::Ours } else { Holder::Foreign }))
+    })
 }
 
 fn unclaimed(function: &str, tags: &HashMap<String, String>) -> bool {
@@ -199,10 +189,7 @@ fn unclaimed(function: &str, tags: &HashMap<String, String>) -> bool {
         naming_id: None,
     };
     !tags.contains_key(ownership::INSTANCE)
-        && matches!(
-            evidence(nobody, Some(function), false, tags),
-            Evidence::Is(Owner::Made) | Evidence::MadeByLambda
-        )
+        && evidence(nobody, Some(function), false, tags) == Owner::Made
 }
 
 pub(crate) async fn delete_unclaimed(
@@ -402,7 +389,7 @@ impl Provider<Group> for Aws {
 
 #[cfg(test)]
 mod tests {
-    use super::{Evidence, GroupProps, MADE_FOR, Owner, check, evidence, unclaimed};
+    use super::{GroupProps, MADE_FOR, Owner, check, evidence, unclaimed};
     use crate::ownership::INSTANCE;
     use spelter::Identity;
     use std::collections::HashMap;
@@ -415,7 +402,6 @@ mod tests {
                 .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
                 .collect()
         };
-        let is = Evidence::Is;
         let i1 = Identity {
             stack: "notes",
             stage: "test",
@@ -431,28 +417,28 @@ mod tests {
         let none = tags(&[]);
         let foreign = tags(&[("team", "audit")]);
         for recorded in [false, true] {
-            assert_eq!(evidence(i1, function, recorded, &ours), is(Owner::This));
-            assert_eq!(evidence(i1, None, recorded, &ours), is(Owner::This));
-            assert_eq!(evidence(i1, function, recorded, &theirs), is(Owner::Other));
-            assert_eq!(evidence(i1, None, recorded, &theirs), is(Owner::Other));
+            assert_eq!(evidence(i1, function, recorded, &ours), Owner::This);
+            assert_eq!(evidence(i1, None, recorded, &ours), Owner::This);
+            assert_eq!(evidence(i1, function, recorded, &theirs), Owner::Other);
+            assert_eq!(evidence(i1, None, recorded, &theirs), Owner::Other);
             assert_eq!(
                 evidence(i1, function, recorded, &made_for_other),
-                is(Owner::Other)
+                Owner::Other
             );
         }
-        assert_eq!(evidence(i1, function, false, &made), is(Owner::Made));
-        assert_eq!(evidence(i1, function, true, &made), is(Owner::This));
-        assert_eq!(evidence(i1, function, false, &none), Evidence::MadeByLambda);
-        assert_eq!(evidence(i1, function, true, &none), is(Owner::This));
-        assert_eq!(evidence(i1, function, false, &foreign), is(Owner::Other));
-        assert_eq!(evidence(i1, None, true, &none), is(Owner::Other));
+        assert_eq!(evidence(i1, function, false, &made), Owner::Made);
+        assert_eq!(evidence(i1, function, true, &made), Owner::This);
+        assert_eq!(evidence(i1, function, false, &none), Owner::Other);
+        assert_eq!(evidence(i1, function, true, &none), Owner::This);
+        assert_eq!(evidence(i1, function, false, &foreign), Owner::Other);
+        assert_eq!(evidence(i1, None, true, &none), Owner::Other);
         let labelled = tags(&[
             ("spelter:stack", "notes"),
             ("spelter:stage", "test"),
             ("spelter:id", "ApiLogs"),
         ]);
-        assert_eq!(evidence(i1, None, true, &labelled), is(Owner::This));
-        assert_eq!(evidence(i1, None, false, &labelled), is(Owner::Other));
+        assert_eq!(evidence(i1, None, true, &labelled), Owner::This);
+        assert_eq!(evidence(i1, None, false, &labelled), Owner::Other);
     }
 
     #[test]
@@ -464,7 +450,7 @@ mod tests {
                 .collect()
         };
         assert!(unclaimed("api-abc", &tags(&[(MADE_FOR, "api-abc")])));
-        assert!(unclaimed("api-abc", &tags(&[])));
+        assert!(!unclaimed("api-abc", &tags(&[])));
         assert!(!unclaimed("api-abc", &tags(&[(INSTANCE, "i1")])));
         assert!(!unclaimed(
             "api-abc",

@@ -8,8 +8,10 @@ use aws_sdk_ssm::types::ResourceTypeForTagging;
 pub(super) struct Components {
     pub function: Option<FunctionConfiguration>,
     pub role: Option<String>,
-    pub parameter: bool,
+    pub parameter: Option<OwnedParameter>,
 }
+
+pub(super) struct OwnedParameter(());
 
 /// Lambda's default log group name.
 pub(crate) fn log_group_name(function: &str) -> String {
@@ -89,7 +91,11 @@ async fn role(
     Ok(Some(role.arn().into()))
 }
 
-async fn parameter(config: &aws_config::SdkConfig, name: &str, instance: &str) -> Result<bool> {
+async fn parameter(
+    config: &aws_config::SdkConfig,
+    name: &str,
+    instance: &str,
+) -> Result<Option<OwnedParameter>> {
     let ssm = aws_sdk_ssm::Client::new(config);
     let parameter = secrets_parameter(name);
     let response = match ssm
@@ -101,7 +107,7 @@ async fn parameter(config: &aws_config::SdkConfig, name: &str, instance: &str) -
     {
         Ok(found) => found,
         Err(error) if is_missing(&error) || code(&error) == Some("InvalidResourceId") => {
-            return Ok(false);
+            return Ok(None);
         }
         Err(error) => {
             return Err(describe(&error).context(format!("checking ownership of {parameter}")));
@@ -114,5 +120,5 @@ async fn parameter(config: &aws_config::SdkConfig, name: &str, instance: &str) -
     {
         return Err(conflict("parameter", &parameter));
     }
-    Ok(true)
+    Ok(Some(OwnedParameter(())))
 }

@@ -442,68 +442,6 @@ def verify_log_group(function, row):
     require("spelter:instance" in tags, f"Log group {group} is not tagged as the stack's")
 
 
-def upgrade(previous, cli_binary):
-    if subprocess.run(["git", "cat-file", "-e", previous + "^{commit}"], cwd=ROOT,
-                      capture_output=True).returncode:
-        print(f"Skipped the upgrade from {previous}: this clone does not have it. "
-              f"Fetch it, for example with git fetch --unshallow.", flush=True)
-        return
-    tree = ROOT / "target" / f"upgrade-{previous}"
-    if not (tree / "target/debug/jobs").exists():
-        tree.mkdir(parents=True, exist_ok=True)
-        archive = subprocess.Popen(["git", "archive", previous], cwd=ROOT, stdout=subprocess.PIPE)
-        subprocess.run(["tar", "-x", "-C", str(tree)], stdin=archive.stdout, check=True)
-        require(archive.wait() == 0, f"git archive {previous} failed")
-        subprocess.run(["cargo", "build", "--locked", "-p", "notes", "-p", "jobs"], cwd=tree,
-                       env=dict(os.environ, CARGO_TARGET_DIR=str(tree / "target")), check=True)
-
-    result = subprocess.run(
-        ["cargo", "test", "--locked", "-p", "notes", "--test", "upgrade", "--", "--ignored",
-         "--nocapture"],
-        env=dict(os.environ, SPELTER_PRE_ALIAS=str(tree)), check=True, stdout=subprocess.PIPE,
-        text=True,
-    )
-    print(result.stdout, flush=True)
-    require("1 passed" in result.stdout, "The upgrade test did not run")
-    result = subprocess.run(
-        ["cargo", "test", "--locked", "-p", "jobs", "--test", "upgrade", "--", "--ignored",
-         "--nocapture"],
-        env=dict(os.environ, SPELTER_PRE_ALIAS=str(tree)), check=True, stdout=subprocess.PIPE,
-        text=True,
-    )
-    print(result.stdout, flush=True)
-    require("2 passed" in result.stdout, "The Jobs upgrade tests did not run")
-
-    stage = "upgrade_" + secrets.token_hex(4)
-    env = dict(os.environ, SPELTER_STAGE=stage)
-    subprocess.run([tree / "target/debug/jobs", "deploy", "--yes"], check=True,
-                   env=dict(env, CARGO_MANIFEST_DIR=str(tree / "examples/jobs")))
-    before = {name: row["current"]["attrs"] for name, row in
-              cli_binary("jobs", env, "state", "export")["rows"].items()}
-    require(not before["Consume"]["arn"].endswith(":live"), "The earlier program used an alias")
-    resources = {}
-    try:
-        plan = cli_binary("jobs", env, "plan", "--json")
-        actions = {c["id"]: c["action"] for c in plan["changes"]}
-        print(f"Upgrading jobs plans {actions}", flush=True)
-        require(actions.get("ConsumeSubscription") == "update",
-                "The queue's mapping must be moved to the alias in place")
-        cli_binary("jobs", env, "deploy", "--yes")
-        rows = cli_binary("jobs", env, "state", "export")["rows"]
-        resources = {name: row["current"]["attrs"] for name, row in rows.items()}
-        for name in ("Publish", "Submit", "Consume"):
-            verify_package(resources[name])
-            verify_log_group(resources[name], rows.get(name + "Logs"))
-        check_jobs(resources, False)
-        changes = cli_binary("jobs", env, "plan", "--json")["changes"]
-        pending = [(c["id"], c["action"]) for c in changes if c["action"] != "noop" or c["leftovers"]]
-        require(not pending, f"The upgraded jobs did not converge: {pending}")
-    finally:
-        cli_binary("jobs", env, "destroy", "--yes")
-        verify_absent(resources or before)
-    print(f"Upgraded notes and jobs deployed by {previous}.", flush=True)
-
-
 def has_group(group):
     response = aws("logs", "describe-log-groups", "--log-group-name-prefix", group)
     return any(g["logGroupName"] == group for g in response["logGroups"])
@@ -515,11 +453,6 @@ def main():
     target.add_argument("--emulator", action="store_true")
     target.add_argument("--profile", help="AWS profile for a disposable live deployment")
     parser.add_argument("--region")
-    parser.add_argument(
-        "--upgrade-from", default="5607f64", metavar="COMMIT",
-        help="with --emulator, also upgrade deployments the program at COMMIT made "
-             "(default: the last before aliases); 'none' skips it",
-    )
     args = parser.parse_args()
     os.chdir(ROOT)
     if args.emulator:
@@ -556,20 +489,6 @@ def main():
     subprocess.run(["cargo", "build", "--locked", "-p", "notes", "-p", "jobs"], check=True)
     for package in ("notes", "jobs"):
         exercise(package, not args.emulator)
-    if args.emulator and args.upgrade_from != "none":
-        target = json.loads(
-            subprocess.check_output(["cargo", "metadata", "--no-deps", "--format-version", "1"])
-        )["target_directory"]
-
-        def cli_binary(package, env, *command):
-            env = dict(env, CARGO_MANIFEST_DIR=str(ROOT / "examples" / package))
-            output = subprocess.run([Path(target) / "debug" / package, *command], env=env,
-                                    check=True, text=True, stdout=subprocess.PIPE).stdout
-            if command[0] == "state" or "--json" in command:
-                return json.loads(output)
-            return output
-
-        upgrade(args.upgrade_from, cli_binary)
 
 
 if __name__ == "__main__":

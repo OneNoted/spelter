@@ -5,9 +5,8 @@ use std::sync::Arc;
 
 use aws_config::{BehaviorVersion, SdkConfig};
 use lambda_http::Request;
-use lambda_runtime::Diagnostic;
 use serde::{Deserialize, Serialize};
-use spelter::futures::future::{BoxFuture, LocalBoxFuture};
+use spelter::futures::future::LocalBoxFuture;
 use spelter::prelude::*;
 use spelter::{
     Data, Declaration, Error, Given, Grant, Host, Run, SecretSource, SecretValue, Var, Variable,
@@ -295,10 +294,10 @@ impl Function {
         O: Answer<E, R>,
     {
         let handler = Arc::new(handler);
-        let respond: Respond<B, E, E::Out> = Arc::new(responder(move |given: &B, event: E| {
+        let respond: Respond<B, E, E::Out> = Arc::new(move |given: &B, event: E| {
             let handler = handler.clone();
             Box::pin(async move { (*handler)(given, event).await.answer().await })
-        }));
+        });
         Function {
             declaration: self.declaration,
             build: self.build,
@@ -310,13 +309,6 @@ impl Function {
             event: PhantomData,
         }
     }
-}
-
-fn responder<B, E, O, C>(respond: C) -> C
-where
-    C: for<'a> Fn(&'a B, E) -> BoxFuture<'a, std::result::Result<O, Diagnostic>>,
-{
-    respond
 }
 
 /// A capability asks a Lambda function's role to allow an IAM statement,

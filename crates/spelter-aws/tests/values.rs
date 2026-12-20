@@ -158,23 +158,21 @@ vars! {
 }
 
 #[derive(Bindings)]
-#[allow(dead_code)]
 pub struct PathDeps {
     path: Var<Path>,
 }
 
 #[derive(Bindings)]
-#[allow(dead_code)]
 pub struct PreloadDeps {
     preload: Var<LdPreload>,
 }
 
-async fn path(_: &PathDeps, _: String) -> Result<String> {
-    Ok(String::new())
+async fn path(deps: &PathDeps, _: String) -> Result<String> {
+    Ok(deps.path.to_string())
 }
 
-async fn preload(_: &PreloadDeps, _: String) -> Result<String> {
-    Ok(String::new())
+async fn preload(deps: &PreloadDeps, _: String) -> Result<String> {
+    Ok(deps.preload.to_string())
 }
 
 #[tokio::test]
@@ -208,43 +206,39 @@ vars! {
 }
 
 #[derive(Bindings)]
-#[allow(dead_code)]
 pub struct RustLogDeps {
     value: Var<RustLog>,
 }
 
-async fn rust_log(_: &RustLogDeps, _: String) -> Result<String> {
-    Ok(String::new())
+async fn rust_log(deps: &RustLogDeps, _: String) -> Result<String> {
+    Ok(deps.value.to_string())
 }
 
 #[derive(Bindings)]
-#[allow(dead_code)]
 pub struct CertDeps {
     value: Var<SslCertFile>,
 }
 
-async fn cert(_: &CertDeps, _: String) -> Result<String> {
-    Ok(String::new())
+async fn cert(deps: &CertDeps, _: String) -> Result<String> {
+    Ok(deps.value.to_string())
 }
 
 #[derive(Bindings)]
-#[allow(dead_code)]
 pub struct XrayDeps {
     value: Var<AwsXrayContextMissing>,
 }
 
-async fn xray(_: &XrayDeps, _: String) -> Result<String> {
-    Ok(String::new())
+async fn xray(deps: &XrayDeps, _: String) -> Result<String> {
+    Ok(deps.value.to_string())
 }
 
 #[derive(Bindings)]
-#[allow(dead_code)]
 pub struct StageDeps {
     value: Var<LambdaStage>,
 }
 
-async fn stage(_: &StageDeps, _: String) -> Result<String> {
-    Ok(String::new())
+async fn stage(deps: &StageDeps, _: String) -> Result<String> {
+    Ok(deps.value.to_string())
 }
 
 #[tokio::test]
@@ -391,14 +385,13 @@ mod second {
 }
 
 #[derive(Bindings)]
-#[allow(dead_code)]
 pub struct TwoLimits {
     first: Var<first::Limit>,
     second: Var<second::Limit>,
 }
 
-async fn limits(_: &TwoLimits, _: String) -> Result<String> {
-    Ok(String::new())
+async fn limits(deps: &TwoLimits, _: String) -> Result<String> {
+    Ok(format!("{} {}", *deps.first, *deps.second))
 }
 
 async fn refused_before_anything_is_written(function: fn(&Scope) -> Result<()>) -> String {
@@ -507,23 +500,21 @@ vars! {
 }
 
 #[derive(Bindings)]
-#[allow(dead_code)]
 pub struct LevelDeps {
     level: Var<StartLevel>,
 }
 
 #[derive(Bindings)]
-#[allow(dead_code)]
 pub struct ShoutDeps {
     shout: Var<Shout>,
 }
 
-async fn level(_: &LevelDeps, _: String) -> Result<String> {
-    Ok(String::new())
+async fn level(deps: &LevelDeps, _: String) -> Result<String> {
+    Ok(deps.level.to_string())
 }
 
-async fn shout(_: &ShoutDeps, _: String) -> Result<String> {
-    Ok(String::new())
+async fn shout(deps: &ShoutDeps, _: String) -> Result<String> {
+    Ok(deps.shout.to_string())
 }
 
 #[tokio::test]

@@ -781,12 +781,6 @@ async fn a_destroy_deletes_its_own_mapping_and_leaves_another_of_the_same_queue(
     with_local_bootstrap(left_behind()).await.unwrap();
 }
 
-#[tokio::test]
-#[ignore = "scripts/aws-local --test"]
-async fn a_mapping_pointed_back_at_latest_is_named_and_moved_before_latest_changes() {
-    with_local_bootstrap(pointed_back()).await.unwrap();
-}
-
 fn consumer(state: &MemoryState, memory: u32) -> spelter::App {
     consumer_that(state, memory, false)
 }
@@ -880,26 +874,6 @@ async fn left_behind() {
             .uuid()
             .unwrap()
             .to_owned();
-        if matches!(stage, "wrongid" | "otherqueue") {
-            let plan = consumer(&state, 192)
-                .plan(&options)
-                .await
-                .unwrap()
-                .to_string();
-            let (words, expected) = if stage == "otherqueue" {
-                ("stays on $LATEST", alias.strip_suffix(":live"))
-            } else {
-                ("so this deploy points it at", Some(alias))
-            };
-            assert!(
-                plan.lines()
-                    .any(|line| line.contains(&other) && line.contains(words)),
-                "{plan}"
-            );
-            consumer(&state, 192).deploy(&options).await.unwrap();
-            let found = read_mapping(&client, &other).await;
-            assert_eq!(found.function_arn(), expected);
-        }
         if stage == "otherqueue" {
             iam.delete_role_policy()
                 .role_name(role)
@@ -935,85 +909,6 @@ async fn left_behind() {
             extra.destroy(&options).await.unwrap();
         }
     }
-}
-
-async fn pointed_back() {
-    let config = spelter_aws::emulator::config().await.unwrap();
-    let client = aws_sdk_lambda::Client::new(&config);
-    let state = MemoryState::new();
-    let options = Options::stage("back");
-    let deployment = consumer(&state, 128).deploy(&options).await.unwrap();
-    let uuid = deployment.resources["ConsumeSubscription"]["uuid"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let alias = deployment.resources["Consume"]["arn"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let target = async || {
-        read_mapping(&client, &uuid)
-            .await
-            .function_arn()
-            .unwrap()
-            .to_owned()
-    };
-    assert_eq!(target().await, alias);
-    point_back(&client, &uuid, &alias).await;
-    assert_ne!(target().await, alias);
-
-    let named = |plan: String| {
-        assert!(
-            plan.contains(&format!(
-                "the event source mapping {uuid} from arn:aws:sqs:"
-            )) && plan.contains(&format!(
-                "carries this stage's tags, so this deploy points it at {alias}"
-            )),
-            "{plan}"
-        );
-    };
-    named(
-        consumer(&state, 192)
-            .plan(&options)
-            .await
-            .unwrap()
-            .to_string(),
-    );
-    consumer(&state, 192).deploy(&options).await.unwrap();
-    assert_eq!(target().await, alias);
-
-    point_back(&client, &uuid, &alias).await;
-    assert_ne!(target().await, alias);
-    named(
-        consumer_that(&state, 192, true)
-            .plan(&options)
-            .await
-            .unwrap()
-            .to_string(),
-    );
-    consumer_that(&state, 192, true)
-        .deploy(&options)
-        .await
-        .unwrap();
-    assert_eq!(target().await, alias);
-    point_back(&client, &uuid, &alias).await;
-    let renamed = Stack::new("jobs")
-        .state(state.clone())
-        .program(|cx| async move {
-            use spelter::ResourceExt;
-            cx.add(jobs::Jobs);
-            cx.scope("inbox").add(
-                lambda::Function::new("Read")
-                    .handler(drain)
-                    .memory(256u32)
-                    .renamed_from("/Consume"),
-            );
-            Ok(())
-        });
-    named(renamed.plan(&options).await.unwrap().to_string());
-    renamed.deploy(&options).await.unwrap();
-    assert_eq!(target().await, alias);
-    renamed.destroy(&options).await.unwrap();
 }
 
 async fn read_mapping(
@@ -1289,39 +1184,6 @@ async fn a_subscription_names_the_move_when_only_batch_size_changes() {
 
 #[tokio::test]
 #[ignore = "scripts/aws-local --test"]
-async fn a_recreated_alias_receives_the_mapping() {
-    with_local_bootstrap(async {
-        let config = spelter_aws::emulator::config().await.unwrap();
-        let client = aws_sdk_lambda::Client::new(&config);
-        let state = MemoryState::new();
-        let options = Options::stage("lostalias");
-        let deployment = consumer(&state, 128).deploy(&options).await.unwrap();
-        let uuid = deployment.resources["ConsumeSubscription"]["uuid"]
-            .as_str()
-            .unwrap();
-        let alias = deployment.resources["Consume"]["arn"].as_str().unwrap();
-        point_back(&client, uuid, alias).await;
-        client
-            .delete_alias()
-            .function_name(deployment.resources["Consume"]["name"].as_str().unwrap())
-            .name("live")
-            .send()
-            .await
-            .unwrap();
-        let updated = consumer(&state, 192);
-        updated.deploy(&options).await.unwrap();
-        assert_eq!(
-            read_mapping(&client, uuid).await.function_arn(),
-            Some(alias)
-        );
-        updated.destroy(&options).await.unwrap();
-    })
-    .await
-    .unwrap();
-}
-
-#[tokio::test]
-#[ignore = "scripts/aws-local --test"]
 async fn a_subscription_added_between_renames_keeps_its_mapping() {
     with_local_bootstrap(async {
         use spelter::ResourceExt;
@@ -1362,15 +1224,6 @@ async fn a_subscription_added_between_renames_keeps_its_mapping() {
             .as_str()
             .unwrap();
         let alias = deployed.resources["Second"]["arn"].as_str().unwrap();
-        point_back(&client, uuid, alias).await;
-        let plan = app(3).plan(&options).await.unwrap().to_string();
-        assert!(
-            plan.lines().any(|line| line.contains(uuid)
-                && line.contains(
-                    "reads a queue this function consumes and carries this stage's tags"
-                )),
-            "{plan}"
-        );
         app(3).deploy(&options).await.unwrap();
         assert_eq!(
             read_mapping(&client, uuid).await.function_arn(),
@@ -1384,67 +1237,6 @@ async fn a_subscription_added_between_renames_keeps_its_mapping() {
 
 async fn echo_job(_: &(), job: jobs::Job) -> spelter::Result<String> {
     Ok(job.body)
-}
-
-#[path = "../../notes/tests/kill/mod.rs"]
-mod kill;
-
-#[tokio::test]
-#[ignore = "scripts/aws-local --test"]
-async fn replacing_a_queue_moves_the_old_mapping_despite_environment_drift() {
-    with_local_bootstrap(async {
-        let config = spelter_aws::emulator::config().await.unwrap();
-        let client = aws_sdk_lambda::Client::new(&config);
-        let state = MemoryState::new();
-        let options = Options::stage("oldqueue");
-        let deployed = consumer(&state, 128).deploy(&options).await.unwrap();
-        let uuid = deployed.resources["ConsumeSubscription"]["uuid"]
-            .as_str()
-            .unwrap();
-        let alias = deployed.resources["Consume"]["arn"].as_str().unwrap();
-        point_back(&client, uuid, alias).await;
-        client
-            .update_function_configuration()
-            .function_name(deployed.resources["Consume"]["name"].as_str().unwrap())
-            .environment(
-                aws_sdk_lambda::types::Environment::builder()
-                    .variables("DRIFT", "yes")
-                    .build(),
-            )
-            .send()
-            .await
-            .unwrap();
-        let trace = kill::after(1000, &config);
-        let update = Stack::new("jobs")
-            .state(state)
-            .provide(spelter_aws::Aws::from_config(trace.config.clone()))
-            .program(|cx| async move {
-                cx.add(
-                    lambda::Function::new("Consume")
-                        .handler(brief)
-                        .timeout(10u32),
-                );
-                Ok(())
-            });
-        let plan = update.plan(&options).await.unwrap().to_string();
-        assert!(
-            plan.lines()
-                .any(|line| line.contains(uuid) && line.contains("so this deploy points it at")),
-            "{plan}"
-        );
-        update.deploy(&options).await.unwrap();
-        let calls = trace.seen.lock().unwrap().clone();
-        let mut before_change = calls
-            .iter()
-            .take_while(|op| op.as_str() != "UpdateFunctionConfiguration");
-        assert!(
-            before_change.any(|op| op.starts_with("PUT ") && op.ends_with(uuid)),
-            "{calls:?}"
-        );
-        update.destroy(&options).await.unwrap();
-    })
-    .await
-    .unwrap();
 }
 
 #[tokio::test]

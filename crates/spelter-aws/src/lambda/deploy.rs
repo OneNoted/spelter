@@ -3,12 +3,13 @@ mod logs;
 mod release;
 
 pub(crate) use components::log_group_name;
-pub(crate) use release::ALIAS;
+use release::ALIAS;
 
 use crate::ownership::INSTANCE;
-use components::Components;
+use components::{Components, OwnedParameter};
 use release::{Draining, LONGEST_TIMEOUT};
 use std::collections::{BTreeMap, HashMap};
+use std::time::{Duration, SystemTime};
 
 use aws_sdk_lambda::primitives::Blob;
 use aws_sdk_lambda::types::{
@@ -69,10 +70,6 @@ const URL_ACTION: &str = "lambda:InvokeFunctionUrl";
 const URL_INVOKE_ACTION: &str = "lambda:InvokeFunction";
 const URL_STATEMENT: &str = "FunctionURLAllowPublicAccess";
 const URL_INVOKE_STATEMENT: &str = "FunctionURLInvokeAllowPublicAccess";
-
-fn basic_execution_role(partition: &str) -> String {
-    format!("arn:{partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole")
-}
 
 fn split_allowed(allowed: Vec<Allow>) -> Result<(Vec<Statement>, BTreeMap<String, String>)> {
     let mut statements = Vec::new();
@@ -174,50 +171,6 @@ async fn ensure_log_group(logs: &aws_sdk_cloudwatchlogs::Client, function: &str)
         Ok(_) => Ok(()),
         Err(error) if code(&error) == Some("ResourceAlreadyExistsException") => Ok(()),
         Err(error) => Err(describe(&error).context(format!("creating log group {group}"))),
-    }
-}
-
-async fn has_basic_execution_role(
-    iam: &aws_sdk_iam::Client,
-    role: &str,
-    partition: &str,
-) -> Result<bool> {
-    let policy = basic_execution_role(partition);
-    let attached = iam
-        .list_attached_role_policies()
-        .role_name(role)
-        .send()
-        .await
-        .map_err(|error| {
-            describe(&error).context(format!("reading the policies of role {role}"))
-        })?;
-    Ok(attached
-        .attached_policies()
-        .iter()
-        .any(|p| p.policy_arn() == Some(policy.as_str())))
-}
-
-async fn detach_basic_execution_role(
-    iam: &aws_sdk_iam::Client,
-    role: &str,
-    partition: &str,
-) -> Result<()> {
-    if !has_basic_execution_role(iam, role, partition).await? {
-        return Ok(());
-    }
-    let policy = basic_execution_role(partition);
-    match iam
-        .detach_role_policy()
-        .role_name(role)
-        .policy_arn(policy)
-        .send()
-        .await
-    {
-        Ok(_) => Ok(()),
-        Err(error) if is_missing(&error) => Ok(()),
-        Err(error) => Err(describe(&error).context(format!(
-            "detaching the managed logging policy from role {role}"
-        ))),
     }
 }
 
@@ -407,51 +360,44 @@ async fn sync_secrets(
     function: &str,
     secrets: &BTreeMap<String, serde_json::Value>,
     instance: &str,
-    owned: bool,
+    owned: Option<&OwnedParameter>,
 ) -> Result<Option<i64>> {
     let parameter = secrets_parameter(function);
     if secrets.is_empty() {
         return Ok(None);
     }
     let desired = serde_json::to_string(secrets)?;
-    let live = if owned {
-        let response = ssm
-            .get_parameter()
-            .name(&parameter)
-            .with_decryption(true)
-            .send()
-            .await
-            .map_err(|error| {
-                describe(&error).context(format!("reading the secrets of {function}"))
-            })?;
-        Some(
-            response
-                .parameter
-                .ok_or_else(|| Error::invalid("SSM omitted the parameter"))?,
-        )
-    } else {
-        None
-    };
-    if let Some(live) = &live
-        && live.value() == Some(desired.as_str())
-    {
-        return Ok(Some(live.version()));
-    }
-    let mut store = ssm
+    let store = ssm
         .put_parameter()
         .name(&parameter)
         .description("Secrets of a Lambda function deployed with spelter")
-        .value(desired)
-        .r#type(ParameterType::SecureString)
-        .overwrite(owned);
-    if !owned {
-        store = store.tags(
+        .value(&desired)
+        .r#type(ParameterType::SecureString);
+    let store = match owned {
+        Some(_) => {
+            let live = ssm
+                .get_parameter()
+                .name(&parameter)
+                .with_decryption(true)
+                .send()
+                .await
+                .map_err(|error| {
+                    describe(&error).context(format!("reading the secrets of {function}"))
+                })?
+                .parameter
+                .ok_or_else(|| Error::invalid("SSM omitted the parameter"))?;
+            if live.value() == Some(desired.as_str()) {
+                return Ok(Some(live.version()));
+            }
+            store.overwrite(true)
+        }
+        None => store.overwrite(false).tags(
             aws_sdk_ssm::types::Tag::builder()
                 .key(INSTANCE)
                 .value(instance)
                 .build()?,
-        );
-    }
+        ),
+    };
     let stored = store
         .send()
         .await
@@ -512,15 +458,11 @@ where
     }
 }
 
-async fn statements(
-    lambda: &aws_sdk_lambda::Client,
-    name: &str,
-    qualifier: Option<&str>,
-) -> Result<Vec<String>> {
+async fn statements(lambda: &aws_sdk_lambda::Client, name: &str) -> Result<Vec<String>> {
     let policy = match lambda
         .get_policy()
         .function_name(name)
-        .set_qualifier(qualifier.map(str::to_owned))
+        .qualifier(ALIAS)
         .send()
         .await
     {
@@ -560,16 +502,12 @@ async fn url_of(
     }
 }
 
-async fn remove_url(
-    lambda: &aws_sdk_lambda::Client,
-    name: &str,
-    qualifier: Option<&str>,
-) -> Result<()> {
-    if url_of(lambda, name, qualifier).await?.is_some() {
+async fn remove_url(lambda: &aws_sdk_lambda::Client, name: &str) -> Result<()> {
+    if url_of(lambda, name, Some(ALIAS)).await?.is_some() {
         match lambda
             .delete_function_url_config()
             .function_name(name)
-            .set_qualifier(qualifier.map(str::to_owned))
+            .qualifier(ALIAS)
             .send()
             .await
         {
@@ -582,7 +520,7 @@ async fn remove_url(
             }
         }
     }
-    let present = statements(lambda, name, qualifier).await?;
+    let present = statements(lambda, name).await?;
     for statement in [URL_STATEMENT, URL_INVOKE_STATEMENT] {
         if !present.iter().any(|id| id == statement) {
             continue;
@@ -590,7 +528,7 @@ async fn remove_url(
         match lambda
             .remove_permission()
             .function_name(name)
-            .set_qualifier(qualifier.map(str::to_owned))
+            .qualifier(ALIAS)
             .statement_id(statement)
             .send()
             .await
@@ -612,8 +550,7 @@ async fn sync_url(
     wanted: bool,
 ) -> Result<Option<String>> {
     if !wanted {
-        remove_url(lambda, name, Some(ALIAS)).await?;
-        remove_url(lambda, name, None).await?;
+        remove_url(lambda, name).await?;
         return Ok(None);
     }
     let url = match url_of(lambda, name, Some(ALIAS)).await? {
@@ -631,8 +568,7 @@ async fn sync_url(
             .function_url()
             .to_string(),
     };
-    // A public URL needs both statements on the alias's policy.
-    let present = statements(lambda, name, Some(ALIAS)).await?;
+    let present = statements(lambda, name).await?;
     let invoke_url = lambda
         .add_permission()
         .function_name(name)
@@ -666,7 +602,6 @@ async fn sync_url(
             }
         }
     }
-    remove_url(lambda, name, None).await?;
     Ok(Some(url))
 }
 
@@ -692,7 +627,7 @@ impl Aws {
     fn draining(&self, version: &str, timeout: u64, full: bool) -> Option<Draining> {
         (!self.local).then(|| Draining {
             version: version.to_owned(),
-            until: release::now() + release::drain(timeout, full),
+            until: SystemTime::now() + Duration::from_secs(release::drain(timeout, full)),
         })
     }
 }
@@ -703,7 +638,7 @@ const DEFAULT_MEMORY: u32 = 256;
 const DEFAULT_TIMEOUT: u32 = 10;
 
 fn resized(differs: bool, new: u32, recorded: u32) -> bool {
-    differs && (recorded == 0 || new != recorded)
+    differs && new != recorded
 }
 
 /// AWS does not document what deleting a version does to an invocation
@@ -714,23 +649,16 @@ fn cut_short(moves: bool, timeout: u32, full: bool) -> Option<String> {
     }
     let method = ".let_old_invocations_finish() waits the whole timeout";
     let losing = "an invocation still running on the version callers leave may lose that version and what it needs";
-    if timeout == 0 {
-        let wait = release::drain(LONGEST_TIMEOUT, full);
-        return (!full)
-            .then(|| format!("{losing} after {wait} seconds, if its timeout is longer; {method}"));
-    }
     let timeout = u64::from(timeout);
     let wait = release::drain(timeout, full);
     (wait < timeout).then(|| format!("{losing} after {wait} of its {timeout} seconds; {method}"))
 }
 
 fn environment_hash(vars: &HashMap<String, String>) -> Result<String> {
-    use sha2::{Digest, Sha256};
     let sorted: BTreeMap<_, _> = vars.iter().collect();
-    Ok(Sha256::digest(serde_json::to_vec(&sorted)?)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect())
+    Ok(spelter::Artifact::content_digest(serde_json::to_vec(
+        &sorted,
+    )?))
 }
 
 #[derive(PartialEq)]
@@ -875,10 +803,6 @@ where
         self.destination_id().await
     }
 
-    fn version(&self) -> u32 {
-        3
-    }
-
     async fn list(&self) -> Result<Vec<FunctionAttrs>> {
         let lambda = aws_sdk_lambda::Client::new(self.config().await);
         let mut pages = lambda.list_functions().into_paginator().send();
@@ -951,10 +875,7 @@ where
         let mut forecast = request.forecast();
         if let Some(prior) = request.prior {
             forecast = forecast.attrs(prior.attrs);
-            if request.changes.prop("url")
-                || request.changes.unknown("url")
-                || prior.attrs.arn != arn
-            {
+            if request.changes.prop("url") || request.changes.unknown("url") {
                 forecast = forecast.unknown(|function| &function.url);
                 if prior.attrs.url.is_some() {
                     forecast = forecast.note(match request.props.map(|props| props.url) {
@@ -976,8 +897,7 @@ where
                     |prop: &str| request.changes.prop(prop) || request.changes.unknown(prop);
                 let memory = props.memory.unwrap_or(DEFAULT_MEMORY);
                 let timeout = props.timeout.unwrap_or(DEFAULT_TIMEOUT);
-                let moves = prior.attrs.arn != arn
-                    || request.changes.given()
+                let moves = request.changes.given()
                     || VERSIONED.iter().any(|prop| differs(prop))
                     || resized(differs("memory"), memory, prior.attrs.memory)
                     || resized(differs("timeout"), timeout, prior.attrs.timeout);
@@ -986,19 +906,6 @@ where
                 {
                     forecast = forecast.note(note);
                 }
-            }
-            let queues = release::consumed_queues(spelter::Given::wiring_for(
-                super::QUEUE_EVENT_SOURCE,
-                request.given(),
-                Some(prior.given),
-            )?);
-            let lambda = aws_sdk_lambda::Client::new(self.config().await);
-            for mapping in release::on_latest(&lambda, request.identity, &name, &queues).await? {
-                forecast = forecast.note(if mapping.ours {
-                    release::moved_to_alias(&mapping, &arn)
-                } else {
-                    release::left_on_latest(&mapping, &arn)
-                });
             }
         }
         forecast = forecast
@@ -1023,19 +930,95 @@ where
     }
 
     async fn apply(&self, request: Apply<'_, Function<B, E, R>>) -> Result<FunctionAttrs> {
-        let identity = self.identity().await?;
+        let mut deploy = Deploy::read(self, &request).await?;
+        deploy.store_secrets().await?;
+        let role_arn = deploy.widen_role().await?;
+        let latest = deploy.update_latest(&role_arn).await?;
+        ensure_log_group(&deploy.logs, &deploy.name).await?;
+        let serving = deploy.move_alias(&latest).await?;
+        let url = sync_url(&deploy.lambda, &deploy.name, deploy.props.url).await?;
+        deploy.retire_what_only_old_versions_need(&serving).await?;
+        deploy.attrs(&latest, role_arn, url)
+    }
+
+    async fn delete(&self, request: Delete<'_, Function<B, E, R>>) -> Result<()> {
         let config = self.config().await;
         let iam = aws_sdk_iam::Client::new(config);
         let lambda = aws_sdk_lambda::Client::new(config);
         let ssm = aws_sdk_ssm::Client::new(config);
         let logs = aws_sdk_cloudwatchlogs::Client::new(config);
+        let name = &function_name(&request.identity);
+        let role = name;
+
+        let parts = Components::read(self, request.identity).await?;
+        if parts.function.is_some() {
+            remove_url(&lambda, name).await?;
+            match lambda.delete_function().function_name(name).send().await {
+                Ok(_) => {}
+                Err(error) if is_missing(&error) => {}
+                Err(error) => {
+                    return Err(describe(&error).context(format!("deleting function {name}")));
+                }
+            }
+        }
+        if parts.parameter.is_some() {
+            delete_secrets(&ssm, name).await?;
+        }
+        crate::logs::delete_unclaimed(&logs, name).await?;
+        if parts.role.is_none() {
+            return Ok(());
+        }
+        let everything = Granted {
+            statements: Vec::new(),
+            foreign: true,
+        };
+        match sync_policy(&iam, role, &[], &everything).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == spelter::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        match iam.delete_role().role_name(role).send().await {
+            Ok(_) => Ok(()),
+            Err(error) if is_missing(&error) => Ok(()),
+            Err(error) => Err(describe(&error).context(format!("deleting role {role}"))),
+        }
+    }
+}
+
+struct Deploy<'a> {
+    aws: &'a Aws,
+    instance: &'a str,
+    iam: aws_sdk_iam::Client,
+    lambda: aws_sdk_lambda::Client,
+    ssm: aws_sdk_ssm::Client,
+    logs: aws_sdk_cloudwatchlogs::Client,
+    name: String,
+    props: &'a FunctionProps,
+    zip: Vec<u8>,
+    env: HashMap<String, String>,
+    secrets: BTreeMap<String, serde_json::Value>,
+    parts: Components,
+    needed: Vec<Statement>,
+    granted: Granted,
+    widened: Granted,
+}
+
+impl<'a> Deploy<'a> {
+    async fn read<B, E: Trigger<R>, R>(
+        aws: &'a Aws,
+        request: &Apply<'a, Function<B, E, R>>,
+    ) -> Result<Self>
+    where
+        B: Bindings<Function> + Send + Sync,
+        R: 'static,
+    {
+        let identity = aws.identity().await?;
+        let config = aws.config().await;
         let name = function_name(&request.identity);
         let props = request.props;
         validate(props)?;
-        let full = props.finish_old_invocations;
-
         let (allowed, wired) = spelter::allowed::<Function>(request.given)?;
-        let (mut statements, variables) = split_allowed(allowed)?;
+        let (mut needed, variables) = split_allowed(allowed)?;
         let mut plain = BTreeMap::new();
         let mut secrets = BTreeMap::new();
         for (field, data) in wired {
@@ -1048,86 +1031,115 @@ where
                 }
             }
         }
-        let mut env = function_environment(
+        let env = function_environment(
             request.identity,
             &props.env,
             variables,
             &plain,
             !secrets.is_empty(),
         )?;
-
-        let artifact = &props.code;
-        let zip = artifact.read().await?;
-
-        let parts = Components::read(self, request.identity).await?;
+        let zip = props.code.read().await?;
+        let parts = Components::read(aws, request.identity).await?;
         if request.prior.is_some() && parts.function.is_none() {
             return Err(Error::conflict("the function disappeared during update"));
         }
-        let parameter = secrets_parameter(&name);
-        statements.push(logging_policy(
-            &identity.partition,
-            &identity.region,
-            &identity.account_id,
-            &name,
-        ));
+        let (partition, region, account) =
+            (&identity.partition, &identity.region, &identity.account_id);
+        needed.push(logging_policy(partition, region, account, &name));
         if !secrets.is_empty() {
-            statements.push(parameter_policy(
-                &identity.partition,
-                &identity.region,
-                &identity.account_id,
-                &parameter,
-            ));
+            let parameter = secrets_parameter(&name);
+            needed.push(parameter_policy(partition, region, account, &parameter));
         }
-
+        let iam = aws_sdk_iam::Client::new(config);
         let granted = match parts.role {
             Some(_) => granted(&iam, &name).await?,
             None => Granted::default(),
         };
         let widened = Granted {
-            statements: [granted.statements.as_slice(), &statements].concat(),
+            statements: [granted.statements.as_slice(), &needed].concat(),
             foreign: false,
         };
-        fits(&name, &statements, &widened.statements)?;
+        fits(&name, &needed, &widened.statements)?;
+        Ok(Deploy {
+            aws,
+            instance: request.identity.instance,
+            iam,
+            lambda: aws_sdk_lambda::Client::new(config),
+            ssm: aws_sdk_ssm::Client::new(config),
+            logs: aws_sdk_cloudwatchlogs::Client::new(config),
+            name,
+            props,
+            zip,
+            env,
+            secrets,
+            parts,
+            needed,
+            granted,
+            widened,
+        })
+    }
 
-        if let Some(version) = sync_secrets(
-            &ssm,
-            &name,
-            &secrets,
-            request.identity.instance,
-            parts.parameter,
-        )
-        .await?
-        {
-            env.insert(SECRETS_VERSION_ENV.to_string(), version.to_string());
-            check_size(&env)?;
+    async fn store_secrets(&mut self) -> Result<()> {
+        let owned = self.parts.parameter.as_ref();
+        let stored = sync_secrets(&self.ssm, &self.name, &self.secrets, self.instance, owned);
+        if let Some(version) = stored.await? {
+            self.env
+                .insert(SECRETS_VERSION_ENV.to_string(), version.to_string());
+            check_size(&self.env)?;
         }
+        Ok(())
+    }
 
-        let role_arn = ensure_role(&iam, &name, request.identity.instance, parts.role).await?;
-        sync_policy(&iam, &name, &widened.statements, &granted).await?;
+    async fn widen_role(&self) -> Result<String> {
+        let role = self.parts.role.clone();
+        let role_arn = ensure_role(&self.iam, &self.name, self.instance, role).await?;
+        sync_policy(
+            &self.iam,
+            &self.name,
+            &self.widened.statements,
+            &self.granted,
+        )
+        .await?;
+        Ok(role_arn)
+    }
 
-        let memory = props.memory.unwrap_or(DEFAULT_MEMORY) as i32;
-        let timeout = props.timeout.unwrap_or(DEFAULT_TIMEOUT) as i32;
-        let architecture = match props.architecture {
+    fn memory(&self) -> i32 {
+        self.props.memory.unwrap_or(DEFAULT_MEMORY) as i32
+    }
+
+    fn timeout(&self) -> i32 {
+        self.props.timeout.unwrap_or(DEFAULT_TIMEOUT) as i32
+    }
+
+    fn architecture(&self) -> SdkArchitecture {
+        match self.props.architecture {
             Architecture::X86_64 => SdkArchitecture::X8664,
             Architecture::Arm64 => SdkArchitecture::Arm64,
-        };
-        let environment = Environment::builder()
-            .set_variables(Some(env.clone()))
-            .build();
+        }
+    }
 
-        let Some(latest) = parts.function else {
+    async fn update_latest(&self, role_arn: &str) -> Result<FunctionConfiguration> {
+        let (lambda, name) = (&self.lambda, &self.name);
+        let environment = Environment::builder()
+            .set_variables(Some(self.env.clone()))
+            .build();
+        let Some(latest) = &self.parts.function else {
             lambda
                 .create_function()
-                .function_name(&name)
-                .tags(INSTANCE, request.identity.instance)
+                .function_name(name)
+                .tags(INSTANCE, self.instance)
                 .runtime(Runtime::Providedal2023)
                 .handler("bootstrap")
-                .role(&role_arn)
-                .architectures(architecture.clone())
-                .memory_size(memory)
-                .timeout(timeout)
+                .role(role_arn)
+                .architectures(self.architecture())
+                .memory_size(self.memory())
+                .timeout(self.timeout())
                 .environment(environment)
-                .code(FunctionCode::builder().zip_file(Blob::new(zip)).build())
+                .code(
+                    FunctionCode::builder()
+                        .zip_file(Blob::new(self.zip.clone()))
+                        .build(),
+                )
                 .send()
                 .await
                 .map_err(|error| describe(&error).context(format!("creating function {name}")))?;
@@ -1135,52 +1147,15 @@ where
                 "Lambda is creating function {name}"
             )));
         };
-        ready(&latest)?;
-        let code_sha256 = artifact.sha256_base64();
-        let same_code = latest.code_sha256() == Some(code_sha256.as_str())
-            && latest.architectures() == [architecture.clone()];
-        let same_configuration = latest.memory_size() == Some(memory)
-            && latest.timeout() == Some(timeout)
-            && latest.role() == Some(role_arn.as_str())
-            && latest.environment().and_then(|e| e.variables()) == Some(&env);
-
-        let before_aliases = request
-            .prior
-            .is_some_and(|prior| !prior.attrs.arn.ends_with(&format!(":{}", release::ALIAS)));
-        let changes_latest = !(same_code && same_configuration);
-        if before_aliases && changes_latest && release::alias(&lambda, &name).await?.is_none() {
-            let pinned = release::publish(
-                &lambda,
-                &name,
-                &latest,
-                latest.code_sha256().unwrap_or_default(),
-            )
-            .await?;
-            let version = pinned.version().unwrap_or_default();
-            release::point(&lambda, &name, None, version, None).await?;
-        }
-        let alias_arn = format!(
-            "{}:{}",
-            latest.function_arn().unwrap_or_default(),
-            release::ALIAS
-        );
-        let queues = release::consumed_queues(spelter::Given::wiring_for(
-            super::QUEUE_EVENT_SOURCE,
-            request.given,
-            request.prior.map(|prior| prior.given),
-        )?);
-        let moved = release::alias(&lambda, &name).await?.is_some();
-        if moved {
-            release::mappings_to_alias(&lambda, request.identity, &name, &alias_arn, &queues)
-                .await?;
-        }
-
-        if !same_code {
+        ready(latest)?;
+        if latest.code_sha256() != Some(self.props.code.sha256_base64().as_str())
+            || latest.architectures() != [self.architecture()]
+        {
             lambda
                 .update_function_code()
-                .function_name(&name)
-                .zip_file(Blob::new(zip))
-                .architectures(architecture.clone())
+                .function_name(name)
+                .zip_file(Blob::new(self.zip.clone()))
+                .architectures(self.architecture())
                 .send()
                 .await
                 .map_err(|error| busy(&error, format!("uploading the code of function {name}")))?;
@@ -1188,13 +1163,17 @@ where
                 "Lambda is taking the new code of function {name}"
             )));
         }
-        if !same_configuration {
+        if latest.memory_size() != Some(self.memory())
+            || latest.timeout() != Some(self.timeout())
+            || latest.role() != Some(role_arn)
+            || latest.environment().and_then(|e| e.variables()) != Some(&self.env)
+        {
             lambda
                 .update_function_configuration()
-                .function_name(&name)
-                .role(&role_arn)
-                .memory_size(memory)
-                .timeout(timeout)
+                .function_name(name)
+                .role(role_arn)
+                .memory_size(self.memory())
+                .timeout(self.timeout())
                 .environment(environment)
                 .send()
                 .await
@@ -1203,166 +1182,107 @@ where
                 "Lambda is taking the new configuration of function {name}"
             )));
         }
+        Ok(latest.clone())
+    }
 
-        ensure_log_group(&logs, &name).await?;
-
-        let before = release::alias(&lambda, &name).await?;
-        let published = release::publish(&lambda, &name, &latest, &code_sha256).await?;
+    async fn move_alias(&self, latest: &FunctionConfiguration) -> Result<String> {
+        let (lambda, name) = (&self.lambda, self.name.as_str());
+        let full = self.props.finish_old_invocations;
+        let before = release::alias(lambda, name).await?;
+        let code = self.props.code.sha256_base64();
+        let published = release::publish(lambda, name, latest, &code).await?;
         let new = published.version().unwrap_or_default().to_owned();
-        let versions = release::versions(&lambda, &name).await?;
+        let versions = release::versions(lambda, name).await?;
         let version = |number: &str| versions.iter().find(|v| v.version() == Some(number));
         let mut keep = vec![new.as_str()];
         if let Some(alias) = &before {
             keep.push(&alias.version);
             keep.extend(alias.draining.as_ref().map(|d| d.version.as_str()));
         }
-        release::prune(&lambda, &name, &versions, &keep).await?;
-
-        let serving = match &before {
-            Some(alias) if alias.version == new => new,
-            Some(alias)
-                if version(&alias.version)
-                    .is_some_and(|live| serving!(live) == serving!(&published)) =>
-            {
-                alias.version.clone()
-            }
-            Some(alias) => {
-                if let Some(draining) = &alias.draining {
-                    release::wait(draining, full, self.local).await;
-                    let drained: Vec<_> = version(&draining.version).into_iter().cloned().collect();
-                    release::prune(&lambda, &name, &drained, &[]).await?;
-                }
-                let timeout = version(&alias.version)
-                    .and_then(|v| v.timeout())
-                    .map_or(LONGEST_TIMEOUT, |t| t as u64);
-                let draining = self.draining(&alias.version, timeout, full);
-                release::point(&lambda, &name, Some(alias), &new, draining.as_ref()).await?;
-                new
-            }
-            None => {
-                let draining = request.prior.and_then(|prior| {
-                    let old = Some(prior.attrs.timeout)
-                        .filter(|t| *t > 0)
-                        .map_or(LONGEST_TIMEOUT, u64::from);
-                    let new = latest.timeout().map_or(0, |t| t as u64);
-                    self.draining("$LATEST", old.max(new), full)
-                });
-                release::point(&lambda, &name, None, &new, draining.as_ref()).await?;
-                new
-            }
+        release::prune(lambda, name, &versions, &keep).await?;
+        let Some(alias) = before else {
+            release::point(lambda, name, None, &new, None).await?;
+            return Ok(new);
         };
-
-        if !moved {
-            release::mappings_to_alias(&lambda, request.identity, &name, &alias_arn, &queues)
-                .await?;
+        if alias.version == new
+            || version(&alias.version).is_some_and(|live| serving!(live) == serving!(&published))
+        {
+            return Ok(alias.version);
         }
+        if let Some(draining) = &alias.draining {
+            release::wait(draining, full, self.aws.local).await;
+            let drained: Vec<_> = version(&draining.version).into_iter().cloned().collect();
+            release::prune(lambda, name, &drained, &[]).await?;
+        }
+        let timeout = version(&alias.version)
+            .and_then(|v| v.timeout())
+            .map_or(LONGEST_TIMEOUT, |t| t as u64);
+        let draining = self.aws.draining(&alias.version, timeout, full);
+        release::point(lambda, name, Some(&alias), &new, draining.as_ref()).await?;
+        Ok(new)
+    }
 
-        let url = sync_url(&lambda, &name, props.url).await?;
-
-        let alias = release::alias(&lambda, &name)
+    async fn retire_what_only_old_versions_need(&self, serving: &str) -> Result<()> {
+        let (lambda, name) = (&self.lambda, self.name.as_str());
+        let full = self.props.finish_old_invocations;
+        let alias = release::alias(lambda, name)
             .await?
             .filter(|alias| alias.version == serving)
             .ok_or_else(|| {
                 Error::not_ready(format!("the alias of {name} changed during the deploy"))
             })?;
-        let shrink = policy_document(&widened.statements) != policy_document(&statements);
-        let unneeded = secrets.is_empty() && parts.parameter;
-        let managed = has_basic_execution_role(&iam, &name, &identity.partition).await?;
+        let shrink = policy_document(&self.widened.statements) != policy_document(&self.needed);
+        let unneeded = self.secrets.is_empty() && self.parts.parameter.is_some();
         let drained = alias
             .draining
             .as_ref()
-            .is_none_or(|draining| self.local || draining.remaining(full) == 0);
-        if shrink || unneeded || managed || drained {
-            if let Some(draining) = &alias.draining {
-                release::wait(draining, full, self.local).await;
-            }
-            if shrink {
-                sync_policy(&iam, &name, &statements, &widened).await?;
-            }
-            if unneeded {
-                delete_secrets(&ssm, &name).await?;
-            }
-            if managed {
-                detach_basic_execution_role(&iam, &name, &identity.partition).await?;
-            }
-            let versions = release::versions(&lambda, &name).await?;
-            release::prune(&lambda, &name, &versions, &[&alias.version]).await?;
-            if alias.draining.is_some() {
-                release::drained(&lambda, &name, &alias).await?;
-            }
+            .is_none_or(|draining| self.aws.local || draining.remaining(full).is_zero());
+        if !(shrink || unneeded || drained) {
+            return Ok(());
         }
+        if let Some(draining) = &alias.draining {
+            release::wait(draining, full, self.aws.local).await;
+        }
+        if shrink {
+            sync_policy(&self.iam, name, &self.needed, &self.widened).await?;
+        }
+        if unneeded {
+            delete_secrets(&self.ssm, name).await?;
+        }
+        let versions = release::versions(lambda, name).await?;
+        release::prune(lambda, name, &versions, &[&alias.version]).await?;
+        if alias.draining.is_some() {
+            release::drained(lambda, name, &alias).await?;
+        }
+        Ok(())
+    }
 
-        let arn = format!(
-            "{}:{ALIAS}",
-            latest.function_arn().ok_or_else(|| Error::msg(format!(
-                "Lambda did not return the ARN of function {name}"
-            )))?
-        );
+    fn attrs(
+        &self,
+        latest: &FunctionConfiguration,
+        role_arn: String,
+        url: Option<String>,
+    ) -> Result<FunctionAttrs> {
+        let name = &self.name;
+        let unqualified = latest.function_arn().ok_or_else(|| {
+            Error::msg(format!("Lambda did not return the ARN of function {name}"))
+        })?;
         Ok(FunctionAttrs {
-            arn,
+            arn: format!("{unqualified}:{ALIAS}"),
             role_name: name.clone(),
             role_arn,
             url,
-            code_sha256: artifact.sha256.clone(),
-            memory: memory as u32,
-            timeout: timeout as u32,
-            architecture: props.architecture,
-            environment_sha256: environment_hash(&env)?,
-            secrets_parameter: env.contains_key(SECRETS_ENV).then_some(parameter),
-            name,
+            code_sha256: self.props.code.sha256.clone(),
+            memory: self.memory() as u32,
+            timeout: self.timeout() as u32,
+            architecture: self.props.architecture,
+            environment_sha256: environment_hash(&self.env)?,
+            secrets_parameter: self
+                .env
+                .contains_key(SECRETS_ENV)
+                .then(|| secrets_parameter(name)),
+            name: name.clone(),
         })
-    }
-
-    async fn delete(&self, request: Delete<'_, Function<B, E, R>>) -> Result<()> {
-        let identity = self.identity().await?;
-        let config = self.config().await;
-        let iam = aws_sdk_iam::Client::new(config);
-        let lambda = aws_sdk_lambda::Client::new(config);
-        let ssm = aws_sdk_ssm::Client::new(config);
-        let logs = aws_sdk_cloudwatchlogs::Client::new(config);
-        let name = &function_name(&request.identity);
-        let role = name;
-
-        let parts = Components::read(self, request.identity).await?;
-        if parts.function.is_some() {
-            remove_url(&lambda, name, Some(ALIAS)).await?;
-            remove_url(&lambda, name, None).await?;
-            match lambda.delete_function().function_name(name).send().await {
-                Ok(_) => {}
-                Err(error) if is_missing(&error) => {}
-                Err(error) => {
-                    return Err(describe(&error).context(format!("deleting function {name}")));
-                }
-            }
-        }
-        if parts.parameter {
-            delete_secrets(&ssm, name).await?;
-        }
-        crate::logs::delete_unclaimed(&logs, name).await?;
-        if parts.role.is_none() {
-            return Ok(());
-        }
-
-        // A role can only be deleted once nothing is attached to it.
-        let everything = Granted {
-            statements: Vec::new(),
-            foreign: true,
-        };
-        match sync_policy(&iam, role, &[], &everything).await {
-            Ok(()) => {}
-            Err(error) if error.kind() == spelter::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-        match detach_basic_execution_role(&iam, role, &identity.partition).await {
-            Ok(()) => {}
-            Err(error) if error.kind() == spelter::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-        match iam.delete_role().role_name(role).send().await {
-            Ok(_) => Ok(()),
-            Err(error) if is_missing(&error) => Ok(()),
-            Err(error) => Err(describe(&error).context(format!("deleting role {role}"))),
-        }
     }
 }
 
@@ -1421,13 +1341,6 @@ mod tests {
         assert_eq!(cut_short(true, 10, false), None);
         assert_eq!(cut_short(true, 900, true), None);
         assert_eq!(cut_short(true, 1800, true), None);
-        let unknown = cut_short(true, 0, false).unwrap();
-        assert!(
-            unknown.contains("after 60 seconds, if its timeout is longer"),
-            "{unknown}"
-        );
-        assert_eq!(cut_short(true, 0, true), None);
-        assert_eq!(cut_short(false, 0, false), None);
     }
 
     #[test]
@@ -1436,7 +1349,6 @@ mod tests {
         assert!(!resized(true, DEFAULT_MEMORY, 256));
         assert!(!resized(true, DEFAULT_TIMEOUT, 10));
         assert!(resized(true, 512, 256));
-        assert!(resized(true, DEFAULT_TIMEOUT, 0));
         assert!(!resized(false, 512, 256));
     }
 

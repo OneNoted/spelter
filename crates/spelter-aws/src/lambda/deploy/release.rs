@@ -3,8 +3,6 @@
 //! Lambda documents only that publishing `$LATEST` publishes nothing new
 //! when nothing changed, not which version it then returns.
 
-use spelter::futures::{StreamExt, TryStreamExt, stream};
-use std::collections::BTreeSet;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aws_sdk_lambda::types::FunctionConfiguration;
@@ -34,14 +32,16 @@ pub(crate) fn drain(timeout: u64, full: bool) -> u64 {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Draining {
     pub version: String,
-    pub until: u64,
+    pub until: SystemTime,
 }
 
 impl Draining {
-    pub fn remaining(&self, full: bool) -> u64 {
+    pub fn remaining(&self, full: bool) -> Duration {
+        let longest = Duration::from_secs(drain(LONGEST_TIMEOUT, full));
         self.until
-            .saturating_sub(now())
-            .min(drain(LONGEST_TIMEOUT, full))
+            .duration_since(SystemTime::now())
+            .unwrap_or_default()
+            .min(longest)
     }
 }
 
@@ -51,17 +51,14 @@ pub(super) struct Alias {
     pub draining: Option<Draining>,
 }
 
-pub(super) fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_secs())
-        .unwrap_or_default()
-}
-
 fn description(draining: Option<&Draining>) -> String {
     match draining {
         None => DESCRIPTION.to_owned(),
         Some(Draining { version, until }) => {
+            let until = until
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
             format!("{DESCRIPTION} Version {version} may run until {until} (seconds since 1970).")
         }
     }
@@ -73,9 +70,10 @@ fn draining(description: &str) -> Option<Draining> {
         .strip_prefix(" Version ")?;
     let (version, rest) = rest.split_once(" may run until ")?;
     let until = rest.strip_suffix(" (seconds since 1970).")?.parse().ok()?;
-    (version == "$LATEST" || version.parse::<u64>().is_ok()).then(|| Draining {
+    version.parse::<u64>().ok()?;
+    Some(Draining {
         version: version.to_owned(),
-        until,
+        until: UNIX_EPOCH + Duration::from_secs(until),
     })
 }
 
@@ -145,134 +143,6 @@ pub(super) async fn publish(
         .set_timeout(published.timeout())
         .set_environment(published.environment().cloned())
         .build())
-}
-
-pub(super) struct OnLatest {
-    pub uuid: String,
-    pub source: String,
-    pub ours: bool,
-}
-
-pub(super) fn consumed_queues(queues: Vec<String>) -> BTreeSet<String> {
-    queues
-        .into_iter()
-        .filter(|arn| arn.split(':').nth(2) == Some("sqs"))
-        .collect()
-}
-
-pub(super) async fn on_latest(
-    lambda: &aws_sdk_lambda::Client,
-    identity: spelter::Identity<'_>,
-    name: &str,
-    queues: &BTreeSet<String>,
-) -> Result<Vec<OnLatest>> {
-    let unqualified = format!(":function:{name}");
-    let mut pages = lambda
-        .list_event_source_mappings()
-        .function_name(name)
-        .into_paginator()
-        .send();
-    let mut found = Vec::new();
-    while let Some(page) = pages.next().await {
-        let page = match page {
-            Ok(page) => page,
-            Err(error) if is_missing(&error) => return Ok(Vec::new()),
-            Err(error) => {
-                return Err(describe(&error)
-                    .context(format!("listing the event source mappings of {name}")));
-            }
-        };
-        for mapping in page.event_source_mappings() {
-            let (Some(arn), Some(uuid)) = (mapping.function_arn(), mapping.uuid()) else {
-                continue;
-            };
-            if !arn.ends_with(&unqualified) {
-                continue;
-            }
-            let source = mapping.event_source_arn().unwrap_or_default();
-            let candidate = mapping
-                .event_source_mapping_arn()
-                .filter(|_| queues.contains(source))
-                .map(str::to_owned);
-            found.push((
-                OnLatest {
-                    uuid: uuid.to_owned(),
-                    source: source.to_owned(),
-                    ours: false,
-                },
-                candidate,
-            ));
-        }
-    }
-    stream::iter(found)
-        .map(|(mut mapping, arn)| async move {
-            if let Some(arn) = arn {
-                let tags = lambda
-                    .list_tags()
-                    .resource(arn)
-                    .send()
-                    .await
-                    .map_err(|error| {
-                        describe(&error)
-                            .context(format!("reading the tags of the mapping {}", mapping.uuid))
-                    })?;
-                mapping.ours = crate::ownership::subscription(identity, |key| {
-                    tags.tags()?.get(key).map(String::as_str)
-                });
-            }
-            Ok(mapping)
-        })
-        .buffered(16)
-        .try_collect()
-        .await
-}
-
-pub(super) fn moved_to_alias(mapping: &OnLatest, alias_arn: &str) -> String {
-    format!(
-        "the event source mapping {} from {} starts $LATEST, reads a queue this function consumes and carries this stage's tags, so this deploy points it at {alias_arn}",
-        mapping.uuid, mapping.source
-    )
-}
-
-pub(super) fn left_on_latest(mapping: &OnLatest, alias_arn: &str) -> String {
-    format!(
-        "the event source mapping {} from {} stays on $LATEST because its queue or tags do not match. Point it at {alias_arn} to avoid running new code with old settings",
-        mapping.uuid, mapping.source
-    )
-}
-
-/// Lambda takes a version or alias ARN as a mapping's function, and
-/// changes it in place
-/// (<https://docs.aws.amazon.com/lambda/latest/api/API_UpdateEventSourceMapping.html>).
-pub(super) async fn mappings_to_alias(
-    lambda: &aws_sdk_lambda::Client,
-    identity: spelter::Identity<'_>,
-    name: &str,
-    alias_arn: &str,
-    queues: &BTreeSet<String>,
-) -> Result<()> {
-    for mapping in on_latest(lambda, identity, name, queues).await? {
-        if !mapping.ours {
-            continue;
-        }
-        let uuid = &mapping.uuid;
-        lambda
-            .update_event_source_mapping()
-            .uuid(uuid)
-            .function_name(alias_arn)
-            .send()
-            .await
-            .map_err(|error| match code(&error) {
-                // A mapping that is still changing state cannot be
-                // updated yet.
-                Some("ResourceInUseException") => Error::not_ready(format!(
-                    "the queue mapping {uuid} of {name} is changing state"
-                )),
-                _ => describe(&error)
-                    .context(format!("pointing the queue mapping {uuid} at {alias_arn}")),
-            })?;
-    }
-    Ok(())
 }
 
 pub(super) async fn point(
@@ -401,13 +271,14 @@ pub(super) async fn prune(
 
 pub(super) async fn wait(draining: &Draining, full: bool, local: bool) {
     if !local {
-        tokio::time::sleep(Duration::from_secs(draining.remaining(full))).await;
+        tokio::time::sleep(draining.remaining(full)).await;
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{DESCRIPTION, Draining, description, drain, draining, now};
+    use super::{DESCRIPTION, Draining, description, drain, draining};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     #[test]
     fn a_deploy_waits_at_most_a_minute_unless_asked_to_wait_out_the_whole_timeout() {
@@ -420,39 +291,38 @@ mod tests {
 
     #[test]
     fn the_alias_says_which_version_drains_until_when_and_nothing_else_reads_as_that() {
-        for version in ["7", "$LATEST"] {
-            let marked = Draining {
-                version: version.into(),
-                until: 1_766_052_000,
-            };
-            let text = description(Some(&marked));
-            assert!(text.len() <= 256, "{text}");
-            assert_eq!(draining(&text), Some(marked));
-        }
+        let marked = Draining {
+            version: "7".into(),
+            until: UNIX_EPOCH + Duration::from_secs(1_766_052_000),
+        };
+        let text = description(Some(&marked));
+        assert!(text.len() <= 256, "{text}");
+        assert_eq!(draining(&text), Some(marked));
         assert_eq!(draining(&description(None)), None);
         assert_eq!(draining(DESCRIPTION), None);
         assert_eq!(draining(""), None);
-        let edited = format!("{DESCRIPTION} Version x may run until 9 (seconds since 1970).");
-        assert_eq!(draining(&edited), None);
+        for version in ["x", "$LATEST"] {
+            let edited =
+                format!("{DESCRIPTION} Version {version} may run until 9 (seconds since 1970).");
+            assert_eq!(draining(&edited), None);
+        }
     }
 
     #[test]
     fn what_remains_of_a_wait_is_never_more_than_one_whole_wait() {
-        let far = Draining {
+        let at = |until| Draining {
             version: "3".into(),
-            until: now() + 100_000,
+            until,
         };
-        assert_eq!(far.remaining(false), 60);
-        assert_eq!(far.remaining(true), 1800);
-        let past = Draining {
-            version: "3".into(),
-            until: now().saturating_sub(5),
-        };
-        assert_eq!(past.remaining(true), 0);
-        let soon = Draining {
-            version: "3".into(),
-            until: now() + 30,
-        };
-        assert!((28..=30).contains(&soon.remaining(false)));
+        let now = SystemTime::now();
+        let far = at(now + Duration::from_secs(100_000));
+        assert_eq!(far.remaining(false), Duration::from_secs(60));
+        assert_eq!(far.remaining(true), Duration::from_secs(1800));
+        assert_eq!(
+            at(now - Duration::from_secs(5)).remaining(true),
+            Duration::ZERO
+        );
+        let soon = at(now + Duration::from_secs(30)).remaining(false);
+        assert!((Duration::from_secs(28)..=Duration::from_secs(30)).contains(&soon));
     }
 }

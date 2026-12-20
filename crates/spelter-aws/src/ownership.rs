@@ -17,12 +17,6 @@ pub(crate) fn tags(id: Identity<'_>) -> impl Iterator<Item = (String, String)> {
     .map(|(key, value)| (key.to_owned(), value.to_owned()))
 }
 
-pub(crate) fn subscription<'a>(id: Identity<'_>, tag: impl Fn(&str) -> Option<&'a str>) -> bool {
-    tag(STACK) == Some(id.stack)
-        && tag(STAGE) == Some(id.stage)
-        && tag(INSTANCE).is_some_and(|instance| !instance.is_empty())
-}
-
 pub(crate) fn owns<'a>(
     id: Identity<'_>,
     recorded: bool,
