@@ -93,12 +93,29 @@ impl SavedPlan {
                     resource.id
                 )));
             }
-            if (!pin.description.unpinned.is_empty() && !resource.lookup)
-                || change.id != resource.id
+            let id = &resource.id;
+            let unpinned = pin.description.unpinned.join(", ");
+            let refusal = if change.adopting || change.action == Action::Adopt {
+                Some("needs explicit ownership transfer before saving a plan".to_owned())
+            } else if let Some(field) = super::private_permission(resource, &pin.inputs) {
+                Some(format!(
+                    "has private permission statements in {field}. Only public permissions and named secrets can be approved"
+                ))
+            } else if !unpinned.is_empty() && !resource.lookup {
+                Some(format!(
+                    "needs pinned artifact digests for a saved plan ({unpinned})"
+                ))
+            } else if (change.target.as_deref()).is_none_or(|t| t.is_empty() || t == op.instance) {
+                Some("needs a provider physical_key for saved plans".to_owned())
+            } else {
+                None
+            };
+            if let Some(refusal) = refusal {
+                return Err(Error::invalid(format!("{id} {refusal}")));
+            }
+            if change.id != resource.id
                 || change.kind != resource.kind
                 || change.provider != resource.provider
-                || super::private_permission(resource, &pin.inputs).is_some()
-                || change.target.as_deref().is_none_or(str::is_empty)
                 || change.conditional
                 || resource.lookup != (op.action == Action::Read)
                 || op.instance.is_empty()
@@ -108,10 +125,7 @@ impl SavedPlan {
                     Action::Create | Action::Update | Action::Replace | Action::Read | Action::Noop
                 )
             {
-                return Err(Error::invalid(format!(
-                    "invalid authority for {}",
-                    resource.id
-                )));
+                return Err(Error::invalid(format!("invalid authority for {id}")));
             }
         }
         for (i, change) in plan.changes().iter().enumerate() {
@@ -159,8 +173,14 @@ impl SavedPlan {
                 if (removal.disposition == Disposition::Retain) != retain {
                     return Err(Error::invalid("inconsistent retention policy"));
                 }
-                if !retain && removal.target.as_deref().is_none_or(str::is_empty) {
-                    return Err(Error::invalid("invalid cleanup authority"));
+                if !retain
+                    && (removal.target.as_deref())
+                        .is_none_or(|t| t.is_empty() || t == removal.instance)
+                {
+                    return Err(Error::invalid(format!(
+                        "{} has no physical key for reviewed deletion",
+                        change.id
+                    )));
                 }
             }
         }

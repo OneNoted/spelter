@@ -1218,8 +1218,9 @@ impl<'e> Engine<'e> {
             engine
                 .check_removals(&work.document, rows, &plan.changes)
                 .await?;
-            let ledger = engine.ledger(&plan)?;
-            engine.execute(writer, plan, approver, &ledger).await
+            engine
+                .execute(writer, plan, approver, &Default::default())
+                .await
         })
         .await
     }

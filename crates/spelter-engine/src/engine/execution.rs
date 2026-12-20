@@ -488,12 +488,6 @@ impl Engine<'_> {
                         resource.id
                     )));
                 }
-                rows.ledger.allow(self.effects_of(
-                    plan.document,
-                    prior,
-                    &result.change,
-                    Some((resource, &result.decided)),
-                )?);
                 let settled = resolved.entry(i).or_insert(result);
                 (&settled.decided, settled.change.action)
             };
@@ -544,11 +538,6 @@ impl Engine<'_> {
             work,
             ..
         } = plan;
-        if self.options.selection != selection {
-            return Err(Error::conflict(
-                "the resource selection changed since planning",
-            ));
-        }
         let document = &work.document;
         let repair = work.repair.then(|| work.rows.clone());
         let mut graph = if let Some(before) = &repair {
