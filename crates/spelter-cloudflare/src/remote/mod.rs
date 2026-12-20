@@ -167,7 +167,7 @@ pub struct WorkerScript {
     pub assets: Option<Artifact>,
     /// Public text bindings. Never pass secrets here.
     pub vars: BTreeMap<String, String>,
-    /// References to existing Cloudflare resources. Prefer WorkerScript::bindings.
+    /// References to existing Cloudflare resources. Prefer [`WorkerScript::with_bindings`].
     pub resources: BTreeMap<String, Binding>,
     /// Explicitly control persisted application logs. Omit to keep the default upload.
     pub logs: Option<bool>,
