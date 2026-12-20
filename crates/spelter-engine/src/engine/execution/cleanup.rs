@@ -115,8 +115,10 @@ impl Engine<'_> {
             expected: found.as_ref().map(|found| &found.evidence),
         };
         match found.as_ref().map(|found| &found.verdict) {
-            Some(Verdict::Ours) => self.recheck_contents(rows, row, request).await?,
-            None | Some(Verdict::Made) => {}
+            Some(Verdict::Ours | Verdict::Made) => {
+                self.recheck_contents(rows, row, request).await?;
+            }
+            None => {}
             Some(_) if before_replacement || old.attrs().is_some() => {
                 return Err(self.lost(row, reason == DeleteReason::Removed));
             }
