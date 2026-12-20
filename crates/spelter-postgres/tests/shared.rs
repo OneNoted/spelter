@@ -290,8 +290,8 @@ async fn a_postgres_write_held_back_runs_before_the_next_one() {
         assert!(tokio::time::timeout(wait, &mut later).await.is_err());
         if disconnected {
             disconnect(&config, &stack, "test").await;
-            assert!(later.await.is_err());
             hold.rollback().await.unwrap();
+            assert!(later.await.is_err());
             assert_eq!(store.outputs(&stack, "test").await.unwrap(), Some(value(1)));
             let lock = store.lock(&stack, "test").await.unwrap();
             lock.put_outputs(Some(&value(4))).await.unwrap();
