@@ -221,15 +221,11 @@ combined limit. See [log tests](../crates/spelter/tests/logs.rs).
 
 ## Evolve state
 
-Keep serialized properties compatible or increment `version()`. Preserve
-physical identity. Upgrades must work on pending cleanup rows too.
-
-`rename` moves the sealed property and adjusts dependency pointers, refusing
-to overwrite a value. Upgrades run on the planning snapshot, including
-records awaiting cleanup. They must be deterministic and perform no service
-calls. Application of the change persists the upgraded row. Use `aliases`
-for previous resource type names and serde defaults for additive attribute
-changes. See the [upgrade and configuration tests](../crates/spelter/tests/providers.rs).
+Keep serialized properties compatible: use serde defaults for additive
+changes. Increment `version()` to reapply each object once after a provider
+change. Preserve physical identity. The next deploy records the new version;
+a program with an older provider refuses a stage a newer one saved. See the
+[upgrade and configuration tests](../crates/spelter/tests/providers.rs).
 
 Run the fixture against a disposable service first. For an existing
 deployment, review the target, ownership marker and removal list before

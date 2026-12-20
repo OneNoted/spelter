@@ -275,15 +275,6 @@ impl Provider for Sim {
         self.version
     }
 
-    fn upgrade(&self, record: spelter_core::Upgrade<'_>) -> Result<()> {
-        if let Tree::Map(props) = record.props
-            && let Some(size) = props.remove("oldSize")
-        {
-            props.insert("size".into(), size);
-        }
-        Ok(())
-    }
-
     fn physical_key(&self, identity: Identity<'_>, props: &Sealed) -> Result<String> {
         Ok(match self.shape.naming {
             Naming::Engine => identity.physical_name(),
@@ -381,7 +372,7 @@ impl Provider for Sim {
                 return Err(Error::not_ready("the pretend cloud is busy"));
             }
             let props = &request.inputs.props;
-            let size = number(props.get("size").or_else(|| props.get("oldSize"))).unwrap_or(0);
+            let size = number(props.get("size")).unwrap_or(0);
             let mut desired = Object {
                 uid: 0,
                 owner: request.identity.id.to_string(),

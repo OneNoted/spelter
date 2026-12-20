@@ -233,15 +233,8 @@ impl<R: Resource> spelter_core::Provider for Typed<R> {
     fn generates_secrets(&self) -> bool {
         !R::Attrs::PRIVATE.is_empty()
     }
-    fn aliases(&self) -> &'static [&'static str] {
-        self.provider.aliases()
-    }
     fn version(&self) -> u32 {
         self.provider.version()
-    }
-
-    fn upgrade(&self, record: crate::Upgrade<'_>) -> Result<()> {
-        self.provider.upgrade(record)
     }
     fn stable_identity(&self, identity: Identity<'_>) -> Option<Json> {
         self.provider.stable_identity(identity)?.attrs.as_plain()

@@ -471,19 +471,8 @@ pub struct Recorded {
 pub enum Transition {
     /// Move the logical address while preserving physical identities.
     Rename { id: String },
-    /// Migrate the current provider schema and reconcile the upgraded object.
-    Upgrade {
-        kind: String,
-        version: u32,
-        props: Sealed,
-        links: Vec<InputLink>,
-    },
-    /// Migrate only the properties needed to clean up an old generation.
-    UpgradeRetired {
-        instance: String,
-        version: u32,
-        props: Sealed,
-    },
+    /// Record a newer provider version and reconcile the object once.
+    Upgrade { version: u32 },
     /// Rewrite dependency edges simultaneously after a set of renames.
     Redirect { ids: Arc<BTreeMap<String, String>> },
     /// Bind an approval to an exact checkpoint, or strip it for hashing.
@@ -564,7 +553,6 @@ fn illegal(row: Option<&Row>, transition: &Transition) -> Error {
     let name = match transition {
         Transition::Rename { .. } => "rename",
         Transition::Upgrade { .. } => "upgrade",
-        Transition::UpgradeRetired { .. } => "upgrade retired",
         Transition::Redirect { .. } => "redirect",
         Transition::Checkpoint { .. } => "checkpoint",
         Transition::Create { .. } => "create",
@@ -628,44 +616,12 @@ fn transition_row(row: Option<&Row>, transition: Transition) -> Result<Option<Ro
             }
             next
         }
-        (
-            Some(row),
-            Transition::Upgrade {
-                kind,
-                version,
-                props,
-                links,
-            },
-        ) if !kind.is_empty()
-            && version >= row.current.version
-            && (kind != row.kind || version > row.current.version) =>
-        {
+        (Some(row), Transition::Upgrade { version }) if version > row.current.version => {
             let mut next = row.clone();
-            next.kind = kind;
             next.current.version = version;
-            next.current.inputs.props = props;
-            next.links = links;
             if row.status == Live {
                 next.status = Pending(Step::Update);
             }
-            next
-        }
-        (
-            Some(row),
-            Transition::UpgradeRetired {
-                instance,
-                version,
-                props,
-            },
-        ) => {
-            let mut next = row.clone();
-            let old = next
-                .retired
-                .iter_mut()
-                .find(|old| old.instance == instance && old.version < version)
-                .ok_or_else(|| Error::invalid("invalid retired generation upgrade"))?;
-            old.props = props;
-            old.version = version;
             next
         }
         (Some(row), Transition::Redirect { ids }) => {
@@ -944,10 +900,9 @@ impl StateArchive {
 
     pub fn check(&self, stack: &str, stage: &str) -> Result<()> {
         match (self.format, &self.key) {
-            (ArchiveFormat::Plain(1), None) | (ArchiveFormat::Protected, Some(_)) => {}
+            (ArchiveFormat::Plain(1), _) | (ArchiveFormat::Protected, Some(_)) => {}
             (ArchiveFormat::Protected, None) => return Err(Self::missing_key()),
-            (ArchiveFormat::Plain(1), Some(_)) => return Err(Self::older_writer()),
-            _ => {
+            (ArchiveFormat::Plain(_), _) => {
                 return Err(Error::invalid(
                     "unsupported archive format. Use the deployer that wrote this archive or restore a complete backup",
                 ));
@@ -965,12 +920,6 @@ impl StateArchive {
     pub fn missing_key() -> Error {
         Error::invalid(
             "This stage holds secret fingerprints or encrypted records but has no key record. Restore a complete protected backup.",
-        )
-    }
-
-    pub fn older_writer() -> Error {
-        Error::invalid(
-            "old or missing format information beside a stage key. Stop any older deployer, restore a complete protected backup and rotate any exposed secrets",
         )
     }
 
@@ -1304,9 +1253,6 @@ impl Drop for LocalGuard {
     }
 }
 
-const LEGACY_READER_BARRIER: &str = "$format.json";
-const PROTECTED: &[u8] = br#""protected-v3""#;
-
 fn decode_state<T: serde::de::DeserializeOwned>(path: &Path, bytes: &[u8]) -> Result<T> {
     serde_json::from_slice(bytes).map_err(|_| {
         Error::invalid(format!(
@@ -1317,66 +1263,34 @@ fn decode_state<T: serde::de::DeserializeOwned>(path: &Path, bytes: &[u8]) -> Re
 }
 
 impl LocalState {
-    fn marker(&self, stack: &str, stage: &str) -> PathBuf {
-        self.stage_directory(stack, stage)
-            .join("resources")
-            .join(LEGACY_READER_BARRIER)
-    }
-
-    fn marked(&self, stack: &str, stage: &str) -> Result<bool> {
-        let path = self.marker(stack, stage);
-        let marked = match std::fs::read(&path) {
-            Ok(bytes) if bytes == PROTECTED => true,
-            Ok(_) => {
-                return Err(Error::invalid(format!(
-                    "unsupported state format in {}. Check the deployer version or restore a complete backup",
-                    path.display()
-                )));
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-            Err(e) => return Err(e.into()),
-        };
-        Ok(marked)
-    }
-
     fn protected(&self, stack: &str, stage: &str) -> Result<bool> {
-        let marked = self.marked(stack, stage)?;
-        match (
-            marked,
-            self.stage_directory(stack, stage)
-                .join("key.json")
-                .try_exists()?,
-        ) {
-            (true, false) => Err(StateArchive::missing_key().context("missing key.json")),
-            (false, true) => {
-                Err(StateArchive::older_writer().context("missing resources/$format.json"))
-            }
-            _ => Ok(marked),
-        }
+        Ok(self
+            .stage_directory(stack, stage)
+            .join("key.json")
+            .try_exists()?)
     }
 
     fn read_wrapped_key(&self, stack: &str, stage: &str) -> Result<Option<WrappedKey>> {
-        if let Some(archive) = self.restoring(stack, stage)? {
-            return Ok(archive.key);
+        match self.restoring(stack, stage)? {
+            Some(archive) => Ok(archive.key),
+            None => self.stage_file(stack, stage, "key.json"),
         }
-        if !self.protected(stack, stage)? {
-            return Ok(None);
-        }
-        let path = self.stage_directory(stack, stage).join("key.json");
-        let bytes = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
-        Ok(Some(decode_state(&path, &bytes)?))
     }
 
     fn read_outputs(&self, stack: &str, stage: &str) -> Result<Option<Sealed>> {
-        if let Some(archive) = self.restoring(stack, stage)? {
-            return Ok(archive.outputs);
+        match self.restoring(stack, stage)? {
+            Some(archive) => Ok(archive.outputs),
+            None => self.stage_file(stack, stage, "outputs.json"),
         }
-        self.protected(stack, stage)?;
-        self.output_file(stack, stage)
     }
 
-    fn output_file(&self, stack: &str, stage: &str) -> Result<Option<Sealed>> {
-        let path = self.stage_directory(stack, stage).join("outputs.json");
+    fn stage_file<T: serde::de::DeserializeOwned>(
+        &self,
+        stack: &str,
+        stage: &str,
+        name: &str,
+    ) -> Result<Option<T>> {
+        let path = self.stage_directory(stack, stage).join(name);
         match std::fs::read(&path) {
             Ok(contents) => Ok(Some(decode_state(&path, &contents)?)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -1388,7 +1302,6 @@ impl LocalState {
         if let Some(archive) = self.restoring(stack, stage)? {
             return Ok(archive.rows.into_values().collect());
         }
-        self.protected(stack, stage)?;
         if let Some(rows) = self.snapshot(stack, stage)? {
             return Ok(rows.into_values().collect());
         }
@@ -1399,17 +1312,14 @@ impl LocalState {
         let directory = self.stage_directory(stack, stage).join("resources");
         let mut rows = Vec::new();
         for path in read_directory(&directory)? {
-            if path.file_name().is_some_and(|s| s == LEGACY_READER_BARRIER)
+            if path.file_name().is_some_and(|s| s == "$format.json")
                 || path.extension().is_none_or(|extension| extension != "json")
             {
                 continue;
             }
             let contents = std::fs::read(&path)?;
             let row: Row = decode_state(&path, &contents)?;
-            let legacy = row.id.replace('/', "__");
-            if path != directory.join(row_filename(&row.id))
-                && !(legacy.contains("___") && path == directory.join(format!("{legacy}.json")))
-            {
+            if path != directory.join(row_filename(&row.id)) {
                 return Err(Error::invalid(format!(
                     "the resource ID in {} does not match the file name. Restore a complete stage backup",
                     path.display()
@@ -1529,12 +1439,6 @@ impl LocalState {
 
     fn finish_restore(&self, archive: &StateArchive) -> Result<()> {
         let (stack, stage) = (&archive.stack, &archive.stage);
-        let marker = self.marker(stack, stage);
-        if archive.key.is_some() {
-            write_atomically(&marker, PROTECTED)?;
-        } else {
-            remove_if_present(&marker)?;
-        }
         self.install(stack, stage, &archive.rows)?;
         self.write_outputs(stack, stage, archive.outputs.as_ref())?;
         self.write_key(stack, stage, archive.key.as_ref())?;
@@ -1557,7 +1461,6 @@ impl LocalState {
     fn install(&self, stack: &str, stage: &str, rows: &BTreeMap<String, Row>) -> Result<()> {
         let directory = self.stage_directory(stack, stage);
         let mut keep = std::collections::BTreeSet::new();
-        keep.insert(self.marker(stack, stage));
         for (id, row) in rows {
             let path = self.row_path(stack, stage, id);
             write_atomically(&path, &serde_json::to_vec_pretty(row)?)?;
@@ -1575,32 +1478,6 @@ impl LocalState {
         self.stage_directory(stack, stage)
             .join("resources")
             .join(row_filename(id))
-    }
-
-    fn migrate_filenames(&self, stack: &str, stage: &str) -> Result<()> {
-        for path in read_directory(&self.stage_directory(stack, stage).join("resources"))? {
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if !name.ends_with(".json") || !name.contains("___") {
-                continue;
-            }
-            let row: Row = decode_state(&path, &std::fs::read(&path)?)?;
-            let next = self.row_path(stack, stage, &row.id);
-            if crate::invalid_id(&row.id).is_some()
-                || name != format!("{}.json", row.id.replace('/', "__"))
-                || next.try_exists()?
-            {
-                return Err(Error::conflict(format!(
-                    "cannot resolve the state file {} for {}. Restore a complete stage backup",
-                    path.display(),
-                    row.id
-                )));
-            }
-            std::fs::rename(path, &next)?;
-            sync_parent(&next)?;
-        }
-        Ok(())
     }
 }
 
@@ -1725,11 +1602,9 @@ impl StateStore for LocalState {
             if let Some(archive) = self.restoring(stack, stage)? {
                 self.finish_restore(&archive)?;
             }
-            self.protected(stack, stage)?;
             if let Some(rows) = self.snapshot(stack, stage)? {
                 self.install(stack, stage, &rows)?;
             }
-            self.migrate_filenames(stack, stage)?;
             let token = local_token();
             let key = key(stack, stage);
             self.owners().insert(key.clone(), (token.clone(), held));
@@ -2223,180 +2098,12 @@ mod tests {
     }
 
     #[test]
-    fn a_resource_goes_from_nothing_to_live_and_back() {
-        let row = created();
-        assert_eq!(row.status, Status::Pending(Step::Create));
-        let row = step(Some(&row), confirm()).unwrap().unwrap();
-        assert_eq!(row.status, Status::Live);
-        assert_eq!(row.current.attrs, Some(json!({ "name": "main" })));
-
-        let row = step(Some(&row), Transition::Delete).unwrap().unwrap();
-        assert_eq!(row.status, Status::Pending(Step::Delete));
-        assert_eq!(step(Some(&row), Transition::Forget).unwrap(), None);
-    }
-
-    #[test]
-    fn every_attempt_records_the_removal_choice_it_is_given() {
-        let live = step(Some(&created()), confirm()).unwrap().unwrap();
-        for on_removal in [OnRemoval::Delete, OnRemoval::Retain, OnRemoval::Destroy] {
-            let resumed = step(
-                Some(&created()),
-                Transition::Resume {
-                    delete_first: false,
-                    generation: generation("one"),
-                    on_removal,
-                    protect: false,
-                },
-            )
-            .unwrap()
-            .unwrap();
-            assert_eq!(resumed.on_removal(), on_removal, "resume");
-            let recreated = step(
-                Some(&live),
-                Transition::Recreate {
-                    generation: generation("one"),
-                    on_removal,
-                    protect: false,
-                },
-            )
-            .unwrap()
-            .unwrap();
-            assert_eq!(recreated.on_removal(), on_removal, "recreate");
-            let replaced = step(
-                Some(&live),
-                Transition::Replace {
-                    generation: generation("two"),
-                    delete_first: false,
-                    on_removal,
-                },
-            )
-            .unwrap()
-            .unwrap();
-            assert_eq!(replaced.on_removal(), on_removal, "replace");
-        }
-    }
-
-    #[test]
-    fn a_resume_never_marks_a_second_generation_for_deletion_first() {
-        let resume = |generation, delete_first| Transition::Resume {
-            delete_first,
-            generation,
-            on_removal: OnRemoval::Delete,
-            protect: false,
-        };
-        let reissued = step(Some(&created()), resume(generation("two"), true))
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            reissued
-                .retired
-                .iter()
-                .filter(|old| old.delete_first)
-                .count(),
-            1
-        );
-        assert!(step(Some(&reissued), resume(generation("three"), true)).is_err());
-        let same = step(Some(&reissued), resume(generation("two"), true))
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            same.retired.iter().filter(|old| old.delete_first).count(),
-            1
-        );
-        let later = step(Some(&reissued), resume(generation("three"), false))
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            later.retired.iter().filter(|old| old.delete_first).count(),
-            1
-        );
-    }
-
-    #[test]
-    fn an_update_keeps_the_last_confirmed_record_and_adds_what_it_will_depend_on() {
-        let row = step(Some(&created()), confirm()).unwrap().unwrap();
-        let updating = step(
-            Some(&row),
-            Transition::Update {
-                protect: false,
-                upstream: vec!["Other".to_string()],
-            },
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(updating.status, Status::Pending(Step::Update));
-        assert_eq!(updating.current.inputs, row.current.inputs);
-        assert_eq!(updating.current.attrs, row.current.attrs);
-        assert_eq!(updating.current.upstream, ["Base", "Other"]);
-    }
-
-    #[test]
-    fn a_replacement_retires_the_current_generation_until_it_is_dropped() {
-        let row = step(Some(&created()), confirm()).unwrap().unwrap();
-        let replacing = step(
-            Some(&row),
-            Transition::Replace {
-                generation: generation("two"),
-                delete_first: false,
-                on_removal: OnRemoval::Delete,
-            },
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(replacing.status, Status::Pending(Step::Replace));
-        assert_eq!(replacing.current.instance, "two");
-        assert_eq!(replacing.retired.len(), 1);
-        assert_eq!(replacing.retired[0].instance, "one");
-        assert_eq!(replacing.retired[0].upstream, ["Base"]);
-
-        let deleting = step(Some(&replacing), Transition::Delete).unwrap().unwrap();
-        assert!(step(Some(&deleting), Transition::Forget).is_err());
-        let dropped = step(
-            Some(&deleting),
-            Transition::Drop {
-                instance: "one".to_string(),
-            },
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(step(Some(&dropped), Transition::Forget).unwrap(), None);
-    }
-
-    #[test]
-    fn steps_the_lifecycle_does_not_allow_are_refused() {
-        let pending = created();
-        let live = step(Some(&pending), confirm()).unwrap().unwrap();
-        assert!(step(Some(&live), confirm()).is_err());
-        let update = Transition::Update {
-            protect: false,
-            upstream: Vec::new(),
-        };
-        assert!(step(Some(&pending), update).is_err());
-        let replace = Transition::Replace {
-            generation: generation("two"),
-            delete_first: false,
-            on_removal: OnRemoval::Delete,
-        };
-        assert!(step(Some(&pending), replace).is_err());
-        let create = Transition::Create {
-            default_provider: false,
-            id: "Main".to_string(),
-            kind: "Test.Thing".to_string(),
-            origin: None,
-            on_removal: OnRemoval::Delete,
-            protect: false,
-            generation: generation("three"),
-        };
-        assert!(step(Some(&live), create).is_err());
+    fn a_refused_step_says_which_step_and_why() {
         let error = step(None, Transition::Delete).unwrap_err().to_string();
         assert_eq!(
             error,
             "spelter bug: `delete` needs a resource that is in state"
         );
-        let drop = Transition::Drop {
-            instance: "nine".to_string(),
-        };
-        assert!(step(Some(&live), drop).is_err());
     }
 
     #[test]

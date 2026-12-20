@@ -34,77 +34,30 @@ pub(crate) fn resolve(
         if row.kind() == spelter_core::ACTION {
             continue;
         }
-        let config = row.current().provider();
-        if let Some(kind) = providers.canonical(row.kind(), config)? {
-            let provider = providers.select(kind, config).unwrap();
-            let version = provider.version();
-            if version < row.current().version() {
+        let generations = std::iter::once((row.current().provider(), row.current().version()))
+            .chain(
+                row.retired()
+                    .iter()
+                    .map(|old| (old.provider(), old.version())),
+            );
+        for (config, saved) in generations {
+            if let Some(provider) = providers.select(row.kind(), config)
+                && provider.version() < saved
+            {
                 return Err(Error::conflict(format!(
-                    "{} needs provider version {} or later",
+                    "{} was saved by version {saved} of the {} provider, newer than this program's version {}. Deploy it with that provider version or later",
                     row.id(),
-                    row.current().version()
+                    row.kind(),
+                    provider.version()
                 )));
             }
-            if kind != row.kind() || version != row.current().version() {
-                let mut props = row.current().inputs().props.clone();
-                let mut links = row.links().to_owned();
-                if version > row.current().version() {
-                    provider.upgrade(spelter_core::Upgrade {
-                        from: row.current().version(),
-                        props: &mut props,
-                        links: &mut links,
-                    })?;
-                    runtime.rebind_props(
-                        row.id(),
-                        row.current().instance(),
-                        &row.current().inputs().props,
-                        &mut props,
-                    )?;
-                }
-                *row = step(
-                    Some(row),
-                    Transition::Upgrade {
-                        kind: kind.into(),
-                        version,
-                        props,
-                        links,
-                    },
-                )?
-                .unwrap();
-                upgraded = true;
-            }
         }
-        for index in 0..row.retired().len() {
-            let old = &row.retired()[index];
-            if let Some(provider) = providers.select(row.kind(), old.provider()) {
-                let version = provider.version();
-                if version < old.version() {
-                    return Err(Error::conflict(format!(
-                        "{} needs provider version {} or later for cleanup",
-                        row.id(),
-                        old.version()
-                    )));
-                }
-                if version > old.version() {
-                    let mut props = old.props().clone();
-                    provider.upgrade(spelter_core::Upgrade {
-                        from: old.version(),
-                        props: &mut props,
-                        links: &mut [],
-                    })?;
-                    runtime.rebind_props(row.id(), old.instance(), old.props(), &mut props)?;
-                    *row = step(
-                        Some(row),
-                        Transition::UpgradeRetired {
-                            instance: old.instance().to_owned(),
-                            version,
-                            props,
-                        },
-                    )?
-                    .unwrap();
-                    upgraded = true;
-                }
-            }
+        if let Some(provider) = providers.select(row.kind(), row.current().provider())
+            && provider.version() > row.current().version()
+        {
+            let version = provider.version();
+            *row = step(Some(row), Transition::Upgrade { version })?.unwrap();
+            upgraded = true;
         }
     }
     if pending.is_empty() && !upgraded {

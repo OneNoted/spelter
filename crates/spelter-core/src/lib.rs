@@ -24,7 +24,7 @@ pub use naming::{NameOptions, physical_name};
 pub use provider::{
     Apply, BoxFuture, Contents, Delete, DeleteReason, Description, Difference, Effect, Holder,
     Identity, Inside, Inspection, LogLine, LogQuery, LogStream, Observation, Observe, Observed,
-    PlanRequest, Planned, Prior, Program, Provider, Unseen, Upgrade,
+    PlanRequest, Planned, Prior, Program, Provider, Unseen,
 };
 pub use seal::{Opaque, Partial, Seal, Sealed, Veil};
 pub use state::{

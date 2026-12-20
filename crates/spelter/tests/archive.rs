@@ -222,44 +222,6 @@ async fn deeply_scoped_ids_survive_a_round_trip_and_a_move_to_local_state() {
 }
 
 #[tokio::test]
-async fn an_existing_ambiguous_filename_is_moved_by_its_recorded_id() {
-    let path = std::env::temp_dir().join(format!("spelter-old-path-{}", std::process::id()));
-    let cloud = Cloud::default();
-    let original = Stack::new("paths")
-        .provide(cloud.clone())
-        .state(MemoryState::new())
-        .program(|cx| async move {
-            cx.scope("A_").add(Widget::new("B"));
-            Ok(())
-        });
-    let opts = options();
-    let deployed = original.deploy(&opts).await.unwrap();
-    let saved = original.export_state(&opts).await.unwrap();
-    let files = path.join("paths/unit/resources");
-    fs::create_dir_all(&files).unwrap();
-    fs::write(
-        files.join("A___B.json"),
-        spelter::serde_json::to_vec(&saved.rows["A_/B"]).unwrap(),
-    )
-    .unwrap();
-    let app = Stack::new("paths")
-        .provide(cloud.clone())
-        .state(LocalState::new(&path))
-        .program(|cx| async move {
-            cx.scope("A").add(Widget::new("_B"));
-            cx.scope("A_").add(Widget::new("B"));
-            Ok(())
-        });
-    let updated = app.deploy(&opts).await.unwrap();
-    assert_eq!(deployed.resources["A_/B"], updated.resources["A_/B"]);
-    assert_eq!(app.resources(&opts).await.unwrap().len(), 2);
-    assert!(app.plan(&opts).await.unwrap().is_noop());
-    app.destroy(&opts).await.unwrap();
-    assert!(cloud.names().is_empty());
-    fs::remove_dir_all(path).unwrap();
-}
-
-#[tokio::test]
 async fn rejected_replacements_leave_the_original_stage_readable_and_lockable() {
     let path = std::env::temp_dir().join(format!("spelter-state-rejected-{}", std::process::id()));
     let stores: [Box<dyn StateStore>; 2] = [

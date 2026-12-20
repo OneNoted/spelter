@@ -198,8 +198,7 @@ See [private generator fields](providers.md#observe-objects-that-produce-a-crede
 
 Back up a whole stage under lock or use state export. Copying individual
 files can mix generations. A protected archive uses `protected-v3` and
-includes a wrapped key. Keep both `key.json` and `resources/$format.json`
-with local state. PostgreSQL reserves the `$key` row. D1 stores the archive.
+includes a wrapped key. Keep `key.json` with local state. PostgreSQL reserves the `$key` row. D1 stores the archive.
 See [key sources](../crates/spelter-core/src/key.rs) and [sealing](../crates/spelter-core/src/seal.rs).
 
 A generated attribute record starts with byte 3, followed by a random
@@ -215,9 +214,7 @@ Fingerprints also distinguish paths and domains. Retired properties retain
 their original address. Outputs and saved source pins have separate domains.
 
 A declared rename or scope move authenticates the old address, preserves
-the instance and seals the data at the new ID. A provider schema upgrade
-can move only fingerprints authenticated in the original properties.
-Rotation can re-encrypt retired fingerprints without the original secret.
+the instance and seals the data at the new ID. Rotation can re-encrypt retired fingerprints without the original secret.
 
 ### Inspecting and rotating keys
 
@@ -271,9 +268,8 @@ before proceeding.
   The address does not attest to the provider type, public links, physical
   target, current or retired status, or chronological order. Replaying a
   whole generation with its original ID and instance can still succeed.
-  Lowering a generation's recorded provider version can trigger a
-  schema upgrade again. The provider can move fingerprints only within
-  that generation's authenticated properties. Check the program,
+  Lowering a generation's recorded provider version makes the next
+  deploy reapply it. Check the program,
   deployment targets and state together.
 - A writer can make a stage look new by removing **all** its state.
   A generator with no surviving dependency, input link or retired
@@ -415,9 +411,7 @@ any encrypted attribute records, fingerprints and wrapped key. Resume deployment
 
 Local state stores each resource in a separate file. IDs such as `A_/B`,
 `A/_B` and `A___B` are distinct. Spelter uses a digest for ambiguous or
-overlong filenames. The next writer moves an old ambiguous file using the
-ID recorded inside it. If two IDs previously overwrote one file, restore
-the missing row from a backup before deploying.
+overlong filenames.
 
 There is no automatic Alchemy state transfer or general migration rollback.
 Matching names do not establish ownership. Start in a fresh stage.

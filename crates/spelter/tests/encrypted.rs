@@ -611,7 +611,6 @@ async fn rotation_recovers_at_every_file_write() -> Result<()> {
     let initial = unwrap(&before, 7).await?;
     let paths = [
         "restore",
-        "resources/$format",
         "resources/Consumer",
         "resources/First",
         "outputs",
@@ -735,67 +734,25 @@ async fn a_failed_source_change_preserves_the_old_key_and_redacts_errors() -> Re
 }
 
 #[tokio::test]
-async fn protected_format_blocks_old_readers_even_without_rows() -> Result<()> {
-    use spelter::serde_json::{from_value, json, to_value};
+async fn a_protected_archive_without_its_key_is_refused() -> Result<()> {
     let root = tempfile::tempdir()?;
-    let store = LocalState::new(root.path());
     let app = Stack::new("empty")
-        .state(store.clone())
+        .state(LocalState::new(root.path()))
         .state_key(Secret::new([2; 32]))
         .program(|_| async { Ok(()) });
-    let opts = options();
-    app.deploy(&opts).await?;
-    let archive = app.export_state(&opts).await?;
-    let mut missing = archive.clone();
-    missing.key = None;
+    app.deploy(&options()).await?;
+    let mut archive = app.export_state(&options()).await?;
+    assert_eq!(
+        spelter::serde_json::to_value(&archive)?["format"],
+        "protected-v3"
+    );
+    archive.key = None;
     assert!(
-        missing
+        archive
             .check("empty", "unit")
             .unwrap_err()
             .to_string()
             .contains("key record")
-    );
-    let mut json = to_value(&archive)?;
-    assert_eq!(json["format"], "protected-v3");
-    assert!(from_value::<u32>(json["format"].clone()).is_err());
-    json["format"] = json!(1);
-    let incompatible: spelter::StateArchive = from_value(json)?;
-    assert!(incompatible.check("empty", "unit").is_err());
-    let marker = root.path().join("empty/unit/resources/$format.json");
-    store
-        .lock("empty", "unit")
-        .await?
-        .replace_rows(&archive.rows)
-        .await?;
-    assert!(spelter::serde_json::from_slice::<spelter_core::Row>(&fs::read(&marker)?).is_err());
-    assert_eq!(app.export_state(&opts).await?, archive);
-    fs::write(&marker, b"99")?;
-    assert!(app.stages().await.is_err());
-    assert!(
-        app.plan(&opts)
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("format")
-    );
-    let key = root.path().join("empty/unit/key.json");
-    let bytes = fs::read(&key)?;
-    fs::remove_file(&key)?;
-    assert!(
-        app.plan(&opts)
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("unsupported state format")
-    );
-    fs::write(&key, bytes)?;
-    fs::remove_file(marker)?;
-    assert!(
-        app.deploy(&opts)
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("older deployer")
     );
     Ok(())
 }
@@ -843,6 +800,24 @@ async fn a_damaged_restore_journal_names_the_file_and_recovery() -> Result<()> {
 }
 
 #[tokio::test]
+async fn a_saved_plan_does_not_install_a_key_over_state_written_after_review() -> Result<()> {
+    let state = spelter::MemoryState::new();
+    let stack = || Stack::new("app").state(state.clone());
+    let program = |_| async { Ok(outputs! { me: "hello" }) };
+    let keyed = stack().state_key(Secret::new([2; 32])).program(program);
+    let (_, saved) = keyed.save_plan(&options()).await?;
+    stack().program(program).deploy(&options()).await?;
+    let error = keyed.apply_saved(&saved, saved.digest(), false).await;
+    assert!(
+        error
+            .unwrap_err()
+            .to_string()
+            .contains("changed since review")
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn first_protection_is_atomic_and_missing_records_stop_all_writes() -> Result<()> {
     let root = tempfile::tempdir()?;
     let cloud = Cloud::default();
@@ -870,7 +845,7 @@ async fn first_protection_is_atomic_and_missing_records_stop_all_writes() -> Res
     assert!(keyed.deploy(&opts).await.is_err());
     fs::remove_dir(dir.join("restore.json.tmp"))?;
     assert_eq!(fs::read(&row)?, old);
-    let stop = dir.join("resources/$format.json.tmp");
+    let stop = dir.join("resources/Site.json.tmp");
     fs::create_dir(&stop)?;
     assert!(keyed.deploy(&opts).await.is_err());
     assert!(dir.join("restore.json").exists());
@@ -887,32 +862,19 @@ async fn first_protection_is_atomic_and_missing_records_stop_all_writes() -> Res
         })),
         &cloud,
     );
-    for marker in [true, false] {
-        if !marker {
-            fs::remove_file(dir.join("resources/$format.json"))?;
+    for app in [&plain, &keyed, &never] {
+        for error in [
+            app.deploy(&opts).await.unwrap_err(),
+            app.export_state(&opts).await.unwrap_err(),
+        ] {
+            assert_eq!(
+                error.to_string(),
+                spelter::StateArchive::missing_key().to_string()
+            );
         }
-        for app in [&plain, &keyed, &never] {
-            for error in [
-                app.deploy(&opts).await.unwrap_err(),
-                app.export_state(&opts).await.unwrap_err(),
-            ] {
-                assert!(
-                    error.to_string().contains("complete protected backup"),
-                    "{error}"
-                );
-                if !marker {
-                    assert!(
-                        error.to_string().starts_with(
-                            "This stage holds secret fingerprints or encrypted records"
-                        ),
-                        "{error}"
-                    );
-                }
-            }
-        }
-        assert_eq!(fs::read(&row)?, new);
-        assert!(!dir.join("key.json").exists());
     }
+    assert_eq!(fs::read(&row)?, new);
+    assert!(!dir.join("key.json").exists());
     assert!(cloud.log().is_empty());
 
     let mut earlier: spelter::serde_json::Value = spelter::serde_json::from_slice(&new)?;

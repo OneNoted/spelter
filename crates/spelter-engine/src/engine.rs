@@ -597,11 +597,7 @@ impl<'e> Engine<'e> {
             .await
             .map_err(|e| self.runtime.opening(e))?;
         self.check_records(&rows, stage)?;
-        let kinds = self
-            .options
-            .selection
-            .as_ref()
-            .map(|s| s.kinds(self.providers));
+        let kinds = self.options.selection.as_ref().map(|s| s.kinds());
         for row in rows.values() {
             if kinds.as_ref().is_some_and(|k| !k.contains(row.kind())) {
                 continue;
@@ -701,9 +697,6 @@ impl<'e> Engine<'e> {
                 )));
             }
             pins.insert(name.clone(), pin);
-        }
-        if expected.is_some_and(|p| p.len() != pins.len()) {
-            return Err(Error::conflict("the reviewed secret sources changed"));
         }
         Ok(pins)
     }
