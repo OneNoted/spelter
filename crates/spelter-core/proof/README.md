@@ -9,7 +9,11 @@ with `--proof` can invoke Lean during deployment.
 It treats copied values as opaque JSON and groups all errors together.
 `Protocol.lean` tracks one resource, its candidates and older generations.
 An object has one physical address, an instance ID and an ownership state.
-Delete succeeds even at an empty address. Release coincides with the
+It may be a copy bearing a resource's marks, or a child that is Spelter's
+through a parent another row of the stage holds. Who holds an object reads
+the world: a copy is the resource's own only while state has no confirmed
+identity for it. Delete succeeds even at an empty address, and only where
+everything at the address is the resource's own. Release coincides with the
 durable drop or forget that leaves the object. A crash can occur after
 any event and loses the last delete receipt.
 
@@ -17,9 +21,12 @@ Safety covers legal paths from sound states. A managed object must remain
 accounted for until deletion or release. Protection covers the current
 generation. Cleanup of older generations can proceed. A reservation alone
 never acquires an occupant. After a crash, taking back a released object
-still needs [adoption](../../../docs/providers.md). Abandoning an
-unconfirmed attempt leaves a different occupant alone. Destroy and Delete
-have identical disposal events here. Collateral deletion is outside the model.
+still needs [adoption](../../../docs/providers.md). A resource whose object
+is gone with another in its place is never deleted. It is forgotten,
+confirmed or not, and the occupant stays. A claimed object survives every
+path, and a foreign one leaves only through a write that adoption allows.
+Destroy and Delete have identical disposal events here. Collateral deletion
+is outside the model.
 
 [Recovery](Recovery.lean) checks interruptions and edited retries from
 canonical single-resource starts, comparing fresh names up to renaming.

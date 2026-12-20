@@ -41,7 +41,8 @@ inductive Event where
   deriving DecidableEq, FromJson
 
 inductive Kind where
-  | managed | released | foreign | held | claimed
+  | managed | released | foreign | held | claimed | copy
+  | child (parent : Target)
   deriving DecidableEq, FromJson
 
 structure Object where
@@ -49,36 +50,69 @@ structure Object where
   kind : Kind
   deriving DecidableEq, FromJson
 
-inductive Holder where
-  | ours | generation (tag : Nat) | foreign | claimed
-
-def holder (x : Target) (o : Object) : Holder :=
-  match o.kind with
-  | .foreign => .foreign
-  | .claimed => .claimed
-  | .managed => if o.name.owner == x.owner then .ours else .generation o.name.owner
-  | .released | .held => .generation o.name.owner
-
-def mayTake (p : Adoption) (owned : Nat → Bool) : Holder → Bool
-  | .ours => true
-  | .generation i => !owned i && p.takeBack
-  | .foreign => p.resource.getD p.global
-  | .claimed => false
-
-theorem ownership (p : Adoption) (owned : Nat → Bool) (i : Nat) :
-    mayTake p owned .ours = true ∧
-    mayTake p owned (.generation i) = (!owned i && p.takeBack) ∧
-    mayTake p owned .foreign = p.resource.getD p.global ∧
-    mayTake p owned .claimed = false := by
-  exact ⟨rfl,rfl,rfl,rfl⟩
-
 abbrev Cloud := List Object
 
 structure World where
   row : Option Saved
   cloud : Cloud
   deleted : Option Target := none
-  deriving DecidableEq, FromJson
+  parents : List Target := []
+  deriving DecidableEq
+
+instance : FromJson World where
+  fromJson? j := do
+    let parents ← match j.getObjVal? "parents" with
+      | .ok ps => Lean.fromJson? ps
+      | .error _ => pure []
+    return { row := ← j.getObjValAs? _ "row", cloud := ← j.getObjValAs? _ "cloud",
+             deleted := ← j.getObjValAs? _ "deleted", parents }
+
+#guard ((Lean.Json.parse r#"{"row":null,"cloud":[],"deleted":null}"#).bind
+  (Lean.fromJson? (α := World))).toOption == some ⟨none,[],none,[]⟩
+#guard ((Lean.Json.parse r#"{"row":null,"cloud":[{"name":{"address":0,"owner":3},
+    "kind":{"child":{"parent":{"address":5,"owner":5}}}},{"name":{"address":1,"owner":1},"kind":"copy"}],
+    "deleted":null,"parents":[{"address":5,"owner":5}]}"#).bind (Lean.fromJson? (α := World))).toOption ==
+  some ⟨none,[⟨⟨0,3⟩,.child ⟨5,5⟩⟩,⟨⟨1,1⟩,.copy⟩],none,[⟨5,5⟩]⟩
+#guard ((Lean.Json.parse r#"{"row":null,"cloud":[],"deleted":null,"parents":7}"#).bind
+  (Lean.fromJson? (α := World))).toOption == none
+
+inductive Holder where
+  | ours | made | generation (tag : Nat) | foreign | claimed
+  deriving DecidableEq
+
+def confirmedAt (r : Option Saved) (x : Target) : Bool :=
+  r.any fun s => (s.current == x && s.confirmed) || s.old.any (fun a => a.name == x && a.confirmed)
+
+def holder (w : World) (x : Target) (o : Object) : Holder :=
+  match o.kind with
+  | .foreign => .foreign
+  | .claimed => .claimed
+  | .copy => if o.name.owner == x.owner && !confirmedAt w.row x then .ours else .foreign
+  | .child p => if w.parents.contains p then (if confirmedAt w.row x then .ours else .made) else .foreign
+  | .managed => if o.name.owner == x.owner then .ours else .generation o.name.owner
+  | .released | .held => .generation o.name.owner
+
+def mayTake (p : Adoption) (owned : Nat → Bool) : Holder → Bool
+  | .ours | .made => true
+  | .generation i => !owned i && p.takeBack
+  | .foreign => p.resource.getD p.global
+  | .claimed => false
+
+theorem ownership (p : Adoption) (owned : Nat → Bool) (i : Nat) :
+    mayTake p owned .ours = true ∧
+    mayTake p owned .made = true ∧
+    mayTake p owned (.generation i) = (!owned i && p.takeBack) ∧
+    mayTake p owned .foreign = p.resource.getD p.global ∧
+    mayTake p owned .claimed = false := by
+  exact ⟨rfl,rfl,rfl,rfl,rfl⟩
+
+def own (w : World) (x : Target) (o : Object) : Bool :=
+  match holder w x o with
+  | .ours | .made => true
+  | .generation _ | .foreign | .claimed => false
+
+def replaced (w : World) (x : Target) : Prop :=
+  (∀ o ∈ w.cloud, o ≠ ⟨x,.managed⟩) ∧ ∃ o ∈ w.cloud, o.name.address = x.address ∧ own w x o = false
 
 def names (r : Option Saved) : List Target :=
   match r with
@@ -87,7 +121,7 @@ def names (r : Option Saved) : List Target :=
 
 def authorized (w : World) (x : Target) (p : Adoption) : Prop :=
   ∀ o ∈ w.cloud, o.name.address = x.address →
-    mayTake p (fun i => o.kind == .held || (names w.row).any (·.owner == i)) (holder x o) = true
+    mayTake p (fun i => o.kind == .held || (names w.row).any (·.owner == i)) (holder w x o) = true
 
 instance (w x p) : Decidable (authorized w x p) := by unfold authorized; infer_instance
 
@@ -97,10 +131,10 @@ def leave (c : Cloud) (x : Target) :=
   c.map fun o => if o.name = x ∧ o.kind = .managed then { o with kind := .released } else o
 
 def perform (w : World) : Event → World
-  | .save r | .abandon _ r => ⟨r, w.cloud, none⟩
-  | .apply x _ => ⟨w.row, ⟨x, .managed⟩ :: erase w.cloud x, none⟩
-  | .delete x => ⟨w.row, erase w.cloud x, some x⟩
-  | .release x r => ⟨r, leave w.cloud x, none⟩
+  | .save r | .abandon _ r => { w with row := r, deleted := none }
+  | .apply x _ => { w with cloud := ⟨x, .managed⟩ :: erase w.cloud x, deleted := none }
+  | .delete x => { w with cloud := erase w.cloud x, deleted := some x }
+  | .release x r => { w with row := r, cloud := leave w.cloud x, deleted := none }
 
 def run (w : World) (es : List Event) := es.foldl perform w
 
@@ -135,10 +169,6 @@ def layout (r : Option Saved) : Prop :=
 def reserve (c : Cloud) (s : Saved) : Prop :=
   (∀ x ∈ names (some s), ∀ o ∈ c, o.kind = .released → x ≠ o.name) ∧
   layout (some s)
-
-def unconfirmed (r : Option Saved) (x : Target) : Prop :=
-  ∃ s, r = some s ∧ ((s.current = x ∧ s.confirmed = false) ∨
-    ∃ a ∈ s.old, a.name = x ∧ a.confirmed = false)
 
 def writing (r : Option Saved) (x : Target) : Prop :=
   ∃ s, r = some s ∧ s.current = x ∧ s.status ≠ .delete ∧ s.status ≠ .live ∧
@@ -179,11 +209,8 @@ def allows (w : World) : Event → Prop
           (s.protect = true ∨ s.status = .live))) ∨
      (∃ x, w.deleted = some x ∧ remove w.row x next))
   | .apply x p => writing w.row x ∧ authorized w x p
-  | .abandon x r => cleanup w.row x false ∧ remove w.row x r ∧ unconfirmed w.row x ∧
-      (∃ o ∈ w.cloud, o.name.address = x.address ∧ o.name.owner ≠ x.owner) ∧
-      ⟨x,Kind.managed⟩ ∉ w.cloud
-  | .delete x => cleanup w.row x false ∧
-      (∀ o ∈ w.cloud, o.name.address = x.address → o.name = x ∧ o.kind = .managed)
+  | .abandon x r => cleanup w.row x false ∧ remove w.row x r ∧ replaced w x
+  | .delete x => cleanup w.row x false ∧ ∀ o ∈ w.cloud, o.name.address = x.address → own w x o
   | .release x r => cleanup w.row x true ∧ remove w.row x r
 
 inductive Path : World → List Event → World → Prop
@@ -247,8 +274,8 @@ private theorem preserved {w e} (h : Sound w) (a : allows w e) : Sound (perform 
     · exact ⟨fun y p => (removed rm y).mpr ⟨h.named y p, fun eq => h.receipt y (eq.symm ▸ d) p⟩,
         fun y hy => h.clear y ((removed rm y).mp hy).1, afterRemove h.slots rm, by simp [perform]⟩
   | abandon x n =>
-    obtain ⟨_,rm,_,_,absent⟩ := a
-    exact ⟨fun y p => (removed rm y).mpr ⟨h.named y p, fun eq => absent (eq ▸ p)⟩,
+    obtain ⟨_,rm,absent,_⟩ := a
+    exact ⟨fun y p => (removed rm y).mpr ⟨h.named y p, fun eq => absent _ p (eq ▸ rfl)⟩,
       fun y hy => h.clear y ((removed rm y).mp hy).1, afterRemove h.slots rm, by simp [perform]⟩
   | apply x _ =>
     obtain ⟨s, eq, rfl, _⟩ := a.1
@@ -331,7 +358,7 @@ private theorem stays {w e x} (a : allows w e) (k : kept w x) (no : ¬takesBack 
   cases e with
   | save | abandon => exact k
   | release => exact left.mpr (.inl ⟨k,by simp⟩)
-  | delete => exact far _ (fun eq => by cases (a.2 _ k eq.symm).2)
+  | delete => exact far _ (fun eq => Bool.false_ne_true (a.2 _ k eq.symm))
   | apply y p =>
     refine List.mem_cons.mpr (.inr (far _ (fun eq => no ⟨eq,?_⟩)))
     exact (Bool.and_eq_true_iff.mp (a.2 _ k eq.symm)).2
@@ -407,6 +434,14 @@ theorem retainedSurvives {w v es x} (ok : Path w es v) (h : Sound w)
     · exact .inr (releasedSurvives p released (fun f mem => back f (.tail _ mem)))
   | crash _ ih => exact ih ⟨h.named,h.clear,h.slots,by simp⟩ k m no back
 
+private theorem ownManaged {w x y} (h : own w y ⟨x,.managed⟩ = true) : x.owner = y.owner := by
+  by_cases e : x.owner = y.owner
+  · exact e
+  · simp [own, holder, e] at h
+
+private theorem sameTarget {x y : Target} (a : x.address = y.address) (o : x.owner = y.owner) : x = y := by
+  cases x; cases y; cases a; cases o; rfl
+
 theorem managedExit {w v es x} (ok : Path w es v) (h : Sound w)
     (live : holds w x) (gone : ¬holds v x) :
     .delete x ∈ es ∨ ∃ n, .release x n ∈ es := by
@@ -426,7 +461,7 @@ theorem managedExit {w v es x} (ok : Path w es v) (h : Sound w)
       · exact False.elim (next (left.mpr (.inl ⟨live,fun e => False.elim (eq e)⟩)))
     | delete y =>
       by_cases same : x.address = y.address
-      · have eq : x = y := (a.2 _ live same).1
+      · have eq : x = y := sameTarget same (ownManaged (a.2 _ live same))
         exact .inl (by rw [eq]; exact .head _)
       · exact False.elim (next (List.mem_filter.mpr ⟨live,bne_iff_ne.mpr same⟩))
     | apply y p =>
@@ -536,7 +571,7 @@ instance (r x b) : Decidable (cleanup r x b) := by unfold cleanup; infer_instanc
 instance (r) : Decidable (exclusive r) := by unfold exclusive; infer_instance
 instance (r) : Decidable (layout r) := by unfold layout; infer_instance
 instance (c s) : Decidable (reserve c s) := by unfold reserve; infer_instance
-instance (r x) : Decidable (unconfirmed r x) := by unfold unconfirmed; infer_instance
+instance (w x) : Decidable (replaced w x) := by unfold replaced; infer_instance
 instance (r x) : Decidable (writing r x) := by unfold writing; infer_instance
 instance (r s) : Decidable (switching r s) := by
   cases r <;> unfold switching <;> first | infer_instance | split <;> infer_instance
@@ -586,7 +621,7 @@ private theorem guardStep {w e x} (ok : allows w e) (h : Sound w)
     · exact diff (congrArg Target.owner ((h.slots b hb).1 t _ mem _ (h.named x m) same))
   | delete =>
     rcases g with free | ⟨⟨b,hb,t⟩,_⟩
-    · intro eq; cases (ok.2 _ free eq.symm).2
+    · exact fun eq => Bool.false_ne_true (ok.2 _ free eq.symm)
     · obtain ⟨⟨a,ha,f,_⟩,_⟩ := ok
       rw [hb] at ha; cases ha; simp [t] at f
   | save | release | abandon => exact id
@@ -613,6 +648,62 @@ theorem noDestruction {w v es x} (p : Path w es v) (h : Sound w) (g : guarded w 
     · exact .inr ⟨stillRetained a t (no _ (.head _)) (next.named x live),live⟩
     · exact .inl released
   | crash _ ih => exact ih ⟨h.named,h.clear,h.slots,by simp⟩ g policy back
+
+private theorem untouched {o c x} (m : o ∈ c) (k : o.kind ≠ .managed) : o ∈ leave c x :=
+  List.mem_map.mpr ⟨o, m, ite_eq_right (fun h => k h.2)⟩
+
+private theorem occupant {w e o} (ok : allows w e) (m : o ∈ w.cloud) (k : o.kind ≠ .managed)
+    (theirs : ∀ y, own w y o = false) :
+    o ∈ (perform w e).cloud ∨ ∃ y p, e = .apply y p ∧ y.address = o.name.address ∧
+      ∃ owned, mayTake p owned (holder w y o) = true := by
+  cases e with
+  | save | abandon => exact .inl m
+  | release => exact .inl (untouched m k)
+  | delete y =>
+    refine .inl (List.mem_filter.mpr ⟨m, bne_iff_ne.mpr fun same => ?_⟩)
+    exact Bool.false_ne_true ((theirs y).symm.trans (ok.2 o m same))
+  | apply y p =>
+    by_cases same : o.name.address = y.address
+    · exact .inr ⟨y, p, rfl, same.symm, _, ok.2 o m same⟩
+    · exact .inl (List.mem_cons.mpr (.inr (List.mem_filter.mpr ⟨m, bne_iff_ne.mpr same⟩)))
+
+theorem claimedSurvives {w v es o} (ok : Path w es v) (k : o.kind = .claimed) (m : o ∈ w.cloud) :
+    o ∈ v.cloud := by
+  have theirs (w : World) (y) : holder w y o = .claimed := by simp [holder, k]
+  induction ok with
+  | nil => exact m
+  | more a _ ih =>
+    rcases occupant a m (by simp [k]) (fun y => by simp [own, theirs]) with here | ⟨y,_,_,_,_,take⟩
+    · exact ih here
+    · rw [theirs] at take; exact absurd take Bool.false_ne_true
+  | crash _ ih => exact ih m
+
+def outsider (w : World) (o : Object) : Prop :=
+  o.kind = .foreign ∨ ∃ p, o.kind = .child p ∧ p ∉ w.parents
+
+theorem occupantNeedsAdoption {w v es o} (ok : Path w es v) (k : outsider w o) (m : o ∈ w.cloud)
+    (gone : o ∉ v.cloud) :
+    ∃ y p, .apply y p ∈ es ∧ y.address = o.name.address ∧ p.resource.getD p.global = true := by
+  induction ok with
+  | nil => exact absurd m gone
+  | @more w u es e a _ ih =>
+    have theirs (y) : holder w y o = .foreign := by
+      rcases k with k | ⟨p,k,out⟩
+      · simp [holder, k]
+      · simp [holder, k, out]
+    have kind : o.kind ≠ .managed := by rcases k with k | ⟨_,k,_⟩ <;> simp [k]
+    rcases occupant a m kind (fun y => by simp [own, theirs]) with here | ⟨y,p,rfl,near,_,take⟩
+    · obtain ⟨y,p,mem,near,perm⟩ := ih (by cases e <;> exact k) here gone
+      exact ⟨y,p,.tail _ mem,near,perm⟩
+    · rw [theirs] at take
+      exact ⟨y,p,.head _,near,take⟩
+  | crash _ ih => exact ih k m gone
+
+theorem replacedNeverDeleted {w x} (r : replaced w x) (n : Option Saved) :
+    ¬allows w (.delete x) ∧ (allows w (.abandon x n) ↔ cleanup w.row x false ∧ remove w.row x n) := by
+  have ⟨_,o,m,near,theirs⟩ := r
+  exact ⟨fun a => Bool.false_ne_true (theirs.symm.trans (a.2 o m near)),
+    fun a => ⟨a.1,a.2.1⟩, fun ⟨c,rm⟩ => ⟨c,rm,r⟩⟩
 
 def ready (w : World) : Prop :=
   w.deleted = none ∧ layout w.row ∧
