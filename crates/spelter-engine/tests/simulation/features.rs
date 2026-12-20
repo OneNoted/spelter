@@ -926,3 +926,68 @@ fn an_object_made_in_place_of_a_recorded_one_is_adopted_or_forgotten_and_never_d
     assert!(crashes > 0);
     Ok(())
 }
+
+fn kid(parent: &str) -> Value {
+    json!({"id":"Kid","type":"Sim.Child","props":{"parent":parent}})
+}
+
+fn kid_by_hand(m: &Machine, parent: &str) {
+    let mut durable = m.snapshot();
+    durable.keys += 1;
+    let made = Object {
+        uid: durable.keys,
+        by_hand: true,
+        instance: "hand".into(),
+        parent: parent.into(),
+        ..Object::default()
+    };
+    durable.cloud.insert("Kid".into(), made);
+    m.restore(&durable, None);
+}
+
+#[test]
+fn a_child_is_this_stacks_through_its_parent_and_nobodys_through_anyone_elses() -> Result<()> {
+    let shape = Shape {
+        naming: Naming::Service,
+        forecast: Forecast::Exact,
+        faults: false,
+        delete_first: false,
+    };
+    let data = app(json!([thing("Data", 1, 1)]));
+    let ours = app(json!([thing("Data", 1, 1), kid("Data")]));
+    let m = Machine::new(74, shape);
+    let engine = m.engine();
+    block_on(m.deploy_document(&engine, &ours, &ApproveAll))?;
+    assert!(block_on(engine.plan(&ours))?.is_noop());
+    kid_by_hand(&m, "Data");
+    block_on(m.deploy_document(&engine, &data, &ApproveAll))?;
+    assert!(!m.snapshot().cloud.contains_key("Kid"));
+    kid_by_hand(&m, "Data");
+    block_on(m.deploy_document(&engine, &ours, &ApproveAll))?;
+    let taken = m.snapshot().cloud["Kid"].clone();
+    assert_eq!((taken.by_hand, taken.owner.as_str()), (false, "Kid"));
+    assert!(m.sim.world().violations.is_empty());
+
+    let m = Machine::new(75, shape);
+    let mut engine = m.engine();
+    block_on(m.deploy_document(&engine, &data, &ApproveAll))?;
+    let mut durable = m.snapshot();
+    let theirs = Object {
+        instance: "foreign".into(),
+        region: 1,
+        ..Object::default()
+    };
+    durable.cloud.insert("Else".into(), theirs);
+    m.restore(&durable, None);
+    kid_by_hand(&m, "Else");
+    let before = m.snapshot();
+    let elsewhere = app(json!([thing("Data", 1, 1), kid("Else")]));
+    let error = block_on(m.deploy_document(&engine, &elsewhere, &ApproveAll)).unwrap_err();
+    assert!(error.to_string().contains("adoption"), "{error}");
+    assert!(m.snapshot() == before);
+    engine.options.adopt = true;
+    block_on(m.deploy_document(&engine, &elsewhere, &ApproveAll))?;
+    assert_eq!(m.snapshot().cloud["Kid"].owner, "Kid");
+    assert!(m.sim.world().violations.is_empty());
+    Ok(())
+}

@@ -96,6 +96,35 @@ impl Capture {
         json!({"address":self.intern(&key),"owner":self.intern(i.instance)})
     }
 
+    fn generations(&mut self, r: &Row) -> Vec<Value> {
+        let current = r.current();
+        let held = std::iter::once((
+            current.instance(),
+            current.naming_id(),
+            &current.inputs().props,
+        ))
+        .chain(
+            r.retired()
+                .iter()
+                .map(|o| (o.instance(), o.naming_id(), o.props())),
+        );
+        let held: Vec<_> = held.collect();
+        held.into_iter()
+            .map(|(instance, naming_id, props)| {
+                self.target(
+                    Identity {
+                        stack: "sim",
+                        stage: "sim",
+                        id: r.id(),
+                        instance,
+                        naming_id,
+                    },
+                    number(props.get("region")).unwrap_or_default(),
+                )
+            })
+            .collect()
+    }
+
     fn row(&mut self, r: &Row) -> Value {
         let mut target = |instance: &str, naming_id: Option<&str>, props: &Sealed| {
             self.target(
@@ -142,24 +171,31 @@ impl Capture {
             } else {
                 addr
             };
-            let kind = if obj.owner.is_empty() {
-                "foreign"
+            let kind = if !obj.parent.is_empty() && !(named && !obj.by_hand) {
+                let parent = d.cloud.get(&obj.parent).map_or("", |p| p.instance.as_str());
+                json!({"child":{"parent":{"address":self.intern(&obj.parent),"owner":self.intern(parent)}}})
+            } else if obj.owner.is_empty() {
+                json!("foreign")
             } else if !obj.stack.is_empty() {
-                "claimed"
+                json!("claimed")
             } else if d.released.contains(addr) {
-                "released"
+                json!("released")
             } else if obj.by_hand {
-                "copy"
+                json!("copy")
             } else if named {
-                "managed"
+                json!("managed")
             } else if d.rows.values().any(|other| names(other, &obj.instance)) {
-                "held"
+                json!("held")
             } else {
-                "managed"
+                json!("managed")
             };
             cloud.push(json!({"name":{"address":self.intern(key),"owner":self.intern(&obj.instance)},"kind":kind}));
         }
-        let start = json!({"row":row,"cloud":cloud,"deleted":null});
+        let mut parents = vec![];
+        for other in d.rows.values().filter(|other| other.id() != id) {
+            parents.extend(self.generations(other));
+        }
+        let start = json!({"row":row,"cloud":cloud,"deleted":null,"parents":parents});
         self.streams.insert(
             id.to_owned(),
             Stream {

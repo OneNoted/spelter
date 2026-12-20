@@ -60,6 +60,10 @@ struct Object {
     /// The stack its marks name, when it is not this one.
     #[serde(default)]
     stack: String,
+    /// For a `Sim.Child`, the key of the object it belongs to. It carries no
+    /// marks of its own: it is Spelter's when that object is.
+    #[serde(default)]
+    parent: String,
     owner: String,
     instance: String,
     region: u64,
@@ -562,6 +566,143 @@ impl Provider for Sim {
     }
 }
 
+/// A `Sim.Child`: an object that belongs to the `Sim.Thing` its `parent`
+/// prop names, under the resource's own ID.
+#[derive(Clone)]
+struct Child(Sim);
+
+fn child_evidence(durable: &Durable, object: &Object, recorded: Option<&Value>) -> Evidence {
+    let parent = durable.cloud.get(&object.parent);
+    let marked =
+        |parent: &Object, value: &str| (!parent.owner.is_empty()).then(|| value.to_owned());
+    Evidence {
+        writes: Marks {
+            parent: true,
+            ..Marks::NONE
+        },
+        recorded: match recorded {
+            Some(record) if record["uid"].as_u64() == Some(object.uid) => AsRecorded::Same,
+            Some(_) => AsRecorded::Different,
+            None => AsRecorded::Unknown,
+        },
+        parent: Some(spelter_core::Parent {
+            kind: "Sim.Thing".into(),
+            address: object.parent.clone(),
+            mark: parent.map_or_else(Mark::default, |parent| Mark {
+                stack: marked(parent, "sim"),
+                instance: marked(parent, &parent.instance),
+                written_by_spelter: true,
+                ..Mark::default()
+            }),
+        }),
+        ..Evidence::default()
+    }
+}
+
+impl Provider for Child {
+    fn physical_key(&self, identity: Identity<'_>, _: &Sealed) -> Result<String> {
+        Ok(identity.id.to_owned())
+    }
+
+    fn observe<'a>(&'a self, request: Observe<'a>) -> BoxFuture<'a, Result<Option<Observed>>> {
+        Box::pin(async move {
+            let world = self.0.world();
+            world.alive()?;
+            let durable = &world.durable;
+            Ok(durable
+                .cloud
+                .get(request.identity.id)
+                .map(|object| Observed {
+                    attrs: json!({ "name": request.identity.id, "uid": object.uid }),
+                    evidence: child_evidence(durable, object, request.attrs),
+                }))
+        })
+    }
+
+    fn plan<'a>(&'a self, request: PlanRequest<'a>) -> BoxFuture<'a, Result<Planned>> {
+        Box::pin(async move {
+            self.0.world().alive()?;
+            let name = Tree::from(request.identity.id);
+            Ok(Planned::new(
+                Effect::Update,
+                Tree::Map(BTreeMap::from([
+                    ("name".to_string(), name),
+                    ("uid".to_string(), unknown()),
+                ])),
+            ))
+        })
+    }
+
+    fn apply<'a>(&'a self, request: Apply<'a>) -> BoxFuture<'a, Result<Data>> {
+        Box::pin(async move {
+            let mut world = self.0.world();
+            world.alive()?;
+            world.effect("apply")?;
+            let World {
+                capture, durable, ..
+            } = &mut *world;
+            if let Some(c) = capture {
+                c.call(durable, request.identity, 0, "apply");
+            }
+            let key = request.identity.id.to_owned();
+            let uid = match world.durable.cloud.get(&key) {
+                Some(object) => object.uid,
+                None => {
+                    world.durable.keys += 1;
+                    world.durable.keys
+                }
+            };
+            let parent = request
+                .inputs
+                .props
+                .get("parent")
+                .and_then(Tree::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            world.durable.cloud.insert(
+                key.clone(),
+                Object {
+                    uid,
+                    owner: request.identity.id.to_owned(),
+                    instance: request.identity.instance.to_owned(),
+                    parent,
+                    ..Object::default()
+                },
+            );
+            Ok(Tree::from(json!({ "name": key, "uid": uid })))
+        })
+    }
+
+    fn delete<'a>(&'a self, request: Delete<'a>) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let mut world = self.0.world();
+            world.alive()?;
+            world.effect("delete")?;
+            let World {
+                capture, durable, ..
+            } = &mut *world;
+            if let Some(c) = capture {
+                c.call(durable, request.identity, 0, "delete");
+            }
+            let key = request.identity.id;
+            let cloud = &world.durable.cloud;
+            let recorded = request.attrs.and_then(|attrs| attrs["uid"].as_u64());
+            if let Some(object) = cloud.get(key)
+                && recorded.is_some_and(|uid| uid != object.uid)
+                && cloud
+                    .get(&object.parent)
+                    .is_none_or(|parent| parent.owner.is_empty())
+            {
+                world.violations.push(format!(
+                    "deleted {key}, which belongs to an object of someone else"
+                ));
+            }
+            world.durable.cloud.remove(key);
+            Ok(())
+        })
+    }
+}
+
 struct StageLock {
     sim: Sim,
     token: String,
@@ -994,6 +1135,7 @@ impl Machine {
         };
         let mut providers = Providers::new();
         providers.insert("Sim.Thing", None, Arc::new(sim.clone()));
+        providers.insert("Sim.Child", None, Arc::new(Child(sim.clone())));
         let runtime = Runtime::instant().entropy(entropy::counter(
             seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1,
         ));
