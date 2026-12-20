@@ -455,7 +455,7 @@ impl Service {
     }
 
     fn carries_mark(&self, mark: &Mark) -> bool {
-        mark.instance.as_deref() == self.owner.strip_prefix(OWNER_TAG)
+        mark.instance.is_some() && mark.instance.as_deref() == self.owner.strip_prefix(OWNER_TAG)
     }
 
     async fn parent(&self, api: &Api) -> Result<Parent> {

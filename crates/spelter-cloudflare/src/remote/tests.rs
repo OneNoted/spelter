@@ -19,6 +19,37 @@ fn ok(result: Value) -> ResponseTemplate {
     ResponseTemplate::new(200).set_body_json(json!({"success":true,"result":result}))
 }
 
+#[test]
+fn a_worker_is_the_declared_one_only_by_its_single_owner_tag() {
+    use resources::Remote;
+    let service = |owner: &str| Service {
+        account_id: ACCOUNT.into(),
+        name: "web-api".into(),
+        owner: owner.into(),
+    };
+    let tagged = |tags: &[&str]| owner_mark(tags.iter().copied());
+    let ours = service("spelter-owner-i1");
+    assert!(ours.carries_mark(&tagged(&["team-a", "spelter-owner-i1"])));
+    assert!(!ours.carries_mark(&tagged(&[])));
+    assert!(!ours.carries_mark(&tagged(&["spelter-owner-i1", "spelter-owner-i2"])));
+    assert!(!service("mine").carries_mark(&tagged(&[])));
+    let parent = |tags: &[&str]| Parent {
+        kind: String::new(),
+        address: String::new(),
+        mark: tagged(tags),
+    };
+    let domain = |owner: &str| -> <crate::worker::Domain as spelter::Resource>::Props {
+        serde_json::from_value(json!({"hostname": HOST, "worker": "web-api", "owner": owner}))
+            .unwrap()
+    };
+    let declares = |owner: &str, tags: &[&str]| {
+        <crate::worker::Domain as Remote>::declares(&domain(owner), &parent(tags))
+    };
+    assert!(declares("spelter-owner-i1", &["spelter-owner-i1"]));
+    assert!(!declares("spelter-owner-i1", &[]));
+    assert!(!declares("mine", &[]));
+}
+
 #[tokio::test]
 async fn token_status_checks_only_the_selected_scope_and_projects_public_fields() {
     use wiremock::matchers::{header, path};

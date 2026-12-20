@@ -180,15 +180,19 @@ impl Cloudflare {
         found: &PublicAttrs<R>,
         recorded: Option<&PublicAttrs<R>>,
     ) -> Result<Evidence> {
+        let recorded = match recorded {
+            Some(recorded) if R::same(found, recorded) => AsRecorded::Same,
+            Some(recorded) if R::identifies(recorded) => AsRecorded::Different,
+            _ => AsRecorded::Unknown,
+        };
         Ok(Evidence {
-            recorded: match recorded {
-                Some(recorded) if R::same(found, recorded) => AsRecorded::Same,
-                Some(recorded) if R::identifies(recorded) => AsRecorded::Different,
-                _ => AsRecorded::Unknown,
-            },
+            recorded,
             named_for_instance: R::generated(props)
                 && R::found_name(found) == R::name(identity, props),
-            parent: R::parent(api, account, props, found).await?,
+            parent: match recorded {
+                AsRecorded::Same => None,
+                _ => R::parent(api, account, props, found).await?,
+            },
             ..Evidence::default()
         })
     }
@@ -1165,7 +1169,7 @@ impl Remote for Domain {
     }
 
     fn declares(props: &Self::Props, parent: &Parent) -> bool {
-        parent.mark == super::owner_mark([props.owner.as_str()])
+        parent.mark.instance.is_some() && parent.mark == super::owner_mark([props.owner.as_str()])
     }
 
     fn found_name(attrs: &DomainAttrs) -> &str {
