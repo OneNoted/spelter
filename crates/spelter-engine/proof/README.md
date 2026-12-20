@@ -37,13 +37,28 @@ in a symbolic report is unknown. A prefix can reach some object.
 `.resource "Notes"` means the bucket and `.objects "Notes"` its objects.
 `.logGroup "ApiLogs"` means the streams of the log group `ApiLogs`, the
 one declared with the function `Api`.
-Resolved names can include namesakes in other accounts and regions.
+Resolved names can include namesakes in other accounts and regions, except
+log groups, which are known by partition, account, region and name.
 Read includes version reads. Delete is separate from write. Ask `mayDo`
 about a specific action. Delivery to Lambda grants no receive permission.
-`stack.confined p a (some g)` says that every grant of `p` for `a`
-reaches no log group but `g`, by ID or by physical name; with `none` it
-reaches none, and `confinedLogs` turns that into a statement about every
-group. The broad AWS managed logging policy decodes as unknown.
+
+`logs:CreateLogStream` and `logs:PutLogEvents` act on a group's log
+streams ([CloudWatch Logs resource types](https://docs.aws.amazon.com/service-authorization/latest/reference/list_amazoncloudwatchlogs.html)),
+and a `*` that ends an ARN segment reaches past its colon
+([IAM wildcards](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_elements_resource.html#reference_policies_elements_resource_wildcards)),
+so `log-group:NAME/*` reaches every group whose name starts with `NAME/`.
+A log action therefore counts only on one group's own streams: a group's
+ARN followed by `:*` in a plan's report, or, resolved,
+`arn:PARTITION:logs:REGION:ACCOUNT:log-group:NAME:*` in the function's
+own partition, account and region. A log action on any other pattern, and
+any other action on that pattern, decodes as unknown.
+
+`stack.confined p a (some g)` is true when no grant of `p` for `a` is
+unknown or reaches `*`, and every log group such a grant names is `g`: by
+its ID, or, resolved, by the ARN of a group the report declares, which
+must be `g`. An ARN of a group the report does not declare makes it
+false. `stack.confined p a none` is the same with no log group allowed.
+`confinedLogs` turns `confined` into a statement about every group. The broad AWS managed logging policy decodes as unknown.
 
 ### Kubernetes and Cloudflare
 

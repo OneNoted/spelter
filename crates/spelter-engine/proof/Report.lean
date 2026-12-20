@@ -66,15 +66,21 @@ private def arnRef (j : Json) : Read String := do
 
 -- The service determines the resource part of an ARN.
 -- https://docs.aws.amazon.com/IAM/latest/UserGuide/reference-arns.html#arns-syntax
-private def literal (arn : String) : Read Target := do
+private def literal (destination : Option String) (arn : String) : Read Target := do
   let invalid := s!"unsupported ARN {repr arn}"
-  -- A log group's ARN for IAM ends in `:*`, and its name may hold `/` and `#`.
+  -- A log group's ARN for IAM ends in `:*`, and its name may hold `/` and `#`. Only a
+  -- group in the function's own partition, account and region can be its group.
   -- https://docs.aws.amazon.com/AmazonCloudWatchLogs/latest/APIReference/API_LogGroup.html
   -- https://docs.aws.amazon.com/AmazonCloudWatchLogs/latest/APIReference/API_CreateLogGroup.html
-  if let ["arn", _, "logs", _, _, "log-group", name, "*"] := arn.splitOn ":" then
+  if let ["arn", partition, "logs", region, account, "log-group", name, "*"] := arn.splitOn ":" then
     requireShape (!name.isEmpty && name.toList.all fun c =>
       c.isAlphanum || ['-', '_', '.', '/', '#'].contains c) invalid
-    return .physical "AWS.Logs.LogGroup" name false
+    let some destination := destination | throw s!"log group without the function's destination {repr arn}"
+    let ours := match destination.splitOn ":" with
+      | p :: a :: r :: _ => p == partition && a == account && r == region
+      | _ => false
+    requireShape ours s!"log group outside the function's account and region {repr arn}"
+    return .physical "AWS.Logs.LogGroup" (destination ++ ":" ++ name) false
   let (kind, name, objects) ← match arn.splitOn ":" with
     | ["arn", _, "s3", "", "", path] =>
       if path.endsWith "/*" then pure ("AWS.S3.Bucket", (path.dropEnd 2).toString, true)
@@ -90,10 +96,10 @@ private def literal (arn : String) : Read Target := do
 
 -- S3 object actions target object ARNs, even when a prefix restricts the keys.
 -- https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-with-s3-policy-actions.html#using-with-s3-policy-actions-related-to-objects
-def resource (resolved : Bool) (j : Json) : Read Pattern := do
+def resource (s : Subject) (j : Json) : Read Pattern := do
   if j == .str "*" then return .any
   if let .str arn := j then
-    if resolved then return .exact (← literal arn)
+    if s.target.isSome then return .exact (← literal s.destination arn)
   if (optional j "$ref").isSome then return .exact (.resource (← arnRef j))
   if let some concat := optional j "$concat" then
     fields j ["$concat"]
@@ -106,32 +112,39 @@ def resource (resolved : Bool) (j : Json) : Read Pattern := do
       return .exact (.objects id)
   throw s!"unsupported resource {j.compress}"
 
-def statement (resolved : Bool) (j : Json) : Read Statement := do
+-- CreateLogStream and PutLogEvents act on a group's streams, and a `*` that ends an ARN
+-- segment reaches past its colon, so `log-group:NAME/*` reaches every group whose name
+-- starts with `NAME/`. A log action therefore counts only on a group's own streams,
+-- `log-group:NAME:*`, and only log actions count there.
+-- https://docs.aws.amazon.com/service-authorization/latest/reference/list_amazoncloudwatchlogs.html
+-- https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_elements_resource.html#reference_policies_elements_resource_wildcards
+def statement (s : Subject) (j : Json) : Read Statement := do
   fields j ["effect", "actions", "resources"]
   requireShape ((← string j "effect") == "Allow") "only Allow is supported"
   let allowed := (← (← strings j "actions").mapM expand).flatten
-  let targets ← (← j.getObjValAs? (List Json) "resources").mapM (resource resolved)
+  let targets ← (← j.getObjValAs? (List Json) "resources").mapM (resource s)
   requireShape (!allowed.isEmpty && !targets.isEmpty) "empty IAM statement"
   let logs := [Action.createLogGroup, .createLogStream, .putLogEvents]
   let group : Pattern → Bool
     | .exact (.logGroup _) | .exact (.physical "AWS.Logs.LogGroup" _ _) => true
     | _ => false
-  requireShape (!targets.any group || allowed.all logs.contains)
-    "only log actions apply to a log group"
+  requireShape (!(allowed.any logs.contains || targets.any group) ||
+      (allowed.all logs.contains && targets.all group))
+    "log actions count only on a log group's own streams"
   return .allow allowed targets
 
-def binding (resolved : Bool) (j : Json) : Read (List Statement) := do
+def binding (s : Subject) (j : Json) : Read (List Statement) := do
   if (optional j "variable").isSome then
     fields j ["variable", "value"]
     discard <| string j "variable"
     discard <| string j "value"
     return []
-  return [← statement resolved j]
+  return [← statement s j]
 
 private def endpoint (s : Subject) (kind : String) (j : Json) : Read String := do
   if s.target.isSome then
     let arn ← j.getStr?
-    let .physical ty _ false ← literal arn | throw "invalid event source"
+    let .physical ty _ false ← literal none arn | throw "invalid event source"
     requireShape (ty == kind) "wrong event source kind"
     return arn
   arnRef j
@@ -293,7 +306,7 @@ def decode : Decoder := fun s b => do
   if let some b := b then
     let js := (← (← Json.parse b.statement).getArr?).toList
     match s.kind with
-    | "AWS.Lambda.Function" => return (← js.mapM (AWS.binding s.target.isSome)).flatten
+    | "AWS.Lambda.Function" => return (← js.mapM (AWS.binding s)).flatten
     | "Kubernetes.Object" => return (← js.mapM Kubernetes.binding).flatten
     | _ => throw s!"unsupported binding host {repr s.kind}"
   else

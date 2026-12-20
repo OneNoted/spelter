@@ -89,13 +89,14 @@ def wildcard := iam r#"[{"actions":["S3:g*T*eCt*","s3:List*"],"effect":"Allow","
 #guard !(wildcard.mayDo "App" .putObject (.resource "Data"))
 #guard !(wildcard.mayDo "Other" .listBucket (.resource "Data"))
 
-def objects := iam r#"[{"actions":["*"],"effect":"Allow","resources":[{"$concat":[{"$ref":["Data","arn"]},"/archive/","*"]}]}]"#
+def objects := iam r#"[{"actions":["s3:*"],"effect":"Allow","resources":[{"$concat":[{"$ref":["Data","arn"]},"/archive/","*"]}]}]"#
 #guard objects.mayDo "App" .putObject (.objects "Data")
 #guard !(objects.mayDo "App" .putObject (.objects "Other"))
 #guard !(objects.mayDo "App" .listBucket (.resource "Data"))
 
 def known (s : Stack) : Bool :=
   s.grants.all fun g => match g.statement with | .unknown .. => false | _ => true
+#guard !(known (iam r#"[{"actions":["*"],"effect":"Allow","resources":[{"$concat":[{"$ref":["Data","arn"]},"/archive/","*"]}]}]"#))
 def envVariable := iam r#"[{"variable":"MAX_NOTE_BYTES","value":"4096"},{"actions":["s3:GetObject"],"effect":"Allow","resources":[{"$ref":["Data","arn"]}]}]"#
 #guard known envVariable
 #guard envVariable.grants.length == 1
@@ -147,7 +148,9 @@ def basic := provider lambda.kind r#"{"publicUrl":{"principal":"*","actions":["l
 
 def resolved : Policy :=
   let bucket := {lambda with id := "Data", kind := "AWS.S3.Bucket", target := some "physical"}
-  let group := {lambda with id := "AppLogs", kind := "AWS.Logs.LogGroup", target := some "/aws/lambda/demo-applogs"}
+  let group := {lambda with
+    id := "AppLogs", kind := "AWS.Logs.LogGroup", target := some "/aws/lambda/demo-applogs"
+    destination := some "aws:123:west"}
   let app := {lambda with
     target := some "demo-app"
     destination := some "aws:123:west"
@@ -181,6 +184,42 @@ def invoker : Policy :=
 #guard (resolved.interpret decode).confined "App" .createLogGroup none
 #guard !((resolved.interpret decode).confined "App" .putLogEvents (some "OtherLogs"))
 #guard !((resolved.interpret decode).mayDo "App" .getParameter (.parameter "Other"))
+
+def logGrant (resources : String) : String :=
+  "[{\"actions\":[\"logs:CreateLogStream\",\"logs:PutLogEvents\"],\"effect\":\"Allow\",\"resources\":[" ++
+    resources ++ "]}]"
+
+def resolvedLogs (arn : String) : Stack :=
+  let group := {lambda with
+    id := "AppLogs", kind := "AWS.Logs.LogGroup", target := some "/aws/lambda/demo-applogs"
+    destination := some "aws:123:west"}
+  let app := {lambda with target := some "demo-app", destination := some "aws:123:west"}
+  let p : Policy := ⟨"spelter.permissions.v1", "test", "dev", true,
+    [⟨app, [⟨"@logs", logGrant ("\"" ++ arn ++ "\"")⟩], [], []⟩, ⟨group, [], [], []⟩], [], []⟩
+  p.interpret decode
+
+def own := resolvedLogs "arn:aws:logs:west:123:log-group:/aws/lambda/demo-applogs:*"
+#guard known own
+#guard own.mayDo "App" .putLogEvents (.logGroup "AppLogs")
+#guard own.confined "App" .putLogEvents (some "AppLogs")
+#guard !((resolvedLogs "arn:aws:logs:west:123:log-group:/aws/lambda/someone-else:*").confined
+  "App" .putLogEvents (some "AppLogs"))
+#guard [
+  resolvedLogs "arn:aws:logs:west:999:log-group:/aws/lambda/demo-applogs:*",
+  resolvedLogs "arn:aws:logs:east:123:log-group:/aws/lambda/demo-applogs:*",
+  resolvedLogs "arn:aws-cn:logs:west:123:log-group:/aws/lambda/demo-applogs:*",
+  resolvedLogs "arn:aws:logs:west:123:log-group:/aws/lambda/demo-applogs*",
+  resolvedLogs "arn:aws:logs:west:123:log-group:/aws/lambda/demo-applogs/*"
+].all fun s => !(s.confined "App" .putLogEvents (some "AppLogs")) &&
+  s.mayDo "App" .putLogEvents (.logGroup "Anything") && s.mayDo "App" .deleteMessage (.resource "Queue")
+
+#guard [
+  iam (logGrant r#"{"$ref":["OtherLogs","arn"]}"#),
+  iam (logGrant r#"{"$concat":[{"$ref":["OtherLogs","arn"]},"/*"]}"#),
+  iam (logGrant r#"{"$concat":[{"$ref":["OtherLogs","arn"]},":log-stream:*"]}"#),
+  iam (logGrant r#""*""#)
+].all fun s => !(known s) && !(s.confined "App" .putLogEvents (some "OtherLogs")) &&
+  s.mayDo "App" .deleteMessage (.resource "Queue")
 
 def role := provider "Kubernetes.Object" r#"{"rules":[{"verbs":["get"],"apiGroups":[""],"resources":["secrets"],"resourceNames":["db"]}]}"#
 #guard role.mayDo "App" (.verb "get") (.api "" "secrets" "db")

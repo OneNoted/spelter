@@ -84,11 +84,17 @@ def Grant.allows (g : Grant) (who : String) (a : Action) (t : Target) : Bool :=
   (decide (g.id = who) && g.statement.allows a t) ||
   (g.statement.exposes && t == .resource g.id && (a == .invokeFunctionUrl || a == .invokeFunction))
 
+/-- A log group is known by its destination, which names its partition,
+account and region, and its name together, as its ARN is. A log group's
+name holds no `:`. -/
 private def Subject.physical (s : Subject) (t : Target) : Option Target := do
   let name ← s.target
   match t with
-  | .resource id | .logGroup id => if id == s.id then some (.physical s.kind name false) else none
+  | .resource id => if id == s.id then some (.physical s.kind name false) else none
   | .objects id => if id == s.id then some (.physical s.kind name true) else none
+  | .logGroup id =>
+    if id == s.id then (s.destination).map fun place => .physical s.kind (place ++ ":" ++ name) false
+    else none
   | _ => none
 
 def Stack.mayDo (s : Stack) (who : String) (a : Action) (t : Target) : Bool :=
@@ -111,23 +117,27 @@ def Stack.public (s : Stack) : List String :=
   s.grants.filterMap fun g => if g.statement.exposes then some g.id else none
 
 /-- Whether every grant of `who` for action `a` reaches no log group but
-`own`, by its ID or, in a resolved report, by its physical name. `none`
-allows no log group at all. -/
+`own`: by its ID, or, in a resolved report, by the place and name of a
+group the report declares, which must be `own`. `none` allows no log
+group at all. -/
 def Stack.confined (s : Stack) (who : String) (a : Action) (own : Option String) : Bool :=
   s.grants.all fun g => !(decide (g.id = who)) || match g.statement with
     | .allow actions resources => !(actions.contains a) || resources.all fun
       | .any => false
       | .exact (.logGroup name) => own == some name
-      | .exact (.physical kind name objects) => s.report.resources.all fun r =>
-        r.subject.physical (.logGroup r.subject.id) != some (.physical kind name objects) ||
-          own == some r.subject.id
+      | .exact (.physical kind name objects) =>
+        (s.report.resources.any fun r =>
+          r.subject.physical (.logGroup r.subject.id) == some (.physical kind name objects)) &&
+        s.report.resources.all fun r =>
+          r.subject.physical (.logGroup r.subject.id) != some (.physical kind name objects) ||
+            own == some r.subject.id
       | .exact _ => true
     | .unknown .. => false
     | .publicUrl | .rule .. | .mount .. => true
 
 private theorem physicalLogGroup {r : Subject} {group : String} {t : Target}
     (h : r.physical (.logGroup group) = some t) :
-    ∃ name, group = r.id ∧ t = .physical r.kind name false ∧
+    ∃ key, group = r.id ∧ t = .physical r.kind key false ∧
       r.physical (.logGroup r.id) = some t := by
   unfold Subject.physical at h ⊢
   cases target : r.target with
@@ -135,8 +145,11 @@ private theorem physicalLogGroup {r : Subject} {group : String} {t : Target}
   | some name =>
     by_cases same : group = r.id
     · subst same
-      simp [target] at h ⊢
-      exact ⟨⟨name, h.symm⟩, h⟩
+      cases place : r.destination with
+      | none => simp [target, place] at h
+      | some p =>
+        simp [target, place] at h ⊢
+        exact ⟨⟨_, h.symm⟩, h⟩
     · simp [target, same] at h
 
 private theorem confinedGrant {s : Stack} {who : String} {a : Action} {own : Option String}
@@ -144,9 +157,12 @@ private theorem confinedGrant {s : Stack} {who : String} {a : Action} {own : Opt
       | .allow actions resources => !(actions.contains a) || resources.all fun
         | .any => false
         | .exact (.logGroup name) => own == some name
-        | .exact (.physical kind name objects) => s.report.resources.all fun r =>
-          r.subject.physical (.logGroup r.subject.id) != some (.physical kind name objects) ||
-            own == some r.subject.id
+        | .exact (.physical kind name objects) =>
+          (s.report.resources.any fun r =>
+            r.subject.physical (.logGroup r.subject.id) == some (.physical kind name objects)) &&
+          s.report.resources.all fun r =>
+            r.subject.physical (.logGroup r.subject.id) != some (.physical kind name objects) ||
+              own == some r.subject.id
         | .exact _ => true
       | .unknown .. => false
       | .publicUrl | .rule .. | .mount .. => true) = true)
@@ -179,7 +195,8 @@ private theorem confinedGrant {s : Stack} {who : String} {a : Action} {own : Opt
         simpa using one
       · intro kind name e r rmem phys
         subst e
-        have each := List.all_eq_true.mp one r rmem
+        simp only [Bool.and_eq_true] at one
+        have each := List.all_eq_true.mp one.2 r rmem
         simpa [phys] using each
   | unknown field why => exact absurd checked Bool.false_ne_true
   | publicUrl => exact absurd allowed Bool.false_ne_true
