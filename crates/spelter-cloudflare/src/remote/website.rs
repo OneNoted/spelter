@@ -427,28 +427,7 @@ impl Site {
         if stage == "prod" && self.domain.is_some() {
             return self.stack.clone();
         }
-        let name = format!("{}-{stage}", self.stack);
-        if name.len() <= 63
-            && name
-                .bytes()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
-            && !name.ends_with('-')
-        {
-            return name;
-        }
-        let digest = spelter::Artifact::content_digest(&name);
-        let prefix: String = name
-            .chars()
-            .take(50)
-            .map(|c| {
-                if c.is_ascii_alphanumeric() {
-                    c.to_ascii_lowercase()
-                } else {
-                    '-'
-                }
-            })
-            .collect();
-        format!("{}-{}", prefix.trim_end_matches('-'), &digest[..12])
+        super::label_or_hashed(format!("{}-{stage}", self.stack))
     }
 
     fn app(

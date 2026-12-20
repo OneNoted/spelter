@@ -74,6 +74,25 @@ fn valid_label(name: &str) -> bool {
         && !name.ends_with('-')
 }
 
+fn label_or_hashed(name: String) -> String {
+    if valid_label(&name) {
+        return name;
+    }
+    let prefix: String = name
+        .chars()
+        .take(50)
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let digest = spelter::Artifact::content_digest(&name);
+    format!("{}-{}", prefix.trim_end_matches('-'), &digest[..12])
+}
+
 impl Service {
     fn path(&self) -> String {
         format!(
