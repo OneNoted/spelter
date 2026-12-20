@@ -39,17 +39,15 @@ spelter::contribute!(spelter::AuthProvider {
 });
 
 #[cfg(not(spelter_function))]
-type PassCache<T> = Mutex<(u64, BTreeMap<String, Arc<OnceCell<T>>>)>;
+pub(crate) type PassCache<T> = Mutex<(u64, BTreeMap<String, Arc<OnceCell<T>>>)>;
 
 #[cfg(not(spelter_function))]
-async fn per_pass<T: Clone>(
+pub(crate) async fn per_pass<T: Clone>(
     cache: &PassCache<T>,
     key: &str,
     read: impl Future<Output = Result<T>>,
 ) -> Result<T> {
-    let Some(pass) = spelter::pass_id() else {
-        return read.await;
-    };
+    let pass = spelter::pass_id().unwrap_or_default();
     let cell = {
         let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
         if cache.0 != pass {
@@ -57,7 +55,18 @@ async fn per_pass<T: Clone>(
         }
         cache.1.entry(key.to_owned()).or_default().clone()
     };
-    cell.get_or_try_init(|| read).await.cloned()
+    let found = cell.get_or_try_init(|| read).await.cloned();
+    if pass == 0 {
+        let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if cache
+            .1
+            .get(key)
+            .is_some_and(|held| Arc::ptr_eq(held, &cell))
+        {
+            cache.1.remove(key);
+        }
+    }
+    found
 }
 
 #[cfg(not(spelter_function))]
@@ -67,6 +76,7 @@ pub(crate) struct Session {
     requests: Arc<std::sync::atomic::AtomicU64>,
     discovery: PassCache<Arc<BTreeMap<String, (ApiResource, bool)>>>,
     namespaces: PassCache<bool>,
+    pub(crate) listings: PassCache<Arc<crate::cascade::Listing>>,
     kind_cluster: OnceCell<(Kind, String)>,
     kind_nodes: OnceCell<Vec<String>>,
     node_architectures: OnceCell<Vec<String>>,
@@ -82,8 +92,6 @@ pub struct Kubernetes {
     path: Option<PathBuf>,
     #[cfg(not(spelter_function))]
     session: Arc<OnceCell<Session>>,
-    #[cfg(not(spelter_function))]
-    pub(crate) reads: crate::contents::Reads,
     pub(crate) timeout: Duration,
     #[cfg(not(spelter_function))]
     pub(crate) dev_kind: Option<Kind>,
@@ -96,8 +104,6 @@ impl Default for Kubernetes {
             path: None,
             #[cfg(not(spelter_function))]
             session: Arc::default(),
-            #[cfg(not(spelter_function))]
-            reads: Arc::default(),
             timeout: Duration::from_secs(180),
             #[cfg(not(spelter_function))]
             dev_kind: None,
@@ -188,6 +194,7 @@ impl Kubernetes {
                     requests,
                     discovery: Mutex::default(),
                     namespaces: Mutex::default(),
+                    listings: Mutex::default(),
                     kind_cluster: OnceCell::new(),
                     kind_nodes: OnceCell::new(),
                     node_architectures: OnceCell::new(),
@@ -444,6 +451,7 @@ async fn outside_a_pass_a_kind_is_discovered_from_the_cluster_as_it_is_now() {
             requests: Arc::default(),
             discovery: Mutex::default(),
             namespaces: Mutex::default(),
+            listings: Mutex::default(),
             kind_cluster: OnceCell::new(),
             kind_nodes: OnceCell::new(),
             node_architectures: OnceCell::new(),
@@ -459,4 +467,23 @@ async fn outside_a_pass_a_kind_is_discovered_from_the_cluster_as_it_is_now() {
     kube.api(&manifest("Other")).await.unwrap();
     let api = kube.api(&manifest("Item")).await.unwrap();
     assert!(api.resource_url().ends_with("/newitems"));
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn outside_a_pass_only_a_read_still_in_flight_is_shared() {
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    let cache = PassCache::<u32>::default();
+    let reads = AtomicU32::new(0);
+    let read = || async {
+        let count = reads.fetch_add(1, Relaxed) + 1;
+        tokio::task::yield_now().await;
+        Ok(count)
+    };
+    let (first, second) = tokio::join!(
+        per_pass(&cache, "shop", read()),
+        per_pass(&cache, "shop", read())
+    );
+    assert_eq!((first.unwrap(), second.unwrap()), (1, 1));
+    assert_eq!(per_pass(&cache, "shop", read()).await.unwrap(), 2);
 }

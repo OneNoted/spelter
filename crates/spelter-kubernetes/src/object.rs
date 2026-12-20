@@ -15,6 +15,7 @@ use spelter::{
 };
 use tokio::time::{Instant, sleep};
 
+use crate::cascade::{Graph, Root};
 use crate::{
     Kubernetes, Manifest, ObjectAttrs,
     manifest::{OWNER, ObjectKind, STACK},
@@ -342,6 +343,17 @@ pub(crate) fn classify(error: kube::Error) -> Error {
         )),
         _ => Error::msg(refused),
     }
+}
+
+pub(crate) fn withheld(error: kube::Error) -> Error {
+    let kube::Error::Api(mut status) = error else {
+        return classify(error);
+    };
+    status.message.clear();
+    if let Some(details) = &mut status.details {
+        details.causes.clear();
+    }
+    classify(kube::Error::Api(status))
 }
 
 fn in_place(manifest: &Manifest, status: &Status, advice: &str) -> Error {
@@ -971,7 +983,10 @@ async fn status_only(
 /// definition's deletion, and the garbage collector acts on the `orphan`
 /// finalizer whoever set it. See
 /// <https://kubernetes.io/docs/concepts/architecture/garbage-collection/#orphaned-dependents>.
-async fn orphaning(api: &Api<DynamicObject>, object: &DynamicObject) -> Result<DynamicObject> {
+pub(crate) async fn orphaning(
+    api: &Api<DynamicObject>,
+    object: &DynamicObject,
+) -> Result<DynamicObject> {
     let finalizers = object.metadata.finalizers.as_deref().unwrap_or_default();
     if finalizers.iter().any(|finalizer| finalizer == "orphan") {
         return Ok(object.clone());
@@ -1006,7 +1021,7 @@ pub(crate) async fn existing(
     }
 }
 
-async fn delete_revision(
+pub(crate) async fn delete_revision(
     api: &Api<DynamicObject>,
     object: &DynamicObject,
     orphan: bool,
@@ -1032,9 +1047,14 @@ async fn delete_revision(
                 DeleteParams::foreground()
             }
         };
+        let secret = object
+            .types
+            .as_ref()
+            .is_some_and(|t| (t.api_version.as_str(), t.kind.as_str()) == ("v1", "Secret"));
         match api.delete(&object.name_any(), &params).await {
             Ok(_) => return Ok(()),
             Err(kube::Error::Api(status)) if status.code == 404 => return Ok(()),
+            Err(error @ kube::Error::Api(_)) if secret => return Err(withheld(error)),
             Err(kube::Error::Api(status)) => {
                 match status_only(api, object, status, &version).await? {
                     Some(next) => version = next,
@@ -1505,11 +1525,6 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
         let api = self.api(manifest).await?;
         let handover =
             rolling_deployment(manifest) && req.reason == spelter::DeleteReason::MakingWay;
-        // A cluster-scoped owner can have dependents in any namespace.
-        // Namespace deletion also removes objects without an owner.
-        // https://kubernetes.io/docs/concepts/overview/working-with-objects/owners-dependents/#owner-references-in-object-specifications
-        // https://kubernetes.io/docs/tasks/administer-cluster/namespaces/#deleting-a-namespace
-        let cluster = manifest.namespace().is_none();
         if let Some(object) = existing(&api, manifest.name()).await? {
             if holder(manifest, &object, req.identity.into(), req.attrs) != Holder::Ours {
                 return Err(Error::conflict(format!(
@@ -1519,35 +1534,17 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
             }
             if object.metadata.deletion_timestamp.is_none() {
                 let group = manifest.group_version().0;
-                let definition = (group, manifest.kind())
-                    == ("apiextensions.k8s.io", "CustomResourceDefinition");
-                // The garbage collector can orphan only dependents already in its graph.
-                // https://github.com/kubernetes/kubernetes/blob/v1.36.0/pkg/controller/garbagecollector/garbagecollector.go#L748-L771
-                if (handover || cluster || definition)
-                    && let Some(uid) = &object.metadata.uid
-                {
-                    self.orphan_safe(&BTreeSet::from([uid.clone()]), &manifest.key())
-                        .await?;
-                }
-                let revision = if definition {
-                    self.definition_safe(&object).await?;
-                    orphaning(&api, &object).await?
-                } else {
-                    object.clone()
-                };
-                let alone = match (manifest.namespace(), revision.metadata.uid.as_deref()) {
-                    (Some(namespace), Some(uid)) if !handover => {
-                        let what = (group, manifest.kind(), manifest.name(), uid);
-                        self.delete_alone(namespace, what, async || {
-                            delete_revision(&api, &revision, true).await
-                        })
-                        .await?
-                    }
-                    _ => false,
-                };
-                if !alone {
-                    delete_revision(&api, &revision, handover || cluster).await?;
-                }
+                let root = Root::of(
+                    group,
+                    manifest.kind(),
+                    &object.metadata,
+                    &object.data,
+                    handover,
+                );
+                let graph = Graph::read(self, &root, false).await?;
+                let deletion = graph.deletion(root);
+                deletion.ready(self, &object).await?;
+                deletion.run(self, &graph, &api, &object).await?;
             }
             let (api, uid) = (&api, &object.metadata.uid);
             self.until("its deletion. Check finalizers", manifest, || async move {
@@ -1567,6 +1564,25 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
 #[cfg(test)]
 mod admission {
     use super::*;
+
+    #[test]
+    fn a_refusal_about_a_secret_never_repeats_what_the_server_said() {
+        let status: Status = serde_json::from_value(json!({
+            "status": "Failure", "code": 422, "reason": "Invalid",
+            "message": "ValidatingAdmissionPolicy 'no-weak' denied request: token hunter2 is weak",
+            "details": {"name": "token", "kind": "secrets", "causes": [{
+                "reason": "FieldValueTooLong", "field": "data[token]",
+                "message": "Too long: hunter2 must be no more than 8 bytes"}]}
+        }))
+        .unwrap();
+        let shown = classify(kube::Error::Api(Box::new(status.clone()))).to_string();
+        assert!(shown.contains("hunter2"), "{shown}");
+        let error = withheld(kube::Error::Api(Box::new(status)));
+        let shown = error.to_string();
+        assert!(!shown.contains("hunter2"), "{shown}");
+        assert!(shown.contains("secrets token (422 Invalid)"), "{shown}");
+        assert_eq!(error.kind(), spelter::ErrorKind::Invalid);
+    }
 
     #[tokio::test]
     async fn writes_retry_only_if_the_controller_updated_status() -> Result<()> {

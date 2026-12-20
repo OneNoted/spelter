@@ -493,6 +493,7 @@ Errors name the object, field and kind of problem. They never repeat the
 API server's or an admission webhook's message, which can contain the
 submitted values. A ValidatingAdmissionPolicy's denial is said to its
 first line, since it is the reason the cluster's administrator wrote.
+A refusal to create or delete a Secret says only its code and reason.
 
 Typed Deployments use `minReadySeconds: 3`. Kubernetes records readiness
 with whole-second timestamps. The extra second leaves room for a full

@@ -47,6 +47,8 @@ mod credential;
 pub use credential::{RandomSecret, RandomSecretAttrs, RandomSecretProps};
 
 #[cfg(not(spelter_function))]
+mod cascade;
+#[cfg(not(spelter_function))]
 mod contents;
 #[cfg(not(spelter_function))]
 mod dev;

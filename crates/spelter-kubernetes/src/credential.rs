@@ -7,12 +7,14 @@ use k8s_openapi::api::core::v1::Secret;
 #[cfg(not(spelter_function))]
 use kube::{
     Api, ResourceExt as _,
-    api::{DeleteParams, ObjectMeta, PostParams, Preconditions},
+    api::{ApiResource, DynamicObject, ObjectMeta, PostParams, TypeMeta},
 };
 #[cfg(not(spelter_function))]
 use spelter::{Apply, Delete, Forecast, Found, Identity, Observe, Planning, Provider};
 use spelter::{Error, Handle, ResourceExt, Result, bail};
 
+#[cfg(not(spelter_function))]
+use crate::cascade::{Graph, Root};
 #[cfg(not(spelter_function))]
 use crate::manifest::{OWNER, STACK};
 use crate::{Kubernetes, Namespace};
@@ -140,6 +142,34 @@ impl Kubernetes {
             &props.namespace,
         ))
     }
+
+    async fn generated(
+        &self,
+        props: &RandomSecretProps,
+        instance: &str,
+        attrs: Option<&RandomSecretAttrs>,
+    ) -> Result<Option<(DynamicObject, bool)>> {
+        let api = self.secret_api(props).await?;
+        let Some(meta) = api.get_metadata_opt(&props.name).await? else {
+            return Ok(None);
+        };
+        let ours = meta.annotations().get(OWNER).is_some_and(|o| o == instance)
+            && attrs.is_none_or(|a| meta.metadata.uid.as_ref() == Some(&a.uid));
+        let types = TypeMeta {
+            api_version: "v1".into(),
+            kind: "Secret".into(),
+        };
+        let metadata = meta.metadata;
+        let data = serde_json::Value::Null;
+        Ok(Some((
+            DynamicObject {
+                types: Some(types),
+                metadata,
+                data,
+            },
+            ours,
+        )))
+    }
 }
 
 #[cfg(not(spelter_function))]
@@ -195,22 +225,13 @@ impl Provider<RandomSecret> for Kubernetes {
         &self,
         req: Observe<'_, RandomSecret>,
     ) -> Result<Option<Found<RandomSecretAttrs>>> {
-        let Some(meta) = self
-            .secret_api(req.props)
-            .await?
-            .get_metadata_opt(&req.props.name)
-            .await?
-        else {
+        let found = self.generated(req.props, req.identity.instance, req.attrs);
+        let Some((secret, owned)) = found.await? else {
             return Ok(None);
         };
-        let uid = meta
+        let uid = secret
             .uid()
             .ok_or_else(|| Error::invalid("missing Secret UID"))?;
-        let owned = meta
-            .annotations()
-            .get(OWNER)
-            .is_some_and(|s| s == req.identity.instance)
-            && req.attrs.is_none_or(|a| a.uid == uid);
         let attrs = RandomSecretAttrs {
             name: req.props.name.clone(),
             uid,
@@ -278,7 +299,9 @@ impl Provider<RandomSecret> for Kubernetes {
             .await?
             .create(&PostParams::default(), &secret)
             .await
-            .map_err(|_| Error::msg(format!("could not create immutable Secret {name}")))?;
+            .map_err(|error| {
+                crate::object::withheld(error).context(format!("creating immutable Secret {name}"))
+            })?;
         Ok(RandomSecretAttrs {
             name: name.clone(),
             uid: result
@@ -294,72 +317,33 @@ impl Provider<RandomSecret> for Kubernetes {
     /// A Secret's [dependents](https://kubernetes.io/docs/concepts/overview/working-with-objects/owners-dependents/#owner-references-in-object-specifications)
     /// can be collected recursively once they have no remaining owners.
     async fn contents(&self, target: Delete<'_, RandomSecret>) -> Result<spelter::Contents> {
-        let read = self.namespace_read(&target.props.namespace);
-        let api = self.secret_api(target.props).await?;
-        let Some(meta) = api.get_metadata_opt(&target.props.name).await? else {
+        let found = self.generated(target.props, target.identity.instance, target.attrs);
+        let Some((secret, true)) = found.await? else {
             return Ok(spelter::Contents::default());
         };
-        let uid = meta.metadata.uid.clone().unwrap_or_default();
-        if meta
-            .annotations()
-            .get(OWNER)
-            .is_none_or(|value| value != target.identity.instance)
-            || target.attrs.is_some_and(|attrs| attrs.uid != uid)
-        {
-            return Ok(spelter::Contents::default());
-        }
-        let address = crate::manifest::key(
-            "",
-            "Secret",
-            Some(&target.props.namespace),
-            &target.props.name,
-        );
-        let finalizers = meta.metadata.finalizers.clone().unwrap_or_default();
+        let root = Root::of("", "Secret", &secret.metadata, &secret.data, false);
         let stack = crate::object::Owner::from(target.identity).stack();
-        self.owned_contents(read, stack, (&uid, &address, &finalizers))
-            .await
+        let graph = Graph::read(self, &root, true).await?;
+        Ok(graph.closure(&graph.deletion(root), &stack)?.contents)
     }
 
     async fn delete(&self, req: Delete<'_, RandomSecret>) -> Result<()> {
-        let api = self.secret_api(req.props).await?;
-        let Some(meta) = api.get_metadata_opt(&req.props.name).await? else {
+        let found = self.generated(req.props, req.identity.instance, req.attrs);
+        let Some((secret, ours)) = found.await? else {
             return Ok(());
         };
-        if meta
-            .annotations()
-            .get(OWNER)
-            .is_none_or(|value| value != req.identity.instance)
-            || req
-                .attrs
-                .is_some_and(|a| Some(&a.uid) != meta.metadata.uid.as_ref())
-        {
+        if !ours {
             return Err(Error::conflict("refusing to delete an unowned Secret"));
         }
-        let delete = async |orphan: bool| {
-            let params = DeleteParams {
-                preconditions: Some(Preconditions {
-                    uid: meta.uid(),
-                    resource_version: meta.resource_version(),
-                }),
-                ..if orphan {
-                    DeleteParams::orphan()
-                } else {
-                    Default::default()
-                }
-            };
-            api.delete(&req.props.name, &params)
-                .await
-                .map(|_| ())
-                .map_err(|_| Error::msg("could not delete generated Secret"))
-        };
-        let uid = meta.uid().unwrap_or_default();
-        let what = ("", "Secret", req.props.name.as_str(), uid.as_str());
-        if !self
-            .delete_alone(&req.props.namespace, what, async || delete(true).await)
-            .await?
-        {
-            delete(false).await?;
-        }
-        Ok(())
+        let root = Root::of("", "Secret", &secret.metadata, &secret.data, false);
+        let graph = Graph::read(self, &root, false).await?;
+        let deletion = graph.deletion(root);
+        deletion.ready(self, &secret).await?;
+        let api = Api::namespaced_with(
+            self.session().await?.client.clone(),
+            &req.props.namespace,
+            &ApiResource::erase::<Secret>(&()),
+        );
+        deletion.run(self, &graph, &api, &secret).await
     }
 }
