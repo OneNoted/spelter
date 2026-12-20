@@ -72,26 +72,50 @@ fn dev_vars_body(secrets: &Secrets) -> Result<String> {
     Ok(body)
 }
 
-fn dev_vars_file(path: &Path, secrets: &Secrets) -> Result<Option<Vec<u8>>> {
-    if secrets.is_empty() {
-        return Ok(None);
+struct DevVars {
+    salt: String,
+    body: String,
+}
+
+impl DevVars {
+    fn new(path: &Path, secrets: &Secrets) -> Result<Option<Self>> {
+        if secrets.is_empty() {
+            return Ok(None);
+        }
+        let body = dev_vars_body(secrets)?;
+        if let Some(kept) = read_if_present(path)?.and_then(|bytes| Self::parse(&bytes))
+            && kept.body == body
+        {
+            return Ok(Some(kept));
+        }
+        let mut salt = [0u8; 16];
+        getrandom::fill(&mut salt).map_err(|error| Error::msg(error.to_string()))?;
+        let salt = salt.iter().map(|byte| format!("{byte:02x}")).collect();
+        Ok(Some(DevVars { salt, body }))
     }
-    let body = dev_vars_body(secrets)?;
-    if let Ok(existing) = fs::read(path)
-        && let Ok(text) = std::str::from_utf8(&existing)
-        && text
-            .strip_prefix(DEV_VARS_HEADER)
-            .and_then(|rest| rest.split_once('\n'))
-            .is_some_and(|(salt, rest)| salt.starts_with("# ") && rest == body)
-    {
-        return Ok(Some(existing));
+
+    fn parse(bytes: &[u8]) -> Option<Self> {
+        let rest = std::str::from_utf8(bytes)
+            .ok()?
+            .strip_prefix(DEV_VARS_HEADER)?;
+        let (salt, body) = rest.strip_prefix("# ")?.split_once('\n')?;
+        Some(DevVars {
+            salt: salt.to_owned(),
+            body: body.to_owned(),
+        })
     }
-    let mut salt = [0u8; 16];
-    getrandom::fill(&mut salt).map_err(|error| Error::msg(error.to_string()))?;
-    let salt: String = salt.iter().map(|byte| format!("{byte:02x}")).collect();
-    Ok(Some(
-        format!("{DEV_VARS_HEADER}# {salt}\n{body}").into_bytes(),
-    ))
+
+    fn bytes(&self) -> Vec<u8> {
+        format!("{DEV_VARS_HEADER}# {}\n{}", self.salt, self.body).into_bytes()
+    }
+}
+
+fn read_if_present(path: &Path) -> Result<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
 }
 
 fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -141,10 +165,8 @@ pub(crate) fn observe<A: DeserializeOwned>(
     identity: Identity<'_>,
 ) -> Result<Option<Found<A>>> {
     let path = record_path(kind, identity)?;
-    let bytes = match fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.into()),
+    let Some(bytes) = read_if_present(&path)? else {
+        return Ok(None);
     };
     let record: Record<A> = serde_json::from_slice(&bytes)
         .map_err(|_| Error::invalid(format!("{} is not a local record", path.display())))?;
@@ -189,9 +211,49 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 pub(crate) struct LocalWorker {
     pub(crate) name: String,
     pub(crate) config: PathBuf,
-    pub(crate) bytes: Vec<u8>,
-    entry: Option<(PathBuf, String)>,
-    secrets: Option<Vec<u8>>,
+    bytes: Vec<u8>,
+    main: Main,
+    secrets: Option<DevVars>,
+}
+
+enum Main {
+    SelfContained(PathBuf),
+    ImportsModule { path: PathBuf, source: String },
+}
+
+impl Main {
+    fn source(&self) -> Option<&[u8]> {
+        match self {
+            Main::SelfContained(_) => None,
+            Main::ImportsModule { source, .. } => Some(source.as_bytes()),
+        }
+    }
+
+    fn configure(&self, document: &mut Value) {
+        match self {
+            Main::SelfContained(module) => {
+                document["main"] = json!(module);
+                document["no_bundle"] = json!(true);
+                document["rules"] = json!([
+                    {"type": "ESModule", "globs": ["**/*.js", "**/*.mjs"]},
+                    {"type": "CompiledWasm", "globs": ["**/*.wasm"], "fallthrough": false},
+                ]);
+            }
+            Main::ImportsModule { path, .. } => document["main"] = json!(path),
+        }
+    }
+}
+
+fn imports_module(config: &Value) -> bool {
+    config["main"]
+        .as_str()
+        .is_some_and(|main| main.ends_with("/entry.js"))
+}
+
+pub(crate) struct OnDisk {
+    pub(crate) name: Option<String>,
+    pub(crate) digest: String,
+    pub(crate) fixtures: Option<String>,
 }
 
 pub(crate) fn fixtures_path() -> Result<Option<PathBuf>> {
@@ -251,7 +313,7 @@ impl LocalWorker {
     ) -> Result<Self> {
         let worker = name(identity);
         let config = worker_config(&std::path::absolute(root())?, &worker);
-        let secrets = dev_vars_file(&dev_vars(&config), secrets)?;
+        let secrets = DevVars::new(&dev_vars(&config), secrets)?;
         let (bindings, deliveries) = bindings(allow)?;
         if !props.module.path.join("index.js").is_file() || !props.module.is_current()? {
             return Err(Error::invalid(
@@ -305,8 +367,8 @@ impl LocalWorker {
             })
             .collect::<Result<_>>()?;
         let module = std::path::absolute(props.module.path.join("index.js"))?;
-        let entry = if stand_ins.is_empty() {
-            None
+        let main = if stand_ins.is_empty() {
+            Main::SelfContained(module)
         } else {
             let path = fixtures_path()?;
             let fixtures = path
@@ -328,15 +390,13 @@ impl LocalWorker {
                 include_str!("local/ai.mjs")
                     .replace("./handler.js", &module.to_string_lossy().replace('\\', "/"))
             );
-            Some((config.with_file_name("entry.js"), source))
-        };
-        let main = match &entry {
-            Some((path, _)) => path.clone(),
-            None => module,
+            Main::ImportsModule {
+                path: config.with_file_name("entry.js"),
+                source,
+            }
         };
         let mut document = json!({
             "name": worker,
-            "main": main,
             "compatibility_date": props.compatibility_date,
             "vars": vars,
             "kv_namespaces": kv,
@@ -345,13 +405,7 @@ impl LocalWorker {
             "queues": {"producers": producers, "consumers": consumers},
             "services": services,
         });
-        if entry.is_none() {
-            document["no_bundle"] = json!(true);
-            document["rules"] = json!([
-                {"type": "ESModule", "globs": ["**/*.js", "**/*.mjs"]},
-                {"type": "CompiledWasm", "globs": ["**/*.wasm"], "fallthrough": false},
-            ]);
-        }
+        main.configure(&mut document);
         if !props.crons.is_empty() {
             document["triggers"] = json!({"crons": props.crons});
         }
@@ -366,92 +420,53 @@ impl LocalWorker {
             name: worker,
             config,
             bytes,
-            entry,
+            main,
             secrets,
         })
     }
 
     pub(crate) fn fixtures(&self) -> Result<Option<String>> {
-        if self.entry.is_none() {
-            return Ok(None);
-        }
-        fixtures_digest()
+        self.main.source().map(|_| fixtures_digest()).transpose()
     }
 
     pub(crate) fn digest(&self) -> String {
         digest(
             &self.bytes,
-            self.entry.as_ref().map(|(_, source)| source.as_bytes()),
-            self.secrets.as_deref(),
+            self.main.source(),
+            self.secrets.as_ref().map(DevVars::bytes).as_deref(),
         )
     }
 
     pub(crate) fn write(&self) -> Result<()> {
-        if let Some((path, source)) = &self.entry {
+        if let Main::ImportsModule { path, source } = &self.main {
             write_atomic(path, source.as_bytes())?;
         }
         remove(&dev_vars_temp(&self.config))?;
         match &self.secrets {
-            Some(secrets) => write_private(&dev_vars(&self.config), secrets)?,
+            Some(secrets) => write_private(&dev_vars(&self.config), &secrets.bytes())?,
             None => remove(&dev_vars(&self.config))?,
         }
         write_atomic(&self.config, &self.bytes)
     }
 
-    pub(crate) fn digest_on_disk(name: &str) -> Result<Option<String>> {
+    pub(crate) fn on_disk(name: &str) -> Result<Option<OnDisk>> {
         let config = worker_config(&std::path::absolute(root())?, name);
-        let bytes = match fs::read(&config) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e.into()),
+        let Some(bytes) = read_if_present(&config)? else {
+            return Ok(None);
         };
-        let entry = match fs::read(config.with_file_name("entry.js")) {
-            Ok(entry) => Some(entry),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e.into()),
+        let document = serde_json::from_slice::<Value>(&bytes).ok();
+        let imports = document.as_ref().is_some_and(imports_module);
+        let entry = if imports {
+            read_if_present(&config.with_file_name("entry.js"))?
+        } else {
+            None
         };
-        let uses_entry = serde_json::from_slice::<Value>(&bytes)
-            .ok()
-            .and_then(|config| {
-                config["main"]
-                    .as_str()
-                    .map(|main| main.ends_with("/entry.js"))
-            })
-            .unwrap_or(false);
-        let secrets = match fs::read(dev_vars(&config)) {
-            Ok(secrets) => Some(secrets),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e.into()),
-        };
-        Ok(Some(digest(
-            &bytes,
-            entry.as_deref().filter(|_| uses_entry),
-            secrets.as_deref(),
-        )))
-    }
-
-    pub(crate) fn uses_fixtures(name: &str) -> Result<bool> {
-        let config = worker_config(&std::path::absolute(root())?, name);
-        Ok(fs::read(&config)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-            .and_then(|config| {
-                config["main"]
-                    .as_str()
-                    .map(|main| main.ends_with("/entry.js"))
-            })
-            .unwrap_or(false))
-    }
-
-    pub(crate) fn name_on_disk(name: &str) -> Result<Option<String>> {
-        let config = worker_config(&std::path::absolute(root())?, name);
-        match fs::read(&config) {
-            Ok(bytes) => Ok(serde_json::from_slice::<Value>(&bytes)
-                .ok()
-                .and_then(|config| config["name"].as_str().map(str::to_owned))),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e.into()),
-        }
+        let secrets = read_if_present(&dev_vars(&config))?;
+        Ok(Some(OnDisk {
+            name: document.and_then(|config| config["name"].as_str().map(str::to_owned)),
+            digest: digest(&bytes, entry.as_deref(), secrets.as_deref()),
+            fixtures: imports.then(fixtures_digest).transpose()?,
+        }))
     }
 
     pub(crate) fn delete(name: &str) -> Result<()> {
@@ -463,17 +478,12 @@ impl LocalWorker {
     }
 }
 
-pub(crate) fn fixtures_digest() -> Result<Option<String>> {
-    let Some(path) = fixtures_path()? else {
-        return Ok(Some(Artifact::content_digest("")));
+fn fixtures_digest() -> Result<String> {
+    let bytes = match fixtures_path()? {
+        Some(path) => read_if_present(&path)?,
+        None => None,
     };
-    match fs::read(&path) {
-        Ok(bytes) => Ok(Some(Artifact::content_digest(bytes))),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            Ok(Some(Artifact::content_digest("")))
-        }
-        Err(e) => Err(e.into()),
-    }
+    Ok(Artifact::content_digest(bytes.unwrap_or_default()))
 }
 
 fn delivery_path(queue: &str) -> Result<PathBuf> {
@@ -484,11 +494,9 @@ fn delivery_path(queue: &str) -> Result<PathBuf> {
 }
 
 fn read_delivery(queue: &str) -> Result<Option<Value>> {
-    match fs::read(delivery_path(queue)?) {
-        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e.into()),
-    }
+    read_if_present(&delivery_path(queue)?)?
+        .map(|bytes| Ok(serde_json::from_slice(&bytes)?))
+        .transpose()
 }
 
 pub(crate) fn forget_delivery(queue: &str) -> Result<()> {
@@ -497,16 +505,13 @@ pub(crate) fn forget_delivery(queue: &str) -> Result<()> {
 
 pub(crate) fn deliver(props: &crate::queues::ConsumerProps) -> Result<()> {
     let config = worker_config(&std::path::absolute(root())?, &props.script);
-    let mut document: Value = match fs::read(&config) {
-        Ok(bytes) => serde_json::from_slice(&bytes)?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(Error::not_found(format!(
-                "the Worker {} that consumes {} has no local configuration. Plan again",
-                props.script, props.queue
-            )));
-        }
-        Err(e) => return Err(e.into()),
+    let Some(bytes) = read_if_present(&config)? else {
+        return Err(Error::not_found(format!(
+            "the Worker {} that consumes {} has no local configuration. Plan again",
+            props.script, props.queue
+        )));
     };
+    let mut document: Value = serde_json::from_slice(&bytes)?;
     let mut consumer = json!({
         "queue": props.queue,
         "max_batch_timeout": props.batch_window.unwrap_or(1),
@@ -544,21 +549,25 @@ pub(crate) fn deliver(props: &crate::queues::ConsumerProps) -> Result<()> {
     write_atomic(&config, &serde_json::to_vec_pretty(&document)?)
 }
 
-fn without_delivery(config: &[u8]) -> Option<Vec<u8>> {
-    let mut document: Value = serde_json::from_slice(config).ok()?;
-    if serde_json::to_vec_pretty(&document).ok()? != config {
-        return None;
-    }
-    if let Some(consumers) = document["queues"]["consumers"].as_array_mut() {
+fn without_delivery(mut config: Value) -> Value {
+    if let Some(consumers) = config["queues"]["consumers"].as_array_mut() {
         for consumer in consumers {
             *consumer = json!({"queue": consumer["queue"].clone()});
         }
     }
-    serde_json::to_vec(&document).ok()
+    config
+}
+
+fn as_spelter_writes_it(config: &[u8]) -> Option<Value> {
+    let document: Value = serde_json::from_slice(config).ok()?;
+    (serde_json::to_vec_pretty(&document).ok()? == config).then_some(document)
 }
 
 fn digest(config: &[u8], entry: Option<&[u8]>, secrets: Option<&[u8]>) -> String {
-    let mut all = without_delivery(config).unwrap_or_else(|| config.to_vec());
+    let mut all = match as_spelter_writes_it(config) {
+        Some(document) => serde_json::to_vec(&without_delivery(document)).unwrap_or_default(),
+        None => config.to_vec(),
+    };
     if let Some(entry) = entry {
         all.push(0);
         all.extend_from_slice(entry);
@@ -876,10 +885,9 @@ mod tests {
         let path = dir.path().join(".dev.vars");
         let secrets =
             super::Secrets::from([("TOKEN".to_owned(), spelter::Secret::new("value".to_owned()))]);
-        let first =
-            String::from_utf8(super::dev_vars_file(&path, &secrets).unwrap().unwrap()).unwrap();
-        let second =
-            String::from_utf8(super::dev_vars_file(&path, &secrets).unwrap().unwrap()).unwrap();
+        let file = || super::DevVars::new(&path, &secrets).unwrap().unwrap();
+        let first = String::from_utf8(file().bytes()).unwrap();
+        let second = String::from_utf8(file().bytes()).unwrap();
         let salt = |file: &str| file.lines().nth(1).unwrap().to_owned();
         assert_ne!(salt(&first), salt(&second), "the second line is not random");
         let random = salt(&first);
@@ -890,7 +898,7 @@ mod tests {
             "{random}"
         );
         std::fs::write(&path, &first).unwrap();
-        let kept = super::dev_vars_file(&path, &secrets).unwrap().unwrap();
+        let kept = file().bytes();
         assert_eq!(kept, first.as_bytes(), "the same secrets rewrote the file");
     }
 

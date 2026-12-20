@@ -9,6 +9,11 @@ pub struct Letter {
     pub body: String,
 }
 
+pub const MESSAGE_LIMIT: usize = 128_000;
+pub const IN_MEMORY_LIMIT: usize = MESSAGE_LIMIT - 100;
+pub const BATCH_LIMIT: usize = 256_000;
+pub const LETTER_ENVELOPE: usize = r#"{"body":""}"#.len();
+
 spelter::declare! {
     pub Store: kv::Namespace = kv::Namespace::new("Store");
     pub Files: r2::Bucket = r2::Bucket::new("Files");
@@ -168,6 +173,7 @@ pub fn the_calls() -> Vec<Call> {
     let long = |n: usize| "k".repeat(n);
     let sql = |text: &str, params: Vec<Param>| D1Execute(s(text), params);
     let query = |text: &str, params: Vec<Param>, read| D1Query(s(text), params, read);
+    let body_for_json = |bytes: usize| bytes - LETTER_ENVELOPE;
     let mut calls = vec![
         KvPut(s("note"), s("bread")),
         KvGet(s("note")),
@@ -276,16 +282,16 @@ pub fn the_calls() -> Vec<Call> {
         sql("CREATE TABLE deliveries (batch TEXT)", vec![]),
         QueueDecisions,
         QueueSendText(String::new()),
-        QueueSendText("é".repeat(64_000)),
-        QueueSend(127_889),
-        QueueSend(127_890),
+        QueueSendText("é".repeat(MESSAGE_LIMIT / "é".len())),
+        QueueSend(body_for_json(IN_MEMORY_LIMIT)),
+        QueueSend(body_for_json(IN_MEMORY_LIMIT) + 1),
         NamesRead,
         BindingRefusal,
         QueueSend(10),
         QueueSendText(s("a\u{1}b \"quoted\" é \u{10000}")),
-        QueueSend(128_000 - 12),
-        QueueSend(128_000 - 11),
-        QueueSend(128_000 - 10),
+        QueueSend(body_for_json(MESSAGE_LIMIT) - 1),
+        QueueSend(body_for_json(MESSAGE_LIMIT)),
+        QueueSend(body_for_json(MESSAGE_LIMIT) + 1),
         QueueSend(200_000),
         QueueSendBatch(0, 0),
         QueueSendBatch(2, 10),
@@ -293,12 +299,12 @@ pub fn the_calls() -> Vec<Call> {
         QueueSendBatch(100, 10),
         QueueSendBatch(101, 10),
         QueueSendBatch(3, 100_000),
-        QueueSendBatch(4, 64_000 - 12),
-        QueueSendBatch(4, 64_000 - 11),
-        QueueSendBatch(4, 64_000 - 10),
-        QueueSendBatch(1, 128_000 - 12),
-        QueueSendBatch(1, 128_000 - 11),
-        QueueSendBatch(1, 128_000 - 10),
+        QueueSendBatch(4, body_for_json(BATCH_LIMIT / 4) - 1),
+        QueueSendBatch(4, body_for_json(BATCH_LIMIT / 4)),
+        QueueSendBatch(4, body_for_json(BATCH_LIMIT / 4) + 1),
+        QueueSendBatch(1, body_for_json(MESSAGE_LIMIT) - 1),
+        QueueSendBatch(1, body_for_json(MESSAGE_LIMIT)),
+        QueueSendBatch(1, body_for_json(MESSAGE_LIMIT) + 1),
         sql(
             "CREATE TABLE t (id INTEGER PRIMARY KEY, n, r REAL, s TEXT, b BLOB)",
             vec![],

@@ -35,15 +35,12 @@ pub struct BucketAttrs {
     /// The bucket's name, which a binding names.
     pub name: String,
     /// The account it is in. `None` in local Wrangler.
-    #[serde(default)]
     pub account_id: Option<String>,
     /// The storage class new objects get.
-    #[serde(default)]
     pub storage_class: Option<StorageClass>,
     /// When Cloudflare created it, as Cloudflare reports it. A bucket of
     /// the same name created at another time is another bucket. `None` in
     /// local Wrangler.
-    #[serde(default)]
     pub created: Option<String>,
 }
 

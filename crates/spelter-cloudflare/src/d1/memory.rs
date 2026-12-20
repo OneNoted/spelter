@@ -29,7 +29,7 @@ pub(super) fn open() -> rusqlite::Result<rusqlite::Connection> {
     Ok(connection)
 }
 
-const SAFE: f64 = 9_007_199_254_740_991.0;
+const MAX_SAFE_INTEGER: f64 = ((1u64 << f64::MANTISSA_DIGITS) - 1) as f64;
 
 fn bound(params: &[Value]) -> Vec<Sqlite> {
     params
@@ -66,7 +66,7 @@ fn js(value: ValueRef<'_>) -> Js {
 }
 
 fn whole(n: f64) -> Option<i64> {
-    (n.fract() == 0.0 && n.abs() <= SAFE).then_some(n as i64)
+    (n.fract() == 0.0 && n.abs() <= MAX_SAFE_INTEGER).then_some(n as i64)
 }
 
 type Error = de::value::Error;
@@ -238,13 +238,10 @@ fn each<T>(
     params: &[Value],
     mut run: impl FnMut(&mut rusqlite::Statement<'_>, &[Sqlite]) -> rusqlite::Result<T>,
 ) -> spelter::Result<Vec<T>> {
-    connection
-        .execute_batch("SAVEPOINT spelter_call")
-        .map_err(refused)?;
-    let result = (|| {
+    all_or_nothing(connection, || {
         let params = bound(params);
         let mut results = Vec::new();
-        let mut parameters_before = false;
+        let mut took_parameters = false;
         let mut statements = rusqlite::Batch::new(connection, sql);
         while let Some(mut statement) = statements.next().map_err(|mut error| {
             if !results.is_empty()
@@ -254,14 +251,14 @@ fn each<T>(
             }
             refused(error)
         })? {
-            if parameters_before {
+            if took_parameters {
                 return Err(spelter::Error::msg(
                     "D1_ERROR: When executing multiple SQL statements in a single call, only the last statement can have parameters.",
                 ));
             }
             let wanted = statement.parameter_count();
-            parameters_before = wanted > 0;
-            let given: &[Sqlite] = if wanted > 0 { &params } else { &[] };
+            took_parameters = wanted > 0;
+            let given: &[Sqlite] = if took_parameters { &params } else { &[] };
             if given.len() != wanted {
                 return Err(refused(rusqlite::Error::InvalidParameterCount(
                     given.len(),
@@ -270,21 +267,29 @@ fn each<T>(
             }
             results.push(run(&mut statement, given).map_err(refused)?);
         }
-        if !parameters_before && !params.is_empty() {
+        if !took_parameters && !params.is_empty() {
             return Err(refused(rusqlite::Error::InvalidParameterCount(
                 params.len(),
                 0,
             )));
         }
         Ok(results)
-    })();
-    if result.is_err() && connection.is_autocommit() {
-        return result;
-    }
-    let end = if result.is_ok() {
-        "RELEASE spelter_call"
-    } else {
-        "ROLLBACK TO spelter_call; RELEASE spelter_call"
+    })
+}
+
+fn all_or_nothing<T>(
+    connection: &rusqlite::Connection,
+    call: impl FnOnce() -> spelter::Result<T>,
+) -> spelter::Result<T> {
+    connection
+        .execute_batch("SAVEPOINT spelter_call")
+        .map_err(refused)?;
+    let result = call();
+    let savepoint_gone = connection.is_autocommit();
+    let end = match &result {
+        Ok(_) => "RELEASE spelter_call",
+        Err(_) if savepoint_gone => return result,
+        Err(_) => "ROLLBACK TO spelter_call; RELEASE spelter_call",
     };
     connection.execute_batch(end).map_err(refused)?;
     result

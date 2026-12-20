@@ -35,10 +35,8 @@ pub struct NamespaceAttrs {
     pub id: String,
     pub title: String,
     /// The account it is in. `None` in local Wrangler.
-    #[serde(default)]
     pub account_id: Option<String>,
     /// Where its data is kept, if restricted.
-    #[serde(default)]
     pub jurisdiction: Option<String>,
 }
 

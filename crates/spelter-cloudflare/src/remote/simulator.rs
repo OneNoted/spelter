@@ -680,10 +680,6 @@ impl Account {
                 Some(_) => ok(json!({"deployments": [{"versions": [{"percentage": 100, "version_id": "ab12"}]}]})),
                 None => fail(404, 10007),
             },
-            ("GET", ["workers", "scripts", name, "versions", id]) => match self.scripts.get(*name) {
-                Some(_) => ok(json!({"id": id, "number": 1, "metadata": {"source": "api"}, "resources": {}})),
-                None => fail(404, 10007),
-            },
             ("GET", ["workers", "workers", name]) => match self.scripts.get(*name) {
                 Some(script) => ok(json!({
                     "id": format!("{:0>32}", name.len()), "name": name,
