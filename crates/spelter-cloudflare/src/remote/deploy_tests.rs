@@ -1234,10 +1234,10 @@ async fn a_plan_says_what_deleting_a_store_loses() {
 
 mod recreated {
     use spelter::prelude::*;
-    use spelter::{MemoryState, Options};
+    use spelter::{Action, MemoryState, Options, StateStore};
 
     use super::{Cloudflare, simulator};
-    use crate::{r2, vectorize};
+    use crate::{kv, r2, vectorize};
 
     fn app(
         server: &wiremock::MockServer,
@@ -1265,6 +1265,51 @@ mod recreated {
                 );
                 Ok(())
             })
+    }
+
+    #[tokio::test]
+    async fn a_kv_namespace_made_again_under_its_generated_name_needs_adopt_and_a_destroy_leaves_it()
+     {
+        let (server, account) = simulator::account().await;
+        let state = MemoryState::new();
+        let app = || {
+            Stack::new("stores")
+                .provide(Cloudflare::mock(server.uri()).account(simulator::ACCOUNT))
+                .state(state.clone())
+                .program(|cx| async move {
+                    cx.add(kv::Namespace::new("Cache"));
+                    Ok(())
+                })
+        };
+        let mut options = Options::stage("prod");
+        app().deploy(&options).await.unwrap();
+        let (title, occupant) = {
+            let mut account = account.lock().unwrap();
+            let (id, kv) = account.kv.pop_first().unwrap();
+            account.kv.insert(format!("{id}-again"), kv.clone());
+            (kv.title, format!("{id}-again"))
+        };
+        let writes = account.lock().unwrap().writes.len();
+
+        let report = app().drift(&options).await.unwrap();
+        assert_eq!(report.resources["Cache"], spelter::Drift::Replaced);
+        options.force = true;
+        let error = app().plan(&options).await.unwrap_err().to_string();
+        assert!(
+            error.contains("Cache: its recorded object is gone and another is in its place: it already exists and has no ownership record in this state; "),
+            "{error}"
+        );
+        options.force = false;
+        let done = app().destroy(&options).await.unwrap();
+        assert_eq!(done.changes, [("Cache".to_owned(), Action::Forget)]);
+        assert!(state.list("stores", "prod").await.unwrap().is_empty());
+        let account = account.lock().unwrap();
+        assert!(
+            account.writes[writes..].is_empty(),
+            "{:?}",
+            &account.writes[writes..]
+        );
+        assert_eq!(account.kv[&occupant].title, title);
     }
 
     #[tokio::test]
@@ -1301,17 +1346,23 @@ mod recreated {
             .await
             .unwrap_err()
             .to_string();
-        assert_eq!(
-            error,
-            "Files: something else holds its object now, so it is not updated. Give it back to Files, or leave it where it is. To leave it and forget Files: cargo spelter state delete Files\nLogs: something else holds its object now, so it is not updated. Give it back to Logs, or leave it where it is. To leave it and forget Logs: cargo spelter state delete Logs"
+        assert!(
+            error.starts_with("Files and Logs: its recorded object is gone and another is in its place: it already exists and has no ownership record in this state; "),
+            "{error}"
         );
 
-        let error = app(&server, &state, r2::StorageClass::Standard)
+        let done = app(&server, &state, r2::StorageClass::Standard)
             .destroy(&options)
             .await
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("no longer owns its object"), "{error}");
+            .unwrap();
+        assert!(
+            done.changes
+                .iter()
+                .all(|(_, action)| *action == Action::Forget),
+            "{:?}",
+            done.changes
+        );
+        assert!(state.list("stores", "prod").await.unwrap().is_empty());
         let account = account.lock().unwrap();
         assert!(
             account.writes[writes..].is_empty(),

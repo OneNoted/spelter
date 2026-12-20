@@ -342,6 +342,9 @@ pub enum Step {
     Patch(String, String, String, Value),
     Bind(String, String),
     Kubectl(Vec<String>),
+    /// Delete a ConfigMap, by namespace and name, and create it again from
+    /// its export, with its annotations and a new UID.
+    Remake(String, String),
     DeployAs(String, Vec<Decl>),
     DeployStage(String, Vec<Decl>),
     DeployInterrupted(Vec<Decl>, u64),
@@ -537,6 +540,27 @@ pub async fn run_step(stack: &str, state: &MemoryState, step: &Step, log: &mut S
             let (ok, _, err) = kubectl(&args);
             if !ok {
                 log.push_str(&format!("SETUP KUBECTL FAILED {args:?}: {err}\n"));
+            }
+        }
+        Step::Remake(ns, name) => {
+            let (ok, exported, err) = kubectl(&["-n", ns, "get", "cm", name, "-o", "json"]);
+            let mut value: Value = serde_json::from_str(&exported).unwrap_or(Value::Null);
+            if let (true, Some(meta)) = (ok, value["metadata"].as_object_mut()) {
+                for field in [
+                    "uid",
+                    "resourceVersion",
+                    "creationTimestamp",
+                    "managedFields",
+                ] {
+                    meta.remove(field);
+                }
+                let (deleted, _, err) = kubectl(&["-n", ns, "delete", "cm", name]);
+                let (created, _, again) = kubectl_stdin(&["create", "-f", "-"], &value.to_string());
+                if !deleted || !created {
+                    log.push_str(&format!("SETUP REMAKE FAILED: {err}{again}\n"));
+                }
+            } else {
+                log.push_str(&format!("SETUP REMAKE FAILED: {err}\n"));
             }
         }
         Step::DeployInterrupted(decls, millis) => {
@@ -1273,6 +1297,16 @@ pub async fn run(watcher: &Watcher, scenario: &Scenario) -> Verdict {
                         let shown = (serde_json::to_value(&plan).unwrap(), plan.render(false));
                         for step in between {
                             run_step(&stack, &state, step, &mut log).await;
+                            if let Step::Remake(ns, name) = step
+                                && let Some(old) = before.objects.values().find(|o| {
+                                    o.group.is_empty()
+                                        && o.kind == "ConfigMap"
+                                        && o.ns.as_ref() == Some(ns)
+                                        && o.name == *name
+                                })
+                            {
+                                replaced.insert(old.uid.clone());
+                            }
                             if let Step::Kubectl(args) = step
                                 && let [flag, ns, verb, kind, name] = args.as_slice()
                                 && flag == "-n"

@@ -241,10 +241,9 @@ impl Cloudflare {
         if let (Some(prior), Some(props)) = (request.prior, request.props)
             && props.queue == prior.props.queue
         {
-            if let Some((current, evidence)) = self
+            if let Some((current, _)) = self
                 .consumer(request.identity, prior.props, Some(prior.attrs))
                 .await?
-                && evidence.recorded == AsRecorded::Same
                 && current.script != props.script
             {
                 forecast = forecast.takes(ends_delivery(&current));
@@ -281,9 +280,6 @@ impl Cloudflare {
             return Ok(None);
         };
         let evidence = evidence(recorded, &consumer);
-        if evidence.recorded == AsRecorded::Different {
-            return Ok(None);
-        }
         if recorded.is_none()
             && consumer.script_name.as_deref() != Some(props.script.as_str())
             && let Some(script) = &consumer.script_name

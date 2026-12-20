@@ -311,7 +311,9 @@ show how to include file contents and verify the resulting artifact.
 
 Both plan and deploy accept `--adopt` and `--force`. Run `drift --json` to
 compare observed attributes with the deployed state. Exit 2 means drift,
-3 means an interrupted deploy and 1 means the check failed. `drift --repair`
+3 means an interrupted deploy and 1 means the check failed. An object
+deleted and made again by someone else is `replaced`: a deploy takes it
+over only with `--adopt`, and removing the resource forgets it. `drift --repair`
 changes live objects under the stage lock. It uses deployed inputs,
 checks ownership and leaves stack outputs
 alone. It skips actions and private generators. Use `deploy` to supply

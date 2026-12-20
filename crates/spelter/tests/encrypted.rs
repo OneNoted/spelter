@@ -260,7 +260,7 @@ impl Provider<Access> for Issuer {
         Ok("singleton".into())
     }
 
-    async fn observe(&self, req: Observe<'_, Access>) -> Result<Option<Found<PublicIssued>>> {
+    async fn observe(&self, _: Observe<'_, Access>) -> Result<Option<Found<PublicIssued>>> {
         let issued = self.0.lock().unwrap();
         Ok(issued.clone().map(|value| {
             let evidence = spelter::Evidence {
@@ -271,10 +271,6 @@ impl Provider<Access> for Issuer {
                 writes: spelter::Marks {
                     instance: true,
                     ..spelter::Marks::NONE
-                },
-                recorded: match req.attrs {
-                    Some(a) if a.owner != value.owner => spelter::AsRecorded::Different,
-                    _ => spelter::AsRecorded::Unknown,
                 },
                 ..spelter::Evidence::default()
             };

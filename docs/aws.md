@@ -216,10 +216,12 @@ A subscription update checks the mapping separately. If it starts a
 different function or version, the plan names both the current target
 and the declared one, even for a change to batch size alone.
 
-If the recorded UUID is gone, an update looks for mappings from the queue
-to the alias. It recognizes its own stack, stage,
-original or current ID and instance tags. If no mapping exists it creates
-one. A different occupant requires adoption. Check the UUID and owner
+If the recorded UUID is gone, Spelter looks for mappings from the queue
+to the alias. If none exists, the plan makes one again. One in its place
+requires adoption, even with identical tags, and a removal forgets the
+subscription and leaves that mapping alone. Without a recorded UUID, as
+after a create whose reply was lost, the mapping carrying this instance's
+tag is the one made for it. Check the UUID and owner
 before using `--adopt`. Like a queue, a subscription never takes over a
 mapping tagged for another stack or stage. A changed UUID stops adoption.
 Removing a recorded subscription deletes only its recorded mapping,

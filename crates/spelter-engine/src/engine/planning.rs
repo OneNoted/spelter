@@ -1,6 +1,6 @@
 use super::{
-    Claims, Engine, Generations, Planned, action_result, can_settle, interrupted, known_inputs,
-    naming_id, plain, walk,
+    Claims, Engine, Generations, OCCUPANT_STAYS, Planned, Standing, action_result, can_settle,
+    interrupted, known_inputs, naming_id, plain, walk,
 };
 use crate::graph::{Graph, Reservation, Reservations};
 use crate::plan::{Action, Change, Decided, Diff, Line, Plan, Work, diff};
@@ -35,16 +35,21 @@ impl crate::Removal {
 }
 
 impl Engine<'_> {
+    /// Read what each generation a plan deletes left at its address. One
+    /// that someone else holds now stops the plan. One whose recorded
+    /// object is gone with another in its place is forgotten instead, and
+    /// the change says that the other one stays.
     pub(super) async fn check_removals(
         &self,
         document: &Document,
         rows: &BTreeMap<String, Row>,
-        changes: &[Change],
+        changes: &mut [Change],
     ) -> Result<()> {
         let generations = super::generations(rows.values(), Some(document));
         for change in changes {
-            for removal in &change.removals {
-                if removal.disposition == crate::Disposition::Retain {
+            let mut replaced = Vec::new();
+            for (index, removal) in change.removals.iter().enumerate() {
+                if !removal.disposition.deletes() {
                     continue;
                 }
                 let row = rows
@@ -54,21 +59,38 @@ impl Engine<'_> {
                 if old.attrs().is_none() {
                     continue;
                 }
-                if let Some(verdict) = self.held(document, row, &old, &generations).await? {
-                    return Err(self.lost(row, change.action == Action::Delete, Some(&verdict)));
+                match self.standing(document, row, &old, &generations).await? {
+                    Standing::Recorded(found) if found.elsewhere() => {
+                        let removed = change.action == Action::Delete;
+                        return Err(self.lost(row, removed, Some(&found.verdict)));
+                    }
+                    Standing::Gone { occupant: Some(_) } => replaced.push(index),
+                    _ => {}
                 }
+            }
+            if replaced.is_empty() {
+                continue;
+            }
+            for index in replaced {
+                change.removals[index].disposition = crate::Disposition::Replaced;
+            }
+            change.lines.push(Line::Note(OCCUPANT_STAYS.into()));
+            let current = change.removals.last().map(|removal| removal.disposition);
+            if change.action == Action::Delete && current == Some(crate::Disposition::Replaced) {
+                change.action = Action::Forget;
+                change.access = None;
             }
         }
         Ok(())
     }
 
-    pub(super) async fn held(
+    pub(super) async fn standing(
         &self,
         document: &Document,
         row: &Row,
         old: &spelter_core::Retired,
         generations: &Generations,
-    ) -> Result<Option<Verdict>> {
+    ) -> Result<Standing> {
         let provider = self.provider_of(row, old.provider())?;
         let request = spelter_core::Observe {
             identity: Identity {
@@ -84,9 +106,7 @@ impl Engine<'_> {
         let live = self
             .patiently(row.id(), || provider.observe(request))
             .await?;
-        let found = self.providers.judged(live, request, generations)?;
-        let verdict = found.map(|found| found.verdict);
-        Ok(verdict.filter(|verdict| !matches!(verdict, Verdict::Ours | Verdict::Made)))
+        self.providers.standing(live, request, generations)
     }
 
     fn observe_early(&self, row: &Row, resource: &Resource) -> Result<bool> {
@@ -773,6 +793,7 @@ impl Engine<'_> {
                 change.action == Action::Replace,
             );
         }
+        self.check_removals(document, rows, &mut changes).await?;
         let problems = self
             .contents(document, rows, &claims, &decided, &mut changes)
             .await?;
@@ -785,7 +806,6 @@ impl Engine<'_> {
         if let Some(selection) = &self.options.selection {
             selection.protect(document, rows, &changes)?;
         }
-        self.check_removals(document, rows, &changes).await?;
         Ok(Plan {
             stack: document.stack.clone(),
             stage: document.stage.clone(),

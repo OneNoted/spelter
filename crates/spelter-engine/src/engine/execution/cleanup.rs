@@ -1,4 +1,4 @@
-use super::super::{Engine, Event, approval};
+use super::super::{Engine, Event, Standing, approval};
 use super::{Doomed, Rows};
 use crate::plan::Action;
 use futures_util::future::join_all;
@@ -88,6 +88,9 @@ impl Engine<'_> {
         old: &Retired,
         reason: DeleteReason,
     ) -> Result<()> {
+        if rows.forgets(row, old.instance()) {
+            return Ok(());
+        }
         let before_replacement = reason == DeleteReason::MakingWay;
         let provider = self.provider_of(row, old.provider())?;
         let identity = Identity {
@@ -106,23 +109,36 @@ impl Engine<'_> {
             .patiently(row.id(), || provider.observe(target))
             .await?;
         let generations = super::super::generations(rows.rows.borrow().values(), None);
-        let found = self.providers.judged(observed, target, &generations)?;
+        let standing = self.providers.standing(observed, target, &generations)?;
+        let found = match &standing {
+            Standing::Recorded(found)
+            | Standing::Gone {
+                occupant: Some(found),
+            } => Some(found),
+            Standing::Gone { occupant: None } => None,
+        };
         let request = Delete {
             reason,
             identity,
             props: old.props(),
             attrs: old.attrs(),
-            expected: found.as_ref().map(|found| &found.evidence),
+            expected: found.map(|found| &found.evidence),
         };
-        match found.as_ref().map(|found| &found.verdict) {
-            Some(Verdict::Ours | Verdict::Made) => {
+        match &standing {
+            Standing::Recorded(found) if matches!(found.verdict, Verdict::Ours | Verdict::Made) => {
                 self.recheck_contents(rows, row, request).await?;
             }
-            None => {}
-            Some(verdict) if before_replacement || old.attrs().is_some() => {
-                return Err(self.lost(row, reason == DeleteReason::Removed, Some(verdict)));
+            Standing::Gone { occupant: None } => {}
+            Standing::Gone { occupant: Some(_) } => {
+                return Err(Error::conflict(format!(
+                    "{}: its recorded object was replaced after the plan was made, so nothing is deleted. Plan again to forget it",
+                    row.id()
+                )));
             }
-            Some(_) => return Ok(()),
+            Standing::Recorded(found) if before_replacement || old.attrs().is_some() => {
+                return Err(self.lost(row, reason == DeleteReason::Removed, Some(&found.verdict)));
+            }
+            Standing::Recorded(_) => return Ok(()),
         }
         let removal = rows.claims.borrow().removal(
             row,
@@ -209,11 +225,17 @@ impl Engine<'_> {
     async fn delete_one(&self, rows: &Rows<'_>, item: &Doomed) -> Result<Option<Action>> {
         let row = &item.row;
         let since = Instant::now();
+        let forgets = row.retain() || rows.forgets(row, row.current().instance());
+        let removal = if forgets {
+            Action::Forget
+        } else {
+            Action::Delete
+        };
         if item.orphan && !row.retain() {
             self.reporter.event(Event::Started {
                 id: row.id(),
                 kind: row.kind(),
-                action: Action::Delete,
+                action: removal,
             });
             rows.record(row.id(), Transition::Delete).await?;
         }
@@ -233,21 +255,27 @@ impl Engine<'_> {
         if !item.orphan {
             return Ok(None);
         }
-        let action = if row.retain() {
-            Action::Forget
-        } else {
+        if !forgets {
             let current = row.current().clone().retire(false);
             self.delete_retired(rows, row, &current, DeleteReason::Removed)
                 .await?;
-            Action::Delete
-        };
+        }
         rows.record(row.id(), Transition::Forget).await?;
         self.reporter.event(Event::Finished {
             id: row.id(),
             kind: row.kind(),
-            action,
+            action: removal,
             elapsed: since.elapsed(),
         });
-        Ok(Some(action))
+        Ok(Some(removal))
+    }
+}
+
+impl Rows<'_> {
+    /// Whether the plan forgets this generation: its recorded object is gone
+    /// and another stands in its place.
+    fn forgets(&self, row: &Row, instance: &str) -> bool {
+        self.forgotten
+            .contains(&(row.id().to_owned(), instance.to_owned()))
     }
 }

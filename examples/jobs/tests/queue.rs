@@ -738,13 +738,28 @@ mod conformance {
         }
 
         async fn create_foreign(&self) -> Result<()> {
-            self.client
-                .create_queue()
-                .queue_name(expected(Revision::Initial).0)
-                .attributes(VisibilityTimeout, "20")
-                .send()
-                .await?;
-            Ok(())
+            loop {
+                let made = self
+                    .client
+                    .create_queue()
+                    .queue_name(expected(Revision::Initial).0)
+                    .attributes(VisibilityTimeout, "20")
+                    .send()
+                    .await;
+                match made {
+                    Err(error)
+                        if error
+                            .as_service_error()
+                            .is_some_and(|error| error.is_queue_deleted_recently()) =>
+                    {
+                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    }
+                    made => {
+                        made?;
+                        return Ok(());
+                    }
+                }
+            }
         }
 
         async fn check_foreign_and_remove(&self) -> Result<()> {
@@ -771,7 +786,7 @@ mod conformance {
 
 #[tokio::test]
 #[ignore = "scripts/aws-local --test"]
-async fn a_recorded_mapping_that_is_gone_is_found_by_its_tags_made_again_or_refused() {
+async fn a_recorded_mapping_that_is_gone_is_made_again_and_one_in_its_place_needs_adopt() {
     with_local_bootstrap(gone()).await.unwrap();
 }
 
@@ -1015,9 +1030,26 @@ async fn gone() {
             .collect::<Vec<_>>()
     };
 
+    let adopting = Options {
+        adopt: true,
+        ..options.clone()
+    };
     delete_mapping(&client, &first).await;
     let tagged = by_hand(&tags).await;
-    let deployment = app(6).deploy(&options).await.unwrap();
+    for attempt in [
+        app(6).plan(&options).await.map(|_| ()),
+        app(6).deploy(&options).await.map(|_| ()),
+    ] {
+        let error = attempt.unwrap_err().to_string();
+        assert!(
+            error.contains(
+                "ConsumeSubscription: its recorded object is gone and another is in its place"
+            ) && error.contains("adopt"),
+            "{error}"
+        );
+    }
+    assert_eq!(read_mapping(&client, &tagged).await.batch_size(), Some(10));
+    let deployment = app(6).deploy(&adopting).await.unwrap();
     assert_eq!(recorded(&deployment), tagged);
     assert_eq!(on_queue().await, std::slice::from_ref(&tagged));
     assert!(app(6).plan(&options).await.unwrap().is_noop());
@@ -1049,10 +1081,6 @@ async fn gone() {
     }
     let left = read_mapping(&client, &foreign).await;
     assert_eq!(left.batch_size(), Some(10));
-    let adopting = Options {
-        adopt: true,
-        ..options.clone()
-    };
     let deployment = app(8).deploy(&adopting).await.unwrap();
     assert_eq!(recorded(&deployment), foreign);
     assert_eq!(on_queue().await, std::slice::from_ref(&foreign));

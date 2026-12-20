@@ -204,13 +204,10 @@ impl Edit {
                 machine.sim.world().durable.cloud.insert(
                     "Data-1".into(),
                     Object {
-                        uid: 0,
-                        owner: String::new(),
                         instance: "foreign".into(),
                         region: 1,
                         size: 9,
-                        label: String::new(),
-                        peer: None,
+                        ..Object::default()
                     },
                 );
             }
@@ -613,13 +610,18 @@ fn a_service_key_distinguishes_a_missing_object_from_the_next_occupant() -> Resu
     let mut occupied = empty.clone();
     occupied.keys += 1;
     next.uid = occupied.keys;
+    next.by_hand = true;
     occupied.cloud.insert("Data".into(), next.clone());
     m.restore(&occupied, None);
-    let error = block_on(adopt.plan(&doc)).unwrap_err().to_string();
+    let error = block_on(engine.plan(&doc)).unwrap_err().to_string();
     assert!(
-        error.contains("the missing object reappeared. Plan again"),
+        error.contains("its recorded object is gone and another is in its place")
+            && error.contains("adoption to take it over"),
         "{error}"
     );
+    let plan = block_on(adopt.plan(&doc))?;
+    assert_eq!(plan.change("Data").unwrap().action, Action::Create);
+    assert!(plan.change("Data").unwrap().adopting);
 
     next.owner.clear();
     next.instance = "foreign".into();
@@ -781,5 +783,146 @@ fn a_generator_amendment_names_the_new_secret_exactly_once() -> Result<()> {
         );
         assert!(block_on(machine.engine().plan(&doc))?.is_noop());
     }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Occupant {
+    Foreign,
+    Copy,
+    Kept,
+    Claimed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Next {
+    Declared,
+    Adopted,
+    Removed,
+    Destroyed,
+}
+
+fn made_by_hand(durable: &mut Durable, occupant: Occupant) -> Object {
+    let ours = durable.cloud["Data"].clone();
+    durable.keys += 1;
+    let made = Object {
+        uid: durable.keys,
+        by_hand: occupant != Occupant::Kept,
+        ..ours.clone()
+    };
+    let made = match occupant {
+        Occupant::Foreign => Object {
+            owner: String::new(),
+            instance: "foreign".into(),
+            size: 9,
+            ..made
+        },
+        Occupant::Copy => made,
+        Occupant::Kept => {
+            durable.released.insert("Data".into());
+            Object {
+                instance: "kept".into(),
+                ..made
+            }
+        }
+        Occupant::Claimed => Object {
+            stack: "other".into(),
+            ..made
+        },
+    };
+    durable.cloud.insert("Data".into(), made.clone());
+    made
+}
+
+#[test]
+fn an_object_made_in_place_of_a_recorded_one_is_adopted_or_forgotten_and_never_deleted()
+-> Result<()> {
+    let shape = Shape {
+        naming: Naming::Service,
+        forecast: Forecast::Exact,
+        faults: false,
+        delete_first: false,
+    };
+    let mut crashes = 0;
+    for occupant in [
+        Occupant::Foreign,
+        Occupant::Copy,
+        Occupant::Kept,
+        Occupant::Claimed,
+    ] {
+        for protect in [false, true] {
+            for next in [
+                Next::Declared,
+                Next::Adopted,
+                Next::Removed,
+                Next::Destroyed,
+            ] {
+                let m = Machine::new(73, shape);
+                let declared = |size: u64| {
+                    let mut data = thing("Data", 1, size);
+                    data["protect"] = json!(protect);
+                    app(json!([data, thing("Other", 1, 1)]))
+                };
+                let (doc, resized) = (declared(1), declared(2));
+                let remaining = app(json!([thing("Other", 1, 1)]));
+                let mut engine = m.engine();
+                block_on(m.deploy_document(&engine, &doc, &ApproveAll))?;
+                let saved = if protect {
+                    None
+                } else {
+                    Some(block_on(engine.save(&remaining))?.1)
+                };
+                let mut durable = m.snapshot();
+                let made = made_by_hand(&mut durable, occupant);
+                m.restore(&durable, None);
+                if let Some(saved) = &saved {
+                    assert!(block_on(engine.apply_saved(saved, saved.digest(), false)).is_err());
+                    assert!(m.snapshot() == durable);
+                }
+                engine.options.adopt = next == Next::Adopted;
+                let run = || -> Result<()> {
+                    match next {
+                        Next::Declared | Next::Adopted => {
+                            block_on(m.deploy_document(&engine, &resized, &ApproveAll)).map(drop)
+                        }
+                        Next::Removed => {
+                            block_on(m.deploy_document(&engine, &remaining, &ApproveAll)).map(drop)
+                        }
+                        Next::Destroyed => {
+                            block_on(engine.destroy("sim", "sim", &ApproveAll)).map(drop)
+                        }
+                    }
+                };
+                let taken = next == Next::Adopted && occupant != Occupant::Claimed;
+                let forgotten = matches!(next, Next::Removed | Next::Destroyed) && !protect;
+                let case = format!("{occupant:?}, protected {protect}, {next:?}");
+                assert_eq!(run().is_ok(), taken || forgotten, "{case}");
+                let done = m.snapshot();
+                let effects = m.sim.world().effects;
+                assert!(m.sim.world().violations.is_empty(), "{case}");
+                if taken {
+                    let object = &done.cloud["Data"];
+                    assert_eq!((object.uid, object.by_hand), (made.uid, false), "{case}");
+                    assert_eq!((object.owner.as_str(), object.size), ("Data", 2), "{case}");
+                } else if forgotten {
+                    assert_eq!(done.cloud.get("Data"), Some(&made), "{case}");
+                    assert!(!done.rows.contains_key("Data"), "{case}");
+                } else {
+                    assert!(done == durable, "{case}");
+                }
+                for stop in 0..effects {
+                    crashes += 1;
+                    m.restore(&durable, Some(stop));
+                    assert!(run().is_err(), "{case}");
+                    m.revive();
+                    run()?;
+                    assert!(m.sim.world().violations.is_empty(), "{case}");
+                    assert_eq!(m.snapshot().cloud, done.cloud, "{case}");
+                    assert_eq!(m.snapshot().rows, done.rows, "{case}");
+                }
+            }
+        }
+    }
+    assert!(crashes > 0);
     Ok(())
 }

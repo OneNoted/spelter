@@ -144,8 +144,12 @@ impl Capture {
             };
             let kind = if obj.owner.is_empty() {
                 "foreign"
+            } else if !obj.stack.is_empty() {
+                "claimed"
             } else if d.released.contains(addr) {
                 "released"
+            } else if obj.by_hand {
+                "copy"
             } else if named {
                 "managed"
             } else if d.rows.values().any(|other| names(other, &obj.instance)) {

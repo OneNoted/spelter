@@ -36,6 +36,7 @@ struct Rows<'a> {
     rows: RefCell<BTreeMap<String, Row>>,
     claims: RefCell<Claims>,
     shown: BTreeSet<Going>,
+    forgotten: BTreeSet<(String, String)>,
     named: BTreeMap<(String, String), Vec<Going>>,
     lost: BTreeSet<(Going, String)>,
     links: BTreeMap<String, Vec<spelter_core::InputLink>>,
@@ -46,7 +47,7 @@ fn shown(changes: &[Change]) -> BTreeSet<Going> {
     let mut shown = BTreeSet::new();
     for change in changes {
         for removal in &change.removals {
-            if removal.disposition != Disposition::Retain {
+            if removal.disposition.deletes() {
                 let own = removal.target.clone().unwrap_or(removal.instance.clone());
                 shown.insert(Going::Object(removal.destination.clone(), own));
             }
@@ -54,6 +55,19 @@ fn shown(changes: &[Change]) -> BTreeSet<Going> {
         shown.extend(change.going());
     }
     shown
+}
+
+fn forgotten(changes: &[Change]) -> BTreeSet<(String, String)> {
+    changes
+        .iter()
+        .flat_map(|change| {
+            change
+                .removals
+                .iter()
+                .filter(|removal| removal.disposition == Disposition::Replaced)
+                .map(|removal| (change.id.clone(), removal.instance.clone()))
+        })
+        .collect()
 }
 
 fn lost(changes: &[Change]) -> BTreeSet<(Going, String)> {
@@ -641,6 +655,7 @@ impl Engine<'_> {
             rows: RefCell::new(initial),
             claims: RefCell::new(work.claims),
             shown: shown(&planned),
+            forgotten: forgotten(&planned),
             named: named(&planned),
             lost: lost(&planned),
             secret_inputs: document

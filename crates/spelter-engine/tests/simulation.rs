@@ -7,9 +7,10 @@ use futures::future::BoxFuture;
 use serde_json::{Value, json};
 use spelter_core::{Data, Document, Error, Result, SecretRef, Tree};
 use spelter_engine::{
-    Action, Amendment, Apply, Approver, Change, Delete, Deployment, Effect, Engine, Evidence,
-    Identity, Lock, Mark, Marks, Observe, Observed, Opaque, Options, Partial, Plan, PlanRequest,
-    Planned, Program, Provider, Providers, Row, Runtime, Sealed, Silent, StateStore, Status,
+    Action, Amendment, Apply, Approver, AsRecorded, Change, Delete, Deployment, Effect, Engine,
+    Evidence, Identity, Lock, Mark, Marks, Observe, Observed, Opaque, Options, Partial, Plan,
+    PlanRequest, Planned, Program, Provider, Providers, Row, Runtime, Sealed, Silent, StateStore,
+    Status,
 };
 
 #[path = "simulation/checkpoints.rs"]
@@ -49,10 +50,16 @@ struct Shape {
     delete_first: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Deserialize)]
 struct Object {
     #[serde(default)]
     uid: u64,
+    /// Made by hand rather than by Spelter, whatever marks it carries.
+    #[serde(default)]
+    by_hand: bool,
+    /// The stack its marks name, when it is not this one.
+    #[serde(default)]
+    stack: String,
     owner: String,
     instance: String,
     region: u64,
@@ -234,11 +241,16 @@ impl Sim {
 }
 
 fn evidence(object: &Object, identity: &Identity<'_>) -> Evidence {
+    let stack = if object.stack.is_empty() {
+        identity.stack
+    } else {
+        &object.stack
+    };
     Evidence {
         mark: Mark {
-            stack: (!object.owner.is_empty()).then(|| identity.stack.to_owned()),
+            stack: (!object.owner.is_empty()).then(|| stack.to_owned()),
             instance: (!object.owner.is_empty()).then(|| object.instance.clone()),
-            written_by_spelter: true,
+            written_by_spelter: !object.by_hand,
             ..Mark::default()
         },
         writes: Marks {
@@ -295,21 +307,22 @@ impl Provider for Sim {
         Box::pin(async move {
             let world = self.world();
             world.alive()?;
-            let key = match (self.shape.naming, request.attrs) {
-                (Naming::Service, Some(record)) => world
-                    .durable
-                    .cloud
-                    .iter()
-                    .find(|(_, obj)| Some(obj.uid) == record["uid"].as_u64())
-                    .map(|(key, _)| key.clone()),
-                _ => self.find(
-                    &world,
-                    &request.identity,
-                    number(request.props.get("region")).unwrap(),
-                ),
-            };
+            let key = self.find(
+                &world,
+                &request.identity,
+                number(request.props.get("region")).unwrap(),
+            );
             Ok(key.map(|key| {
                 let object = &world.durable.cloud[&key];
+                let recorded = match (self.shape.naming, request.attrs) {
+                    (Naming::Service, Some(record))
+                        if record["uid"].as_u64() == Some(object.uid) =>
+                    {
+                        AsRecorded::Same
+                    }
+                    (Naming::Service, Some(_)) => AsRecorded::Different,
+                    _ => AsRecorded::Unknown,
+                };
                 Observed {
                     attrs: {
                         let mut result = attrs(&key, object.size);
@@ -321,7 +334,10 @@ impl Provider for Sim {
                         }
                         result
                     },
-                    evidence: evidence(object, &request.identity),
+                    evidence: Evidence {
+                        recorded,
+                        ..evidence(object, &request.identity)
+                    },
                 }
             }))
         })
@@ -381,7 +397,6 @@ impl Provider for Sim {
             let props = &request.inputs.props;
             let size = number(props.get("size")).unwrap_or(0);
             let mut desired = Object {
-                uid: 0,
                 owner: request.identity.id.to_string(),
                 instance: request.identity.instance.to_string(),
                 region: number(props.get("region")).unwrap_or(0),
@@ -397,6 +412,7 @@ impl Provider for Sim {
                     .and_then(Tree::as_str)
                     .unwrap_or_default()
                     .to_string(),
+                ..Object::default()
             };
             world.effect("apply")?;
             let World {
@@ -440,6 +456,11 @@ impl Provider for Sim {
                     }
                     if world.durable.cloud[&key].owner.is_empty() && !request.adopting {
                         return Err(Error::conflict("foreign object without adoption"));
+                    }
+                    if !world.durable.cloud[&key].stack.is_empty() {
+                        world
+                            .violations
+                            .push(format!("took {key} from another stack"));
                     }
                     desired.uid = world.durable.cloud[&key].uid;
                     if world.durable.cloud[&key] != desired {
@@ -518,6 +539,13 @@ impl Provider for Sim {
                 world
                     .violations
                     .push(format!("deleted released object {key}"));
+            }
+            if let Some(recorded) = request.attrs.and_then(|attrs| attrs["uid"].as_u64())
+                && recorded != world.durable.cloud[&key].uid
+            {
+                world.violations.push(format!(
+                    "deleted {key}, which stands in place of the object it recorded"
+                ));
             }
             let pointing = world.durable.pointing_at(&key);
             if !pointing.is_empty() {

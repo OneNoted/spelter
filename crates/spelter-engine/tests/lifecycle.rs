@@ -11,8 +11,8 @@ use futures::executor::block_on;
 use serde_json::{Value, json};
 use spelter_core::{Document, ErrorKind};
 use spelter_engine::{
-    Action, ApproveAll, ApprovePlanned, Gone, Line, LocalState, MemoryState, Plan, SavedPlan,
-    StateStore, Status, Step,
+    Action, ApproveAll, ApprovePlanned, Drift, Gone, Line, LocalState, MemoryState, Plan,
+    SavedPlan, StateStore, Status, Step,
 };
 
 #[track_caller]
@@ -1812,6 +1812,157 @@ fn removing_a_resource_whose_object_changed_hands_names_both_ways_out() {
     .unwrap();
     let error = world.destroy("unit").unwrap_err().to_string();
     assert!(error.ends_with("Give it back to Data"), "{error}");
+}
+
+const OCCUPANT_STAYS: &str =
+    "Its recorded object is gone and another stands in its place. That one stays.";
+
+#[track_caller]
+fn assert_nothing_deleted(world: &World) {
+    assert!(
+        world
+            .cloud
+            .log()
+            .iter()
+            .all(|call| !call.starts_with("delete")),
+        "{:?}",
+        world.cloud.log()
+    );
+}
+
+#[test]
+fn a_replaced_object_is_forgotten_on_removal_and_its_occupant_stays() {
+    let empty = document(json!([]));
+    for destroy in [false, true] {
+        let world = World::new();
+        world.deploy(&named("target")).unwrap();
+        world.cloud.replace_by_hand("target");
+        let occupant = world.cloud.get("target").unwrap();
+        world.cloud.clear_log();
+
+        let plan = world.plan(&empty).unwrap();
+        assert_eq!(plan.change("Data").unwrap().action, Action::Forget);
+        let text = plan.to_string();
+        assert!(
+            text.contains("- Data (Test.Widget) retained\n")
+                && text.contains(&format!("    {OCCUPANT_STAYS}\n"))
+                && !text.contains("delete"),
+            "{text}"
+        );
+        let done = if destroy {
+            world.destroy("unit")
+        } else {
+            world.deploy(&empty)
+        }
+        .unwrap();
+        assert_eq!(done.action("Data"), Some(Action::Forget));
+        assert_nothing_deleted(&world);
+        assert!(world.row("Data").is_none());
+        assert_eq!(world.cloud.get("target"), Some(occupant));
+    }
+}
+
+#[test]
+fn a_copy_with_this_resources_marks_needs_adopt_and_never_loops() {
+    let mut world = World::new();
+    let resized = document(json!([widget(
+        "Data",
+        json!({ "name": "target", "size": 2 })
+    )]));
+    world.deploy(&named("target")).unwrap();
+    let ours = world.cloud.get("target").unwrap();
+    world.cloud.replace_by_hand("target");
+    {
+        let mut cloud = world.cloud.state();
+        let copy = cloud.widgets.get_mut("target").unwrap();
+        copy.owner = ours.owner.clone();
+        copy.writer = ours.writer.clone();
+    }
+    world.cloud.clear_log();
+    for error in [
+        world.plan(&resized).map(drop).unwrap_err(),
+        world.deploy(&resized).map(drop).unwrap_err(),
+    ] {
+        assert_eq!(
+            error.to_string(),
+            "Data: its recorded object is gone and another is in its place: it already exists and has no ownership record in this state; deploy allowing adoption to take it over"
+        );
+    }
+    assert!(world.cloud.log().is_empty(), "{:?}", world.cloud.log());
+
+    world.options.adopt = true;
+    let plan = world.plan(&resized).unwrap();
+    assert!(plan.change("Data").unwrap().adopting, "{plan}");
+    world.deploy(&resized).unwrap();
+    world.options.adopt = false;
+    assert!(world.plan(&resized).unwrap().is_noop());
+    assert_eq!(world.cloud.get("target").unwrap().size, 2);
+}
+
+#[test]
+fn drift_reports_a_replaced_object_as_replaced() {
+    let world = World::new();
+    world.deploy(&named("target")).unwrap();
+    world.cloud.replace_by_hand("target");
+    let report = block_on(world.engine().drift("test", "unit")).unwrap();
+    assert_eq!(report.resources["Data"], Drift::Replaced);
+    assert_eq!(report.exit_code(), 2);
+
+    let world = World::new();
+    world.deploy(&named("target")).unwrap();
+    world.cloud.insert_foreign("target");
+    let report = block_on(world.engine().drift("test", "unit")).unwrap();
+    assert_eq!(report.resources["Data"], Drift::Unowned);
+}
+
+#[test]
+fn a_saved_removal_reviewed_before_a_replacement_is_refused_and_a_new_one_forgets() {
+    let world = World::new();
+    world.deploy(&named("target")).unwrap();
+    let empty = Document::read(&document(json!([]))).unwrap();
+    let (_, stale) = block_on(world.engine().save(&empty)).unwrap();
+    world.cloud.replace_by_hand("target");
+    let occupant = world.cloud.get("target").unwrap();
+    world.cloud.clear_log();
+
+    let error = block_on(world.engine().apply_saved(&stale, stale.digest(), false))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("Plan again"), "{error}");
+    assert!(world.row("Data").is_some());
+
+    let (plan, saved) = block_on(world.engine().save(&empty)).unwrap();
+    assert_eq!(plan.change("Data").unwrap().action, Action::Forget);
+    assert!(saved.effects().is_empty());
+    let (_, receipt) = block_on(world.engine().apply_saved(&saved, saved.digest(), false)).unwrap();
+    saved.verify_receipt(&receipt).unwrap();
+    assert!(receipt.effects.is_empty());
+    assert!(world.row("Data").is_none());
+    assert_eq!(world.cloud.get("target"), Some(occupant));
+    assert!(world.cloud.log().is_empty(), "{:?}", world.cloud.log());
+}
+
+#[test]
+fn a_removal_approved_before_a_replacement_stops_and_deletes_nothing() {
+    let world = World::new();
+    world.deploy(&named("target")).unwrap();
+    let replace = Meanwhile(
+        |_: &Plan| {
+            world.cloud.replace_by_hand("target");
+            world.cloud.clear_log();
+        },
+        false,
+    );
+    let error = world
+        .deploy_with(&document(json!([])), &replace)
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        error,
+        "Data: its recorded object was replaced after the plan was made. Plan again"
+    );
+    assert_nothing_deleted(&world);
+    assert!(world.row("Data").is_some());
 }
 
 fn taken(world: &World, amend: bool) -> Meanwhile<impl Fn(&Plan) + Send + Sync + '_> {

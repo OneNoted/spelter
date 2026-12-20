@@ -198,6 +198,16 @@ pub enum Disposition {
     AfterDeployment,
     /// Forget the state entry without touching the object.
     Retain,
+    /// Its recorded object is gone and another stands in its place: forget
+    /// the state entry and leave that object where it is.
+    Replaced,
+}
+
+impl Disposition {
+    /// Whether the generation's object is deleted.
+    pub fn deletes(self) -> bool {
+        matches!(self, Self::BeforeReplacement | Self::AfterDeployment)
+    }
 }
 
 /// A physical generation the deployment will delete or stop managing.
@@ -687,6 +697,7 @@ impl Change {
                 Disposition::BeforeReplacement => "delete before replacement",
                 Disposition::AfterDeployment => "delete after deployment",
                 Disposition::Retain => RETAINED,
+                Disposition::Replaced => "forget",
             };
             let target = removal.target.as_ref().unwrap_or(&removal.instance);
             let mut line = format!("{when} {target:?}");

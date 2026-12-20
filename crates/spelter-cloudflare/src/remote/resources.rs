@@ -69,8 +69,6 @@ pub(crate) trait Remote: Resource {
         true
     }
 
-    fn identity(attrs: &PublicAttrs<Self>) -> String;
-
     fn parent(
         _: &Api,
         _: &str,
@@ -258,7 +256,7 @@ impl Cloudflare {
                             R::TYPE
                         ))
                     } else {
-                        replaced::<R>(&found, request.attrs)
+                        changed::<R>(&found, request.attrs)
                             .unwrap_or_else(|| not_ours::<R>(R::found_name(&found)))
                     });
                 }
@@ -290,7 +288,7 @@ impl Cloudflare {
         let parent = fresh.parent.as_ref();
         let declared = parent.map(|parent| R::declares(request.props, parent));
         if !request.may_write_under(&fresh, declared) {
-            return Err(replaced::<R>(&found, request.attrs).unwrap_or_else(|| {
+            return Err(changed::<R>(&found, request.attrs).unwrap_or_else(|| {
                 Error::conflict(format!(
                     "refusing to delete {}: nothing shows that this stack created it. Deploy with --adopt to take it over first, or delete it by hand",
                     R::found_name(&found)
@@ -301,15 +299,13 @@ impl Cloudflare {
     }
 }
 
-fn replaced<R: Remote>(found: &PublicAttrs<R>, recorded: Option<&PublicAttrs<R>>) -> Option<Error> {
+fn changed<R: Remote>(found: &PublicAttrs<R>, recorded: Option<&PublicAttrs<R>>) -> Option<Error> {
     let recorded = recorded.filter(|recorded| R::identifies(recorded))?;
     let name = R::found_name(found);
     (name == R::found_name(recorded)).then(|| {
         Error::conflict(format!(
-            "{} {name} is not the one this stack created: Cloudflare reports {}, and this stack recorded {}. This stack's was deleted and another made under its name, so Spelter changes and deletes nothing of it. Delete it by hand if it should go; to keep it and stop managing it, declare the resource as kept on removal and deploy, then remove it, or take it over with --adopt",
-            R::TYPE,
-            R::identity(found),
-            R::identity(recorded)
+            "{} {name} changed since it was planned. Plan again",
+            R::TYPE
         ))
     })
 }
@@ -366,10 +362,6 @@ impl Remote for Namespace {
 
     fn same(found: &NamespaceAttrs, recorded: &NamespaceAttrs) -> bool {
         found.id == recorded.id
-    }
-
-    fn identity(attrs: &NamespaceAttrs) -> String {
-        format!("ID {}", attrs.id)
     }
 
     /// A namespace [keeps its ID](https://developers.cloudflare.com/api/kv/namespaces/methods/update/) when its title changes.
@@ -509,10 +501,6 @@ impl<T: 'static> Remote for Queue<T> {
         recorded.id.is_some()
     }
 
-    fn identity(attrs: &QueueAttrs) -> String {
-        format!("ID {}", attrs.id.as_deref().unwrap_or("unknown"))
-    }
-
     async fn find(
         api: &Api,
         account: &str,
@@ -637,13 +625,6 @@ impl Remote for Bucket {
 
     fn identifies(recorded: &BucketAttrs) -> bool {
         recorded.created.is_some()
-    }
-
-    fn identity(attrs: &BucketAttrs) -> String {
-        format!(
-            "created {}",
-            attrs.created.as_deref().unwrap_or("at an unknown time")
-        )
     }
 
     /// The list of buckets comes in pages a [cursor](https://developers.cloudflare.com/api/r2/buckets/methods/list/) continues.
@@ -779,10 +760,6 @@ impl Remote for Database {
 
     fn same(found: &DatabaseAttrs, recorded: &DatabaseAttrs) -> bool {
         found.id == recorded.id
-    }
-
-    fn identity(attrs: &DatabaseAttrs) -> String {
-        format!("ID {}", attrs.id)
     }
 
     async fn find(
@@ -924,13 +901,6 @@ impl Remote for Index {
 
     fn identifies(recorded: &IndexAttrs) -> bool {
         recorded.created.is_some()
-    }
-
-    fn identity(attrs: &IndexAttrs) -> String {
-        format!(
-            "created {}",
-            attrs.created.as_deref().unwrap_or("at an unknown time")
-        )
     }
 
     async fn find(
@@ -1139,10 +1109,6 @@ impl Remote for Domain {
 
     fn same(found: &DomainAttrs, recorded: &DomainAttrs) -> bool {
         found.id == recorded.id
-    }
-
-    fn identity(attrs: &DomainAttrs) -> String {
-        format!("ID {}", attrs.id)
     }
 
     async fn parent(

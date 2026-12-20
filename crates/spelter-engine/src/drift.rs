@@ -8,7 +8,7 @@ use spelter_core::{
 };
 
 use crate::Engine;
-use crate::engine::{Claims, Found, Generations, generations};
+use crate::engine::{Claims, Generations, Standing, generations};
 use crate::graph::Graph;
 use crate::plan::{Action, Change, Decided, Plan, Work};
 
@@ -18,6 +18,8 @@ use crate::plan::{Action, Change, Decided, Plan, Work};
 pub enum Drift {
     Unchanged,
     Missing,
+    /// The recorded object is gone and another stands in its place.
+    Replaced,
     Changed,
     Unowned,
     Interrupted,
@@ -50,7 +52,7 @@ impl DriftReport {
 
 impl Drift {
     fn needs_repair(self) -> bool {
-        matches!(self, Self::Missing | Self::Changed)
+        matches!(self, Self::Missing | Self::Replaced | Self::Changed)
     }
 }
 
@@ -82,12 +84,13 @@ pub(crate) fn identity<'a>(stack: &'a str, stage: &'a str, row: &'a Row) -> Iden
     }
 }
 
-fn classify(row: &Row, found: Option<&Found>) -> Drift {
-    match found {
-        None => Drift::Missing,
-        Some(found) if found.verdict != Verdict::Ours => Drift::Unowned,
-        Some(found) if Some(&found.attrs) != row.current().attrs() => Drift::Changed,
-        _ => Drift::Unchanged,
+fn classify(row: &Row, standing: &Standing) -> Drift {
+    match standing {
+        Standing::Gone { occupant: None } => Drift::Missing,
+        Standing::Gone { occupant: Some(_) } => Drift::Replaced,
+        Standing::Recorded(found) if found.verdict != Verdict::Ours => Drift::Unowned,
+        Standing::Recorded(found) if Some(&found.attrs) != row.current().attrs() => Drift::Changed,
+        Standing::Recorded(_) => Drift::Unchanged,
     }
 }
 
@@ -174,11 +177,16 @@ impl Engine<'_> {
             .patiently(row.id(), || provider.observe(request))
             .await
             .with_context(|| format!("checking {}", row.id()))?;
-        let found = self.providers.judged(observed, request, generations)?;
-        Ok(Checked {
-            drift: classify(row, found.as_ref()),
-            verdict: found.map(|found| found.verdict),
-        })
+        let standing = self.providers.standing(observed, request, generations)?;
+        let drift = classify(row, &standing);
+        let verdict = match standing {
+            Standing::Recorded(found)
+            | Standing::Gone {
+                occupant: Some(found),
+            } => Some(found.verdict),
+            Standing::Gone { occupant: None } => None,
+        };
+        Ok(Checked { drift, verdict })
     }
 
     /// Whether the object state records for `id` is no longer this
@@ -276,8 +284,10 @@ impl Engine<'_> {
             if status.needs_repair() {
                 let row = &rows[id];
                 let provider = self.provider_of(row, row.current().provider())?;
-                if *status == Drift::Missing && !provider.recreate_missing() {
-                    return Err(crate::engine::missing(id));
+                if matches!(status, Drift::Missing | Drift::Replaced)
+                    && !provider.recreate_missing()
+                {
+                    return Err(crate::engine::missing(id, *status));
                 }
                 pending.insert(id);
             }

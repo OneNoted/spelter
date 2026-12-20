@@ -155,8 +155,10 @@ impl SavedPlan {
                     .base
                     .get(&change.id)
                     .ok_or_else(|| Error::invalid("removal without a previous row"))?;
+                let forgets =
+                    prior.on_removal.retains() || current.disposition == Disposition::Replaced;
                 if prior.protect
-                    || prior.on_removal.retains() != (change.action == Action::Forget)
+                    || forgets != (change.action == Action::Forget)
                     || change.renamed_from.is_some()
                     || change.protect.is_some()
                     || change.on_removal.is_some()
@@ -173,15 +175,16 @@ impl SavedPlan {
                     return Err(Error::invalid("invalid removal target"));
                 }
             }
-            let retain = document
-                .resources
-                .get(i)
-                .map_or(change.action == Action::Forget, |r| r.on_removal.retains());
+            let retain = match document.resources.get(i) {
+                Some(resource) => resource.on_removal.retains(),
+                None => (plan.review.base.get(&change.id))
+                    .is_some_and(|prior| prior.on_removal.retains()),
+            };
             for removal in &change.removals {
                 if (removal.disposition == Disposition::Retain) != retain {
                     return Err(Error::invalid("inconsistent retention policy"));
                 }
-                if !retain
+                if removal.disposition.deletes()
                     && (removal.target.as_deref())
                         .is_none_or(|t| t.is_empty() || t == removal.instance)
                 {

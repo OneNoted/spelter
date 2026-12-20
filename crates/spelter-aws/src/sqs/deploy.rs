@@ -35,7 +35,8 @@ async fn mapping_evidence(
 ) -> Result<Evidence> {
     let recorded = match known {
         Some(old) if Some(old.uuid.as_str()) == current.uuid() => AsRecorded::Same,
-        _ => AsRecorded::Unknown,
+        Some(_) => AsRecorded::Different,
+        None => AsRecorded::Unknown,
     };
     let Some(arn) = current.event_source_mapping_arn() else {
         return Ok(Evidence {
@@ -309,17 +310,15 @@ async fn mapping(
                 .cloned(),
         );
     }
-    for candidate in &found {
-        let evidence = mapping_evidence(client, candidate, None).await?;
-        if judge(&evidence, id, false, None).verdict == Verdict::Ours {
-            return Ok(Some(candidate.clone()));
+    if known.is_none() {
+        for candidate in &found {
+            let evidence = mapping_evidence(client, candidate, None).await?;
+            if evidence.mark.instance.as_deref() == Some(id.instance) {
+                return Ok(Some(candidate.clone()));
+            }
         }
     }
-    Ok(if known.is_some() {
-        None
-    } else {
-        found.into_iter().next()
-    })
+    Ok(found.into_iter().next())
 }
 
 async fn recorded(

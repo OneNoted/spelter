@@ -14,13 +14,16 @@ use futures::future::BoxFuture;
 use serde_json::{Value, json};
 use spelter_core::{Data, Document, Error, Result, SecretRef, Tree};
 use spelter_engine::{
-    Apply, ApproveAll, Approver, Delete, Deployment, Effect, Engine, Event, Evidence, Identity,
-    Mark, Marks, MemoryState, Observe, Observed, Opaque, Options, Partial, Plan, PlanRequest,
-    Planned, Program, Provider, Providers, Reporter, Row, Runtime, StateStore,
+    Apply, ApproveAll, Approver, AsRecorded, Delete, Deployment, Effect, Engine, Event, Evidence,
+    Identity, Mark, Marks, MemoryState, Observe, Observed, Opaque, Options, Partial, Plan,
+    PlanRequest, Planned, Program, Provider, Providers, Reporter, Row, Runtime, StateStore,
 };
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Stored {
+    /// Who made the object: 0 for what Spelter made here, another number
+    /// for each object made by hand in another's place.
+    pub uid: u64,
     pub region: String,
     pub size: u64,
     pub label: String,
@@ -56,7 +59,7 @@ pub struct CloudState {
     pub takes: BTreeMap<String, Vec<String>>,
     pub waits: BTreeMap<String, Vec<String>>,
     pub destination: Option<String>,
-    pub replaced: std::collections::BTreeSet<String>,
+    pub uids: u64,
     pub planned_adopting: Vec<String>,
     pub held: BTreeMap<String, String>,
     pub acts: BTreeMap<String, Vec<String>>,
@@ -94,9 +97,12 @@ impl Cloud {
     }
 
     pub fn insert_foreign(&self, name: &str) {
-        self.state().widgets.insert(
+        let mut state = self.state();
+        let uid = state.widgets.get(name).map_or(0, |widget| widget.uid);
+        state.widgets.insert(
             name.to_string(),
             Stored {
+                uid,
                 region: "eu".to_string(),
                 size: 1,
                 label: "made by hand".to_string(),
@@ -112,7 +118,10 @@ impl Cloud {
 
     pub fn replace_by_hand(&self, name: &str) {
         self.insert_foreign(name);
-        self.state().replaced.insert(name.to_owned());
+        let mut state = self.state();
+        state.uids += 1;
+        let uid = state.uids;
+        state.widgets.get_mut(name).unwrap().uid = uid;
     }
 
     pub fn insert_released(&self, name: &str, stack: &str) {
@@ -181,8 +190,13 @@ fn name_of<L>(props: &Tree<L>, identity: &Identity<'_>) -> String {
     text(props.get("name")).unwrap_or_else(|| identity.physical_name())
 }
 
-fn attrs(name: &str, size: u64) -> Value {
-    json!({ "name": name, "arn": format!("arn:test:widget/{name}"), "size": size })
+fn attrs(name: &str, live: &Stored) -> Value {
+    let mut attrs =
+        json!({ "name": name, "arn": format!("arn:test:widget/{name}"), "size": live.size });
+    if live.uid != 0 {
+        attrs["uid"] = json!(live.uid);
+    }
+    attrs
 }
 
 fn unknown() -> Partial {
@@ -316,12 +330,21 @@ impl Provider for Cloud {
         Box::pin(async move {
             let name = name_of(request.props, &request.identity);
             let cloud = self.state();
-            if request.attrs.is_some() && cloud.replaced.contains(&name) {
-                return Ok(None);
-            }
-            Ok(cloud.widgets.get(&name).map(|live| Observed {
-                attrs: attrs(&name, live.size),
-                evidence: evidence(live, &request.identity),
+            Ok(cloud.widgets.get(&name).map(|live| {
+                let recorded = request.attrs.map(|recorded| {
+                    recorded.get("uid").and_then(Value::as_u64).unwrap_or(0) == live.uid
+                });
+                Observed {
+                    attrs: attrs(&name, live),
+                    evidence: Evidence {
+                        recorded: match recorded {
+                            None => AsRecorded::Unknown,
+                            Some(true) => AsRecorded::Same,
+                            Some(false) => AsRecorded::Different,
+                        },
+                        ..evidence(live, &request.identity)
+                    },
+                }
             }))
         })
     }
@@ -425,9 +448,6 @@ impl Provider for Cloud {
                                 .into_iter()
                                 .flatten()
                                 .filter_map(|taken| {
-                                    if !request.adopting && cloud.replaced.contains(name) {
-                                        return None;
-                                    }
                                     let widget = cloud.widgets.get(taken)?;
                                     Some(spelter_core::Inside {
                                         loses: widget.holds.clone(),
@@ -513,6 +533,7 @@ impl Provider for Cloud {
                 _ => 1,
             };
             let desired = Stored {
+                uid: cloud.widgets.get(&name).map_or(0, |live| live.uid),
                 region: text(props.get("region")).unwrap_or_else(|| "eu".to_string()),
                 size,
                 label: text(props.get("label")).unwrap_or_default(),
@@ -528,9 +549,9 @@ impl Provider for Cloud {
                 Some(live) if *live != desired => cloud.log.push(format!("update {id}")),
                 Some(_) => cloud.log.push(format!("observe {id}")),
             }
-            cloud.replaced.remove(&name);
+            let made = attrs(&name, &desired);
             cloud.widgets.insert(name.clone(), desired);
-            Ok(Tree::from(attrs(&name, size)))
+            Ok(Tree::from(made))
         })
     }
 

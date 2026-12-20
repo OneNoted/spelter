@@ -7,7 +7,7 @@ use spelter_core::{
 };
 
 use super::admit::admit;
-use super::{Action, ApprovePlanned, Change, Deployment, Engine, Plan};
+use super::{Action, ApprovePlanned, Change, Deployment, Engine, Plan, Standing};
 use crate::plan::Decided;
 use crate::plan::{Going, Gone, Line};
 use crate::{
@@ -320,7 +320,7 @@ fn deleting(change: &Change) -> impl Iterator<Item = &crate::Removal> {
     change
         .removals
         .iter()
-        .filter(|removal| removal.disposition != Disposition::Retain)
+        .filter(|removal| removal.disposition.deletes())
 }
 
 fn stamp(approval: &str, row: &Row, confirmed: bool) -> Result<String> {
@@ -813,12 +813,12 @@ impl Engine<'_> {
             let deletions = self.deletions(&work.document, row, change)?;
             for (removal, (effect, _)) in deleting(change).zip(deletions) {
                 let old = removal.generation(row)?;
-                if old.attrs().is_some()
-                    || self
-                        .held(&work.document, row, &old, &generations)
-                        .await?
-                        .is_none()
-                {
+                let skipped = old.attrs().is_none()
+                    && matches!(
+                        self.standing(&work.document, row, &old, &generations).await?,
+                        Standing::Recorded(found) if found.elsewhere()
+                    );
+                if !skipped {
                     effects.push(effect);
                 }
             }

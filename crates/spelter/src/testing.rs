@@ -173,6 +173,7 @@ pub async fn check_provider<F: ProviderFixture>(fixture: F) -> Result<()> {
         let rejected = app(Initial, false).plan(&options).await;
         fixture.check_foreign_and_remove().await?;
         refused(rejected)?;
+        replaced(&fixture, &app(Initial, false), &state, &id).await?;
     }
     if fixture.foreign_target().is_some() {
         let f = fixture.clone();
@@ -299,6 +300,53 @@ pub async fn check_provider<F: ProviderFixture>(fixture: F) -> Result<()> {
         return Err(Error::invalid("destroy left state behind"));
     }
     Ok(())
+}
+
+/// Deploy, then delete the object by hand and put one the stack does not
+/// own in its place. A provider that records the object's identity reports
+/// it replaced: the plan asks for adoption, and removing the resource
+/// forgets it and leaves the other object alone. One that records no
+/// identity cannot tell, and refuses as for any object that changed hands.
+async fn replaced<F: ProviderFixture>(
+    fixture: &F,
+    initial: &App,
+    state: &Interrupt,
+    id: &str,
+) -> Result<()> {
+    let options = Options::stage("test");
+    let refresh = Options {
+        force: true,
+        ..options.clone()
+    };
+    initial.deploy(&options).await?;
+    fixture.remove(Revision::Initial).await?;
+    fixture.create_foreign().await?;
+    let drift = initial.drift(&options).await?.resources.get(id).copied();
+    let rejected = initial.plan(&refresh).await.map(drop).err();
+    let named = |word: &str| {
+        rejected
+            .as_ref()
+            .is_some_and(|e| e.to_string().contains(word))
+    };
+    match drift {
+        Some(Drift::Replaced) if named("adopt") => {
+            let empty = test_stack()
+                .provide(fixture.provider())
+                .state(state.clone())
+                .program(|_| async { Ok(()) });
+            if empty.deploy(&options).await?.action(id) != Some(Action::Forget) {
+                return Err(Error::invalid("a removal did not forget a replaced object"));
+            }
+            fixture.check_foreign_and_remove().await
+        }
+        Some(Drift::Unowned) if named("Give it back") => {
+            fixture.check_foreign_and_remove().await?;
+            initial.forget_state(&options, id).await
+        }
+        drift => Err(Error::invalid(format!(
+            "an object made in place of the deployed one was reported as {drift:?} and planned as {rejected:?}"
+        ))),
+    }
 }
 
 async fn depends_on_instance<F: ProviderFixture>(fixture: &F, revision: Revision) -> Result<bool> {

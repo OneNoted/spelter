@@ -1,7 +1,7 @@
 use std::process::Command;
 
 use serde_json::json;
-use spelter::{Action, MemoryState, Options, Result, Stack};
+use spelter::{Action, MemoryState, Options, Result, Stack, StateStore};
 use spelter_kubernetes::{Kubernetes, Namespace};
 
 #[path = "cluster/cascade.rs"]
@@ -422,11 +422,94 @@ async fn a_copied_annotation_does_not_authorize_changes_to_a_new_uid() -> Result
             .await
             .is_err()
     );
-    assert_eq!(original.drift(&options).await?.exit_code(), 2);
-    assert!(original.plan(&options).await.is_err());
-    assert!(update.deploy(&options).await.is_err());
-    assert!(original.destroy(&options).await.is_err());
+    let report = original.drift(&options).await?;
+    assert_eq!(report.exit_code(), 2);
+    assert!(
+        report
+            .resources
+            .values()
+            .any(|d| *d == spelter::Drift::Replaced),
+        "{report:?}"
+    );
+    for error in [
+        original.plan(&options).await.map(drop).unwrap_err(),
+        update.deploy(&options).await.map(drop).unwrap_err(),
+    ] {
+        let error = error.to_string();
+        assert!(
+            error.contains("its recorded object is gone and another is in its place")
+                && error.contains("--adopt"),
+            "{error}"
+        );
+    }
+    let done = original.destroy(&options).await?;
+    assert!(
+        done.changes
+            .iter()
+            .all(|(_, action)| *action == Action::Forget),
+        "{:?}",
+        done.changes
+    );
+    assert!(state.list("recreated", "test").await?.is_empty());
     assert_eq!(cm(".data.color"), "foreign");
+    assert_eq!(cm(r".metadata.annotations.spelter\.run/owner"), owner);
+    kubectl(&["delete", "namespace", &ns]);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "scripts/check kubernetes"]
+async fn an_exported_copy_of_this_stacks_object_needs_adopt_and_a_destroy_leaves_it() -> Result<()>
+{
+    let state = MemoryState::new();
+    let ns = format!("exported-{}", std::process::id());
+    kubectl(&["create", "namespace", &ns]);
+    let app = |color: &'static str| {
+        namespaced("exported", state.clone(), &ns, move |cx, name| {
+            Namespace::existing(&cx, name).config_map("theme", [("color", color)])?;
+            Ok(())
+        })
+    };
+    let options = Options::stage("test");
+    let adopting = Options {
+        adopt: true,
+        ..Options::stage("test")
+    };
+    app("blue").deploy(&options).await?;
+    let mut exported: serde_json::Value =
+        serde_json::from_str(&in_ns(&ns, "get cm theme -o json"))?;
+    for field in [
+        "uid",
+        "resourceVersion",
+        "creationTimestamp",
+        "managedFields",
+    ] {
+        exported["metadata"].as_object_mut().unwrap().remove(field);
+    }
+    let uid = in_ns(&ns, "get cm theme -o jsonpath={.metadata.uid}");
+    in_ns(&ns, "delete cm theme");
+    create(&exported);
+    assert_ne!(in_ns(&ns, "get cm theme -o jsonpath={.metadata.uid}"), uid);
+
+    let error = app("green").plan(&options).await.unwrap_err().to_string();
+    assert!(
+        error.contains("its recorded object is gone and another is in its place")
+            && error.contains("--adopt"),
+        "{error}"
+    );
+    let plan = app("blue").plan(&adopting).await?;
+    assert!(plan.changes.iter().any(|change| change.adopting), "{plan}");
+
+    let done = app("blue").destroy(&options).await?;
+    assert!(
+        done.changes
+            .iter()
+            .all(|(_, action)| *action == Action::Forget),
+        "{:?}",
+        done.changes
+    );
+    assert!(state.list("exported", "test").await?.is_empty());
+    assert_eq!(in_ns(&ns, "get cm theme -o jsonpath={.data.color}"), "blue");
     kubectl(&["delete", "namespace", &ns]);
     Ok(())
 }

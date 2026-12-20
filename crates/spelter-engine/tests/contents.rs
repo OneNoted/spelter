@@ -1320,8 +1320,7 @@ fn a_write_cannot_take_another_stacks_object_even_when_adopting_a_replacement() 
         let mut world = World::new();
         world.deploy(&resize(2)).unwrap();
         if adopting {
-            world.cloud.insert_foreign("set");
-            world.cloud.state().replaced.insert("set".into());
+            world.cloud.replace_by_hand("set");
             world.options.adopt = true;
         }
         stray(&world, "disk", None);
