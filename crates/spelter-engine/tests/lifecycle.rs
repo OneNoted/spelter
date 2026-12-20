@@ -453,6 +453,38 @@ fn a_deploy_stops_and_asks_when_a_known_value_turns_out_different() {
 }
 
 #[test]
+fn a_no_op_records_where_its_inputs_now_come_from() {
+    let world = World::new();
+    let app = |label: Value| {
+        document(json!([
+            widget("Base", json!({"name": "base"})),
+            widget("User", json!({"name": "user", "label": label})),
+        ]))
+    };
+    world.deploy(&app(reference("Base", "name"))).unwrap();
+    let before = world.row("User").unwrap();
+    let computed = app(json!({"$concat": [reference("Base", "name")]}));
+    let deployed = world.deploy(&computed).unwrap();
+    assert_eq!(deployed.action("User"), Some(Action::Noop));
+    assert_ne!(world.row("User").unwrap().links(), before.links());
+}
+
+#[test]
+fn a_no_op_records_the_destination_its_provider_reports_now() {
+    let world = World::new();
+    let app = document(json!([widget("Main", json!({"name": "main"}))]));
+    world.deploy(&app).unwrap();
+    assert_eq!(world.row("Main").unwrap().current().destination(), None);
+    world.cloud.state().destination = Some("here".into());
+    assert_eq!(
+        world.deploy(&app).unwrap().action("Main"),
+        Some(Action::Noop)
+    );
+    let main = world.row("Main").unwrap();
+    assert_eq!(main.current().destination(), Some("here"));
+}
+
+#[test]
 fn a_conditional_update_does_nothing_when_the_value_turns_out_unchanged() {
     let world = World::new();
     world.cloud.state().foresees_nothing = true;

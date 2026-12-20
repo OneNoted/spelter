@@ -4,7 +4,7 @@ use common::{Meanwhile, World, document, reference, widget};
 use futures::executor::block_on;
 use serde_json::json;
 use spelter_core::Document;
-use spelter_engine::{ApproveAll, Plan, Selection};
+use spelter_engine::{ApproveAll, Plan, Selection, StateStore};
 
 #[test]
 fn grant_from_null_allow_saves() {
@@ -168,4 +168,25 @@ fn retained_delete_first_replacement_keeps_the_old_object() {
     world.deploy(&doc("new")).unwrap();
     assert!(world.cloud.get("old").is_some(), "{:?}", world.cloud.log());
     assert!(world.cloud.get("new").is_some());
+}
+
+#[test]
+fn a_reviewed_row_that_disappears_stops_the_saved_apply() {
+    let world = World::new();
+    let app = |size: u32| {
+        document(json!([widget(
+            "Kept",
+            json!({"name": "kept", "size": size})
+        )]))
+    };
+    world.deploy(&app(1)).unwrap();
+    let next = Document::read(&app(2)).unwrap();
+    let (_, saved) = block_on(world.engine().save(&next)).unwrap();
+    let writer = block_on(world.state.lock("test", "unit")).unwrap();
+    block_on(writer.remove("Kept")).unwrap();
+    drop(writer);
+    let applied = block_on(world.engine().apply_saved(&saved, saved.digest(), false));
+    assert!(applied.is_err());
+    assert_eq!(world.cloud.get("kept").unwrap().size, 1);
+    assert!(world.row("Kept").is_none());
 }
