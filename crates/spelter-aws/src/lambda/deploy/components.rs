@@ -62,10 +62,15 @@ impl Components {
     /// Refuse, naming the object, unless `may_write` allows a write to
     /// every object found.
     pub fn check(&self, may_write: impl Fn(&Evidence) -> bool) -> Result<()> {
-        match self.found.iter().find(|(evidence, _)| !may_write(evidence)) {
-            Some((_, what)) => Err(conflict(what)),
-            None => Ok(()),
-        }
+        let Some((evidence, what)) = self.found.iter().find(|(evidence, _)| !may_write(evidence))
+        else {
+            return Ok(());
+        };
+        let held = match &evidence.mark.instance {
+            Some(other) => format!("its {INSTANCE} tag names {other}"),
+            None => format!("it has no {INSTANCE} tag"),
+        };
+        Err(conflict(&format!("{what}: {held}")))
     }
 }
 
@@ -227,13 +232,17 @@ mod tests {
         assert_eq!(judged(&untagged), held("role api"));
         let refused = role.check(ours).unwrap_err().to_string();
         assert!(
-            refused.starts_with("cannot confirm ownership of role api."),
+            refused.starts_with(
+                "cannot confirm ownership of role api: its spelter:instance tag names i2."
+            ),
             "{refused}"
         );
         let parameter = parts(&[("role api", Some("i1")), ("parameter /s", None)]);
         let refused = parameter.check(ours).unwrap_err().to_string();
         assert!(
-            refused.starts_with("cannot confirm ownership of parameter /s."),
+            refused.starts_with(
+                "cannot confirm ownership of parameter /s: it has no spelter:instance tag."
+            ),
             "{refused}"
         );
         assert!(parts(&[]).evidence(ME.instance).is_none());

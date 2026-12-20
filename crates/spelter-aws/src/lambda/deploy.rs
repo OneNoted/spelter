@@ -660,14 +660,25 @@ macro_rules! serving {
     }};
 }
 
+fn function_name_of(latest: &FunctionConfiguration) -> Result<&str> {
+    latest
+        .function_name()
+        .ok_or_else(|| Error::invalid("Lambda omitted the function name"))
+}
+
+/// What a function's latest configuration says of it, read no further: how
+/// a function someone else holds is reported.
+fn latest_attrs(latest: &FunctionConfiguration) -> Result<FunctionAttrs> {
+    let name = function_name_of(latest)?;
+    let arn = latest.function_arn().unwrap_or_default().to_owned();
+    attrs_of(name, arn, serving!(latest), None)
+}
+
 async fn live_attrs(
     lambda: &aws_sdk_lambda::Client,
     latest: &aws_sdk_lambda::types::FunctionConfiguration,
 ) -> Result<FunctionAttrs> {
-    use base64::Engine;
-    let name = latest
-        .function_name()
-        .ok_or_else(|| Error::invalid("Lambda omitted the function name"))?;
+    let name = function_name_of(latest)?;
     let unqualified = latest.function_arn().unwrap_or_default();
     let (live, arn, qualifier) = match release::alias(lambda, name).await? {
         Some(release::Alias { version, .. }) => {
@@ -689,6 +700,11 @@ async fn live_attrs(
         None => (serving!(latest), unqualified.to_owned(), None),
     };
     let url = url_of(lambda, name, qualifier).await?;
+    attrs_of(name, arn, live, url)
+}
+
+fn attrs_of(name: &str, arn: String, live: Serving, url: Option<String>) -> Result<FunctionAttrs> {
+    use base64::Engine;
     let code = base64::engine::general_purpose::STANDARD
         .decode(live.code_sha256.unwrap_or_default())
         .map_err(|_| Error::invalid("invalid Lambda code hash"))?;
@@ -800,10 +816,19 @@ where
         request: Observe<'_, Function<B, E, R>>,
     ) -> Result<Option<Found<FunctionAttrs>>> {
         let parts = Components::read(self, request.identity).await?;
-        let evidence = parts.evidence(request.identity.instance);
-        let (Some(live), Some(evidence)) = (&parts.function, evidence) else {
+        let confirmed = request.attrs.is_some();
+        let ours = |found: &spelter::Evidence| {
+            spelter::judge(found, request.identity, confirmed, None) == spelter::Verdict::Ours
+        };
+        let Some(live) = &parts.function else {
+            parts.check(ours)?;
             return Ok(None);
         };
+        let evidence = parts.evidence(request.identity.instance);
+        let evidence = evidence.ok_or_else(|| Error::invalid("the function was found unmarked"))?;
+        if !ours(&evidence) {
+            return Ok(Some(Found::new(latest_attrs(live)?, evidence)));
+        }
         let lambda = aws_sdk_lambda::Client::new(self.config().await);
         let attrs = live_attrs(&lambda, live).await?;
         if parts.role.as_deref() != Some(&attrs.role_arn) {

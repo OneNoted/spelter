@@ -1141,11 +1141,134 @@ async fn check_component_ownership() -> Result<()> {
             .send()
     };
     tag("different".into()).await.unwrap();
+    let found_out = async |what: String| {
+        for refused in [
+            app(1024_u32).plan(&options).await.map(drop),
+            change.drift(&options).await.map(drop),
+        ] {
+            let refused = refused
+                .err()
+                .unwrap_or_else(|| panic!("{what} of another instance found out only at apply"))
+                .to_string();
+            assert!(
+                refused.contains(&format!("cannot confirm ownership of {what}"))
+                    && refused.contains("different"),
+                "{refused}"
+            );
+        }
+    };
+    found_out(format!("role {function}")).await;
     assert!(change.destroy(&options).await.is_err());
     iam.get_role().role_name(&function).send().await.unwrap();
     ssm.get_parameter().name(&parameter).send().await.unwrap();
-    tag(owner).await.unwrap();
+    tag(owner.clone()).await.unwrap();
+    ssm.add_tags_to_resource()
+        .resource_type(ResourceTypeForTagging::Parameter)
+        .resource_id(&parameter)
+        .tags(
+            aws_sdk_ssm::types::Tag::builder()
+                .key(MARKER)
+                .value("different")
+                .build()?,
+        )
+        .send()
+        .await
+        .unwrap();
+    found_out(format!("parameter {parameter}")).await;
+    ssm.add_tags_to_resource()
+        .resource_type(ResourceTypeForTagging::Parameter)
+        .resource_id(&parameter)
+        .tags(
+            aws_sdk_ssm::types::Tag::builder()
+                .key(MARKER)
+                .value(&owner)
+                .build()?,
+        )
+        .send()
+        .await
+        .unwrap();
     change.destroy(&options).await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "scripts/aws-local --test"]
+async fn a_function_someone_else_now_holds_is_reported_as_theirs() -> Result<()> {
+    with_local_bootstrap(someone_elses_function()).await?
+}
+
+async fn someone_elses_function() -> Result<()> {
+    let config = spelter_aws::emulator::config().await?;
+    let lambda = aws_sdk_lambda::Client::new(&config);
+    let iam = aws_sdk_iam::Client::new(&config);
+    let options = Options::stage("test");
+    let stack = unique("notes-taken");
+    let state = MemoryState::new();
+    let app = || logged(&stack, &state, config.clone(), true);
+    let function: String = app().deploy(&options).await?.output("function")?;
+    let trust = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"lambda.amazonaws.com"},"Action":"sts:AssumeRole"}]}"#;
+    let other = iam
+        .create_role()
+        .role_name(format!("{stack}-other"))
+        .assume_role_policy_document(trust)
+        .send()
+        .await?;
+    let other = other.role().unwrap().arn().to_owned();
+    lambda
+        .update_function_configuration()
+        .function_name(&function)
+        .role(&other)
+        .send()
+        .await?;
+    let mut version = None;
+    for _ in 0..30 {
+        match lambda
+            .publish_version()
+            .function_name(&function)
+            .send()
+            .await
+        {
+            Ok(published) => {
+                version = published.version().map(str::to_owned);
+                break;
+            }
+            Err(_) => tokio::time::sleep(Duration::from_secs(1)).await,
+        }
+    }
+    let version = version.expect("Lambda published the version under the other role");
+    lambda
+        .update_alias()
+        .function_name(&function)
+        .name("live")
+        .function_version(&version)
+        .send()
+        .await?;
+    let arn = kill::behind_alias(&lambda, &function)
+        .await?
+        .unwrap()
+        .function_arn()
+        .unwrap()
+        .rsplit_once(':')
+        .unwrap()
+        .0
+        .to_owned();
+    lambda
+        .tag_resource()
+        .resource(&arn)
+        .tags("spelter:instance", "someone-else")
+        .send()
+        .await?;
+    let report = app().drift(&options).await?;
+    assert_eq!(report.resources["Api"], spelter::Drift::Unowned);
+    let forced = Options {
+        force: true,
+        ..Options::stage("test")
+    };
+    let refused = app().plan(&forced).await.map(drop).unwrap_err().to_string();
+    assert!(
+        refused.contains(&format!("It is held by the owner of function {function}")),
+        "{refused}"
+    );
     Ok(())
 }
 
