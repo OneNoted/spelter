@@ -819,6 +819,20 @@ impl Graph {
     }
 }
 
+/// How long after a kind is served the garbage collector may still not
+/// watch it. kube-controller-manager rereads discovery for the garbage
+/// collector every 30 seconds, counted from the end of the last read and
+/// sync (`const syncPeriod = 30 * time.Second`, run by
+/// `wait.UntilWithContext`, which slides), and a sync that starts watching
+/// new kinds waits up to one more period for their caches:
+/// <https://github.com/kubernetes/kubernetes/blob/v1.36.4/cmd/kube-controller-manager/app/core.go#L734-L746>,
+/// <https://github.com/kubernetes/kubernetes/blob/v1.36.4/pkg/controller/garbagecollector/garbagecollector.go#L190-L264>.
+/// Until it watches a kind, its objects are not in the garbage
+/// collector's graph: deleting their owner with `Orphan` does not orphan
+/// them, and once it watches the kind it deletes them for a dangling
+/// owner.
+const UNWATCHED: std::time::Duration = std::time::Duration::from_secs(65);
+
 impl Deletion {
     pub(crate) async fn ready(
         &self,
@@ -828,13 +842,133 @@ impl Deletion {
         if self.how == Propagation::Cascade {
             return Ok(());
         }
-        let uids = std::iter::once(&self.root.node)
+        let uids: BTreeSet<String> = std::iter::once(&self.root.node)
             .chain(&self.later)
             .map(|node| node.uid.clone())
             .collect();
-        kubernetes.orphan_safe(&uids, &self.root.node.at).await?;
-        if self.how == Propagation::Finalizer {
-            kubernetes.definition_safe(object).await?;
+        let what = &self.root.node.at;
+        let client = kubernetes.session().await?.client.clone();
+        let candidates: Vec<_> = match Api::<CustomResourceDefinition>::all(client.clone())
+            .list(&ListParams::default())
+            .await
+        {
+            Ok(list) => list
+                .items
+                .into_iter()
+                .filter_map(|definition| {
+                    let age = established_age(&definition);
+                    if age.is_some_and(|age| age >= UNWATCHED.as_secs()) {
+                        return None;
+                    }
+                    Some((served(definition.spec)?, age))
+                })
+                .collect(),
+            Err(kube::Error::Api(status)) if status.code == 403 => {
+                let discovered = discover(&client).await?;
+                discovered
+                    .kinds
+                    .into_iter()
+                    .chain(discovered.cluster)
+                    .filter(|r| !builtin(&r.group))
+                    .map(|r| (r, None))
+                    .collect()
+            }
+            Err(error) => return Err(classify(error)),
+        };
+        for (resource, age) in candidates {
+            let api = Api::<DynamicObject>::all_with(client.clone(), &resource);
+            let name = resource_name(&resource);
+            let Ok(result) =
+                list_kind(|| async { api.list_metadata(&ListParams::default()).await }).await
+            else {
+                return Err(Error::conflict(format!(
+                    "could not check {name} for dependents of {what} within {}s. Check the kind's storage and conversion webhook",
+                    LIST_LIMIT.as_secs()
+                )));
+            };
+            let (dependent, age) = match result {
+                Ok(list) => {
+                    let Some(object) = list.items.iter().find(|o| {
+                        let m = &o.metadata;
+                        m.deletion_timestamp.is_none()
+                            && !m.namespace.as_ref().is_some_and(|ns| {
+                                what.strip_prefix("core/Namespace/-/") == Some(ns)
+                            })
+                            && m.owner_references
+                                .iter()
+                                .flatten()
+                                .any(|owner| uids.contains(&owner.uid))
+                    }) else {
+                        continue;
+                    };
+                    let m = &object.metadata;
+                    let age = age.or_else(|| {
+                        m.creation_timestamp.as_ref().map(|t| {
+                            k8s_openapi::jiff::Timestamp::now()
+                                .duration_since(t.0)
+                                .as_secs()
+                                .max(0) as u64
+                        })
+                    });
+                    (
+                        key(
+                            &resource.group,
+                            &resource.kind,
+                            m.namespace.as_deref(),
+                            m.name.as_deref().unwrap_or_default(),
+                        ),
+                        age,
+                    )
+                }
+                Err(kube::Error::Api(status)) if status.code == 404 => continue,
+                Err(kube::Error::Api(status))
+                    if matches!(status.code, 403 | 429 | 503) && age.is_some() =>
+                {
+                    (format!("an unreadable {name} object"), age)
+                }
+                Err(kube::Error::Api(status)) if matches!(status.code, 403 | 429 | 503) => continue,
+                Err(error) => return Err(classify(error)),
+            };
+            let Some(age) = age else {
+                return Err(Error::conflict(format!(
+                    "cannot tell when {dependent} was created. Check its owner before deleting {what}"
+                )));
+            };
+            let remaining = UNWATCHED.as_secs().saturating_sub(age);
+            if remaining > 0 {
+                return Err(Error::not_ready(format!(
+                    "waiting up to {remaining}s for the garbage collector to watch {name} before deleting {what} with Orphan. Otherwise {dependent} could be deleted with its owner"
+                )));
+            }
+        }
+        if self.how != Propagation::Finalizer {
+            return Ok(());
+        }
+        let definition: CustomResourceDefinition =
+            serde_json::from_value(serde_json::to_value(object)?)?;
+        let Some(age) = established_age(&definition) else {
+            return Ok(());
+        };
+        let remaining = UNWATCHED.as_secs().saturating_sub(age);
+        if remaining == 0 {
+            return Ok(());
+        }
+        let spec = &definition.spec;
+        let instance = kind_of(&spec.group, &spec.names.kind);
+        let name = format!("{}.{}", spec.names.plural, spec.group);
+        let graph = Graph::read(kubernetes, &self.root, true).await?;
+        let found = graph
+            .closure(&graph.deletion(self.root.clone()), "")?
+            .contents;
+        if let Some(child) = found
+            .objects
+            .iter()
+            .find(|inside| inside.kind.as_ref() != Some(&instance) && inside.with.is_empty())
+        {
+            return Err(Error::not_ready(format!(
+                "waiting up to {remaining}s for the garbage collector to watch {name} before deleting its definition. Otherwise {} could survive its owner",
+                child.address
+            )));
         }
         Ok(())
     }
@@ -1284,154 +1418,7 @@ impl Kubernetes {
     }
 }
 
-/// How long after a kind is served the garbage collector may still not
-/// watch it. kube-controller-manager rereads discovery for the garbage
-/// collector every 30 seconds, counted from the end of the last read and
-/// sync (`const syncPeriod = 30 * time.Second`, run by
-/// `wait.UntilWithContext`, which slides), and a sync that starts watching
-/// new kinds waits up to one more period for their caches:
-/// <https://github.com/kubernetes/kubernetes/blob/v1.36.4/cmd/kube-controller-manager/app/core.go#L734-L746>,
-/// <https://github.com/kubernetes/kubernetes/blob/v1.36.4/pkg/controller/garbagecollector/garbagecollector.go#L190-L264>.
-/// Until it watches a kind, its objects are not in the garbage
-/// collector's graph: deleting their owner with `Orphan` does not orphan
-/// them, and once it watches the kind it deletes them for a dangling
-/// owner.
-pub(crate) const UNWATCHED: std::time::Duration = std::time::Duration::from_secs(65);
-
 impl Kubernetes {
-    pub(crate) async fn definition_safe(&self, object: &DynamicObject) -> Result<()> {
-        let definition: CustomResourceDefinition =
-            serde_json::from_value(serde_json::to_value(object)?)?;
-        let Some(age) = established_age(&definition) else {
-            return Ok(());
-        };
-        let remaining = UNWATCHED.as_secs().saturating_sub(age);
-        if remaining == 0 {
-            return Ok(());
-        }
-        let spec = &definition.spec;
-        let instance = kind_of(&spec.group, &spec.names.kind);
-        let name = format!("{}.{}", spec.names.plural, spec.group);
-        let root = Root::of(
-            "apiextensions.k8s.io",
-            "CustomResourceDefinition",
-            &object.metadata,
-            &object.data,
-            false,
-        );
-        let graph = Graph::read(self, &root, true).await?;
-        let found = graph.closure(&graph.deletion(root), "")?.contents;
-        if let Some(child) = found
-            .objects
-            .iter()
-            .find(|inside| inside.kind.as_ref() != Some(&instance) && inside.with.is_empty())
-        {
-            return Err(Error::not_ready(format!(
-                "waiting up to {remaining}s for the garbage collector to watch {name} before deleting its definition. Otherwise {} could survive its owner",
-                child.address
-            )));
-        }
-        Ok(())
-    }
-
-    pub(crate) async fn orphan_safe(&self, uids: &BTreeSet<String>, what: &str) -> Result<()> {
-        let client = self.session().await?.client.clone();
-        let candidates: Vec<_> = match Api::<CustomResourceDefinition>::all(client.clone())
-            .list(&ListParams::default())
-            .await
-        {
-            Ok(list) => list
-                .items
-                .into_iter()
-                .filter_map(|definition| {
-                    let age = established_age(&definition);
-                    if age.is_some_and(|age| age >= UNWATCHED.as_secs()) {
-                        return None;
-                    }
-                    Some((served(definition.spec)?, age))
-                })
-                .collect(),
-            Err(kube::Error::Api(status)) if status.code == 403 => {
-                let discovered = discover(&client).await?;
-                discovered
-                    .kinds
-                    .into_iter()
-                    .chain(discovered.cluster)
-                    .filter(|r| !builtin(&r.group))
-                    .map(|r| (r, None))
-                    .collect()
-            }
-            Err(error) => return Err(classify(error)),
-        };
-        for (resource, age) in candidates {
-            let api = Api::<DynamicObject>::all_with(client.clone(), &resource);
-            let name = resource_name(&resource);
-            let Ok(result) =
-                list_kind(|| async { api.list_metadata(&ListParams::default()).await }).await
-            else {
-                return Err(Error::conflict(format!(
-                    "could not check {name} for dependents of {what} within {}s. Check the kind's storage and conversion webhook",
-                    LIST_LIMIT.as_secs()
-                )));
-            };
-            let (dependent, age) = match result {
-                Ok(list) => {
-                    let Some(object) = list.items.iter().find(|o| {
-                        let m = &o.metadata;
-                        m.deletion_timestamp.is_none()
-                            && !m.namespace.as_ref().is_some_and(|ns| {
-                                what.strip_prefix("core/Namespace/-/") == Some(ns)
-                            })
-                            && m.owner_references
-                                .iter()
-                                .flatten()
-                                .any(|owner| uids.contains(&owner.uid))
-                    }) else {
-                        continue;
-                    };
-                    let m = &object.metadata;
-                    let age = age.or_else(|| {
-                        m.creation_timestamp.as_ref().map(|t| {
-                            k8s_openapi::jiff::Timestamp::now()
-                                .duration_since(t.0)
-                                .as_secs()
-                                .max(0) as u64
-                        })
-                    });
-                    (
-                        key(
-                            &resource.group,
-                            &resource.kind,
-                            m.namespace.as_deref(),
-                            m.name.as_deref().unwrap_or_default(),
-                        ),
-                        age,
-                    )
-                }
-                Err(kube::Error::Api(status)) if status.code == 404 => continue,
-                Err(kube::Error::Api(status))
-                    if matches!(status.code, 403 | 429 | 503) && age.is_some() =>
-                {
-                    (format!("an unreadable {name} object"), age)
-                }
-                Err(kube::Error::Api(status)) if matches!(status.code, 403 | 429 | 503) => continue,
-                Err(error) => return Err(classify(error)),
-            };
-            let Some(age) = age else {
-                return Err(Error::conflict(format!(
-                    "cannot tell when {dependent} was created. Check its owner before deleting {what}"
-                )));
-            };
-            let remaining = UNWATCHED.as_secs().saturating_sub(age);
-            if remaining > 0 {
-                return Err(Error::not_ready(format!(
-                    "waiting up to {remaining}s for the garbage collector to watch {name} before deleting {what} with Orphan. Otherwise {dependent} could be deleted with its owner"
-                )));
-            }
-        }
-        Ok(())
-    }
-
     pub(crate) async fn present(&self, addresses: &[String]) -> Result<Vec<bool>> {
         let client = self.session().await?.client.clone();
         let discovered = discover(&client).await?;
