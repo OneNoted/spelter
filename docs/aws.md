@@ -142,7 +142,7 @@ Give the deployer these permissions for a function.
   `ListEventSourceMappings`, `UpdateEventSourceMapping` and
   `DeleteEventSourceMapping`. Without `ListTags`, Lambda leaves a
   function's tags out of its answer, and a deploy stops because it cannot
-  confirm whose the function or its log group is. Every plan and deploy
+  confirm whose the function is. Every plan and deploy
   that changes a function lists what starts it unqualified. It reads
   the tags of mappings from the queues the function consumes and stops
   if it cannot read them. That takes `ListEventSourceMappings`,
@@ -150,9 +150,7 @@ Give the deployer these permissions for a function.
   (`arn:aws:lambda:REGION:ACCOUNT:event-source-mapping:*`), and
   `UpdateEventSourceMapping` to point one of the stage's at the alias.
 - IAM: `CreateRole` with `TagRole`, `GetRole`, `PassRole`,
-  `GetRolePolicy`, `PutRolePolicy`, `DeleteRolePolicy`,
-  `ListAttachedRolePolicies`, `DetachRolePolicy` (for roles an earlier
-  version gave the managed logging policy) and `DeleteRole`.
+  `GetRolePolicy`, `PutRolePolicy`, `DeleteRolePolicy` and `DeleteRole`.
 - Systems Manager: `PutParameter` with `AddTagsToResource`, `GetParameter`
   with decryption, `ListTagsForResource` and `DeleteParameter`.
 - CloudWatch Logs: `DescribeLogGroups`, `CreateLogGroup` with
@@ -243,39 +241,55 @@ and clients. Invoke the `:live` ARN output or specify the `live` qualifier.
 
 ## Lambda logs
 
-A function's role may write to its own log group, `/aws/lambda/FUNCTION`,
-and no other: `logs:CreateLogStream` and `logs:PutLogEvents` on that group,
-and not `logs:CreateLogGroup`. The group is a resource declared with the
-function, `ApiLogs` for `Api`, of type `AWS.Logs.LogGroup`. Plans show it,
-drift finds it missing or with another retention, and it follows the
-function: its removal policy, protection and renames are the function's.
-Deleting it deletes the log history, so destroying or replacing a function
-takes its logs with it, and retaining a function keeps them. Set how long
-events are kept with `.log_retention(days)`, one of the values
+Every function declares its log group, a resource of type
+`AWS.Logs.LogGroup` with the function's ID followed by `Logs`: `ApiLogs`
+for `Api`. The group is named `/aws/lambda/` followed by a name made from
+the stack, its ID, the stage and its own instance, such as
+`/aws/lambda/notes-ApiLogs-prod-abcdefghijkl`, not after the function. It
+is deployed before the function, so every version callers can reach
+already has it, and the function's
+[logging configuration](https://docs.aws.amazon.com/lambda/latest/api/API_LoggingConfig.html)
+sends its logs there. `cargo spelter logs` follows that configuration, and
+so does the Lambda console, whose
+[Live Tail](https://docs.aws.amazon.com/lambda/latest/dg/monitoring-cloudwatchlogs-view.html)
+selects the function's log group by default. A command that names
+`/aws/lambda/FUNCTION` by hand, such as `aws logs tail`, no longer finds
+the logs: `cargo spelter state show ApiLogs` gives the group's name.
+
+A function's role may write to its own log group and no other:
+`logs:CreateLogStream` and `logs:PutLogEvents` on that group, and not
+`logs:CreateLogGroup`. A plan shows this as the grant `Api may write logs
+to ApiLogs`. Plans show the group, drift finds it missing or with another
+retention, and it follows the function: its removal policy, protection and
+renames are the function's. Deleting it deletes the log history, so
+destroying or replacing a function takes its logs with it, and retaining a
+function keeps them. Set how long events are kept with
+`.log_retention(days)`, one of the values
 [CloudWatch Logs accepts](https://docs.aws.amazon.com/AmazonCloudWatchLogs/latest/APIReference/API_PutRetentionPolicy.html);
 without it they are kept for ever.
 
 A group is the stack's by evidence, never by its name alone: its
-`spelter:instance` tag, or its record in state. A group tagged by another instance is
-someone else's, even under the function's name: drift reports it as
-`unowned`, and a deploy or destroy refuses to touch it. The refusal says
-how to go on: give the group back by removing that tag, or have the stack
-forget it with `cargo spelter state delete ApiLogs`, which leaves the
-group where it is. Any other group, such as one a person tagged, is taken
-over only with `--adopt`, and nothing deletes it when its function goes.
+`spelter:instance` tag, or its record in state, which holds the
+[creation time](https://docs.aws.amazon.com/AmazonCloudWatchLogs/latest/APIReference/API_LogGroup.html)
+CloudWatch Logs reports, so a group applied before stays the stack's when
+its tags are removed. A group tagged by another instance is someone
+else's: drift reports it as `unowned`, and a deploy or destroy refuses to
+touch it. The refusal says how to go on: give the group back by removing
+that tag, or have the stack forget it with `cargo spelter state delete
+ApiLogs`, which leaves the group where it is. Spelter forgets it although
+`Api` depends on it, because the group is no longer the stack's, and the
+next deploy makes a new group under a new name and points `Api` at it. Any other group, such as one a person tagged,
+is taken over only with `--adopt`, and nothing deletes it when its
+function goes.
 
-A companion is ordered after the resource it goes with, and the group's
-name comes from the function's. So that no version callers can reach is
-without a group, the function's deploy makes the group first if it is
-missing, tagged `spelter:made-for-function` with the function's name, and
-the group resource then creates it, as its plan said, by taking it over
-and tagging it. Until then the function answers for the group: if a
-deploy stops in between and the function is removed, the group goes with
-it.
+A stage deployed before groups were named this way has its function's
+group at `/aws/lambda/FUNCTION`. Its next plan replaces `ApiLogs` and says
+that this deletes the log history in it; to keep that history, retain the
+function first, and the old group is then forgotten instead of deleted.
 
 Run `cargo spelter logs --stage NAME -r Api --since 15m --limit 50` in
-`examples/notes`. Spelter checks the recorded function, then reads its
-`/aws/lambda/FUNCTION` log group using
+`examples/notes`. Spelter checks the recorded function, then reads the log
+group it sends its logs to using
 [FilterLogEvents](https://docs.aws.amazon.com/AmazonCloudWatchLogs/latest/APIReference/API_FilterLogEvents.html).
 History defaults to the last hour. The log group includes earlier versions
 of that function.

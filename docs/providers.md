@@ -77,11 +77,13 @@ require fresh adoption. Never delete an occupant to abandon a reservation.
 - `recorded`: the object's own ID, UID or creation time against the
   recorded attributes. `Different` means someone made another object in
   its place: Spelter never updates or deletes it as the recorded one, and
-  takes it over only through adoption.
+  takes it over only through adoption. Where Spelter writes the instance
+  and resource ID marks, `Same` keeps a confirmed object Spelter's when
+  its marks are gone, as a log group whose tags were removed.
 - `named_for_instance`: the name is the one generated for this instance,
   for a service that keeps no owner on its objects.
 - `parent`: the object belongs to the object its declaration names, such
-  as the function a log group was made for, by kind, address and marks.
+  as the Worker a custom domain routes to, by kind, address and marks.
   Spelter checks the parent against its state.
 - `never_taken`: whom the object is held by when it is not this
   resource's and must not change hands, even with `--adopt`. Marks that

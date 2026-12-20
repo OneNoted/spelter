@@ -79,11 +79,10 @@ pub enum AsRecorded {
 }
 
 /// The object another one belongs to, when it is the one the declaration
-/// names: the function a log group was made for, the Worker a domain
-/// routes to.
+/// names: the Worker a custom domain routes to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Parent {
-    /// Its resource type, such as `AWS.Lambda.Function`.
+    /// Its resource type, such as `Cloudflare.Worker`.
     pub kind: String,
     /// Its address, as its own provider's `physical_key` gives it.
     pub address: String,
@@ -318,13 +317,6 @@ mod tests {
         })
     }
 
-    fn function(group: Evidence) -> Evidence {
-        Evidence {
-            parent: parent("AWS.Lambda.Function", "f1"),
-            ..group
-        }
-    }
-
     fn domain(recorded: AsRecorded) -> Evidence {
         Evidence {
             recorded,
@@ -446,18 +438,6 @@ mod tests {
             verdict(elsewhere, ME, true, None),
             held("stack shop, stage prod")
         );
-    }
-
-    #[test]
-    fn a_log_group_and_its_function() {
-        let group = |instance| function(tagged(mark("notes", "test", "Data", instance)));
-        let made = || function(tagged(Mark::default()));
-        assert_eq!(verdict(made(), ME, false, Some(true)), Made);
-        assert_eq!(verdict(made(), ME, true, Some(true)), Ours);
-        assert_eq!(verdict(made(), ME, false, Some(false)), Foreign);
-        assert_eq!(verdict(group("i1"), ME, true, Some(false)), Ours);
-        assert_eq!(verdict(group("i2"), ME, false, Some(true)), Foreign);
-        assert_eq!(verdict(group(""), ME, true, Some(false)), Ours);
     }
 
     #[test]
@@ -614,8 +594,5 @@ mod tests {
             true,
             Some(true)
         ));
-        let free = function(tagged(Mark::default()));
-        assert!(!may_write(&free, None, ME, false, None));
-        assert!(may_write(&free, Some(&free), ME, false, None));
     }
 }
