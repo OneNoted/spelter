@@ -185,6 +185,10 @@ pub(crate) fn wrangler_error(error: std::io::Error) -> Error {
     ))
 }
 
+// Wrangler takes an account, a login and its settings from the environment and from HOME.
+// https://developers.cloudflare.com/workers/wrangler/system-environment-variables/
+const ENVIRONMENT_WRANGLER_IS_GIVEN: [&str; 5] = ["PATH", "SYSTEMROOT", "TMP", "TEMP", "TMPDIR"];
+
 fn local_server(configs: &[String], port: u16, home: &Path) -> Result<Child> {
     let mut wrangler = Command::new("wrangler");
     #[cfg(unix)]
@@ -204,20 +208,19 @@ fn local_server(configs: &[String], port: u16, home: &Path) -> Result<Child> {
     for config in configs {
         wrangler.arg("--config").arg(config);
     }
+    let passed = ENVIRONMENT_WRANGLER_IS_GIVEN
+        .iter()
+        .filter_map(|key| Some((key, std::env::var_os(key)?)));
     wrangler
         .env_clear()
-        .current_dir(std::path::Path::new(&configs[0]).parent().unwrap())
+        .envs(passed)
         .env("HOME", home)
+        .current_dir(std::path::Path::new(&configs[0]).parent().unwrap())
         .env("NO_COLOR", "1")
         .env("CLOUDFLARE_CF_FETCH_ENABLED", "false")
         .env("WRANGLER_SEND_METRICS", "false")
         .env("WRANGLER_HIDE_BANNER", "true")
         .kill_on_drop(true);
-    for key in ["PATH", "SYSTEMROOT", "TMP", "TEMP", "TMPDIR"] {
-        if let Some(value) = std::env::var_os(key) {
-            wrangler.env(key, value);
-        }
-    }
     wrangler.spawn().map_err(wrangler_error)
 }
 
