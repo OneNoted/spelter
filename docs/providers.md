@@ -76,7 +76,8 @@ require fresh adoption. Never delete an occupant to abandon a reservation.
   `--adopt` takes it back.
 - `recorded`: the object's own ID, UID or creation time against the
   recorded attributes. `Different` means someone made another object in
-  its place, and Spelter refuses to change or delete it.
+  its place: Spelter never updates or deletes it as the recorded one, and
+  takes it over only through adoption.
 - `named_for_instance`: the name is the one generated for this instance,
   for a service that keeps no owner on its objects.
 - `parent`: the object belongs to the object its declaration names, such

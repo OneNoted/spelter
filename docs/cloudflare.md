@@ -225,11 +225,10 @@ records its account, and one deployed in another account is refused rather
 than left behind.
 
 A queue consumer is identified by its recorded consumer ID. If someone
-replaces it, even with one that delivers to the same script, it is
-refused like any object made in place of this stack's: the plan neither
-changes nor deletes it, with `--adopt` or without. To take it over,
-forget the old record with `cargo spelter state delete` and deploy with
-`--adopt`. Before deleting a Worker, the plan checks the
+replaces it, even with one that delivers to the same script, the plan
+says that its recorded consumer is gone and requires `--adopt` to take
+the replacement over. Deleting the old consumer leaves the replacement
+in place. Before deleting a Worker, the plan checks the
 [account’s queues](https://developers.cloudflare.com/api/queues/methods/list/)
 for consumers still delivering to it. If the plan leaves one in place,
 it names the queue and consumer and refuses before the first deletion.

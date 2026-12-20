@@ -280,6 +280,10 @@ impl Cloudflare {
         let Some(consumer) = worker_consumer(api, &account, &queue).await? else {
             return Ok(None);
         };
+        let evidence = evidence(recorded, &consumer);
+        if evidence.recorded == AsRecorded::Different {
+            return Ok(None);
+        }
         if recorded.is_none()
             && consumer.script_name.as_deref() != Some(props.script.as_str())
             && let Some(script) = &consumer.script_name
@@ -287,7 +291,6 @@ impl Cloudflare {
         {
             return Err(held_by(&props.queue, &worker));
         }
-        let evidence = evidence(recorded, &consumer);
         Ok(Some((attrs(&account, &queue, &consumer), evidence)))
     }
 
@@ -355,10 +358,7 @@ impl Cloudflare {
             return Ok(());
         };
         if !request.may_write(&evidence(request.attrs, &consumer)) {
-            return Err(Error::conflict(format!(
-                "the consumer {} of queue {} is not the one this stack created, so Spelter does not delete it",
-                consumer.consumer_id, request.props.queue
-            )));
+            return Ok(());
         }
         let path = format!(
             "/accounts/{account}/queues/{}/consumers/{}",
