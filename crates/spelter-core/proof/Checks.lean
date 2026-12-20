@@ -21,6 +21,7 @@ set_option warningAsError true
 #print axioms Spelter.splitPath
 #print axioms Spelter.Fence.soundStep
 #print axioms Spelter.Fence.noLostUpdate
+#print axioms Spelter.Fence.keepsUpdates
 
 /-- info: 'Spelter.stepPolicy' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in

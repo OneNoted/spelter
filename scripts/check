@@ -285,7 +285,7 @@ def proof():
         "wellFormed", "noOrphan", "releaseOnly", "releasedSurvives", "retainedSurvives",
         "protectedCurrent", "retiredExit", "acceptedPath", "recoveryConverges", "recreationNeedsPermission", "availability",
         "editedRetries", "initialSound", "noDestruction", "traceSound", "protectedRow", "splitPath",
-        "Fence.soundStep", "Fence.noLostUpdate",
+        "Fence.soundStep", "Fence.noLostUpdate", "Fence.keepsUpdates",
     }, imports=("Fence",), native=("Lifecycle", "Protocol"))
     check_lean("spelter-engine", "Report", {
         "exactAuthorization", "authorized", "composition", "noPermissionExpansion", "exactCompletion",
