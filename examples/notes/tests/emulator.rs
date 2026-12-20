@@ -2152,6 +2152,9 @@ async fn untagged_group() -> Result<()> {
             let tag = client.tag_resource().tags(&made_for, &function);
             tag.resource_arn(&arn).send().await?;
         }
+        if let Err(error) = app().plan(&options).await {
+            panic!("a group applied before stopped being this stack's: {error}");
+        }
         let other = unique("notes-untagged-other");
         refuse(other, "ApiLogs", group.clone(), function.clone()).await;
         assert_eq!(tags_of().await?, [left, vec![arn.clone()]].concat());

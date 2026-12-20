@@ -337,8 +337,19 @@ impl<R: Resource> Apply<'_, R> {
     /// [`Apply::may_write`], for an object whose parent the provider knows
     /// is, or is not, the one its declaration names.
     pub fn may_write_under(&self, fresh: &spelter_core::Evidence, parent: Option<bool>) -> bool {
-        let confirmed = self.attrs.is_some();
-        spelter_core::may_write(fresh, self.expected, self.identity, confirmed, parent)
+        spelter_core::may_write(
+            fresh,
+            self.expected,
+            self.identity,
+            self.confirmed(),
+            parent,
+        )
+    }
+
+    /// Whether this updates a deploy state confirmed. The attributes alone
+    /// do not say so: an adoption carries the ones of the object it takes.
+    pub fn confirmed(&self) -> bool {
+        self.prior.is_some()
     }
 }
 

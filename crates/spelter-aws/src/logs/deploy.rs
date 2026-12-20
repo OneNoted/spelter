@@ -239,7 +239,7 @@ impl Provider<Group> for Aws {
             Some(group) => {
                 let arn = arn(&group)?;
                 let current = self::tags(&logs, &arn).await?;
-                let found = evidence(self, props, request.attrs.is_some(), &current).await?;
+                let found = evidence(self, props, request.confirmed(), &current).await?;
                 if !request.may_write(&found) {
                     return Err(Error::conflict(format!(
                         "log group {name} changed ownership. Plan again"
