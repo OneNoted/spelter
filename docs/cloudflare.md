@@ -130,10 +130,13 @@ method, its arguments and its answer where the call is made.
 - An error a call returns reaches the caller with its kind and message. A
   refusal the caller should handle can be a value instead:
   `Result<Result<Paid, Declined>>`.
-- During a rollout, an object can run the code of another deploy. A call
-  that code does not know, or whose arguments or answer it cannot read,
-  fails with `ErrorKind::NotReady`, so a caller can match on it and try
-  again.
+- During a rollout, an object can run the code of another deploy. Each call
+  and each answer carry the digest of their module, which a Worker that
+  hosts or binds a class gets as `SPELTER_BUILD`. When the two differ, a
+  call the class does not know, or arguments or an answer one side cannot
+  read, fails with `ErrorKind::NotReady`, so a caller can match on it and
+  try again. Within one build the same failure is a defect and fails with
+  `ErrorKind::Other`.
 - A Worker that binds a class with calls needs a compatibility date of
   2024-04-03 or later, when [stubs gained RPC](https://developers.cloudflare.com/workers/configuration/compatibility-flags/).
   The default is later, and an earlier one is refused before anything is

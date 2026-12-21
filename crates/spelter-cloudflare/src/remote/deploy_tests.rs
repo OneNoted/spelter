@@ -3466,6 +3466,7 @@ mod durable_objects {
         let program = || {
             app(&server, &state, |cx| {
                 cx.add(Worker::new("Front").handler(front));
+                cx.add(Worker::new("Plain").handler(super::serve));
             })
         };
         let options = Options::stage("prod");
@@ -3507,6 +3508,14 @@ mod durable_objects {
             bound,
             &serde_json::json!({"name": "CHAT_ROOM", "type": "durable_object_namespace", "class_name": "Room", "script_name": script})
         );
+        let build = |metadata: &serde_json::Value| {
+            let bindings = metadata["bindings"].as_array().unwrap().iter();
+            let mut builds = bindings.filter(|binding| binding["name"] == "SPELTER_BUILD");
+            builds.next().map(|binding| binding["text"].clone())
+        };
+        assert!(build(&chat).is_some_and(|build| build.as_str().is_some_and(|b| b.len() == 64)));
+        assert_eq!(build(&front), build(&chat));
+        assert_eq!(build(&uploaded(&account, "web-plain-prod-")), None);
         assert_eq!(namespaces(&account), [("Room".to_owned(), true)]);
         let modules = account.lock().unwrap().scripts[&script].modules.clone();
         assert!(modules.contains(&"spelter.mjs".to_owned()), "{modules:?}");
