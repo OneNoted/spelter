@@ -214,6 +214,10 @@ object, so an object found under exactly that name is this resource's. A
 domain is this stack's when it is the one recorded for it, or when it
 routes to the script its declaration names and that script carries the
 owner tag of a Worker this stage holds. Worker scripts carry that tag. A
+domain that routes to a Worker Spelter made for another stack or stage
+is never taken, with `--adopt` or without. One that routes to another
+Worker of this stack and stage, or to a Worker made by hand, is taken
+only with `--adopt`. A
 plan refuses to adopt a foreign `Worker`, `WorkerScript` or
 `CustomDomain`. Choose another script name or hostname, or have the owner
 remove the existing script or binding first. A Worker's `.adopt()` can

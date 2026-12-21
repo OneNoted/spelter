@@ -1498,6 +1498,151 @@ mod consumers {
         assert_eq!(account.lock().unwrap().writes.len(), before);
     }
 
+    fn with_zone(account: &std::sync::Mutex<simulator::Account>) {
+        account
+            .lock()
+            .unwrap()
+            .zones
+            .insert("z".repeat(32), "example.com".into());
+    }
+
+    fn routed_to(account: &std::sync::Mutex<simulator::Account>) -> String {
+        let account = account.lock().unwrap();
+        let mut domains = account.domains.values();
+        let (hostname, script, _) = domains.next().unwrap();
+        assert_eq!(hostname, "example.com");
+        assert!(domains.next().is_none());
+        script.clone()
+    }
+
+    #[tokio::test]
+    async fn a_kept_domain_moves_to_another_worker_of_the_stack_with_adopt() {
+        let (server, account) = simulator::account().await;
+        with_zone(&account);
+        let state = MemoryState::new();
+        let program = |step: u8| {
+            app(&server, &state, move |cx| {
+                let cx = cx.with_removal_policy(spelter::RemovalPolicy::Retain);
+                let a = Worker::new("A").handler(super::serve);
+                let b = Worker::new("B").handler(super::serve);
+                match step {
+                    0 => cx.add(a.domain("example.com")),
+                    1 => {
+                        cx.add(a);
+                        cx.add(b)
+                    }
+                    _ => cx.add(b.domain("example.com")),
+                };
+            })
+        };
+        let options = Options::stage("prod");
+        prebuilt(program(0).deploy(&options)).await.unwrap();
+        prebuilt(program(1).deploy(&options)).await.unwrap();
+        let kept = routed_to(&account);
+        assert!(kept.starts_with("web-a-prod-"), "{kept}");
+
+        let before = account.lock().unwrap().writes.len();
+        let error = prebuilt(program(2).deploy(&options))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with(
+                "BDomain: it already exists and has no ownership record in this state;"
+            ) && !error.contains("held by"),
+            "{error}"
+        );
+        assert_eq!(account.lock().unwrap().writes.len(), before);
+
+        let mut adopting = options.clone();
+        adopting.adopt = true;
+        let moved = prebuilt(program(2).deploy(&adopting)).await;
+        let refused = moved.err().map(|error| error.to_string());
+        assert_eq!(refused, None);
+        let routed = routed_to(&account);
+        assert!(routed.starts_with("web-b-prod-"), "{routed}");
+        assert!(account.lock().unwrap().scripts.contains_key(&kept));
+    }
+
+    #[tokio::test]
+    async fn a_domain_routed_to_a_worker_of_another_stage_is_never_taken() {
+        let (server, account) = simulator::account().await;
+        with_zone(&account);
+        let site = |id: &'static str| {
+            app(&server, &MemoryState::new(), move |cx| {
+                cx.add(Worker::new(id).handler(super::serve).domain("example.com"));
+            })
+        };
+        prebuilt(site("Site").deploy(&Options::stage("dev")))
+            .await
+            .unwrap();
+        let dev = routed_to(&account);
+        assert!(dev.starts_with("web-site-dev-"), "{dev}");
+        let before = account.lock().unwrap().writes.len();
+        for adopt in [false, true] {
+            let mut options = Options::stage("prod");
+            options.adopt = adopt;
+            let error = prebuilt(site("Site").plan(&options))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert_eq!(
+                error,
+                format!(
+                    "SiteDomain: it already exists and is held by the owner of Worker {dev}, and Spelter takes nothing from that holder, even when asked to adopt"
+                )
+            );
+        }
+        assert_eq!(account.lock().unwrap().writes.len(), before);
+        assert_eq!(routed_to(&account), dev);
+    }
+
+    #[tokio::test]
+    async fn a_domain_routed_to_a_worker_made_by_hand_is_taken_only_with_adopt() {
+        let (server, account) = simulator::account().await;
+        with_zone(&account);
+        {
+            let mut account = account.lock().unwrap();
+            account.scripts.insert(
+                "by-hand".into(),
+                simulator::Script {
+                    metadata: serde_json::json!({"tags": [], "bindings": []}),
+                    ..simulator::Script::default()
+                },
+            );
+            account.domains.insert(
+                "d".repeat(32),
+                ("example.com".into(), "by-hand".into(), "z".repeat(32)),
+            );
+        }
+        let state = MemoryState::new();
+        let site = || {
+            app(&server, &state, |cx| {
+                cx.add(
+                    Worker::new("Site")
+                        .handler(super::serve)
+                        .domain("example.com"),
+                );
+            })
+        };
+        let error = prebuilt(site().deploy(&Options::stage("prod")))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with(
+                "SiteDomain: it already exists and has no ownership record in this state;"
+            ),
+            "{error}"
+        );
+        assert_eq!(routed_to(&account), "by-hand");
+        let mut adopting = Options::stage("prod");
+        adopting.adopt = true;
+        prebuilt(site().deploy(&adopting)).await.unwrap();
+        let routed = routed_to(&account);
+        assert!(routed.starts_with("web-site-prod-"), "{routed}");
+    }
+
     #[tokio::test]
     async fn a_domain_is_renamed_and_retained_with_its_worker() {
         let (server, account) = simulator::account().await;

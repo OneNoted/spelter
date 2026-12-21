@@ -11,6 +11,7 @@ use spelter::{
 
 use super::Cloudflare;
 use super::api::Api;
+use super::worker::{Whose, whose};
 use crate::ai::{SearchInstance, SearchInstanceAttrs};
 use crate::d1::{Database, DatabaseAttrs};
 use crate::kv::{Namespace, NamespaceAttrs};
@@ -83,6 +84,7 @@ pub(crate) trait Remote: Resource {
     fn holder(
         _: &Api,
         _: &str,
+        _: Identity<'_>,
         _: &Self::Props,
         _: &PublicAttrs<Self>,
     ) -> impl Future<Output = Result<Option<String>>> + Send {
@@ -200,7 +202,7 @@ impl Cloudflare {
             },
             never_taken: match recorded {
                 AsRecorded::Same => None,
-                _ => R::holder(api, account, props, found).await?,
+                _ => R::holder(api, account, identity, props, found).await?,
             },
             ..Evidence::default()
         })
@@ -1158,21 +1160,22 @@ impl Remote for Domain {
         }))
     }
 
-    /// A domain that routes to another Worker that Spelter made is that
-    /// Worker's owner's, whichever stack it is.
+    /// A domain that routes to a Worker Spelter made for another stack or
+    /// stage is that Worker's owner's. One that routes to another Worker
+    /// of this stack and stage, or to one Spelter did not make, is judged
+    /// as any other object found.
     async fn holder(
         api: &Api,
         account: &str,
+        identity: Identity<'_>,
         props: &Self::Props,
         found: &DomainAttrs,
     ) -> Result<Option<String>> {
         if found.worker == props.worker {
             return Ok(None);
         }
-        let owner = worker_owner(api, account, &found.worker).await?;
-        Ok(owner
-            .instance
-            .map(|_| format!("the owner of Worker {}", found.worker)))
+        let held = whose(api, account, &found.worker, identity).await? == Whose::Spelter;
+        Ok(held.then(|| format!("the owner of Worker {}", found.worker)))
     }
 
     fn declares(props: &Self::Props, parent: &Parent) -> bool {
