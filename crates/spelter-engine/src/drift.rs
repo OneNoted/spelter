@@ -393,10 +393,17 @@ impl Engine<'_> {
     fn unreviewed(&self, plan: &Plan) -> Result<()> {
         let asked = |report: &Option<crate::AccessReport>| report.as_ref()?.additional.clone();
         for change in &plan.changes {
-            let going: Vec<String> = change.going().map(|going| going.to_string()).collect();
+            let earlier = (change.removals.iter())
+                .map(|removal| removal.target.clone().unwrap_or(removal.instance.clone()));
+            let going: BTreeSet<String> = change
+                .going()
+                .map(|going| going.to_string())
+                .chain(earlier)
+                .collect();
+            let going = Vec::from_iter(going);
             let refusal = if change.adopting {
                 self.repair_takes_nothing(None)
-            } else if !going.is_empty() || !change.removals.is_empty() {
+            } else if !going.is_empty() {
                 Error::conflict(format!(
                     "repairing it would delete {}. Run deploy to review that",
                     going.join(", ")
