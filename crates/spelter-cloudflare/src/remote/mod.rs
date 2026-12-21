@@ -379,6 +379,28 @@ async fn account_subdomain(api: &Api, account: &str) -> Result<String> {
 }
 
 impl Service {
+    /// The session token, once the Worker is seen to be the same one, still
+    /// this stack's, as before the upload.
+    async fn upload_assets(
+        &self,
+        api: &Api,
+        assets: Assets,
+        may_write: impl Fn(&Evidence) -> bool,
+        version: Option<&String>,
+    ) -> Result<(String, ScriptAttrs)> {
+        let jwt = assets.upload(api, self).await?;
+        let latest = self
+            .managed(api, may_write)
+            .await?
+            .ok_or_else(|| Error::conflict("Worker disappeared during asset upload"))?;
+        if latest.version.as_ref() != version {
+            return Err(Error::conflict(
+                "Worker changed during asset upload. Plan again",
+            ));
+        }
+        Ok((jwt, latest))
+    }
+
     async fn create(&self, api: &Api, tags: &[String]) -> Result<()> {
         // Starting an asset session creates the Worker, untagged, as seen on the
         // service on 2026-12-19. The reference does not say so:
@@ -768,16 +790,12 @@ impl Provider<WorkerScript> for Cloudflare {
                 service.create(api, &tags(req.identity)?).await?;
             }
             if let Some(assets) = assets {
-                let jwt = assets.upload(api, &service).await?;
+                let version = current.as_ref().and_then(|w| w.version.as_ref());
+                let (jwt, latest) = service
+                    .upload_assets(api, assets, may_write, version)
+                    .await?;
                 metadata["assets"] = json!({"jwt":jwt,"config":{}});
-                let latest = service
-                    .managed(api, may_write)
-                    .await?
-                    .ok_or_else(|| Error::conflict("Worker disappeared during asset upload"))?;
-                if latest.version.as_ref() != current.as_ref().and_then(|w| w.version.as_ref())
-                    || (latest.workers_dev && !public)
-                    || latest.preview_urls
-                {
+                if (latest.workers_dev && !public) || latest.preview_urls {
                     return Err(Error::conflict(
                         "Worker changed during asset upload. Plan again",
                     ));

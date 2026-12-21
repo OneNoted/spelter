@@ -498,3 +498,34 @@ async fn files_from_a_directory_answer_a_native_test() {
         assert_eq!(files.get(missing).await.unwrap().status(), 404, "{missing}");
     }
 }
+
+#[tokio::test]
+async fn a_worker_taken_while_its_assets_upload_is_not_overwritten() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, account) = simulator::account().await;
+    account.lock().unwrap().taken_during_asset_upload = true;
+    let app = app(Cloudflare::mock(server.uri()).account(ACCOUNT), dir.path());
+    let options = Options::stage("prod");
+    let deploy = app.deploy(&options);
+    let error = crate::build::PREBUILT
+        .scope(module::<Deps>(dir.path()), deploy)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("without its Spelter ownership tag"),
+        "{error}"
+    );
+    let account = account.lock().unwrap();
+    let writes = &account.writes;
+    assert!(
+        writes.iter().any(|w| w == "POST workers/assets/upload"),
+        "{writes:?}"
+    );
+    assert!(
+        !writes.iter().any(|w| w.starts_with("PUT workers/scripts/")),
+        "{writes:?}"
+    );
+    let tags = &account.scripts.values().next().unwrap().metadata["tags"];
+    assert_eq!(tags, &json!(["someone-else"]));
+}

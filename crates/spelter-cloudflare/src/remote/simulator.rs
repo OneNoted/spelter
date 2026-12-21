@@ -139,6 +139,8 @@ pub struct Account {
     pub reads: Vec<String>,
     /// By ID.
     pub namespaces: BTreeMap<String, ObjectNamespace>,
+    /// Another owner takes the Worker while its assets upload.
+    pub taken_during_asset_upload: bool,
     next: u64,
 }
 
@@ -389,6 +391,12 @@ impl Account {
             assert_eq!(query(req, "base64").as_deref(), Some("true"));
             let session = req.headers["authorization"].to_str().unwrap();
             self.writes.push("POST workers/assets/upload".into());
+            let name = session.trim_start_matches("Bearer session-");
+            if self.taken_during_asset_upload
+                && let Some(script) = self.scripts.get_mut(name)
+            {
+                script.metadata["tags"] = json!(["someone-else"]);
+            }
             return ok(json!({"jwt": session.replace("Bearer session", "completed")}));
         }
         let Some(path) = req.url.path().strip_prefix(&prefix) else {
@@ -798,6 +806,9 @@ impl Account {
                 ok(Value::Null)
             }
             ("GET", ["workers", "scripts", name, "deployments"]) => match self.scripts.get(*name) {
+                Some(script) if script.metadata.get("main_module").is_none() => {
+                    ok(json!({"deployments": []}))
+                }
                 Some(_) => ok(json!({"deployments": [{"versions": [{"percentage": 100, "version_id": "ab12"}]}]})),
                 None => fail(404, 10007),
             },

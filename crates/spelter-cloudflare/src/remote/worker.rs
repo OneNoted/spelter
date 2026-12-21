@@ -318,8 +318,10 @@ impl Cloudflare {
                 if create {
                     service.create(api, &marked).await?;
                 }
-                let jwt = super::assets::Assets::read(files)?
-                    .upload(api, &service)
+                let assets = super::assets::Assets::read(files)?;
+                let version = current.as_ref().and_then(|w| w.version.as_ref());
+                let (jwt, _) = service
+                    .upload_assets(api, assets, &may_write, version)
                     .await?;
                 metadata["assets"]["jwt"] = json!(jwt);
             }
