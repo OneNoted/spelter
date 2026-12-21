@@ -507,7 +507,7 @@ impl Site {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::remote::tests::{ACCOUNT, HOST, bundle, mock_cloud};
+    use crate::remote::tests::{ACCOUNT, HOST, bundle, mock_cloud, owner_tag_only};
     use spelter::{Action, Artifact, MemoryState, Options};
     use std::fs;
 
@@ -1209,5 +1209,66 @@ mod tests {
                 .unwrap();
         }
         assert!(live.lock().unwrap().writes.is_empty());
+    }
+
+    #[tokio::test]
+    #[ignore = "runs the Lean policy. Use scripts/check proof"]
+    async fn a_release_writes_no_tags_beyond_its_upload() {
+        let (server, live) = mock_cloud().await;
+        let cloud = Cloudflare::mock(server.uri());
+        let state = MemoryState::new();
+        let assets = tempfile::tempdir().unwrap();
+        fs::create_dir(assets.path().join("pkg")).unwrap();
+        fs::write(assets.path().join("pkg/browser.wasm"), b"\0asm").unwrap();
+        let site = demo().cpu_ms(20).subrequests(8).site;
+        let (old, new) = (built(), built());
+        fs::write(old.path().join("index.js"), "export default { /* old */ };").unwrap();
+        let package = |modules: &tempfile::TempDir| Package {
+            modules: Artifact::from_path(modules.path()).unwrap(),
+            assets: Some(Artifact::from_path(assets.path()).unwrap()),
+        };
+        let deploy = async |modules| {
+            let app = site.clone().app(
+                cloud.clone(),
+                Some(state.clone()),
+                Source::Pinned(package(modules)),
+            );
+            let opts = Options::stage("prod");
+            let first = app.deploy(&opts).await;
+            if first.is_err() {
+                app.deploy(&opts).await.unwrap();
+            }
+        };
+        deploy(&old).await;
+        use spelter::StateStore;
+        let recorded = state.list("demo", "prod").await.unwrap();
+        deploy(&new).await;
+        for row in &recorded {
+            state
+                .lock("demo", "prod")
+                .await
+                .unwrap()
+                .put(row)
+                .await
+                .unwrap();
+        }
+        let owner = {
+            owner_tag_only(&live);
+            live.lock().unwrap().metadata.as_ref().unwrap()["tags"].clone()
+        };
+        live.lock().unwrap().writes.clear();
+
+        let dir = tempfile::tempdir().unwrap();
+        let release = dir.path().join("site");
+        Release::save(&release, "prod", &site, &package(&new)).unwrap();
+        let published = Release::load(&release, "demo", HOST)
+            .unwrap()
+            .publish(cloud.clone(), state.clone(), ACCOUNT)
+            .await
+            .unwrap();
+        assert_eq!(published.action("Site"), Some(Action::Update));
+        let live = live.lock().unwrap();
+        assert!(live.writes.is_empty(), "{:?}", live.writes);
+        assert_eq!(live.metadata.as_ref().unwrap()["tags"], owner);
     }
 }

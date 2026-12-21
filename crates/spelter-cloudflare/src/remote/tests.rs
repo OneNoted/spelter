@@ -107,6 +107,42 @@ fn a_workers_marks_are_read_from_single_tags() {
     assert!(!declares("spelter-owner-i2"));
 }
 
+/// Leaves only the owner tag on the mock's Worker, as a build before the
+/// four marks wrote it, and gives the four it had.
+pub(super) fn owner_tag_only(cloud: &Mutex<Cloud>) -> Value {
+    let mut cloud = cloud.lock().unwrap();
+    let tags = &mut cloud.metadata.as_mut().unwrap()["tags"];
+    let marks = tags.clone();
+    let owner = marks.as_array().unwrap().iter();
+    *tags = json!(
+        owner
+            .filter(|tag| tag.as_str().unwrap().starts_with("spelter-owner-"))
+            .collect::<Vec<_>>()
+    );
+    marks
+}
+
+#[tokio::test]
+async fn a_worker_script_with_only_its_owner_tag_gets_the_rest_when_nothing_is_uploaded() {
+    let (_server, cloud, app) = fixture().await;
+    let opts = Options::stage("test");
+    assert!(app.deploy(&opts).await.is_err());
+    app.deploy(&opts).await.unwrap();
+    let marks = owner_tag_only(&cloud);
+    {
+        let mut cloud = cloud.lock().unwrap();
+        cloud.writes.clear();
+        cloud.public_dev_url = true;
+    }
+    app.repair(&opts).await.unwrap();
+    let cloud = cloud.lock().unwrap();
+    assert_eq!(
+        cloud.writes,
+        ["POST scripts/demo/subdomain", "PATCH workers/demo"]
+    );
+    assert_eq!(cloud.metadata.as_ref().unwrap()["tags"], marks);
+}
+
 #[tokio::test]
 async fn a_worker_script_is_made_and_uploaded_with_its_four_marks() {
     let (_server, cloud, app) = fixture().await;
@@ -314,6 +350,11 @@ impl Cloud {
                 }
                 self.metadata = Some(metadata);
                 ok(json!({}))
+            }
+            ("PATCH", "workers/demo") => {
+                let tags = req.body_json::<Value>().unwrap()["tags"].clone();
+                self.metadata.as_mut().unwrap()["tags"] = tags.clone();
+                ok(json!({"name": name, "tags": tags}))
             }
             ("GET", "workers/demo") => match &self.metadata {
                 Some(meta) => ok(json!({
