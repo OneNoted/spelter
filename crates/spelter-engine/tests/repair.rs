@@ -20,6 +20,17 @@ struct Shaped {
     secrets: bool,
     replaces: bool,
     guarded: bool,
+    /// What a plan forecasts for an update, the arn reads differently.
+    forecast_moves: bool,
+}
+
+/// `attrs` with its arn read differently, as a provider that moves it would.
+fn moved<L>(attrs: &mut Tree<L>) {
+    if let Tree::Map(map) = attrs
+        && let Some(Tree::String(arn)) = map.get_mut("arn")
+    {
+        arn.push_str("-moved");
+    }
 }
 
 impl Provider for Shaped {
@@ -50,6 +61,7 @@ impl Provider for Shaped {
 
     fn plan<'a>(&'a self, request: PlanRequest<'a>) -> BoxFuture<'a, Result<Planned>> {
         let replaces = self.replaces && request.prior.is_some();
+        let moves = self.forecast_moves && request.prior.is_some();
         let planned = self.cloud.plan(request);
         Box::pin(async move {
             let mut planned = planned.await?;
@@ -57,6 +69,9 @@ impl Provider for Shaped {
                 planned.effect = Effect::Replace {
                     delete_first: false,
                 };
+            }
+            if moves {
+                moved(&mut planned.attrs);
             }
             Ok(planned)
         })
@@ -851,4 +866,52 @@ fn a_reference_under_a_dollar_key_takes_the_new_value_of_a_source_that_changed()
         Some("net-2")
     );
     assert!(world.plan(&app).unwrap().is_noop());
+}
+
+#[test]
+fn a_permission_change_known_when_planning_is_refused_before_any_write() {
+    let mut world = World::new();
+    shaped(
+        &mut world,
+        "Test.Moving",
+        Shaped {
+            forecast_moves: true,
+            ..Shaped::default()
+        },
+    );
+    shaped(
+        &mut world,
+        "Test.Guarded",
+        Shaped {
+            guarded: true,
+            ..Shaped::default()
+        },
+    );
+    let app = document(json!([
+        of(
+            "Test.Moving",
+            "Source",
+            json!({ "name": "source", "size": 3 })
+        ),
+        of(
+            "Test.Guarded",
+            "User",
+            json!({ "name": "user", "scope": reference("Source", "arn") }),
+        ),
+        widget("Other", json!({ "name": "other", "size": 3 })),
+    ]));
+    world.deploy(&app).unwrap();
+    resize(&world, "source", 8);
+    resize(&world, "other", 8);
+    world.cloud.clear_log();
+    let before = snapshot(&world);
+
+    let error = repair(&world).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "User: repair needs different permissions. Review a new plan"
+    );
+    assert_eq!(error.kind(), ErrorKind::Conflict);
+    assert_eq!(snapshot(&world), before);
+    assert!(world.cloud.log().is_empty(), "{:?}", world.cloud.log());
 }

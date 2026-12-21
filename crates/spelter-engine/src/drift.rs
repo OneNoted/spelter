@@ -393,8 +393,10 @@ impl Engine<'_> {
     }
 
     /// Refuse a repair whose plan a person would have to review: one that
-    /// takes over an object, deletes what an update takes with it, or
-    /// changes what the provider is asked to permit. A repair asks nobody.
+    /// deletes what an update takes with it, or changes what the provider is
+    /// asked to permit. A repair asks nobody. It takes over no object: it
+    /// plans with adoption off, and only a generation state never confirmed
+    /// takes an object without it.
     fn unreviewed(&self, plan: &Plan) -> Result<()> {
         let asked = |report: &Option<crate::AccessReport>| report.as_ref()?.additional.clone();
         for change in &plan.changes {
@@ -406,9 +408,7 @@ impl Engine<'_> {
                 .chain(earlier)
                 .collect();
             let going = Vec::from_iter(going);
-            let refusal = if change.adopting {
-                self.repair_takes_nothing(None)
-            } else if !going.is_empty() {
+            let refusal = if !going.is_empty() {
                 Error::conflict(format!(
                     "repairing it would delete {}. Run deploy to review that",
                     going.join(", ")
