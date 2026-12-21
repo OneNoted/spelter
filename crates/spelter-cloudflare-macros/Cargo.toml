@@ -1,0 +1,18 @@
+[package]
+name = "spelter-cloudflare-macros"
+description = "The #[durable::object] attribute of spelter-cloudflare: typed calls to a Durable Object class."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+proc-macro = true
+
+[dependencies]
+proc-macro2 = "1.0.107"
+quote = "1.0.47"
+syn = { version = "3", features = ["full"] }
+
+[dev-dependencies]
+proc-macro2 = { version = "1.0.107", features = ["span-locations"] }
