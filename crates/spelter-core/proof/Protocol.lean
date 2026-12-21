@@ -705,12 +705,12 @@ def outsider (w : World) (o : Object) : Prop :=
   o.kind = .foreign ∨ (∃ p, o.kind = .child p ∧ p ∉ w.parents) ∨
     (o.kind = .copy ∧ (o.name ∈ names w.row → confirmedAt w.row o.name = true))
 
-def admits (a : Nat) : Event → Prop
-  | .apply y p => y.address = a ∧ p.resource.getD p.global = true
-  | .save _ p => p.resource.getD p.global = true
+def admits (o : Object) : Event → Prop
+  | .apply y p => y.address = o.name.address ∧ p.resource.getD p.global = true
+  | .save _ p => o.kind = .copy ∧ p.resource.getD p.global = true
   | _ => False
 
-instance (a e) : Decidable (admits a e) := by cases e <;> simp only [admits] <;> infer_instance
+instance (o e) : Decidable (admits o e) := by cases e <;> simp only [admits] <;> infer_instance
 
 private theorem foreignTo {w o y} (k : outsider w o) (named : y ∈ names w.row)
     (near : y.address = o.name.address) : holder w y o = .foreign := by
@@ -747,7 +747,7 @@ private theorem removeConfirmed {r x n y} (rm : remove r x n) (mem : y ∈ names
   · simp [names] at mem
 
 private theorem outsiderStep {w e o} (ok : allows w e) (k : outsider w o) (m : o ∈ w.cloud)
-    (keep : ¬admits o.name.address e) : outsider (perform w e) o := by
+    (keep : ¬admits o e) : outsider (perform w e) o := by
   have kept (v : World) (hp : v.parents = w.parents)
       (h : o.kind = .copy → o.name ∈ names v.row → confirmedAt v.row o.name = true) :
       outsider v o := by
@@ -778,17 +778,17 @@ private theorem outsiderStep {w e o} (ok : allows w e) (k : outsider w o) (m : o
         · have foreign := foreignTo k before rfl
           have taken := clear o.name mem was now o m rfl (by simp [own, foreign])
           rw [foreign] at taken
-          exact absurd taken keep
+          exact absurd ⟨c, taken⟩ keep
         · exact now
       · exact ((young o.name mem before o m) rfl).elim
     · exact kept _ rfl (removes rm)
 
 theorem occupantNeedsAdoption {w v es o} (ok : Path w es v) (k : outsider w o) (m : o ∈ w.cloud)
-    (gone : o ∉ v.cloud) : ∃ e ∈ es, admits o.name.address e := by
+    (gone : o ∉ v.cloud) : ∃ e ∈ es, admits o e := by
   induction ok with
   | nil => exact absurd m gone
   | @more w u es e a _ ih =>
-    by_cases now : admits o.name.address e
+    by_cases now : admits o e
     · exact ⟨e, .head _, now⟩
     have kind : o.kind ≠ .managed := by
       rcases k with k | ⟨_, k, _⟩ | ⟨k, _⟩ <;> simp [k]
