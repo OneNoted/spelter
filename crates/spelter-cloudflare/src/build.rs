@@ -15,6 +15,24 @@ tokio::task_local! {
     pub(crate) static LOCAL: bool;
 }
 
+pub(crate) fn assets(path: PathBuf) -> Output<Artifact> {
+    Output::compute(move || {
+        let path = path.clone();
+        async move {
+            let package = crate::local::package();
+            tokio::task::spawn_blocking(move || pin_assets(&package, &path)).await?
+        }
+    })
+}
+
+fn pin_assets(package: &Path, dir: &Path) -> Result<Artifact> {
+    let path = package.join(dir);
+    let cache = workspace(package)?.target_directory();
+    let fixtures = crate::local::fixtures_in(package)?;
+    crate::remote::check_assets(&cache, &path, fixtures.as_deref())?;
+    Artifact::from_path(path)
+}
+
 pub(crate) fn module<B: Bindings<Worker>>() -> Output<Artifact> {
     let contract = B::CONTRACT;
     Output::shared(Module).try_map(move |module: Artifact| {
@@ -762,6 +780,62 @@ pub(crate) fn evidence(contract: &BindingContract) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn workspace_with_member(target_dir: Option<&str>) -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path();
+        let write = |file: &str, text: &str| {
+            let file = path.join(file);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, text).unwrap();
+        };
+        write(
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"site\"]\nresolver = \"3\"\n",
+        );
+        write(
+            "Cargo.lock",
+            "version = 4\n\n[[package]]\nname = \"site\"\nversion = \"0.1.0\"\n",
+        );
+        write(
+            "site/Cargo.toml",
+            "[package]\nname = \"site\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        );
+        write("site/src/main.rs", "fn main() {}\n");
+        write("site/public/index.html", "<p>home</p>");
+        write("site/ai.fixtures.json", "{}");
+        if let Some(target) = target_dir {
+            write(
+                ".cargo/config.toml",
+                &format!("[build]\ntarget-dir = \"{target}\"\n"),
+            );
+        }
+        root
+    }
+
+    #[test]
+    fn assets_are_kept_apart_from_the_build_cache_and_fixtures_in_any_layout() {
+        for target_dir in [None, Some("built")] {
+            let root = workspace_with_member(target_dir);
+            let site = root.path().join("site");
+            assert!(!site.join("target").exists());
+            let cache = workspace(&site).unwrap().target_directory();
+            assert!(!cache.exists());
+            let pinned = |dir: &Path| pin_assets(&site, dir).map_err(|e| e.to_string());
+            assert!(pinned(Path::new("public")).is_ok());
+            assert_eq!(
+                pinned(Path::new(".")).unwrap_err(),
+                "keep local AI fixtures outside public assets"
+            );
+            if cache.starts_with(root.path()) {
+                fs::create_dir_all(&cache).unwrap();
+                assert_eq!(
+                    pinned(cache.parent().unwrap()).unwrap_err(),
+                    "public assets must be separate from the Worker build cache"
+                );
+            }
+        }
+    }
 
     fn module(entries: &[&str]) -> Vec<u8> {
         let mut module = wasm_encoder::Module::new();

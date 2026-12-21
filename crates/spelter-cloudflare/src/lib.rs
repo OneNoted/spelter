@@ -57,6 +57,8 @@
 extern crate self as spelter_cloudflare;
 
 pub mod ai;
+pub mod analytics;
+pub mod assets;
 mod binding;
 pub mod cron;
 pub mod d1;
@@ -64,6 +66,7 @@ pub mod durable;
 pub mod kv;
 pub mod queues;
 pub mod r2;
+pub mod ratelimit;
 mod refusal;
 #[cfg(target_arch = "wasm32")]
 #[doc(hidden)]
@@ -71,9 +74,10 @@ pub use refusal::message as binding_error;
 pub mod secrets_store;
 mod values;
 pub mod vectorize;
+pub mod version;
 pub mod worker;
 
-pub use binding::{Allow, Allowed, Binding, Delivery};
+pub use binding::{Allow, Allowed, Binding, Delivery, RateLimit};
 
 #[cfg(not(spelter_function))]
 mod build;

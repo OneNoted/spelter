@@ -117,6 +117,10 @@ fn kind(binding: &Binding, label: &str) -> String {
         Binding::Service { .. } => "Service",
         Binding::SecretsStoreSecret { .. } => "Secret",
         Binding::DurableObjectNamespace { .. } => "Objects",
+        Binding::VersionMetadata {} => "VersionMetadata",
+        Binding::Ratelimit { .. } => "Limiter",
+        Binding::Assets {} => "Files",
+        Binding::AnalyticsEngine { .. } => "Write",
     }
     .to_owned()
 }

@@ -51,15 +51,9 @@ fn configure(command: &mut Command, dir: &Path, target: Target) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn check_assets(cache: &Path, assets: &Path) -> Result<()> {
+pub(crate) fn check_assets(cache: &Path, assets: &Path, fixtures: Option<&Path>) -> Result<()> {
     let assets = assets.canonicalize()?;
-    let cache = cache.canonicalize()?;
-    if cache.starts_with(&assets) || assets.starts_with(&cache) {
-        return Err(Error::invalid(
-            "public assets must be separate from the Worker build cache",
-        ));
-    }
-    if let Some(path) = crate::local::fixtures_path()?
+    if let Some(path) = fixtures
         && path.try_exists()?
         && path.canonicalize()?.starts_with(&assets)
     {
@@ -67,7 +61,24 @@ pub(super) fn check_assets(cache: &Path, assets: &Path) -> Result<()> {
             "keep local AI fixtures outside public assets",
         ));
     }
+    let cache = existing(cache)?;
+    if cache.starts_with(&assets) || assets.starts_with(&cache) {
+        return Err(Error::invalid(
+            "public assets must be separate from the Worker build cache",
+        ));
+    }
     Ok(())
+}
+
+fn existing(path: &Path) -> Result<PathBuf> {
+    let path = std::path::absolute(path)?;
+    let mut base = path.as_path();
+    while !base.try_exists()? {
+        base = base.parent().unwrap_or(base);
+    }
+    Ok(base
+        .canonicalize()?
+        .join(path.strip_prefix(base).unwrap_or(Path::new(""))))
 }
 
 #[test]
@@ -78,7 +89,7 @@ fn cached_modules_cannot_be_published_as_assets() {
     let child = cache.join("a-build");
     fs::create_dir_all(&child).unwrap();
     for assets in [root, &cache, &child] {
-        assert!(check_assets(&cache, assets).is_err());
+        assert!(check_assets(&cache, assets, None).is_err());
     }
 }
 
@@ -351,7 +362,7 @@ impl WorkerBuild {
                 .as_ref()
                 .map(|dir| {
                     let path = self.cwd.join(dir);
-                    check_assets(&cache, &path)?;
+                    check_assets(&cache, &path, crate::local::fixtures_path()?.as_deref())?;
                     Artifact::from_path(path)
                 })
                 .transpose()?,

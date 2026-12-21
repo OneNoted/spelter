@@ -269,14 +269,21 @@ pub(crate) struct OnDisk {
     pub(crate) fixtures: Option<String>,
 }
 
+pub(crate) fn package() -> PathBuf {
+    std::env::var_os("CARGO_MANIFEST_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
 pub(crate) fn fixtures_path() -> Result<Option<PathBuf>> {
+    fixtures_in(&package())
+}
+
+pub(crate) fn fixtures_in(package: &Path) -> Result<Option<PathBuf>> {
     if let Some(path) = std::env::var_os("SPELTER_AI_FIXTURES") {
         return Ok(Some(path.into()));
     }
-    let dir = std::env::var_os("CARGO_MANIFEST_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    let path = dir.join("ai.fixtures.json");
+    let path = package.join("ai.fixtures.json");
     Ok(path.try_exists()?.then_some(path))
 }
 
@@ -290,6 +297,12 @@ struct StandIns {
 impl StandIns {
     fn is_empty(&self) -> bool {
         self.ai.is_none() && self.searches.is_empty() && self.indexes.is_empty()
+    }
+}
+
+fn listed(document: &mut serde_json::Map<String, Value>, key: &str, entry: Value) {
+    if let Value::Array(list) = document.entry(key).or_insert_with(|| json!([])) {
+        list.push(entry);
     }
 }
 
@@ -347,6 +360,8 @@ impl LocalWorker {
         let (mut kv, mut d1, mut r2, mut producers, mut services, mut objects) =
             (vec![], vec![], vec![], vec![], vec![], vec![]);
         let mut stand_ins = StandIns::default();
+        let mut optional = serde_json::Map::new();
+        let mut files = None;
         for (name, binding) in &bindings {
             match binding {
                 Binding::PlainText { text } => {
@@ -376,6 +391,23 @@ impl LocalWorker {
                         binding["script_name"] = json!(script);
                     }
                     objects.push(binding);
+                }
+                Binding::Ratelimit {
+                    namespace_id,
+                    simple,
+                } => listed(
+                    &mut optional,
+                    "ratelimits",
+                    json!({"name": name, "namespace_id": namespace_id, "simple": simple}),
+                ),
+                Binding::AnalyticsEngine { dataset } => listed(
+                    &mut optional,
+                    "analytics_engine_datasets",
+                    json!({"binding": name, "dataset": dataset}),
+                ),
+                Binding::Assets {} => files = Some(name.clone()),
+                Binding::VersionMetadata {} => {
+                    optional.insert("version_metadata".into(), json!({"binding": name}));
                 }
                 Binding::Ai {} => stand_ins.ai = Some(name.clone()),
                 Binding::AiSearch { .. } => stand_ins.searches.push(name.clone()),
@@ -443,6 +475,17 @@ impl LocalWorker {
         });
         if !objects.is_empty() {
             document["durable_objects"] = json!({"bindings": objects});
+        }
+        if let Some(assets) = &props.assets {
+            let mut entry = json!(props.asset_handling.clone().unwrap_or_default());
+            entry["directory"] = json!(assets.path);
+            if let Some(name) = files {
+                entry["binding"] = json!(name);
+            }
+            optional.insert("assets".into(), entry);
+        }
+        if let Some(document) = document.as_object_mut() {
+            document.extend(optional);
         }
         if let Some(exports) = crate::durable::exports(props, None) {
             document["exports"] = exports;
@@ -820,6 +863,110 @@ mod tests {
         let imported = imported.to_string_lossy().replace('\\', "/");
         let stand_in = include_str!("local/ai.mjs").replace("./handler.js", &imported);
         assert!(main.ends_with(&stand_in), "{main}");
+    }
+
+    #[tokio::test]
+    async fn a_worker_without_the_newer_bindings_writes_and_uploads_what_it_did() {
+        use crate::binding::{Allow, Allowed, Binding, Delivery};
+        let dir = tempfile::tempdir().unwrap();
+        let module = dir.path().join("module");
+        std::fs::create_dir(&module).unwrap();
+        std::fs::write(module.join("index.js"), "export default {}").unwrap();
+        std::fs::write(module.join("index_bg.wasm"), b"\0asm\x01\0\0\0").unwrap();
+        let props = crate::worker::WorkerProps {
+            module: Artifact::from_path(&module).unwrap(),
+            compatibility_date: "2026-10-01".into(),
+            events: vec!["fetch".into(), "queue".into(), "scheduled".into()],
+            crons: vec!["0 * * * *".into()],
+            public: true,
+            logs: Some(true),
+            cpu_ms: Some(50),
+            subrequests: Some(20),
+            classes: Vec::new(),
+            renamed_classes: Default::default(),
+            assets: None,
+            asset_handling: None,
+        };
+        let binding = |name: &str, binding| {
+            Allow::Binding(Allowed {
+                name: name.into(),
+                binding,
+            })
+        };
+        let allow = vec![
+            binding(
+                "NOTES",
+                Binding::KvNamespace {
+                    namespace_id: "abc".into(),
+                },
+            ),
+            binding("AI", Binding::Ai {}),
+            binding("MODE", Binding::PlainText { text: "on".into() }),
+            Allow::Delivery(Delivery::QueueConsumer {
+                queue_name: "jobs".into(),
+                handler: "JOBS".into(),
+            }),
+        ];
+        let secrets =
+            super::Secrets::from([("TOKEN".to_owned(), spelter::Secret::new("t".to_owned()))]);
+        let identity = spelter::Identity {
+            stack: "web",
+            stage: "prod",
+            id: "Api",
+            instance: "i1",
+            naming_id: None,
+        };
+        let mut props_json = serde_json::to_value(&props).unwrap();
+        props_json["module"] = serde_json::json!(null);
+        assert_eq!(
+            props_json.to_string(),
+            r#"{"classes":[],"compatibility_date":"2026-10-01","cpu_ms":50,"crons":["0 * * * *"],"events":["fetch","queue","scheduled"],"logs":true,"module":null,"public":true,"renamed_classes":{},"subrequests":20}"#
+        );
+        let metadata =
+            crate::remote::worker::metadata(identity, (&props, None), allow.clone(), &secrets)
+                .unwrap();
+        assert_eq!(
+            metadata.to_string(),
+            r#"{"bindings":[{"name":"AI","type":"ai"},{"name":"MODE","text":"on","type":"plain_text"},{"name":"NOTES","namespace_id":"abc","type":"kv_namespace"},{"name":"SPELTER_FUNCTION","text":"Api","type":"plain_text"},{"name":"SPELTER_QUEUES","text":"{\"jobs\":\"JOBS\"}","type":"plain_text"},{"name":"SPELTER_STAGE","text":"prod","type":"plain_text"},{"name":"TOKEN","type":"secret_text"}],"compatibility_date":"2026-10-01","limits":{"cpu_ms":50,"subrequests":20},"main_module":"index.js","observability":{"enabled":true,"logs":{"enabled":true,"invocation_logs":false,"persist":true}}}"#
+        );
+        assert_eq!(
+            crate::remote::worker::digest(&metadata, &props),
+            "eba5f01e078e74a6fcbdec871487c8d92f05a4970ef6f4c8427a33d2c7f041e4"
+        );
+        let local = super::ROOT.scope(dir.path().to_path_buf(), async {
+            super::LocalWorker::new(identity, &props, allow, &secrets).unwrap()
+        });
+        let local = local.await;
+        let mut document: serde_json::Value = serde_json::from_slice(&local.bytes).unwrap();
+        document["main"] = serde_json::json!(null);
+        assert_eq!(
+            document.to_string(),
+            r#"{"compatibility_date":"2026-10-01","d1_databases":[],"kv_namespaces":[{"binding":"NOTES","id":"abc"}],"limits":{"cpu_ms":50,"subrequests":20},"main":null,"name":"web-api-prod-","queues":{"consumers":[{"max_batch_timeout":1,"queue":"jobs"}],"producers":[]},"r2_buckets":[],"services":[],"triggers":{"crons":["0 * * * *"]},"vars":{"MODE":"on","SPELTER_FUNCTION":"Api","SPELTER_QUEUES":"{\"jobs\":\"JOBS\"}","SPELTER_STAGE":"prod"}}"#
+        );
+        let module = std::path::absolute(props.module.path.join("index.js")).unwrap();
+        let module = module.to_string_lossy().replace('\\', "/");
+        let entry = std::str::from_utf8(local.main.source().unwrap()).unwrap();
+        assert_eq!(
+            Artifact::content_digest(entry.replace(&module, "MODULE")),
+            "d4b3eb2645c2d7207b51ff727e0d26b14190ad9fc50a13e7560a0f8380f99162"
+        );
+        let props = serde_json::to_value(&props).unwrap();
+        let inspection = spelter::Inspection {
+            props: &props,
+            target: None,
+            destination: None,
+            private_wiring: false,
+        };
+        let cloud = crate::Cloudflare::local();
+        let described =
+            <crate::Cloudflare as spelter::Provider<crate::worker::Worker<()>>>::describe(
+                &cloud,
+                &inspection,
+            );
+        assert_eq!(
+            serde_json::to_string(&described).unwrap(),
+            r#"{"access":{"crons":["0 * * * *"],"events":["fetch","queue","scheduled"],"public":true},"artifacts":{"module":"b045c9c947c3cd0e33807766376f238490d8f6a5dfcbb3ddfb058f1c494b3230"}}"#
+        );
     }
 
     #[test]

@@ -125,6 +125,7 @@ pub struct Worker<B = NoHandler> {
     renamed: Vec<(Option<String>, String)>,
     #[cfg_attr(spelter_function, allow(dead_code))]
     compatibility_date: String,
+    assets: Option<crate::assets::Handling>,
     #[cfg_attr(not(all(target_arch = "wasm32", spelter_function)), allow(dead_code))]
     wiring: Arc<std::sync::OnceLock<spelter::Result<spelter::Wired>>>,
 }
@@ -180,6 +181,7 @@ impl Worker {
                 consumes: Vec::new(),
                 renamed: Vec::new(),
                 compatibility_date: COMPATIBILITY_DATE.to_owned(),
+                assets: None,
                 wiring: Arc::default(),
             },
             slots: PhantomData,
@@ -380,6 +382,20 @@ impl<B: 'static, F, Q, S> Draft<B, F, Q, S> {
     /// stay off. Omit to keep [Cloudflare's default](https://developers.cloudflare.com/workers/observability/logs/workers-logs/#enable-workers-logs).
     pub fn logs(mut self, enabled: bool) -> Self {
         self.worker.declaration.set::<bool>("logs", enabled);
+        self
+    }
+
+    /// Upload this directory of static assets with the Worker; see
+    /// [`assets`](crate::assets). The plan shows its digest.
+    pub fn assets(mut self, directory: impl Into<crate::assets::Directory>) -> Self {
+        let directory = directory.into();
+        #[cfg(not(spelter_function))]
+        (self.worker.declaration)
+            .set::<spelter::Artifact>("assets", crate::build::assets(directory.path));
+        let handling = directory.handling;
+        (self.worker.declaration)
+            .set::<crate::assets::Handling>("asset_handling", handling.clone());
+        self.worker.assets = Some(handling);
         self
     }
 
@@ -651,6 +667,11 @@ pub struct WorkerProps {
     /// Each hosted class's earlier name, by current name.
     #[serde(default)]
     pub renamed_classes: std::collections::BTreeMap<String, String>,
+    /// Its static assets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assets: Option<spelter::Artifact>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_handling: Option<crate::assets::Handling>,
 }
 
 pub(crate) const TYPE: &str = "Cloudflare.Worker";
@@ -696,6 +717,17 @@ where
             let classes = self.classes();
             if let Some(refusal) = crate::durable::invalid(&classes, &self.renamed) {
                 return Err(spelter::Error::invalid(refusal));
+            }
+            if let Some(refusal) = self.assets.as_ref().and_then(|a| a.refusal()) {
+                return Err(spelter::Error::invalid(refusal));
+            }
+            if self.assets.is_none()
+                && let Some(files) = known.values().flatten().find(|s| s["type"] == "assets")
+            {
+                return Err(spelter::Error::invalid(format!(
+                    "the binding {} fetches the Worker's static assets, and this Worker has none; give it a directory with .assets()",
+                    files["name"].as_str().unwrap_or_default()
+                )));
             }
             for statement in known.values().flatten() {
                 let class = statement["class_name"].as_str();
@@ -791,6 +823,7 @@ impl<B> Clone for Worker<B> {
             consumes: self.consumes.clone(),
             renamed: self.renamed.clone(),
             compatibility_date: self.compatibility_date.clone(),
+            assets: self.assets.clone(),
             wiring: self.wiring.clone(),
         }
     }

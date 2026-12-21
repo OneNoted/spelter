@@ -347,7 +347,12 @@ lookup_provider!(Secret, crate::remote::find_secret);
 
 impl<B: Bindings<Worker>> Provider<Worker<B>> for Cloudflare {
     fn describe(&self, r: &spelter::Inspection<'_>) -> spelter::Description {
-        crate::remote::worker_description(r, &["public", "crons", "events"], "module", None)
+        crate::remote::worker_description(
+            r,
+            &["public", "crons", "events"],
+            "module",
+            Some("assets"),
+        )
     }
 
     fn observation(&self) -> spelter::Observation {
@@ -382,6 +387,9 @@ impl<B: Bindings<Worker>> Provider<Worker<B>> for Cloudflare {
 
     async fn plan(&self, request: Planning<'_, Worker<B>>) -> Result<Forecast<Worker<B>>> {
         let owner = crate::remote::owner_tag(request.identity);
+        if let Some(files) = request.props.and_then(|props| props.assets.as_ref()) {
+            crate::remote::worker::check_files(files)?;
+        }
         if !self.is_local() {
             crate::remote::tags(request.identity)?;
             let name = crate::remote::script_name(request.identity);

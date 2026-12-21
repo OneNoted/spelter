@@ -119,7 +119,26 @@ async fn several_workers_a_schedule_and_a_domain_below_the_apex() {
 
 mod every_binding {
     use super::*;
-    use crate::{ai, d1, kv, queues, r2, secrets_store, vectorize};
+    use crate::{
+        ai, analytics, assets, d1, kv, queues, r2, ratelimit, secrets_store, vectorize, version,
+    };
+
+    pub struct Visits;
+
+    impl analytics::Dataset for Visits {
+        type Point = Visit;
+    }
+
+    pub struct Visit;
+
+    impl analytics::Point for Visit {}
+
+    pub struct Signups;
+
+    impl ratelimit::Limit for Signups {
+        const LIMIT: u32 = 100;
+        const PERIOD: ratelimit::Period = ratelimit::Period::Minute;
+    }
 
     spelter::vars! {
         pub Greeting: String = "hello";
@@ -162,6 +181,10 @@ mod every_binding {
         ai: ai::Run,
         help: ai::Search<Help>,
         docs: vectorize::Vectors<Docs>,
+        version: version::Metadata,
+        signups: ratelimit::Limiter<Signups>,
+        visits: analytics::Write<Visits>,
+        site: assets::Files,
     }
 
     async fn front(_: &Everything, _: Request) -> spelter::Result<Response> {
@@ -196,14 +219,20 @@ mod every_binding {
         )
         .unwrap();
         let prebuilt = Artifact::from_path(dir.path()).unwrap();
+        let public = tempfile::tempdir().unwrap();
+        fs::write(public.path().join("index.html"), "<p>home</p>").unwrap();
+        let directory = public.path().to_path_buf();
         let app = stack_with_key()
             .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
             .state(MemoryState::new())
-            .program(|cx| async move {
-                cx.lookup(Help);
-                cx.lookup(Key);
-                cx.add(Worker::new("Front").handler(front));
-                Ok(())
+            .program(move |cx| {
+                let directory = directory.clone();
+                async move {
+                    cx.lookup(Help);
+                    cx.lookup(Key);
+                    cx.add(Worker::new("Front").assets(directory).handler(front));
+                    Ok(())
+                }
             });
         crate::build::PREBUILT
             .scope(prebuilt, app.deploy(&Options::stage("prod")))
@@ -249,6 +278,17 @@ mod every_binding {
             "ai": {"binding": "AI"},
             "ai_search": [{"binding": "HELP", "instance_name": "help-center"}],
             "vectorize": [{"binding": "DOCS", "index_name": values["docs"]}],
+            "version_metadata": {"binding": "VERSION"},
+            "assets": {"directory": public.path(), "binding": "ASSETS"},
+            "analytics_engine_datasets": [{
+                "binding": "VISITS",
+                "dataset": analytics::dataset("web", "prod", "Visits"),
+            }],
+            "ratelimits": [{
+                "name": "SIGNUPS",
+                "namespace_id": ratelimit::namespace("web", "prod", std::any::type_name::<Signups>()).to_string(),
+                "simple": {"limit": 100, "period": 60},
+            }],
         });
         fs::write(
             path.join("secrets.json"),

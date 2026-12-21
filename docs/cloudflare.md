@@ -80,6 +80,10 @@ boundary behavior.
   reaches the caller as a 500 with the body `INTERNAL SERVER ERROR`.
 - Refusals keep the service's message, including SQLite's error details
   and codes, without the JavaScript stack or build paths.
+- A rate limiter's namespace and a dataset are checked against the other
+  types in the stage for as long as the process runs. Two programs of one
+  stack and stage in one test binary that give different types the same
+  name refuse each other, so give them different stack names.
 
 Vectorize is not on the list: local Wrangler has no Vectorize of its own,
 and local development answers from [recorded calls](workers-ai.md#local-fixture-format).
@@ -180,6 +184,75 @@ to a function with the object's ID; a named object's ID is its name.
 one object per ID, with calls going through the same JSON as on Cloudflare.
 A class that holds its `State` cannot be made outside Cloudflare yet, so
 test it in local Wrangler.
+
+## Static assets
+
+`.assets("public")` on a Worker uploads that directory, relative to the
+package, with the Worker. Every file in it is public, and Cloudflare serves
+a request for one of them
+[without running the Worker](https://developers.cloudflare.com/workers/static-assets/binding/).
+
+- `assets::Directory` also sets how HTML paths are redirected, what a
+  request that matches no file gets, and with `worker_first(["/api/*"])`
+  the paths that run the Worker first. Rules must start with `/` or `!/`,
+  and one must not be an exclusion.
+- A path with a part that starts with a dot, and `_headers`, `_redirects`
+  or `_worker.js`, are refused when planning.
+- The plan shows the directory's digest. A changed file uploads the Worker
+  again.
+- An `assets::Files` field, bound as `ASSETS`, fetches the files from code.
+  A Worker without `.assets()` that has one is refused. `Files::directory`
+  serves a directory to a native test: the file at the path, its
+  `index.html` for a path that ends in `/`, and a 404 otherwise.
+- Local Wrangler gets the directory and its settings.
+
+A `Website` cannot have a `Files` field yet.
+
+## Version metadata
+
+A `version::Metadata` field gives the running version's ID, tag and
+creation time, bound as `VERSION`. It reaches nothing. `tag()` is `None`
+for a version without a tag; Spelter gives a version none. In local
+Wrangler the ID is a new random UUID each time the Worker starts.
+`Metadata::new` gives a native test its own values.
+
+## Rate limits
+
+A [rate limit](https://developers.cloudflare.com/workers/runtime-apis/bindings/rate-limit/)
+is a type that implements `ratelimit::Limit`, with a limit of at least one
+call per ten seconds or per minute. A `Limiter<Logins>` field binds it as
+`LOGINS`, and `allows(key)` says whether that key may pass now.
+
+- Cloudflare keeps the count [in each location](https://developers.cloudflare.com/workers/runtime-apis/bindings/rate-limit/),
+  and it lags by seconds, so a burst passes more calls than the limit
+  before refusals begin.
+- Every Worker of a stage with a `Limiter<Logins>` shares its counts, and
+  no other stage does. The namespace Cloudflare counts in is a number from 1
+  to 2^31 − 1, hashed from the stack, the stage and the type's full path,
+  and the plan shows it. Two types that come to the same number in one
+  program are refused.
+- `Limiter::memory()` counts in memory for a native test, in windows of the
+  period aligned to the clock.
+
+## Analytics
+
+An [Analytics Engine](https://developers.cloudflare.com/analytics/analytics-engine/)
+dataset is a type that implements `analytics::Dataset`, naming the type of
+its points, which implements `analytics::Point`. A `Write<Hits>` field binds
+it as `HITS`, and `write(&point)` sends one point. The point's type fixes
+which value goes in which column, as Cloudflare needs.
+
+- The dataset of `Hits` in the stage `prod` of the stack `web` is
+  `web_prod_Hits_` and eight hex digits hashed from the stack, the stage and
+  the type's name, so no two stages or stacks share one. The plan shows the
+  full name. Cloudflare makes it on the first write. Two types named `Hits`
+  in one program are refused.
+- A point over [Cloudflare's limits](https://developers.cloudflare.com/analytics/analytics-engine/limits/)
+  is refused before it is sent: one index of at most 96 bytes, 20 blobs of
+  at most 16,000 bytes in all, and 20 doubles. Cloudflare also takes at
+  most 250 points per invocation, which is not checked.
+- Local Wrangler drops every write. `Write::recording()` keeps them for a
+  native test, and `written()` returns them in order.
 
 ## Variables and secrets
 
@@ -454,6 +527,15 @@ still need checking on Cloudflare:
   after a semicolon, duplicate column names and exact refusal text.
 - A service binding returns a plain 500 for a failed handler. Check the
   response body and headers as well as the status.
+- Uploading the assets of a new Worker. Spelter makes the Worker, tagged,
+  before the upload session, which made a `WorkerScript` untagged when
+  seen on 2026-12-19.
+- The range of rate limit namespaces Cloudflare accepts. Spelter's are
+  below 2^31.
+- Which dataset names Cloudflare accepts, and whether its 16 KB of blobs is
+  16,000 or 16,384 bytes. Spelter refuses more than 16,000.
+- Local Wrangler gives version metadata an empty tag. Check what Cloudflare
+  gives a version uploaded without one.
 
 ## Website compatibility
 
