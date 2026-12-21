@@ -1136,10 +1136,10 @@ impl Remote for Domain {
         props: &Self::Props,
         found: &DomainAttrs,
     ) -> Result<(Option<Parent>, Option<String>)> {
-        let tags = tags_of(api, account, &found.worker).await?;
         let worker = &found.worker;
         if *worker == props.worker {
             let address = format!("{account}/workers/{worker}");
+            let tags = tags_of(api, account, worker).await?;
             let (kind, mark) = (crate::worker::TYPE.to_owned(), super::owner_mark(&tags));
             return Ok((
                 Some(Parent {
@@ -1150,7 +1150,7 @@ impl Remote for Domain {
                 None,
             ));
         }
-        let held = Whose::of(&tags, identity) == Whose::Spelter;
+        let held = Whose::of(api, account, worker, identity).await? == Whose::Spelter;
         Ok((None, held.then(|| format!("the owner of Worker {worker}"))))
     }
 

@@ -220,13 +220,16 @@ carries: `spelter-stack-<stack>`, `spelter-stage-<stage>` and
 before Workers carried all four has only its owner tag. Run
 `cargo spelter deploy` to give it the rest: the plan shows an update that
 writes its stack, stage and ID tags, and when its code did not change the
-deploy writes only its tags, which replace any it had. Until then, a domain or queue consumer that
-points at it and is not the one state recorded is refused as another
-owner's, with `--adopt` or without. A Website's Worker gets its tags with
-its next upload. A
+deploy writes only its tags, which replace any it had. A Website's Worker
+gets its tags with its next write. A Worker whose only Spelter tag is its
+owner tag, such as one kept on removal before the marks, which no deploy
+updates, is still judged as it was before them: it is this stack and
+stage's when its `SPELTER_STAGE` binding names this stage and its script
+name is the one this stack gives its `SPELTER_FUNCTION` and owner. A
 domain that routes to a Worker with a Spelter tag is never taken, with
-`--adopt` or without, unless its tags mark it, each once, as a Worker of
-this stack and stage, even one renamed or kept on removal. That one, or a
+`--adopt` or without, unless it is a Worker of this stack and stage: its
+tags mark it so, each once, even one renamed or kept on removal, or it is
+one from before the marks that is judged so. That one, or a
 Worker made by hand, is taken only with `--adopt`. A
 plan refuses to adopt a foreign `Worker`, `WorkerScript` or
 `CustomDomain`. Choose another script name or hostname, or have the owner
@@ -246,9 +249,8 @@ replaces it, even with one that delivers to the same script, the plan
 says that its recorded consumer is gone and requires `--adopt` to take
 the replacement over. A replacement that delivers to another Worker
 Spelter made is never taken, with `--adopt` or without. Spelter knows
-such a Worker by its tags. When they mark it, each once, as a Worker of
-this stack and stage, the plan names it by its ID and says what to write
-to move the queue. Deleting the old consumer leaves the
+such a Worker by its tags. When it is a Worker of this stack and stage,
+the plan names it by its ID and says what to write to move the queue. Deleting the old consumer leaves the
 replacement in place. Before deleting a Worker, the plan checks the
 [account’s queues](https://developers.cloudflare.com/api/queues/methods/list/)
 for consumers still delivering to it. If the plan leaves one in place,

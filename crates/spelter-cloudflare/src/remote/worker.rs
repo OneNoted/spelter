@@ -41,14 +41,49 @@ pub(crate) enum Whose {
 }
 
 impl Whose {
-    /// Whose a Worker with `tags` is, for the stack and stage of
+    /// Whose the Worker `script` is, for the stack and stage of
     /// `identity`. Only single marks of this stack and stage, with an
-    /// instance and an ID, show it to be this stage's.
-    pub(crate) fn of(tags: &[String], identity: Identity<'_>) -> Whose {
-        let marked = tags
-            .iter()
-            .any(|t| super::MARKS.iter().any(|m| t.starts_with(m)));
-        match super::owner_mark(tags) {
+    /// instance and an ID, show it to be this stage's. A Worker whose only
+    /// Spelter tag is its owner tag was made before the other three, and
+    /// is this stage's when its stage binding and the script name this
+    /// stack gives its `SPELTER_FUNCTION` and owner say so.
+    pub(crate) async fn of(
+        api: &super::api::Api,
+        account: &str,
+        script: &str,
+        identity: Identity<'_>,
+    ) -> Result<Whose> {
+        let tags = super::tags_of(api, account, script).await?;
+        let marked: Vec<&String> = (tags.iter())
+            .filter(|t| super::MARKS.iter().any(|m| t.starts_with(m)))
+            .collect();
+        if let [owner] = marked[..]
+            && let Some(instance) = owner.strip_prefix(super::OWNER_TAG)
+        {
+            let path = format!("/accounts/{account}/workers/workers/{script}/versions/latest");
+            let version: Value = api.get(&path).await?;
+            let text = |name: &str| {
+                let bindings = version["bindings"].as_array().into_iter().flatten();
+                let mut found = bindings.filter(|b| b["name"] == name && b["type"] == "plain_text");
+                found.next().and_then(|binding| binding["text"].as_str())
+            };
+            let (Some(stage), Some(id)) = (text("SPELTER_STAGE"), text("SPELTER_FUNCTION")) else {
+                return Ok(Whose::Spelter);
+            };
+            let named = script_name(Identity {
+                id,
+                instance,
+                naming_id: None,
+                ..identity
+            });
+            let ours = stage == identity.stage && named == script;
+            return Ok(if ours {
+                Whose::ThisStage(id.to_owned())
+            } else {
+                Whose::Spelter
+            });
+        }
+        Ok(match super::owner_mark(&tags) {
             Mark {
                 stack: Some(stack),
                 stage: Some(stage),
@@ -56,9 +91,9 @@ impl Whose {
                 instance: Some(_),
                 ..
             } if stack == identity.stack && stage == identity.stage => Whose::ThisStage(id),
-            _ if marked => Whose::Spelter,
-            _ => Whose::NotSpelter,
-        }
+            _ if marked.is_empty() => Whose::NotSpelter,
+            _ => Whose::Spelter,
+        })
     }
 }
 

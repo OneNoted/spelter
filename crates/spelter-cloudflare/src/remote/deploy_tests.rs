@@ -1731,9 +1731,6 @@ mod consumers {
             "{plan}"
         );
 
-        let held = format!(
-            "it already exists and is held by the owner of Worker {api}, and Spelter takes nothing from that holder, even when asked to adopt"
-        );
         account.lock().unwrap().domains.insert(
             "d".repeat(32),
             ("example.com".into(), api.clone(), "z".repeat(32)),
@@ -1751,12 +1748,14 @@ mod consumers {
             let mut options = options.clone();
             options.adopt = adopt;
             options.force = true;
-            let refused = prebuilt(program(false).plan(&options)).await.err();
-            assert_eq!(
-                refused.map(|error| error.to_string()),
-                Some(format!(
-                    "WorkJobsConsumer: its recorded object is gone and another is in its place: {held}"
-                ))
+            let refused = prebuilt(program(false).plan(&options))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                refused.starts_with("WorkJobsConsumer: its recorded object is gone and another is in its place: it already exists and is held by Api, a Worker of this stack.")
+                    && refused.contains("`.renamed_from(\"Api\")`"),
+                "{refused}"
             );
         }
         *account
@@ -1766,15 +1765,20 @@ mod consumers {
             .values_mut()
             .next()
             .unwrap() = delivery;
-        for adopt in [false, true] {
-            let mut options = options.clone();
-            options.adopt = adopt;
-            let refused = prebuilt(program(true).plan(&options)).await.err();
-            assert_eq!(
-                refused.map(|error| error.to_string()),
-                Some(format!("SiteDomain: {held}"))
-            );
-        }
+        let refused = prebuilt(program(true).plan(&options))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.starts_with(
+                "SiteDomain: it already exists and has no ownership record in this state;"
+            ),
+            "{refused}"
+        );
+        let mut adopting = options.clone();
+        adopting.adopt = true;
+        let plan = prebuilt(program(true).plan(&adopting)).await.unwrap();
+        assert!(plan.change("SiteDomain").unwrap().adopting, "{plan}");
         assert_eq!(written(&account), before);
         assert_eq!(
             account.lock().unwrap().scripts[&api].metadata["tags"],
@@ -1807,6 +1811,113 @@ mod consumers {
             ),
             "{error}"
         );
+    }
+
+    /// Leaves only the owner tag on the Worker `script`, as a build before
+    /// the four marks wrote it.
+    fn made_before_the_marks(account: &std::sync::Mutex<simulator::Account>, script: &str) {
+        let mut held = account.lock().unwrap();
+        let tags = &mut held.scripts.get_mut(script).unwrap().metadata["tags"];
+        let mut owner = tags.as_array().unwrap().clone();
+        owner.retain(|tag| tag.as_str().unwrap().starts_with("spelter-owner-"));
+        *tags = serde_json::json!(owner);
+    }
+
+    #[tokio::test]
+    async fn review_an_old_worker_kept_and_forgotten_still_gives_its_domain_with_adopt() {
+        let (server, account) = simulator::account().await;
+        with_zone(&account);
+        let state = MemoryState::new();
+        let program = |step: u8| {
+            app(&server, &state, move |cx| {
+                let cx = cx.with_removal_policy(spelter::RemovalPolicy::Retain);
+                match step {
+                    0 => {
+                        cx.add(Worker::new("A").handler(super::serve).domain("example.com"));
+                    }
+                    1 => {}
+                    _ => {
+                        cx.add(Worker::new("B").handler(super::serve).domain("example.com"));
+                    }
+                }
+            })
+        };
+        let options = Options::stage("prod");
+        prebuilt(program(0).deploy(&options)).await.unwrap();
+        prebuilt(program(1).deploy(&options)).await.unwrap();
+        let kept = routed_to(&account);
+        {
+            let mut held = account.lock().unwrap();
+            let tags = &mut held.scripts.get_mut(&kept).unwrap().metadata["tags"];
+            let mut owner = tags.as_array().unwrap().clone();
+            owner.retain(|tag| tag.as_str().unwrap().starts_with("spelter-owner-"));
+            *tags = serde_json::json!(owner);
+        }
+        let mut adopting = options.clone();
+        adopting.adopt = true;
+        let moved = prebuilt(program(2).deploy(&adopting)).await;
+        assert_eq!(moved.err().map(|error| error.to_string()), None);
+    }
+
+    #[tokio::test]
+    async fn an_old_worker_of_the_stack_holding_a_queue_is_named_with_what_to_write() {
+        let (server, account) = simulator::account().await;
+        let state = MemoryState::new();
+        let deploy = |retries: u32| {
+            app(&server, &state, move |cx| {
+                cx.add(Worker::new("Api").handler(jobs).max_retries(retries));
+                cx.add(Worker::new("Other").handler(serve));
+            })
+        };
+        prebuilt(deploy(3).deploy(&Options::stage("prod")))
+            .await
+            .unwrap();
+        let other = script(&account, "web-other-prod-");
+        made_before_the_marks(&account, &other);
+        {
+            let mut held = account.lock().unwrap();
+            let consumer = held.consumers.values_mut().next().unwrap();
+            consumer.id = "replacement".into();
+            consumer.script = other;
+        }
+        let before = written(&account);
+        for adopt in [false, true] {
+            let mut options = Options::stage("prod");
+            options.adopt = adopt;
+            let error = prebuilt(deploy(5).plan(&options))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.starts_with("ApiJobsConsumer: its recorded object is gone and another is in its place: it already exists and is held by Other, a Worker of this stack.")
+                    && error.contains("`.renamed_from(\"Other\")`")
+                    && error.contains("`.consumer_renamed_from(\"Other\")`"),
+                "{error}"
+            );
+        }
+        assert_eq!(written(&account), before);
+    }
+
+    #[tokio::test]
+    async fn an_old_worker_spelter_made_elsewhere_is_never_taken() {
+        for elsewhere in [Elsewhere::AnotherStack, Elsewhere::AnotherStage] {
+            let (server, account) = simulator::account().await;
+            let state = MemoryState::new();
+            let script = delivered_elsewhere(&server, &account, &state, (elsewhere, true)).await;
+            made_before_the_marks(&account, &script);
+            for adopt in [false, true] {
+                let mut options = Options::stage("prod");
+                options.adopt = adopt;
+                let planned = prebuilt(consuming(&server, &state).plan(&options)).await;
+                assert_eq!(
+                    planned.err().map(|error| error.to_string()),
+                    Some(format!(
+                        "ApiJobsConsumer: its recorded object is gone and another is in its place: it already exists and is held by the owner of Worker {script}, and Spelter takes nothing from that holder, even when asked to adopt"
+                    )),
+                    "{elsewhere:?}, adopt {adopt}"
+                );
+            }
+        }
     }
 
     #[tokio::test]
