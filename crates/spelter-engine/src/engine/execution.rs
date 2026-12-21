@@ -1,6 +1,7 @@
+use super::admit::More;
 use super::{
-    Approver, Claims, Deployment, Engine, Event, Planned, approval, interrupted, known_inputs,
-    naming_id, walk,
+    Amendment, Approver, Claims, Deployment, Engine, Event, Planned, approval, interrupted,
+    known_inputs, naming_id, walk,
 };
 use crate::graph::{Graph, Reservations};
 use crate::plan::{Action, Change, Decided, Disposition, Going, Plan};
@@ -24,6 +25,7 @@ struct CyclePlan<'a> {
     changes: &'a [Change],
     decisions: &'a [Decided],
     reserved: &'a Reservations,
+    approver: &'a dyn Approver,
 }
 
 struct Rows<'a> {
@@ -411,18 +413,20 @@ impl Engine<'_> {
         }
     }
 
+    /// Reserves the identity of the peer `i` of a binding cycle. A peer
+    /// whose target turns out to be an object the plan did not adopt asks
+    /// the approver first, as its write would, before its record changes.
     async fn reserve_peer(
         &self,
-        document: &Document,
-        resource: &Resource,
-        decision: &Decided,
-        action: Action,
+        (plan, i): (&CyclePlan<'_>, usize),
+        (decision, action): (&Decided, Action),
         prior: Option<&Row>,
         generations: &super::Generations,
     ) -> Result<Option<Row>> {
         if !matches!(action, Action::Create | Action::Adopt | Action::Replace) {
             return Ok(None);
         }
+        let (document, resource) = (plan.document, &plan.document.resources[i]);
         let identity = Identity {
             stack: &document.stack,
             stage: &document.stage,
@@ -451,6 +455,26 @@ impl Engine<'_> {
             return Err(Error::conflict(
                 "a reserved identity changed after planning",
             ));
+        }
+        let planned = &plan.changes[i];
+        if !planned.adopting
+            && target
+                .observed()
+                .is_some_and(|found| found.verdict != Verdict::Ours)
+        {
+            let now = Change {
+                adopting: true,
+                ..planned.clone()
+            };
+            let more = More::Adopts;
+            let amendment = Amendment {
+                planned,
+                now: &now,
+                more,
+            };
+            if !plan.approver.amendment(amendment).await {
+                return Err(more.refusal(planned, &now).context(resource.id.clone()));
+            }
         }
         if prior
             .is_some_and(|row| row.current().instance() == decision.instance && interrupted(row))
@@ -519,10 +543,8 @@ impl Engine<'_> {
             };
             if let Some(row) = self
                 .reserve_peer(
-                    plan.document,
-                    resource,
-                    decision,
-                    action,
+                    (plan, i),
+                    (decision, action),
                     prior,
                     &super::generations(snapshot.values(), Some(plan.document)),
                 )
@@ -604,16 +626,21 @@ impl Engine<'_> {
         for &leader in &deferred {
             graph.defer_cycle(leader);
         }
+        let cycles = CyclePlan {
+            document,
+            changes: &planned,
+            decisions: &work.decided,
+            reserved: &work.reserved,
+            approver,
+        };
         for (i, resource) in document.resources.iter().enumerate() {
             if !work.reserved.contains_key(&resource.id) || deferred.contains(&graph.group(i)[0]) {
                 continue;
             }
             if let Some(row) = self
                 .reserve_peer(
-                    document,
-                    resource,
-                    &work.decided[i],
-                    planned[i].action,
+                    (&cycles, i),
+                    (&work.decided[i], planned[i].action),
                     initial.get(&resource.id),
                     &super::generations(initial.values(), Some(document)),
                 )
@@ -690,12 +717,6 @@ impl Engine<'_> {
         let done: RefCell<Vec<(String, Action)>> = RefCell::new(Vec::new());
         let failures: RefCell<Vec<Error>> = RefCell::new(Vec::new());
 
-        let cycles = CyclePlan {
-            document,
-            changes: &planned,
-            decisions: &work.decided,
-            reserved: &work.reserved,
-        };
         let resolved = RefCell::new(BTreeMap::<usize, Planned>::new());
         let visit = |i: usize| -> LocalBoxFuture<'_, bool> {
             if let Some(group) = graph.checkpoint(i) {

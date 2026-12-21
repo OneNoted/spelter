@@ -399,6 +399,76 @@ fn an_adoption_in_a_cycle_survives_the_reservation_before_its_write() {
     assert!(world.plan(&pair("eu")).unwrap().is_noop());
 }
 
+/// Takes away `id`'s object, and gives what puts a copy carrying its
+/// marks under a new identity at the address once the plan is approved.
+fn copied_after_approval(world: &World, id: &str) -> (String, common::Stored) {
+    let row = world.row(id).unwrap();
+    let name = row.current().attrs().unwrap()["name"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut cloud = world.cloud.state();
+    let mut copy = cloud.widgets.remove(&name).unwrap();
+    cloud.uids += 1;
+    copy.uid = cloud.uids;
+    copy.owner = Some("test".into());
+    copy.writer = Some(row.current().instance().into());
+    (name, copy)
+}
+
+#[test]
+fn a_copy_that_appears_before_a_missing_object_is_made_again_stops_for_adoption() {
+    for (cycle, accept) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut world = nodes();
+        let app = if cycle {
+            pair("eu")
+        } else {
+            document(json!([widget("A", json!({"region": "eu"}))]))
+        };
+        world.deploy(&app).unwrap();
+        let (name, copy) = copied_after_approval(&world, "A");
+        world.options.force = true;
+        world.options.adopt = true;
+        let plan = world.plan(&app).unwrap();
+        let change = plan.change("A").unwrap();
+        assert_eq!(
+            (change.action, change.adopting),
+            (Action::Create, false),
+            "{plan}"
+        );
+        let rows = world.rows("unit");
+        let appears = Meanwhile(
+            |_: &Plan| {
+                world
+                    .cloud
+                    .state()
+                    .widgets
+                    .insert(name.clone(), copy.clone());
+            },
+            accept,
+        );
+        let deployed = world.deploy_with(&app, &appears);
+        let refused = deployed.err().map(|error| error.to_string());
+        if accept {
+            assert_eq!(refused, None, "cycle {cycle}");
+            assert_eq!(world.cloud.get(&name).unwrap().uid, copy.uid);
+            assert_eq!(world.row("A").unwrap().status(), Status::Live);
+            world.options.adopt = false;
+            assert!(world.plan(&app).unwrap().is_noop(), "cycle {cycle}");
+            continue;
+        }
+        assert_eq!(
+            refused.as_deref(),
+            Some(
+                "A: stopped before taking ownership of an existing target. Deploy again to review the adoption"
+            ),
+            "cycle {cycle}"
+        );
+        assert_eq!(world.rows("unit"), rows, "cycle {cycle}");
+        assert_eq!(world.cloud.get(&name).unwrap(), copy, "cycle {cycle}");
+    }
+}
+
 #[test]
 fn an_explicit_adoption_can_take_over_a_newly_occupied_peer() {
     let mut world = nodes();
