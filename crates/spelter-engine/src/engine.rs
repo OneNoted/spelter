@@ -1461,25 +1461,33 @@ impl<'e> Engine<'e> {
                 .map_err(opening)?;
             let engine = self.scoped(&runtime);
             let plan = engine.plan_pinned(document, None).await?;
-            if !approver.plan(&plan).await {
-                return Err(Error::conflict(
-                    "the plan was not approved; nothing was changed",
-                ));
-            }
-            let work = &plan.work;
-            let rows = work.migration.as_ref().map_or(&work.rows, |m| &m.rows);
-            let mut now = plan.changes.clone();
-            engine
-                .check_removals(&work.document, rows, &mut now)
-                .await?;
-            if let Some((change, _)) = plan.changes.iter().zip(&now).find(|(was, is)| was != is) {
-                return Err(replaced_since_planned(&change.id));
-            }
-            engine
-                .execute(writer, plan, approver, &Default::default())
-                .await
+            engine.run_plan(writer, plan, approver).await
         })
         .await
+    }
+
+    /// Ask `approver` about `plan`, check again what it removes, then do
+    /// what it shows, while the caller holds the stage.
+    pub(crate) async fn run_plan(
+        &self,
+        writer: &dyn spelter_core::StateWriter,
+        plan: Plan,
+        approver: &dyn Approver,
+    ) -> Result<Deployment> {
+        if !approver.plan(&plan).await {
+            return Err(Error::conflict(
+                "the plan was not approved; nothing was changed",
+            ));
+        }
+        let work = &plan.work;
+        let rows = work.migration.as_ref().map_or(&work.rows, |m| &m.rows);
+        let mut now = plan.changes.clone();
+        self.check_removals(&work.document, rows, &mut now).await?;
+        if let Some((change, _)) = plan.changes.iter().zip(&now).find(|(was, is)| was != is) {
+            return Err(replaced_since_planned(&change.id));
+        }
+        self.execute(writer, plan, approver, &Default::default())
+            .await
     }
 
     /// Delete everything a stage holds. Resources marked `retain` are
