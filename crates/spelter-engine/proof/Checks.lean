@@ -236,5 +236,8 @@ def worker := provider "Cloudflare.WorkerScript" r#"{"resources":{"DB":{"type":"
 #guard worker.mayDo "App" .bind (.worker "AI" "ai" [])
 #guard !(worker.mayDo "App" .bind (.worker "DB" "d1" ["def"]))
 #guard !(worker.mayDo "App" .bind (.worker "DB" "service" ["abc"]))
+def classes := provider "Cloudflare.WorkerScript" r#"{"resources":{"ROOM":{"type":"durable_object_namespace","script_name":"chat","class_name":"Room"}}}"#
+#guard classes.mayDo "App" .bind (.worker "ROOM" "durable_object_namespace" ["Room", "chat"])
+#guard !(classes.mayDo "App" .bind (.worker "ROOM" "durable_object_namespace" ["Room", "lobby"]))
 
 end Statements
