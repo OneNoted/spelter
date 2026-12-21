@@ -8,7 +8,7 @@ use spelter::{
 
 use super::Cloudflare;
 use super::api::Api;
-use super::worker::{Whose, whose};
+use super::worker::Whose;
 use crate::queues::{Consumer, ConsumerAttrs, ConsumerProps};
 
 const CONSUMER_PROPS: [&str; 8] = [
@@ -87,7 +87,7 @@ async fn evidence(
         && let Some(script) = &consumer.script_name
         && *script != props.script
     {
-        evidence.never_taken = match whose(api, account, script, identity).await? {
+        evidence.never_taken = match Whose::of(api, account, script, identity).await? {
             Whose::ThisStage(worker) if recorded.is_none() => {
                 return Err(held_by(&props.queue, &worker));
             }

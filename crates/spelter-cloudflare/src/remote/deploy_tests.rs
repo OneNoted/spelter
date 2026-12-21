@@ -336,6 +336,23 @@ mod consumers {
     use std::future::Future;
 
     #[tokio::test]
+    async fn a_worker_is_uploaded_with_its_four_marks() {
+        let (server, account) = simulator::account().await;
+        let app = app(&server, &MemoryState::new(), |cx| {
+            cx.scope("team").add(Worker::new("Api").handler(jobs));
+        });
+        prebuilt(app.deploy(&Options::stage("prod"))).await.unwrap();
+        let account = account.lock().unwrap();
+        let script = account.scripts.values().next().unwrap();
+        let mut tags: Vec<String> =
+            serde_json::from_value(script.metadata["tags"].clone()).unwrap();
+        tags.sort();
+        assert_eq!(tags[0], "spelter-id-team/Api");
+        assert!(tags[1].starts_with("spelter-owner-"), "{tags:?}");
+        assert_eq!(tags[2..], ["spelter-stack-web", "spelter-stage-prod"]);
+    }
+
+    #[tokio::test]
     async fn saved_destroy_allows_a_delivery_that_already_ended() {
         let (server, account) = simulator::account().await;
         let app = app(&server, &MemoryState::new(), |cx| {
@@ -947,7 +964,8 @@ mod consumers {
     enum Elsewhere {
         AnotherStack,
         AnotherStage,
-        ByHand,
+        /// A Worker made by hand, with these tags.
+        ByHand(&'static [&'static str]),
         NoWorker,
     }
 
@@ -994,14 +1012,8 @@ mod consumers {
                 prebuilt(dev.deploy(&Options::stage("dev"))).await.unwrap();
                 made("web-other-dev-")
             }
-            Elsewhere::ByHand => {
-                account.lock().unwrap().scripts.insert(
-                    "by-hand".into(),
-                    simulator::Script {
-                        metadata: serde_json::json!({"tags": [], "bindings": []}),
-                        ..simulator::Script::default()
-                    },
-                );
+            Elsewhere::ByHand(tags) => {
+                by_hand(account, tags);
                 "by-hand".into()
             }
             Elsewhere::NoWorker => "no-worker".into(),
@@ -1018,6 +1030,16 @@ mod consumers {
                 .unwrap();
         }
         script
+    }
+
+    fn by_hand(account: &std::sync::Mutex<simulator::Account>, tags: &[&str]) {
+        account.lock().unwrap().scripts.insert(
+            "by-hand".into(),
+            simulator::Script {
+                metadata: serde_json::json!({"tags": tags, "bindings": []}),
+                ..simulator::Script::default()
+            },
+        );
     }
 
     fn consuming(server: &wiremock::MockServer, state: &MemoryState) -> spelter::App {
@@ -1125,7 +1147,7 @@ mod consumers {
 
     #[tokio::test]
     async fn a_consumer_of_a_worker_spelter_did_not_make_is_taken_only_with_adopt() {
-        for elsewhere in [Elsewhere::ByHand, Elsewhere::NoWorker] {
+        for elsewhere in [Elsewhere::ByHand(&[]), Elsewhere::NoWorker] {
             for recorded in [true, false] {
                 let (server, account) = simulator::account().await;
                 let state = MemoryState::new();
@@ -1641,6 +1663,721 @@ mod consumers {
         prebuilt(site().deploy(&adopting)).await.unwrap();
         let routed = routed_to(&account);
         assert!(routed.starts_with("web-site-prod-"), "{routed}");
+    }
+
+    fn written(account: &std::sync::Mutex<simulator::Account>) -> usize {
+        account.lock().unwrap().writes.len()
+    }
+
+    fn script(account: &std::sync::Mutex<simulator::Account>, prefix: &str) -> String {
+        let account = account.lock().unwrap();
+        let mut scripts = account.scripts.keys().filter(|s| s.starts_with(prefix));
+        scripts.next().unwrap().clone()
+    }
+
+    #[tokio::test]
+    async fn a_worker_made_before_its_marks_gets_them_through_the_planned_upgrade() {
+        let (server, account) = simulator::account().await;
+        with_zone(&account);
+        let state = MemoryState::new();
+        let options = Options::stage("prod");
+        let program = |site: bool| {
+            app(&server, &state, move |cx| {
+                cx.add(Worker::new("Api").handler(serve));
+                cx.add(Worker::new("Work").handler(jobs));
+                if site {
+                    cx.add(Worker::new("Site").handler(serve).domain("example.com"));
+                }
+            })
+        };
+        prebuilt(program(false).deploy(&options)).await.unwrap();
+        let api = script(&account, "web-api-prod-");
+        let owner_only = {
+            let mut held = account.lock().unwrap();
+            let tags = &mut held.scripts.get_mut(&api).unwrap().metadata["tags"];
+            let mut owner = tags.as_array().unwrap().clone();
+            owner.retain(|tag| tag.as_str().unwrap().starts_with("spelter-owner-"));
+            *tags = serde_json::json!(owner);
+            tags.clone()
+        };
+        let rows = program(false).resources(&options).await.unwrap();
+        let mut row = serde_json::to_value(rows.iter().find(|row| row.id() == "Api")).unwrap();
+        row["current"].as_object_mut().unwrap().remove("version");
+        let row: spelter::Row = serde_json::from_value(row).unwrap();
+        let lock = spelter::StateStore::lock(&state, "web", "prod")
+            .await
+            .unwrap();
+        lock.put(&row).await.unwrap();
+        drop(lock);
+
+        assert_eq!(program(false).drift(&options).await.unwrap().exit_code(), 0);
+        let plan = prebuilt(program(false).plan(&options)).await.unwrap();
+        let upgrade = plan.change("Api").unwrap();
+        assert_eq!(
+            (upgrade.action, upgrade.adopting),
+            (Action::Update, false),
+            "{plan}"
+        );
+        assert!(
+            plan.to_string().contains(
+                "\n    writes its stack, stage and ID tags, and uploads nothing when its code did not change\n"
+            ),
+            "{plan}"
+        );
+        assert!(
+            plan.changes
+                .iter()
+                .all(|change| change.id == "Api" || change.action == Action::Noop),
+            "{plan}"
+        );
+
+        account.lock().unwrap().domains.insert(
+            "d".repeat(32),
+            ("example.com".into(), api.clone(), "z".repeat(32)),
+        );
+        let delivery = {
+            let mut held = account.lock().unwrap();
+            let consumer = held.consumers.values_mut().next().unwrap();
+            let delivery = consumer.clone();
+            consumer.id = "replacement".into();
+            consumer.script = api.clone();
+            delivery
+        };
+        let before = written(&account);
+        for adopt in [false, true] {
+            let mut options = options.clone();
+            options.adopt = adopt;
+            options.force = true;
+            let refused = prebuilt(program(false).plan(&options))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                refused.starts_with("WorkJobsConsumer: its recorded object is gone and another is in its place: it already exists and is held by Api, a Worker of this stack.")
+                    && refused.contains("`.renamed_from(\"Api\")`"),
+                "{refused}"
+            );
+        }
+        *account
+            .lock()
+            .unwrap()
+            .consumers
+            .values_mut()
+            .next()
+            .unwrap() = delivery;
+        let refused = prebuilt(program(true).plan(&options))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.starts_with(
+                "SiteDomain: it already exists and has no ownership record in this state;"
+            ),
+            "{refused}"
+        );
+        let mut adopting = options.clone();
+        adopting.adopt = true;
+        let plan = prebuilt(program(true).plan(&adopting)).await.unwrap();
+        assert!(plan.change("SiteDomain").unwrap().adopting, "{plan}");
+        assert_eq!(written(&account), before);
+        assert_eq!(
+            account.lock().unwrap().scripts[&api].metadata["tags"],
+            owner_only
+        );
+
+        prebuilt(program(false).deploy(&options)).await.unwrap();
+        let writes = account.lock().unwrap().writes[before..].to_vec();
+        assert_eq!(writes, [format!("PATCH workers/workers/{api}")]);
+        let tags = account.lock().unwrap().scripts[&api].metadata["tags"].clone();
+        assert_eq!(tags.as_array().unwrap().len(), 4, "{tags}");
+        assert!(
+            tags.as_array()
+                .unwrap()
+                .contains(&serde_json::json!("spelter-id-Api"))
+        );
+        assert!(
+            prebuilt(program(false).plan(&options))
+                .await
+                .unwrap()
+                .is_noop()
+        );
+        let error = prebuilt(program(true).plan(&options))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with(
+                "SiteDomain: it already exists and has no ownership record in this state;"
+            ),
+            "{error}"
+        );
+    }
+
+    /// Leaves only the owner tag on the Worker `script`, as a build before
+    /// the four marks wrote it.
+    fn made_before_the_marks(account: &std::sync::Mutex<simulator::Account>, script: &str) {
+        let mut held = account.lock().unwrap();
+        let tags = &mut held.scripts.get_mut(script).unwrap().metadata["tags"];
+        let mut owner = tags.as_array().unwrap().clone();
+        owner.retain(|tag| tag.as_str().unwrap().starts_with("spelter-owner-"));
+        *tags = serde_json::json!(owner);
+    }
+
+    #[tokio::test]
+    async fn a_worker_whose_mark_would_not_fit_a_tag_is_refused_while_planning() {
+        let (server, account) = simulator::account().await;
+        let named = |id: String| {
+            app(&server, &MemoryState::new(), move |cx| {
+                cx.add(Worker::new(id.clone()).handler(serve));
+            })
+        };
+        let prod = Options::stage("prod");
+        prebuilt(named("a".repeat(1013)).plan(&prod)).await.unwrap();
+        let error = prebuilt(named("a".repeat(1014)).plan(&prod))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.ends_with(
+                ": the Worker's ID tag would be 1025 bytes, and Cloudflare allows at most 1024. Choose a shorter ID"
+            ),
+            "{error}"
+        );
+        let error = prebuilt(named("Api".into()).plan(&Options::stage("s".repeat(1011))))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.ends_with(
+                "Api: the Worker's stage name tag would be 1025 bytes, and Cloudflare allows at most 1024. Choose a shorter stage name"
+            ),
+            "{error}"
+        );
+        assert!(account.lock().unwrap().writes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_worker_whose_tags_read_as_null_is_one_made_by_hand() {
+        let (server, account) = simulator::account().await;
+        with_zone(&account);
+        {
+            let mut held = account.lock().unwrap();
+            held.scripts.insert(
+                "by-hand".into(),
+                simulator::Script {
+                    metadata: serde_json::json!({"tags": null, "bindings": []}),
+                    ..simulator::Script::default()
+                },
+            );
+            held.domains.insert(
+                "d".repeat(32),
+                ("example.com".into(), "by-hand".into(), "z".repeat(32)),
+            );
+        }
+        let site = app(&server, &MemoryState::new(), |cx| {
+            cx.add(
+                Worker::new("Site")
+                    .handler(super::serve)
+                    .domain("example.com"),
+            );
+        });
+        let error = prebuilt(site.plan(&Options::stage("prod")))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with(
+                "SiteDomain: it already exists and has no ownership record in this state;"
+            ),
+            "{error}"
+        );
+        let mut adopting = Options::stage("prod");
+        adopting.adopt = true;
+        assert!(
+            prebuilt(site.plan(&adopting))
+                .await
+                .unwrap()
+                .change("SiteDomain")
+                .unwrap()
+                .adopting
+        );
+    }
+
+    #[tokio::test]
+    async fn an_apply_reads_its_workers_tags_once() {
+        use spelter::futures::future::BoxFuture;
+        struct Applying(std::sync::Arc<std::sync::Mutex<simulator::Account>>);
+        impl spelter::Approver for Applying {
+            fn plan<'a>(&'a self, _: &'a spelter::Plan) -> BoxFuture<'a, bool> {
+                self.0.lock().unwrap().reads.clear();
+                Box::pin(async { true })
+            }
+            fn amendment<'a>(&'a self, _: spelter::Amendment<'a>) -> BoxFuture<'a, bool> {
+                Box::pin(async { false })
+            }
+        }
+        let (server, account) = simulator::account().await;
+        let state = MemoryState::new();
+        let options = Options::stage("prod");
+        let api = |cpu: u32| {
+            app(&server, &state, move |cx| {
+                cx.add(Worker::new("Api").handler(serve).cpu_ms(cpu));
+            })
+        };
+        prebuilt(api(10).deploy(&options)).await.unwrap();
+        let script = script(&account, "web-api-prod-");
+        let worker = format!("workers/workers/{script}");
+        let applying = Applying(account.clone());
+        let reads = || {
+            let held = account.lock().unwrap();
+            let count = held.reads.iter().filter(|read| **read == worker).count();
+            (count, held.reads.clone())
+        };
+
+        let before = written(&account);
+        let app = api(20);
+        prebuilt(app.deploy_with(&options, &spelter::Silent, &applying))
+            .await
+            .unwrap();
+        let writes = account.lock().unwrap().writes[before..].to_vec();
+        assert!(
+            writes.contains(&format!("PUT workers/scripts/{script}")),
+            "{writes:?}"
+        );
+        let (count, all) = reads();
+        assert_eq!(
+            count, 3,
+            "observed, read before the write, checked after: {all:#?}"
+        );
+
+        made_before_the_marks(&account, &script);
+        let rows = api(20).resources(&options).await.unwrap();
+        let mut row = serde_json::to_value(&rows[0]).unwrap();
+        row["current"].as_object_mut().unwrap().remove("version");
+        let row: spelter::Row = serde_json::from_value(row).unwrap();
+        let lock = spelter::StateStore::lock(&state, "web", "prod")
+            .await
+            .unwrap();
+        lock.put(&row).await.unwrap();
+        drop(lock);
+        let before = written(&account);
+        let app = api(20);
+        prebuilt(app.deploy_with(&options, &spelter::Silent, &applying))
+            .await
+            .unwrap();
+        assert_eq!(
+            account.lock().unwrap().writes[before..],
+            [format!("PATCH {worker}")]
+        );
+        let (count, all) = reads();
+        assert_eq!(
+            count, 3,
+            "observed, read before the write, checked after: {all:#?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn tags_that_are_not_spelters_stay_on_every_write() {
+        let (server, account) = simulator::account().await;
+        let state = MemoryState::new();
+        let options = Options::stage("prod");
+        let api = |cpu: u32| {
+            app(&server, &state, move |cx| {
+                cx.add(Worker::new("Api").handler(serve).cpu_ms(cpu));
+            })
+        };
+        prebuilt(api(10).deploy(&options)).await.unwrap();
+        let script = script(&account, "web-api-prod-");
+        let tags = || -> Vec<String> {
+            let held = account.lock().unwrap();
+            let mut tags: Vec<String> =
+                serde_json::from_value(held.scripts[&script].metadata["tags"].clone()).unwrap();
+            tags.sort();
+            tags
+        };
+        let add = |extra: &[&str]| {
+            let mut held = account.lock().unwrap();
+            let tags = &mut held.scripts.get_mut(&script).unwrap().metadata["tags"];
+            tags.as_array_mut()
+                .unwrap()
+                .extend(extra.iter().map(|tag| serde_json::json!(tag)));
+        };
+        let theirs = |tags: Vec<String>| -> Vec<String> {
+            tags.into_iter()
+                .filter(|tag| !tag.starts_with("spelter-"))
+                .collect()
+        };
+
+        add(&["team-a", "cost-1"]);
+        prebuilt(api(20).deploy(&options)).await.unwrap();
+        assert_eq!(theirs(tags()), ["cost-1", "team-a"]);
+        assert_eq!(tags().len(), 6, "{:?}", tags());
+
+        made_before_the_marks(&account, &script);
+        add(&["team-a", "cost-1"]);
+        let rows = api(20).resources(&options).await.unwrap();
+        let mut row = serde_json::to_value(&rows[0]).unwrap();
+        row["current"].as_object_mut().unwrap().remove("version");
+        let row: spelter::Row = serde_json::from_value(row).unwrap();
+        let lock = spelter::StateStore::lock(&state, "web", "prod")
+            .await
+            .unwrap();
+        lock.put(&row).await.unwrap();
+        drop(lock);
+        let before = written(&account);
+        prebuilt(api(20).deploy(&options)).await.unwrap();
+        assert_eq!(
+            account.lock().unwrap().writes[before..],
+            [format!("PATCH workers/workers/{script}")]
+        );
+        assert_eq!(theirs(tags()), ["cost-1", "team-a"]);
+        assert_eq!(tags().len(), 6, "{:?}", tags());
+
+        add(&["a", "b", "c", "d", "e"]);
+        let before = written(&account);
+        let error = prebuilt(api(30).deploy(&options))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            format!(
+                "Api: Worker {script} carries 7 tags that are not Spelter's, and Cloudflare allows ten with Spelter's four. Remove 1 of them"
+            )
+        );
+        assert_eq!(written(&account), before);
+    }
+
+    #[tokio::test]
+    async fn review_an_old_worker_kept_and_forgotten_still_gives_its_domain_with_adopt() {
+        let (server, account) = simulator::account().await;
+        with_zone(&account);
+        let state = MemoryState::new();
+        let program = |step: u8| {
+            app(&server, &state, move |cx| {
+                let cx = cx.with_removal_policy(spelter::RemovalPolicy::Retain);
+                match step {
+                    0 => {
+                        cx.add(Worker::new("A").handler(super::serve).domain("example.com"));
+                    }
+                    1 => {}
+                    _ => {
+                        cx.add(Worker::new("B").handler(super::serve).domain("example.com"));
+                    }
+                }
+            })
+        };
+        let options = Options::stage("prod");
+        prebuilt(program(0).deploy(&options)).await.unwrap();
+        prebuilt(program(1).deploy(&options)).await.unwrap();
+        let kept = routed_to(&account);
+        {
+            let mut held = account.lock().unwrap();
+            let tags = &mut held.scripts.get_mut(&kept).unwrap().metadata["tags"];
+            let mut owner = tags.as_array().unwrap().clone();
+            owner.retain(|tag| tag.as_str().unwrap().starts_with("spelter-owner-"));
+            *tags = serde_json::json!(owner);
+        }
+        let mut adopting = options.clone();
+        adopting.adopt = true;
+        let moved = prebuilt(program(2).deploy(&adopting)).await;
+        assert_eq!(moved.err().map(|error| error.to_string()), None);
+    }
+
+    #[tokio::test]
+    async fn an_old_worker_of_the_stack_holding_a_queue_is_named_with_what_to_write() {
+        let (server, account) = simulator::account().await;
+        let state = MemoryState::new();
+        let deploy = |retries: u32| {
+            app(&server, &state, move |cx| {
+                cx.add(Worker::new("Api").handler(jobs).max_retries(retries));
+                cx.add(Worker::new("Other").handler(serve));
+            })
+        };
+        prebuilt(deploy(3).deploy(&Options::stage("prod")))
+            .await
+            .unwrap();
+        let other = script(&account, "web-other-prod-");
+        made_before_the_marks(&account, &other);
+        {
+            let mut held = account.lock().unwrap();
+            let consumer = held.consumers.values_mut().next().unwrap();
+            consumer.id = "replacement".into();
+            consumer.script = other;
+        }
+        let before = written(&account);
+        for adopt in [false, true] {
+            let mut options = Options::stage("prod");
+            options.adopt = adopt;
+            let error = prebuilt(deploy(5).plan(&options))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.starts_with("ApiJobsConsumer: its recorded object is gone and another is in its place: it already exists and is held by Other, a Worker of this stack.")
+                    && error.contains("`.renamed_from(\"Other\")`")
+                    && error.contains("`.consumer_renamed_from(\"Other\")`"),
+                "{error}"
+            );
+        }
+        assert_eq!(written(&account), before);
+    }
+
+    #[tokio::test]
+    async fn an_old_worker_spelter_made_elsewhere_is_never_taken() {
+        for elsewhere in [Elsewhere::AnotherStack, Elsewhere::AnotherStage] {
+            let (server, account) = simulator::account().await;
+            let state = MemoryState::new();
+            let script = delivered_elsewhere(&server, &account, &state, (elsewhere, true)).await;
+            made_before_the_marks(&account, &script);
+            for adopt in [false, true] {
+                let mut options = Options::stage("prod");
+                options.adopt = adopt;
+                let planned = prebuilt(consuming(&server, &state).plan(&options)).await;
+                assert_eq!(
+                    planned.err().map(|error| error.to_string()),
+                    Some(format!(
+                        "ApiJobsConsumer: its recorded object is gone and another is in its place: it already exists and is held by the owner of Worker {script}, and Spelter takes nothing from that holder, even when asked to adopt"
+                    )),
+                    "{elsewhere:?}, adopt {adopt}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_domain_kept_on_a_renamed_worker_moves_only_with_adopt() {
+        let (server, account) = simulator::account().await;
+        with_zone(&account);
+        let state = MemoryState::new();
+        let program = |step: u8| {
+            app(&server, &state, move |cx| {
+                let cx = cx.with_removal_policy(spelter::RemovalPolicy::Retain);
+                let new = Worker::new("New").handler(super::serve);
+                match step {
+                    0 => cx.add(
+                        Worker::new("Old")
+                            .handler(super::serve)
+                            .domain("example.com"),
+                    ),
+                    1 => cx.add(new.domain("example.com").renamed_from("Old")),
+                    2 => cx.add(new),
+                    _ => {
+                        cx.add(new);
+                        cx.add(
+                            Worker::new("Other")
+                                .handler(super::serve)
+                                .domain("example.com"),
+                        )
+                    }
+                };
+            })
+        };
+        let options = Options::stage("prod");
+        for step in 0..3 {
+            prebuilt(program(step).deploy(&options)).await.unwrap();
+        }
+        let kept = routed_to(&account);
+        assert!(kept.starts_with("web-old-prod-"), "{kept}");
+
+        let before = written(&account);
+        let error = prebuilt(program(3).deploy(&options))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with(
+                "OtherDomain: it already exists and has no ownership record in this state;"
+            ) && !error.contains("held by"),
+            "{error}"
+        );
+        assert_eq!(written(&account), before);
+        let mut adopting = options.clone();
+        adopting.adopt = true;
+        let moved = prebuilt(program(3).deploy(&adopting)).await;
+        assert_eq!(moved.err().map(|error| error.to_string()), None);
+        let routed = routed_to(&account);
+        assert!(routed.starts_with("web-other-prod-"), "{routed}");
+    }
+
+    #[tokio::test]
+    async fn a_queue_held_by_a_renamed_worker_names_it_by_its_id() {
+        for recorded in [false, true] {
+            let (server, account) = simulator::account().await;
+            let state = MemoryState::new();
+            let options = Options::stage("prod");
+            let deploy = async |program: fn(Scope)| {
+                let app = app(&server, &state, program);
+                prebuilt(app.deploy(&options)).await
+            };
+            let (program, says): (fn(Scope), _) = if recorded {
+                deploy(|cx| {
+                    cx.add(Worker::new("Api").handler(jobs));
+                    cx.add(Worker::new("Old").handler(serve));
+                })
+                .await
+                .unwrap();
+                deploy(|cx| {
+                    cx.add(Worker::new("Api").handler(jobs));
+                    cx.add(Worker::new("New").handler(serve).renamed_from("Old"));
+                })
+                .await
+                .unwrap();
+                let new = script(&account, "web-old-prod-");
+                let mut held = account.lock().unwrap();
+                let consumer = held.consumers.values_mut().next().unwrap();
+                consumer.id = "replacement".into();
+                consumer.script = new;
+                let program: fn(Scope) = |cx| {
+                    cx.add(Worker::new("Api").handler(jobs).max_retries(5));
+                    cx.add(Worker::new("New").handler(serve));
+                };
+                (
+                    program,
+                    "ApiJobsConsumer: its recorded object is gone and another is in its place: it already exists and is held by New, a Worker of this stack.",
+                )
+            } else {
+                deploy(|cx| {
+                    cx.add(Worker::new("Old").handler(jobs));
+                })
+                .await
+                .unwrap();
+                deploy(|cx| {
+                    cx.add(Worker::new("New").handler(jobs).renamed_from("Old"));
+                })
+                .await
+                .unwrap();
+                let program: fn(Scope) = |cx| {
+                    cx.add(Worker::new("New").handler(serve));
+                    cx.add(Worker::new("Other").handler(jobs));
+                };
+                (program, "OtherJobsConsumer: the queue web-jobs-prod-")
+            };
+            let before = written(&account);
+            for adopt in [false, true] {
+                let mut options = options.clone();
+                options.adopt = adopt;
+                let error = prebuilt(app(&server, &state, program).plan(&options))
+                    .await
+                    .unwrap_err()
+                    .to_string();
+                assert!(error.starts_with(says), "{error}");
+                assert!(
+                    error.contains("New, a Worker of this stack")
+                        && error.contains("`.renamed_from(\"New\")`")
+                        && error.contains("`.consumer_renamed_from(\"New\")`"),
+                    "{error}"
+                );
+            }
+            assert_eq!(written(&account), before, "recorded {recorded}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_domain_kept_on_a_worker_kept_and_forgotten_moves_with_adopt() {
+        let (server, account) = simulator::account().await;
+        with_zone(&account);
+        let state = MemoryState::new();
+        let program = |step: u8| {
+            app(&server, &state, move |cx| {
+                let cx = cx.with_removal_policy(spelter::RemovalPolicy::Retain);
+                match step {
+                    0 => {
+                        cx.add(Worker::new("A").handler(super::serve).domain("example.com"));
+                    }
+                    1 => {}
+                    _ => {
+                        cx.add(Worker::new("B").handler(super::serve).domain("example.com"));
+                    }
+                }
+            })
+        };
+        let options = Options::stage("prod");
+        prebuilt(program(0).deploy(&options)).await.unwrap();
+        prebuilt(program(1).deploy(&options)).await.unwrap();
+        assert!(program(1).resources(&options).await.unwrap().is_empty());
+        let kept = routed_to(&account);
+        assert!(kept.starts_with("web-a-prod-"), "{kept}");
+
+        let error = prebuilt(program(2).deploy(&options))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with(
+                "BDomain: it already exists and has no ownership record in this state;"
+            ),
+            "{error}"
+        );
+        let mut adopting = options.clone();
+        adopting.adopt = true;
+        prebuilt(program(2).deploy(&adopting)).await.unwrap();
+        let routed = routed_to(&account);
+        assert!(routed.starts_with("web-b-prod-"), "{routed}");
+        assert!(account.lock().unwrap().scripts.contains_key(&kept));
+    }
+
+    #[tokio::test]
+    async fn a_worker_whose_marks_do_not_show_it_this_stages_is_never_taken() {
+        let unshown: [&'static [&'static str]; 2] = [
+            &[
+                "spelter-owner-a",
+                "spelter-owner-b",
+                "spelter-stack-web",
+                "spelter-stage-prod",
+                "spelter-id-Api",
+            ],
+            &["spelter-stack-web"],
+        ];
+        let held = "it already exists and is held by the owner of Worker by-hand, and Spelter takes nothing from that holder, even when asked to adopt";
+        for tags in unshown {
+            for recorded in [true, false] {
+                let (server, account) = simulator::account().await;
+                let state = MemoryState::new();
+                let elsewhere = (Elsewhere::ByHand(tags), recorded);
+                delivered_elsewhere(&server, &account, &state, elsewhere).await;
+                let gone = if recorded {
+                    "its recorded object is gone and another is in its place: "
+                } else {
+                    ""
+                };
+                for adopt in [false, true] {
+                    let mut options = Options::stage("prod");
+                    options.adopt = adopt;
+                    let planned = prebuilt(consuming(&server, &state).plan(&options)).await;
+                    assert_eq!(
+                        planned.err().map(|error| error.to_string()),
+                        Some(format!("ApiJobsConsumer: {gone}{held}")),
+                        "{tags:?}, recorded {recorded}, adopt {adopt}"
+                    );
+                }
+            }
+
+            let (server, account) = simulator::account().await;
+            with_zone(&account);
+            by_hand(&account, tags);
+            account.lock().unwrap().domains.insert(
+                "d".repeat(32),
+                ("example.com".into(), "by-hand".into(), "z".repeat(32)),
+            );
+            let site = app(&server, &MemoryState::new(), |cx| {
+                cx.add(
+                    Worker::new("Site")
+                        .handler(super::serve)
+                        .domain("example.com"),
+                );
+            });
+            for adopt in [false, true] {
+                let mut options = Options::stage("prod");
+                options.adopt = adopt;
+                let planned = prebuilt(site.plan(&options)).await;
+                assert_eq!(
+                    planned.err().map(|error| error.to_string()),
+                    Some(format!("SiteDomain: {held}")),
+                    "{tags:?}, adopt {adopt}"
+                );
+            }
+        }
     }
 
     #[tokio::test]

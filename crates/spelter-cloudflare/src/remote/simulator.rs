@@ -126,6 +126,8 @@ pub struct Account {
     pub secrets: BTreeMap<String, Vec<String>>,
     /// Every write, as `METHOD path`.
     pub writes: Vec<String>,
+    /// Every read, as its path.
+    pub reads: Vec<String>,
     next: u64,
 }
 
@@ -300,6 +302,8 @@ impl Account {
         );
         if method != "GET" {
             self.writes.push(format!("{method} {path}"));
+        } else {
+            self.reads.push(path.clone());
         }
         let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
         let segments: Vec<&str> = path.split('/').collect();
@@ -689,6 +693,16 @@ impl Account {
                 })),
                 None => fail(404, 10007),
             },
+            ("PATCH", ["workers", "workers", name]) => {
+                let Some(script) = self.scripts.get_mut(*name) else {
+                    return fail(404, 10007);
+                };
+                if body["tags"].as_array().is_some_and(|tags| tags.len() > 10) {
+                    return fail(403, 100103);
+                }
+                script.metadata["tags"] = body["tags"].clone();
+                ok(json!({"id": format!("{:0>32}", name.len()), "name": name, "tags": body["tags"]}))
+            }
             ("GET", ["workers", "workers", name, "versions", id]) => match self.scripts.get(*name) {
                 Some(script) => ok(json!({
                     "id": id, "number": 1, "annotations": script.metadata["annotations"],

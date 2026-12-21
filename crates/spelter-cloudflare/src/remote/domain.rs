@@ -128,7 +128,7 @@ impl CustomDomainProps {
 
     fn declares(&self, found: &Evidence) -> Option<bool> {
         let parent = found.parent.as_ref()?;
-        Some(self.service.carries_mark(&parent.mark))
+        Some(super::carries(&self.service.owner, &parent.mark))
     }
 
     fn conflict(&self) -> Error {

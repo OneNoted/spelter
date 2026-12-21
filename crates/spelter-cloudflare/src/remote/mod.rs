@@ -33,7 +33,7 @@ pub use domain::*;
 pub(crate) use resources::{Remote, find_search_instance, find_secret};
 use website::Permit;
 pub use website::{Release, Website};
-pub(crate) use worker::{owner_tag, script_name, service_name};
+pub(crate) use worker::{owner_tag, script_name, service_name, tags};
 pub use zone::Zone;
 
 /// The managed target of a domain. The version can change without moving the domain.
@@ -112,10 +112,7 @@ impl Service {
 
     async fn worker(&self, api: &Api) -> Result<Option<WorkerRecord>> {
         self.validate()?;
-        match api.get(&self.worker_path()).await {
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-            other => other.map(Some),
-        }
+        worker_record(api, &self.worker_path()).await
     }
 
     async fn delete(&self, api: &Api) -> Result<()> {
@@ -140,7 +137,7 @@ impl Service {
             .worker(api)
             .await?
             .ok_or_else(|| Error::not_found(format!("there is no Worker {}", self.name)))?;
-        Ok(self.carries_mark(&owner_mark(worker.tags.iter().map(String::as_str))))
+        Ok(carries(&self.owner, &owner_mark(&worker.tags)))
     }
 
     fn conflict(&self) -> Error {
@@ -447,15 +444,45 @@ impl Service {
         api: &Api,
         may_write: impl Fn(&Evidence) -> bool,
     ) -> Result<Option<ScriptAttrs>> {
+        Ok(self.current(api, may_write).await?.0)
+    }
+
+    /// [`Service::managed`], with the tags the Worker carries.
+    async fn current(
+        &self,
+        api: &Api,
+        may_write: impl Fn(&Evidence) -> bool,
+    ) -> Result<(Option<ScriptAttrs>, Vec<String>)> {
         match self.read(api).await? {
-            Some((attrs, evidence)) if may_write(&evidence) => Ok(Some(attrs)),
+            Some((attrs, evidence, tags)) if may_write(&evidence) => Ok((Some(attrs), tags)),
             Some(_) => Err(self.conflict()),
-            None => Ok(None),
+            None => Ok((None, Vec::new())),
         }
     }
 
-    fn carries_mark(&self, mark: &Mark) -> bool {
-        mark.instance.is_some() && mark.instance.as_deref() == self.owner.strip_prefix(OWNER_TAG)
+    /// The tags a write gives a Worker that carries `carried`: the four
+    /// `marks`, beside those that are not Spelter's, within Cloudflare's
+    /// ten; and whether the Spelter tags it carries differ from the marks.
+    fn tags(&self, carried: Vec<String>, marks: [String; 4]) -> Result<(Vec<String>, bool)> {
+        let (ours, mut tags): (Vec<_>, Vec<_>) =
+            (carried.into_iter()).partition(|tag| MARKS.iter().any(|mark| tag.starts_with(mark)));
+        let (name, theirs) = (&self.name, tags.len());
+        if let over @ 1.. = (theirs + marks.len()).saturating_sub(10) {
+            return Err(Error::conflict(format!(
+                "Worker {name} carries {theirs} tags that are not Spelter's, and Cloudflare allows ten with Spelter's four. Remove {over} of them"
+            )));
+        }
+        let differ = ours.len() != marks.len() || marks.iter().any(|mark| !ours.contains(mark));
+        tags.extend(marks);
+        Ok((tags, differ))
+    }
+
+    /// Writes `tags` on the Worker, as on one uploaded before Workers
+    /// carried all four marks. The write makes no new version.
+    async fn tag(&self, api: &Api, tags: &[String]) -> Result<()> {
+        let request = api.request(Method::PATCH, &self.worker_path());
+        let _: Value = api.send(request.json(&json!({"tags": tags}))).await?;
+        Ok(())
     }
 
     async fn parent(&self, api: &Api) -> Result<Parent> {
@@ -463,16 +490,19 @@ impl Service {
         Ok(Parent {
             kind: <WorkerScript as spelter::Resource>::TYPE.to_owned(),
             address: self.path(),
-            mark: owner_mark(tags.iter().flatten().map(String::as_str)),
+            mark: owner_mark(tags.iter().flatten()),
         })
     }
 
-    async fn read(&self, api: &Api) -> Result<Option<(ScriptAttrs, Evidence)>> {
+    async fn read(&self, api: &Api) -> Result<Option<(ScriptAttrs, Evidence, Vec<String>)>> {
         let Some(worker) = self.worker(api).await? else {
             return Ok(None);
         };
         let evidence = Evidence {
-            mark: owner_mark(worker.tags.iter().map(String::as_str)),
+            mark: Mark {
+                instance: owner_mark(&worker.tags).instance,
+                ..Mark::default()
+            },
             writes: Marks {
                 instance: true,
                 ..Marks::NONE
@@ -525,24 +555,50 @@ impl Service {
             workers_dev: worker.subdomain.enabled,
             preview_urls: worker.subdomain.previews_enabled,
         };
-        Ok(Some((attrs, evidence)))
+        Ok(Some((attrs, evidence, worker.tags)))
     }
 }
 
 pub(crate) const OWNER_TAG: &str = "spelter-owner-";
+/// The prefixes of a Worker's instance, stack, stage and resource ID tags.
+const MARKS: [&str; 4] = [OWNER_TAG, "spelter-stack-", "spelter-stage-", "spelter-id-"];
 
-pub(crate) fn owner_mark<'a>(tags: impl IntoIterator<Item = &'a str>) -> Mark {
-    let mut owners = tags
-        .into_iter()
-        .filter_map(|tag| tag.strip_prefix(OWNER_TAG));
-    let instance = match (owners.next(), owners.next()) {
-        (Some(instance), None) => Some(instance.to_owned()),
-        _ => None,
-    };
+/// Whether `mark` is the one the owner tag `owner` writes.
+fn carries(owner: &str, mark: &Mark) -> bool {
+    mark.instance.is_some() && mark.instance.as_deref() == owner.strip_prefix(OWNER_TAG)
+}
+
+/// The marks a Worker's tags carry. A mark whose tag appears twice has no
+/// value.
+pub(crate) fn owner_mark(tags: impl IntoIterator<Item = impl AsRef<str>> + Clone) -> Mark {
+    let [instance, stack, stage, id] = MARKS.map(|prefix| {
+        let mut values = (tags.clone().into_iter())
+            .filter_map(|tag| tag.as_ref().strip_prefix(prefix).map(str::to_owned));
+        values.next().filter(|_| values.next().is_none())
+    });
     Mark {
+        stack,
+        stage,
+        id,
         instance,
-        ..Mark::default()
+        written_by_spelter: false,
     }
+}
+
+async fn worker_record(api: &Api, path: &str) -> Result<Option<WorkerRecord>> {
+    match api.get(path).await {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        other => other.map(Some),
+    }
+}
+
+/// The tags on the Worker `script`, and none when there is no such Worker.
+pub(crate) async fn tags_of(api: &Api, account: &str, script: &str) -> Result<Vec<String>> {
+    let path = format!("/accounts/{account}/workers/workers/{script}");
+    Ok(worker_record(api, &path)
+        .await?
+        .map(|w| w.tags)
+        .unwrap_or_default())
 }
 
 #[derive(Deserialize)]
@@ -563,10 +619,16 @@ struct Version {
 
 #[derive(Deserialize)]
 struct WorkerRecord {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "nullable")]
     tags: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "nullable")]
     subdomain: Subdomain,
+}
+
+fn nullable<'de, D: serde::Deserializer<'de>, T: Deserialize<'de> + Default>(
+    found: D,
+) -> std::result::Result<T, D::Error> {
+    Ok(Option::deserialize(found)?.unwrap_or_default())
 }
 
 #[derive(Default, Deserialize)]
@@ -621,6 +683,7 @@ impl Provider<WorkerScript> for Cloudflare {
             }
             let public = props.workers_dev_subdomain.is_some();
             let digest = props.digest();
+            tags(req.identity)?;
             if let Some(prior) = req.prior
                 && prior.props.account_id == props.account_id
                 && prior.props.name == props.name
@@ -645,7 +708,7 @@ impl Provider<WorkerScript> for Cloudflare {
     async fn observe(&self, req: Observe<'_, WorkerScript>) -> Result<Option<Found<ScriptAttrs>>> {
         let service = req.props.service(req.identity);
         let found = service.read(self.api().await?).await?;
-        Ok(found.map(|(attrs, evidence)| Found::new(attrs, evidence)))
+        Ok(found.map(|(attrs, evidence, _)| Found::new(attrs, evidence)))
     }
 
     async fn apply(&self, req: Apply<'_, WorkerScript>) -> Result<ScriptAttrs> {
@@ -659,7 +722,8 @@ impl Provider<WorkerScript> for Cloudflare {
         }
         let public = p.workers_dev_subdomain.is_some();
         let may_write = |evidence: &Evidence| req.may_write(evidence);
-        let mut current = service.managed(api, may_write).await?;
+        let (mut current, carried) = service.current(api, may_write).await?;
+        let (marked, _) = service.tags(carried, tags(req.identity)?)?;
         if let Some(slot) = &self.publication {
             let permit = slot
                 .get()
@@ -690,7 +754,7 @@ impl Provider<WorkerScript> for Cloudflare {
             .is_none_or(|a| a.digest.as_ref() != Some(&digest))
         {
             let mut metadata = p.metadata();
-            metadata["tags"] = json!([service.owner]);
+            metadata["tags"] = json!(marked);
             metadata["annotations"] = json!({"workers/message":format!("spelter:{digest}")});
             let (form, assets) = p.upload_parts()?;
             if self.publication.is_none() && current.is_none() {
@@ -701,7 +765,7 @@ impl Provider<WorkerScript> for Cloudflare {
                 let _: Value = api
                     .send(api.request(Method::POST, &url).json(&json!({
                         "name": service.name,
-                        "tags": [service.owner],
+                        "tags": tags(req.identity)?,
                         "subdomain": {"enabled":false, "previews_enabled":false}
                     })))
                     .await?;

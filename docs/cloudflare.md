@@ -213,11 +213,30 @@ and the engine records that instance in state before it asks for the
 object, so an object found under exactly that name is this resource's. A
 domain is this stack's when it is the one recorded for it, or when it
 routes to the script its declaration names and that script carries the
-owner tag of a Worker this stage holds. Worker scripts carry that tag. A
-domain that routes to a Worker Spelter made for another stack or stage
-is never taken, with `--adopt` or without. One that routes to another
-Worker of this stack and stage, or to a Worker made by hand, is taken
-only with `--adopt`. A
+owner tag of a Worker this stage holds. Worker scripts carry that tag,
+`spelter-owner-<instance>`, with the marks every object Spelter can mark
+carries: `spelter-stack-<stack>`, `spelter-stage-<stage>` and
+`spelter-id-<id>`. A program adds no tags of its own. Every write keeps
+the tags a Worker carries without those prefixes and writes the four
+beside them; Cloudflare allows ten, so a write refuses a Worker that
+carries more than six others and says how many to remove. A tag holds at
+most 1024 bytes, so a plan refuses a Worker whose stack name, stage name
+or ID would make a longer one. A Worker
+deployed before Workers carried all four has only its owner tag. Run
+`cargo spelter deploy` to give it the rest: the plan shows an update that
+writes its stack, stage and ID tags, and when its code did not change the
+deploy writes only its tags. A Website's Worker
+gets its tags with its next upload, which its plan shows as an update. A
+Worker whose only Spelter tag is its owner tag, such as a Website's
+Worker before that upload or one kept on removal before the marks, which
+no deploy updates, is judged as it was before them: it is this stack and
+stage's when its `SPELTER_STAGE` binding names this stage and its script
+name is the one this stack gives its `SPELTER_FUNCTION` and owner. A
+domain that routes to a Worker with a Spelter tag is never taken, with
+`--adopt` or without, unless it is a Worker of this stack and stage: its
+tags mark it so, each once, even one renamed or kept on removal, or it is
+one from before the marks that is judged so. That one, or a
+Worker made by hand, is taken only with `--adopt`. A
 plan refuses to adopt a foreign `Worker`, `WorkerScript` or
 `CustomDomain`. Choose another script name or hostname, or have the owner
 remove the existing script or binding first. A Worker's `.adopt()` can
@@ -236,9 +255,8 @@ replaces it, even with one that delivers to the same script, the plan
 says that its recorded consumer is gone and requires `--adopt` to take
 the replacement over. A replacement that delivers to another Worker
 Spelter made is never taken, with `--adopt` or without. Spelter knows
-such a Worker by its owner tag. When the Worker also carries this stage
-and the script name this stack gives it, the plan names it and says what
-to write to move the queue. Deleting the old consumer leaves the
+such a Worker by its tags. When it is a Worker of this stack and stage,
+the plan names it by its ID and says what to write to move the queue. Deleting the old consumer leaves the
 replacement in place. Before deleting a Worker, the plan checks the
 [account’s queues](https://developers.cloudflare.com/api/queues/methods/list/)
 for consumers still delivering to it. If the plan leaves one in place,

@@ -29,10 +29,16 @@ fn a_worker_is_the_declared_one_only_by_its_single_owner_tag() {
     };
     let tagged = |tags: &[&str]| owner_mark(tags.iter().copied());
     let ours = service("spelter-owner-i1");
-    assert!(ours.carries_mark(&tagged(&["team-a", "spelter-owner-i1"])));
-    assert!(!ours.carries_mark(&tagged(&[])));
-    assert!(!ours.carries_mark(&tagged(&["spelter-owner-i1", "spelter-owner-i2"])));
-    assert!(!service("mine").carries_mark(&tagged(&[])));
+    assert!(carries(
+        &ours.owner,
+        &tagged(&["team-a", "spelter-owner-i1"])
+    ));
+    assert!(!carries(&ours.owner, &tagged(&[])));
+    assert!(!carries(
+        &ours.owner,
+        &tagged(&["spelter-owner-i1", "spelter-owner-i2"])
+    ));
+    assert!(!carries(&service("mine").owner, &tagged(&[])));
     let parent = |tags: &[&str]| Parent {
         kind: String::new(),
         address: String::new(),
@@ -48,6 +54,138 @@ fn a_worker_is_the_declared_one_only_by_its_single_owner_tag() {
     assert!(declares("spelter-owner-i1", &["spelter-owner-i1"]));
     assert!(!declares("spelter-owner-i1", &[]));
     assert!(!declares("mine", &[]));
+}
+
+#[test]
+fn a_workers_marks_are_read_from_single_tags() {
+    use resources::Remote;
+    let tags = [
+        "team-a",
+        "spelter-owner-i1",
+        "spelter-stack-web",
+        "spelter-stage-prod",
+        "spelter-id-Team/Api.v2",
+    ];
+    let mark = owner_mark(tags);
+    assert_eq!(
+        mark,
+        Mark {
+            stack: Some("web".into()),
+            stage: Some("prod".into()),
+            id: Some("Team/Api.v2".into()),
+            instance: Some("i1".into()),
+            written_by_spelter: false,
+        }
+    );
+    let doubled = owner_mark([
+        "spelter-owner-i1",
+        "spelter-owner-i1",
+        "spelter-stack-web",
+        "spelter-stack-shop",
+        "spelter-stage-prod",
+        "spelter-id-Api",
+        "spelter-id-Api",
+    ]);
+    assert_eq!(
+        doubled,
+        Mark {
+            stage: Some("prod".into()),
+            ..Mark::default()
+        }
+    );
+    let parent = Parent {
+        kind: String::new(),
+        address: String::new(),
+        mark,
+    };
+    let domain = |owner: &str| -> <crate::worker::Domain as spelter::Resource>::Props {
+        serde_json::from_value(json!({"hostname": HOST, "worker": "web-api", "owner": owner}))
+            .unwrap()
+    };
+    let declares = |owner| <crate::worker::Domain as Remote>::declares(&domain(owner), &parent);
+    assert!(declares("spelter-owner-i1"));
+    assert!(!declares("spelter-owner-i2"));
+}
+
+/// Leaves only the owner tag on the mock's Worker, as a build before the
+/// four marks wrote it, and gives the four it had.
+pub(super) fn owner_tag_only(cloud: &Mutex<Cloud>) -> Value {
+    let mut cloud = cloud.lock().unwrap();
+    let tags = &mut cloud.metadata.as_mut().unwrap()["tags"];
+    let marks = tags.clone();
+    let owner = marks.as_array().unwrap().iter();
+    *tags = json!(
+        owner
+            .filter(|tag| tag.as_str().unwrap().starts_with("spelter-owner-"))
+            .collect::<Vec<_>>()
+    );
+    marks
+}
+
+#[tokio::test]
+async fn planning_a_worker_script_reads_no_tags() {
+    let (_server, cloud, app) = fixture().await;
+    let opts = Options::stage("test");
+    assert!(app.deploy(&opts).await.is_err());
+    app.deploy(&opts).await.unwrap();
+    owner_tag_only(&cloud);
+    cloud.lock().unwrap().reads.clear();
+    assert!(app.plan(&opts).await.unwrap().is_noop());
+    assert!(cloud.lock().unwrap().reads.is_empty());
+    cloud.lock().unwrap().public_dev_url = true;
+    let mut forced = opts.clone();
+    forced.force = true;
+    let plan = app.plan(&forced).await.unwrap();
+    assert_eq!(
+        plan.change("Worker").unwrap().action,
+        spelter::Action::Update
+    );
+    assert!(!plan.to_string().contains("tags"), "{plan}");
+    let reads = cloud.lock().unwrap().reads.clone();
+    let workers = reads.iter().filter(|read| *read == "workers/demo").count();
+    assert_eq!(
+        workers, 2,
+        "the Worker's observation and its domain's: {reads:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_worker_script_with_only_its_owner_tag_keeps_it_when_nothing_is_uploaded() {
+    let (_server, cloud, app) = fixture().await;
+    let opts = Options::stage("test");
+    assert!(app.deploy(&opts).await.is_err());
+    app.deploy(&opts).await.unwrap();
+    owner_tag_only(&cloud);
+    let owner = cloud.lock().unwrap().metadata.as_ref().unwrap()["tags"].clone();
+    {
+        let mut cloud = cloud.lock().unwrap();
+        cloud.writes.clear();
+        cloud.public_dev_url = true;
+    }
+    app.repair(&opts).await.unwrap();
+    let cloud = cloud.lock().unwrap();
+    assert_eq!(cloud.writes, ["POST scripts/demo/subdomain"]);
+    assert_eq!(cloud.metadata.as_ref().unwrap()["tags"], owner);
+}
+
+#[tokio::test]
+async fn a_worker_script_is_made_and_uploaded_with_its_four_marks() {
+    let (_server, cloud, app) = fixture().await;
+    let opts = Options::stage("test");
+    let marks = |tags: &Value| {
+        let mut tags: Vec<String> = serde_json::from_value(tags.clone()).unwrap();
+        tags.sort();
+        assert!(tags[0].starts_with("spelter-id-Worker"), "{tags:?}");
+        assert!(tags[1].starts_with("spelter-owner-"), "{tags:?}");
+        assert_eq!(tags[2..], ["spelter-stack-web", "spelter-stage-test"]);
+        assert_eq!(tags.len(), 4);
+    };
+    cloud.lock().unwrap().lose_reservation_reply = true;
+    assert!(app.deploy(&opts).await.is_err());
+    marks(&cloud.lock().unwrap().metadata.as_ref().unwrap()["tags"]);
+    app.deploy(&opts).await.unwrap_err();
+    app.deploy(&opts).await.unwrap();
+    marks(&cloud.lock().unwrap().metadata.as_ref().unwrap()["tags"]);
 }
 
 #[tokio::test]
@@ -122,6 +260,7 @@ pub(super) struct Cloud {
     pub(super) expected_bindings: Option<Value>,
     log_events: Vec<Value>,
     pub(super) writes: Vec<String>,
+    reads: Vec<String>,
     take_name_during_upload: bool,
     lose_reservation_reply: bool,
     pub(super) public_dev_url: bool,
@@ -173,6 +312,8 @@ impl Cloud {
         }
         if method != "GET" {
             self.writes.push(format!("{method} {path}"));
+        } else {
+            self.reads.push(path.to_owned());
         }
         let auth = req.headers["authorization"].to_str().unwrap();
         if path == "assets/upload" {
@@ -237,6 +378,11 @@ impl Cloud {
                 }
                 self.metadata = Some(metadata);
                 ok(json!({}))
+            }
+            ("PATCH", "workers/demo") => {
+                let tags = req.body_json::<Value>().unwrap()["tags"].clone();
+                self.metadata.as_mut().unwrap()["tags"] = tags.clone();
+                ok(json!({"name": name, "tags": tags}))
             }
             ("GET", "workers/demo") => match &self.metadata {
                 Some(meta) => ok(json!({

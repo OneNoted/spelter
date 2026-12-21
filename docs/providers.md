@@ -239,8 +239,11 @@ combined limit. See [log tests](../crates/spelter/tests/logs.rs).
 
 Keep serialized properties compatible: use serde defaults for additive
 changes. Increment `version()` to reapply each object once after a provider
-change. Preserve physical identity. The next deploy records the new version;
-a program with an older provider refuses a stage a newer one saved. See the
+change. Preserve physical identity. Return from `upgrade(from)` what the
+new version writes on an object version `from` recorded; the plan prints
+it under that update, and otherwise says the update brings the object up
+to the new version. The next deploy records the new version; a program
+with an older provider refuses a stage a newer one saved. See the
 [upgrade and configuration tests](../crates/spelter/tests/providers.rs).
 
 Run the fixture against a disposable service first. For an existing

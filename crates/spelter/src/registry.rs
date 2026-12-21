@@ -236,6 +236,9 @@ impl<R: Resource> spelter_core::Provider for Typed<R> {
     fn version(&self) -> u32 {
         self.provider.version()
     }
+    fn upgrade(&self, from: u32) -> Option<String> {
+        self.provider.upgrade(from)
+    }
     fn stable_identity(&self, identity: Identity<'_>) -> Option<Json> {
         self.provider.stable_identity(identity)?.attrs.as_plain()
     }

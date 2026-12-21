@@ -7,7 +7,7 @@ use reqwest::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use spelter::{Artifact, Error, Evidence, Found, Identity, Result};
+use spelter::{Artifact, Error, Evidence, Found, Identity, Mark, Result};
 
 use super::{Cloudflare, Service};
 use crate::binding::{Allow, Binding, QUEUES_VAR, Secrets, queue_handlers};
@@ -21,70 +21,89 @@ pub(crate) fn owner_tag(identity: Identity<'_>) -> String {
     format!("{}{}", super::OWNER_TAG, identity.instance)
 }
 
-/// Whose a Worker is, by what the Worker itself carries.
+/// The tags Spelter writes on `identity`'s Worker: the stack, stage,
+/// resource ID and instance it marks every object with. Cloudflare takes
+/// a tag of at most 1024 bytes.
+pub(crate) fn tags(of: Identity<'_>) -> Result<[String; 4]> {
+    let marks = [of.instance, of.stack, of.stage, of.id];
+    let tags: [String; 4] = std::array::from_fn(|i| format!("{}{}", super::MARKS[i], marks[i]));
+    let names = ["instance", "stack name", "stage name", "ID"];
+    match tags.iter().zip(names).find(|(tag, _)| tag.len() > 1024) {
+        Some((tag, what)) => Err(Error::invalid(format!(
+            "the Worker's {what} tag would be {} bytes, and Cloudflare allows at most 1024. Choose a shorter {what}",
+            tag.len()
+        ))),
+        None => Ok(tags),
+    }
+}
+
+/// Whose a Worker is, by the marks its tags carry.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Whose {
     /// A Worker of this stack in this stage, by its ID in the program.
     ThisStage(String),
-    /// A Worker that Spelter made for another stack or stage.
+    /// A Worker with a Spelter mark that does not show it to be this
+    /// stack and stage's.
     Spelter,
-    /// A Worker that Spelter did not make, or no Worker at all.
+    /// A Worker that Spelter did not mark, or no Worker at all.
     NotSpelter,
 }
 
-/// Whose the Worker `script` is, for the stack and stage of `identity`. A
-/// Worker carries no stack, so one of this stack and stage is one that
-/// carries a single owner tag and this stage, and whose script name is the
-/// one this stack gives the Worker its ID and that tag name. Any other
-/// Worker with an owner tag is Spelter's for someone else.
-pub(crate) async fn whose(
-    api: &super::api::Api,
-    account: &str,
-    script: &str,
-    identity: Identity<'_>,
-) -> Result<Whose> {
-    let path = format!("/accounts/{account}/workers/workers/{script}");
-    let worker: Value = match api.get(&path).await {
-        Err(error) if error.kind() == spelter::ErrorKind::NotFound => {
-            return Ok(Whose::NotSpelter);
+impl Whose {
+    /// Whose the Worker `script` is, for the stack and stage of
+    /// `identity`. Only single marks of this stack and stage, with an
+    /// instance and an ID, show it to be this stage's. A Worker whose only
+    /// Spelter tag is its owner tag was made before the other three, and
+    /// is this stage's when its stage binding and the script name this
+    /// stack gives its `SPELTER_FUNCTION` and owner say so.
+    pub(crate) async fn of(
+        api: &super::api::Api,
+        account: &str,
+        script: &str,
+        identity: Identity<'_>,
+    ) -> Result<Whose> {
+        let tags = super::tags_of(api, account, script).await?;
+        let marked: Vec<&String> = (tags.iter())
+            .filter(|t| super::MARKS.iter().any(|m| t.starts_with(m)))
+            .collect();
+        if let [owner] = marked[..]
+            && let Some(instance) = owner.strip_prefix(super::OWNER_TAG)
+        {
+            let path = format!("/accounts/{account}/workers/workers/{script}/versions/latest");
+            let version: Value = api.get(&path).await?;
+            let text = |name: &str| {
+                let bindings = version["bindings"].as_array().into_iter().flatten();
+                let mut found = bindings.filter(|b| b["name"] == name && b["type"] == "plain_text");
+                found.next().and_then(|binding| binding["text"].as_str())
+            };
+            let (Some(stage), Some(id)) = (text("SPELTER_STAGE"), text("SPELTER_FUNCTION")) else {
+                return Ok(Whose::Spelter);
+            };
+            let named = script_name(Identity {
+                id,
+                instance,
+                naming_id: None,
+                ..identity
+            });
+            let ours = stage == identity.stage && named == script;
+            return Ok(if ours {
+                Whose::ThisStage(id.to_owned())
+            } else {
+                Whose::Spelter
+            });
         }
-        other => other?,
-    };
-    let tags: Vec<&str> = worker["tags"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .collect();
-    if !tags.iter().any(|tag| tag.starts_with(super::OWNER_TAG)) {
-        return Ok(Whose::NotSpelter);
+        Ok(match super::owner_mark(&tags) {
+            Mark {
+                stack: Some(stack),
+                stage: Some(stage),
+                id: Some(id),
+                instance: Some(_),
+                ..
+            } if stack == identity.stack && stage == identity.stage => Whose::ThisStage(id),
+            _ if marked.is_empty() => Whose::NotSpelter,
+            _ => Whose::Spelter,
+        })
     }
-    let Some(instance) = super::owner_mark(tags).instance else {
-        return Ok(Whose::Spelter);
-    };
-    let version: Value = api.get(&format!("{path}/versions/latest")).await?;
-    let text = |name: &str| {
-        version["bindings"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|binding| binding["name"] == name && binding["type"] == "plain_text")
-            .and_then(|binding| binding["text"].as_str())
-    };
-    let (Some(stage), Some(id)) = (text("SPELTER_STAGE"), text("SPELTER_FUNCTION")) else {
-        return Ok(Whose::Spelter);
-    };
-    let named = script_name(Identity {
-        id,
-        instance: &instance,
-        naming_id: None,
-        ..identity
-    });
-    Ok(if stage == identity.stage && named == script {
-        Whose::ThisStage(id.to_owned())
-    } else {
-        Whose::Spelter
-    })
 }
 
 fn service(identity: Identity<'_>, account: &str) -> Service {
@@ -210,7 +229,7 @@ impl Cloudflare {
         let account = self.account_id()?;
         let service = service(identity, &account);
         let api = self.api().await?;
-        let Some((script, evidence)) = service.read(api).await? else {
+        let Some((script, evidence, _)) = service.read(api).await? else {
             return Ok(None);
         };
         let attrs = WorkerAttrs {
@@ -245,8 +264,9 @@ impl Cloudflare {
         let service = service(identity, &account);
         let mut metadata = metadata(identity, props, allow, secrets)?;
         let digest = digest(&metadata, props);
-        let current = service.managed(api, &may_write).await?;
-        metadata["tags"] = json!([service.owner]);
+        let (current, carried) = service.current(api, &may_write).await?;
+        let (marked, retag) = service.tags(carried, tags(identity)?)?;
+        metadata["tags"] = json!(marked);
         metadata["annotations"] = json!({"workers/message": format!("spelter:{digest}")});
         let upload = async || {
             let form = modules(&props.module)?.part(
@@ -257,14 +277,15 @@ impl Cloudflare {
             api.send::<Value>(api.request(Method::PUT, &service.path()).multipart(form))
                 .await
         };
-        if current
+        let stale = current
             .as_ref()
             .is_none_or(|a| a.digest.as_ref() != Some(&digest))
-            || (given_changed && !secrets.is_empty())
-        {
+            || (given_changed && !secrets.is_empty());
+        if stale {
             upload().await?;
         }
-        if service.forget_secrets(api, &metadata["bindings"]).await? {
+        let forgot = service.forget_secrets(api, &metadata["bindings"]).await?;
+        if forgot {
             upload().await?;
         }
         let deployed = service
@@ -274,6 +295,9 @@ impl Cloudflare {
             .ok_or_else(|| {
                 Error::not_ready("waiting for Cloudflare to report the deployed Worker")
             })?;
+        if retag && !stale && !forgot {
+            service.tag(api, &marked).await?;
+        }
         if deployed.workers_dev != props.public || deployed.preview_urls {
             service.set_route(api, props.public).await?;
         }

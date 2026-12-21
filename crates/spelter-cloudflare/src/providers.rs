@@ -358,6 +358,16 @@ impl<B: Bindings<Worker>> Provider<Worker<B>> for Cloudflare {
         }
     }
 
+    fn version(&self) -> u32 {
+        u32::from(!self.is_local())
+    }
+
+    fn upgrade(&self, from: u32) -> Option<String> {
+        let tags =
+            "writes its stack, stage and ID tags, and uploads nothing when its code did not change";
+        (from == 0).then(|| tags.to_owned())
+    }
+
     fn physical_key(
         &self,
         identity: spelter::Identity<'_>,
@@ -373,6 +383,7 @@ impl<B: Bindings<Worker>> Provider<Worker<B>> for Cloudflare {
     async fn plan(&self, request: Planning<'_, Worker<B>>) -> Result<Forecast<Worker<B>>> {
         let owner = crate::remote::owner_tag(request.identity);
         if !self.is_local() {
+            crate::remote::tags(request.identity)?;
             let name = crate::remote::script_name(request.identity);
             let mut forecast = request
                 .forecast()
