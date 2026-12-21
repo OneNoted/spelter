@@ -164,7 +164,8 @@ pub struct On<W>(PhantomData<fn() -> W>);
 /// both names: `CHAT_ROOM`.
 ///
 /// With the `testing` feature, [`Objects::answering`] hands each request to a
-/// function, for a native test.
+/// function, and [`Objects::serving`] runs the class's own code, for a native
+/// test.
 pub struct Objects<C, H = Here> {
     namespace: Lookup,
     class: PhantomData<fn() -> (C, H)>,
@@ -173,10 +174,10 @@ pub struct Objects<C, H = Here> {
 enum Lookup {
     Live(::worker::ObjectNamespace),
     #[cfg(all(feature = "testing", not(spelter_function)))]
-    Answering(
-        Arc<dyn Fn(String, Request) -> LocalBoxFuture<'static, spelter::Result<Response>>>,
-        std::cell::Cell<u64>,
-    ),
+    Testing {
+        made: std::cell::Cell<u64>,
+        object: Box<dyn Fn(String) -> (Target, Calls)>,
+    },
 }
 
 fn reach(name: &str, class: &str) -> Grant<Worker, String> {
@@ -260,11 +261,30 @@ impl<C, H> Objects<C, H> {
         F: Fn(String, Request) -> Fut + 'static,
         Fut: Future<Output = spelter::Result<Response>> + 'static,
     {
+        let answer = Arc::new(answer);
+        Self::testing(move |id| {
+            let answer = answer.clone();
+            let target = Target::Answering(Arc::new(move |request| {
+                Box::pin(answer(id.clone(), request))
+            }));
+            let calls = Calls::Answering(Arc::new(|_, _| {
+                Box::pin(async {
+                    Err(spelter::Error::invalid(
+                        "objects from Objects::answering answer only requests: make them with Objects::serving to answer calls",
+                    ))
+                })
+            }));
+            (target, calls)
+        })
+    }
+
+    #[cfg(all(feature = "testing", not(spelter_function)))]
+    fn testing(object: impl Fn(String) -> (Target, Calls) + 'static) -> Self {
         Objects {
-            namespace: Lookup::Answering(
-                Arc::new(move |id, request| Box::pin(answer(id, request))),
-                std::cell::Cell::new(0),
-            ),
+            namespace: Lookup::Testing {
+                made: std::cell::Cell::new(0),
+                object: Box::new(object),
+            },
             class: PhantomData,
         }
     }
@@ -305,7 +325,7 @@ impl<C, H> Objects<C, H> {
                 })
             }
             #[cfg(all(feature = "testing", not(spelter_function)))]
-            Lookup::Answering(answer, made) => {
+            Lookup::Testing { made, object } => {
                 let id = _given.map_or_else(
                     || {
                         made.set(made.get() + 1);
@@ -313,23 +333,44 @@ impl<C, H> Objects<C, H> {
                     },
                     str::to_owned,
                 );
-                let (answer, object) = (answer.clone(), id.clone());
+                let (target, calls) = object(id.clone());
                 Ok(Stub {
                     id,
-                    target: Target::Answering(Arc::new(move |request| {
-                        answer(object.clone(), request)
-                    })),
-                    calls: Calls::Answering(Arc::new(|_, _| {
-                        Box::pin(async {
-                            Err(spelter::Error::invalid(
-                                "objects from Objects::answering answer only requests: make them with Objects::serving to answer calls",
-                            ))
-                        })
-                    })),
+                    target,
+                    calls,
                     class: PhantomData,
                 })
             }
         }
+    }
+}
+
+impl<C: Object, H> Objects<C, H> {
+    /// Objects that run the class's own code in a native test, each made
+    /// with `make` from its ID on first use and kept. A call goes through
+    /// the same encoding as on Cloudflare.
+    #[cfg(all(feature = "testing", not(spelter_function)))]
+    pub fn serving(given: C::Given, make: impl Fn(&str) -> C + 'static) -> Self {
+        let given = Rc::new(given);
+        let objects = std::cell::RefCell::new(std::collections::HashMap::new());
+        Self::testing(move |id| {
+            let mut objects = objects.borrow_mut();
+            let object = objects.entry(id.clone()).or_insert_with(|| {
+                let object = make(&id);
+                let given = given.clone();
+                Rc::new(Live::<C> { given, object }) as Rc<dyn Running>
+            });
+            let (fetching, calling) = (object.clone(), object.clone());
+            let target = Target::Answering(Arc::new(move |request| {
+                let object = fetching.clone();
+                Box::pin(async move { object.fetch(request).await })
+            }));
+            let calls = Calls::Answering(Arc::new(move |name, arguments| {
+                let object = calling.clone();
+                Box::pin(async move { Ok(object.call(name.to_owned(), arguments).await) })
+            }));
+            (target, calls)
+        })
     }
 }
 
@@ -866,6 +907,63 @@ mod deploy {
 #[cfg(all(test, feature = "testing"))]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+
+    struct Counter {
+        name: String,
+        count: Cell<u64>,
+    }
+
+    #[object]
+    impl Object for Counter {
+        const CLASS: &'static str = "Counter";
+        type Given = ();
+
+        async fn start(_: State, _: &()) -> spelter::Result<Self> {
+            Err(spelter::Error::msg("a native test makes its own counters"))
+        }
+
+        async fn fetch(&self, _: &(), _: Request) -> spelter::Result<Response> {
+            Ok(Response::ok(self.name.clone()))
+        }
+
+        #[call]
+        async fn add(&self, _: &(), n: u64) -> spelter::Result<u64> {
+            self.count.set(self.count.get() + n);
+            Ok(self.count.get())
+        }
+
+        #[call]
+        async fn refuse(&self, _: &()) -> spelter::Result<()> {
+            Err(spelter::Error::conflict("the counter is full"))
+        }
+    }
+
+    #[tokio::test]
+    async fn serving_objects_answer_calls_and_requests_with_one_object_per_name() {
+        let counters = Objects::<Counter>::serving((), |id| Counter {
+            name: id.to_owned(),
+            count: Cell::new(0),
+        });
+        let one = counters.named("one").unwrap();
+        assert_eq!(one.add(2).await.unwrap(), 2);
+        assert_eq!(counters.named("one").unwrap().add(3).await.unwrap(), 5);
+        assert_eq!(counters.named("two").unwrap().add(1).await.unwrap(), 1);
+        let (first, second) = (counters.unique().unwrap(), counters.unique().unwrap());
+        assert_ne!(first.id(), second.id());
+        assert_eq!(
+            counters.with_id(first.id()).unwrap().add(4).await.unwrap(),
+            4
+        );
+        let refused = one.refuse().await.unwrap_err();
+        assert_eq!(refused.kind(), spelter::ErrorKind::Conflict);
+        assert_eq!(refused.to_string(), "the counter is full");
+        let answered = one.fetch(Request::get("/")).await.unwrap();
+        assert_eq!(answered.text_body().await.unwrap(), "one");
+        let answering = Objects::<Counter>::answering(|_, _| async { Ok(Response::ok("")) });
+        let refused = answering.named("one").unwrap().add(1).await.unwrap_err();
+        assert_eq!(refused.kind(), spelter::ErrorKind::Invalid);
+    }
 
     #[test]
     fn a_reply_reads_back_as_the_answer_or_the_error_with_its_kind() {
