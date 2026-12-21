@@ -904,12 +904,10 @@ impl<'e> Engine<'e> {
         generations: &Generations,
     ) -> Result<Settled> {
         let diff = diff(row.current().inputs(), veiled);
-        let declared = self.options.repair.is_none();
         let mut interrupted = row.status() == Status::Pending(Step::Update)
-            || declared
-                && (row.current().secret_inputs() != &resource.secret_inputs()
-                    || row.current().permission_text()
-                        != &crate::inspection::joined_in_permissions(resource));
+            || row.current().secret_inputs() != &resource.secret_inputs()
+            || row.current().permission_text()
+                != &crate::inspection::joined_in_permissions(resource);
         if diff.is_empty() && row.current().access().is_some() {
             let requested = crate::inspection::confirmed(provider, identity, row.current())?;
             interrupted |=

@@ -41,7 +41,6 @@ struct Rows<'a> {
     named: BTreeMap<(String, String), Vec<Going>>,
     lost: BTreeSet<(Going, String)>,
     links: BTreeMap<String, Vec<spelter_core::InputLink>>,
-    secret_inputs: BTreeMap<String, BTreeSet<spelter_core::SecretUse>>,
 }
 
 fn shown(changes: &[Change]) -> BTreeSet<Going> {
@@ -287,11 +286,8 @@ impl Rows<'_> {
     fn recorded(&self, resource: &Resource) -> spelter_core::Recorded {
         spelter_core::Recorded {
             links: self.links[&resource.id].clone(),
-            secret_inputs: self.secret_inputs[&resource.id].clone(),
-            permission_text: self.engine.options.repair.as_ref().map_or_else(
-                || crate::inspection::joined_in_permissions(resource),
-                |repair| repair.current(&resource.id).permission_text().clone(),
-            ),
+            secret_inputs: resource.secret_inputs(),
+            permission_text: crate::inspection::joined_in_permissions(resource),
             destination: self
                 .claims
                 .borrow()
@@ -680,19 +676,6 @@ impl Engine<'_> {
             forgotten: forgotten(&planned),
             named: named(&planned),
             lost: lost(&planned),
-            secret_inputs: document
-                .resources
-                .iter()
-                .map(|r| {
-                    (
-                        r.id.clone(),
-                        self.options.repair.as_ref().map_or_else(
-                            || r.secret_inputs(),
-                            |repair| repair.current(&r.id).secret_inputs().clone(),
-                        ),
-                    )
-                })
-                .collect(),
             links: document
                 .resources
                 .iter()

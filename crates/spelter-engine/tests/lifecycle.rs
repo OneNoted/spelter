@@ -2665,15 +2665,7 @@ fn repair_distinguishes_an_owned_update_from_a_missing_generation() {
     let app = document(json!([widget("Main", json!({"name":"main","size":3}))]));
     world.deploy(&app).unwrap();
     let original = world.row("Main").unwrap();
-    let mut saved = json!(&original);
-    saved["current"]["permission_text"] = json!({"/given/token/allow": "Bearer <secret TOKEN>"});
-    let row = serde_json::from_value(saved).unwrap();
-    block_on(
-        block_on(world.state.lock("test", "unit"))
-            .unwrap()
-            .put(&row),
-    )
-    .unwrap();
+    let row = original.clone();
     world.cloud.state().widgets.get_mut("main").unwrap().size = 8;
     block_on(world.engine().repair("test", "unit")).unwrap();
     assert_eq!(

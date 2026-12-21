@@ -628,6 +628,21 @@ fn a_computed_input_whose_source_comes_back_different_is_left_to_a_deploy() {
     assert!(world.plan(&app).unwrap().is_noop());
 }
 
+/// Seal every secret in `value` under the first scheme, which state reads
+/// back as null.
+fn first_scheme(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            if let Some(Value::String(seal)) = map.get_mut("$sealed") {
+                *seal = "v1:legacy".into();
+            }
+            map.values_mut().for_each(first_scheme);
+        }
+        Value::Array(items) => items.iter_mut().for_each(first_scheme),
+        _ => {}
+    }
+}
+
 #[test]
 fn a_secret_sealed_under_the_first_scheme_is_refused_before_any_write() {
     let world = World::keyed();
@@ -641,18 +656,6 @@ fn a_secret_sealed_under_the_first_scheme_is_refused_before_any_write() {
         world.cloud.get("main").unwrap().token.as_deref(),
         Some("never-print")
     );
-    fn first_scheme(value: &mut Value) {
-        match value {
-            Value::Object(map) => {
-                if let Some(Value::String(seal)) = map.get_mut("$sealed") {
-                    *seal = "v1:legacy".into();
-                }
-                map.values_mut().for_each(first_scheme);
-            }
-            Value::Array(items) => items.iter_mut().for_each(first_scheme),
-            _ => {}
-        }
-    }
     let mut row = serde_json::to_value(world.row("Main").unwrap()).unwrap();
     first_scheme(&mut row);
     let row: Row = serde_json::from_value(row).unwrap();
@@ -713,4 +716,40 @@ fn the_recorded_values_of_other_rows_reach_a_repaired_consumer_unchanged() {
             .all(|row| row.status() == spelter_core::Status::Live)
     );
     assert!(world.plan(&app).unwrap().is_noop());
+}
+
+#[test]
+fn a_secret_joined_into_permissions_under_the_first_scheme_is_refused_before_any_write() {
+    let world = World::keyed();
+    world.secret("TOKEN", "never-print");
+    let app = document(json!([{
+        "id": "Main",
+        "type": "Test.Widget",
+        "props": { "name": "main", "size": 3 },
+        "given": { "token": {
+            "capability": "Test.Token",
+            "on": [],
+            "wiring": "AUTH",
+            "allow": [{ "auth": { "$concat": ["Bearer ", { "$secret": "TOKEN" }] } }],
+        } },
+    }]));
+    world.deploy(&app).unwrap();
+    let mut row = serde_json::to_value(world.row("Main").unwrap()).unwrap();
+    first_scheme(&mut row);
+    row["current"]["secret_inputs"] = json!([]);
+    let row: Row = serde_json::from_value(row).unwrap();
+    assert!(row.current().secret_inputs().is_empty());
+    assert!(!row.current().permission_text().is_empty());
+    put(&world, &row);
+    resize(&world, "main", 8);
+    world.cloud.clear_log();
+    let before = snapshot(&world);
+
+    let error = repair(&world).unwrap_err().to_string();
+    assert!(
+        error.contains("Main requires a secret that state only fingerprints"),
+        "{error}"
+    );
+    assert_eq!(snapshot(&world), before);
+    assert!(world.cloud.log().is_empty(), "{:?}", world.cloud.log());
 }

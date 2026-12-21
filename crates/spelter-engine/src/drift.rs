@@ -100,8 +100,8 @@ fn classify(row: &Row, standing: &Standing) -> Drift {
 
 /// The inputs `current` recorded, where state holds every value. A secret
 /// is held only as a fingerprint, and one sealed under the first scheme
-/// reads back as null, so a generation that records a secret use is
-/// refused even where its inputs show none.
+/// reads back as null, so a generation that records a secret use or text a
+/// secret was joined into is refused even where its inputs show none.
 fn recover(
     current: &spelter_core::Generation,
     id: &str,
@@ -113,7 +113,7 @@ fn recover(
             advise(&crate::Advice::Force { supply: true })
         ))
     };
-    if !current.secret_inputs().is_empty() {
+    if !current.secret_inputs().is_empty() || !current.permission_text().is_empty() {
         return Err(refused());
     }
     current.inputs().try_map(&mut |_| Err(refused()))
@@ -457,10 +457,6 @@ fn place(tree: &mut Partial, path: &[String], value: Partial) {
 impl Repair {
     pub(crate) fn rows(&self) -> &BTreeMap<String, Row> {
         &self.0.rows
-    }
-
-    pub(crate) fn current(&self, id: &str) -> &spelter_core::Generation {
-        self.0.rows[id].current()
     }
 
     /// The attributes `resource` reads, as a repair shows them: each input
