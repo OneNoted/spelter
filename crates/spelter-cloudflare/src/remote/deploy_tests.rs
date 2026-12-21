@@ -3302,6 +3302,18 @@ mod durable_objects {
 
     pub struct Room;
     pub struct Hall;
+    pub struct Lobby;
+
+    impl Object for Lobby {
+        const CLASS: &'static str = "Lobby";
+        type Given = ChatDeps;
+        async fn start(_: State, _: &ChatDeps) -> spelter::Result<Self> {
+            Ok(Lobby)
+        }
+        async fn fetch(&self, _: &ChatDeps, _: Request) -> spelter::Result<Response> {
+            Ok(Response::ok("lobby"))
+        }
+    }
 
     impl Object for Room {
         const CLASS: &'static str = "Room";
@@ -3511,6 +3523,44 @@ mod durable_objects {
     }
 
     #[tokio::test]
+    async fn a_class_renamed_into_one_the_worker_has_is_refused_and_one_from_nothing_is_made() {
+        let (server, account) = simulator::account().await;
+        let state = MemoryState::new();
+        let options = Options::stage("prod");
+        let fresh = || {
+            app(&server, &state, |cx| {
+                let chat = Worker::new("Chat").handler(chat).hosts::<Room>();
+                cx.add(chat.hosts::<Lobby>().class_renamed_from("Gone"));
+            })
+        };
+        let plan = built(fresh().plan(&options)).await.unwrap();
+        let made = "\n    makes the Durable Object class Lobby, stored in SQLite\n";
+        assert!(plan.to_string().contains(made), "{plan}");
+        built(fresh().deploy(&options)).await.unwrap();
+        assert_eq!(
+            uploaded(&account, "web-chat-prod-")["exports"],
+            serde_json::json!({
+                "Lobby": {"type": "durable-object", "storage": "sqlite"},
+                "Room": {"type": "durable-object", "storage": "sqlite"}
+            })
+        );
+        let before = account.lock().unwrap().writes.len();
+        let occupied = app(&server, &state, |cx| {
+            let chat = Worker::new("Chat").handler(chat).hosts::<Room>();
+            cx.add(chat.class_renamed_from("Lobby").destroy());
+        });
+        let refused = built(occupied.plan(&options))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains("the Durable Object class Room cannot take the objects of Lobby, since this Worker already has a class Room with objects of its own: rename Lobby to a class the Worker does not have, or drop .class_renamed_from(\"Lobby\") to delete Lobby"),
+            "{refused}"
+        );
+        assert_eq!(account.lock().unwrap().writes.len(), before);
+    }
+
+    #[tokio::test]
     async fn a_class_or_its_worker_goes_with_its_storage_only_on_the_programs_word() {
         let storage = "the storage of every object of the Durable Object class Room";
         for whole in [false, true] {
@@ -3596,6 +3646,21 @@ mod durable_objects {
                     cx.add(chat.class_renamed_from("Room"));
                 }),
                 "class_renamed_from(\"Room\") follows the .hosts() of the class that was Room",
+            ),
+            (
+                app(&server, &MemoryState::new(), |cx| {
+                    let chat = Worker::new("Chat").handler(chat).hosts::<Room>();
+                    let chat = chat.class_renamed_from("Old").hosts::<Lobby>();
+                    cx.add(chat.class_renamed_from("Old"));
+                }),
+                "the Durable Object classes Room and Lobby are both renamed from Old, and only one can keep its objects: keep .class_renamed_from(\"Old\") on one of them",
+            ),
+            (
+                app(&server, &MemoryState::new(), |cx| {
+                    let chat = Worker::new("Chat").handler(chat).hosts::<Room>();
+                    cx.add(chat.class_renamed_from("Old").class_renamed_from("Older"));
+                }),
+                "the Durable Object class Room is renamed from both Old and Older, and a class keeps the objects of one: keep one .class_renamed_from() after its .hosts()",
             ),
         ];
         for (app, says) in refusals {

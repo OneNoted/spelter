@@ -468,12 +468,25 @@ mod deploy {
                 ));
             }
         }
-        for (class, previous) in renamed {
+        for (index, (class, previous)) in renamed.iter().enumerate() {
             let Some(class) = class else {
                 return Some(format!(
                     "class_renamed_from({previous:?}) follows the .hosts() of the class that was {previous}"
                 ));
             };
+            for (other, before) in &renamed[..index] {
+                let other = other.as_deref().unwrap_or_default();
+                if other == class {
+                    return Some(format!(
+                        "the Durable Object class {class} is renamed from both {before} and {previous}, and a class keeps the objects of one: keep one .class_renamed_from() after its .hosts()"
+                    ));
+                }
+                if before == previous {
+                    return Some(format!(
+                        "the Durable Object classes {other} and {class} are both renamed from {previous}, and only one can keep its objects: keep .class_renamed_from({previous:?}) on one of them"
+                    ));
+                }
+            }
             if previous.contains('/') {
                 return Some(format!(
                     "moving a Durable Object class between Workers is not supported yet: {class} cannot take the objects of {previous}; keep the class on the Worker that hosts it"
@@ -486,6 +499,17 @@ mod deploy {
             }
         }
         None
+    }
+
+    /// Why a rename cannot be deployed over `prior`: a class this Worker
+    /// already has cannot take the objects of another.
+    pub(crate) fn occupied(props: &WorkerProps, prior: Option<&WorkerProps>) -> Option<String> {
+        let had: &[String] = prior.map_or(&[], |prior| &prior.classes);
+        let (class, previous) = (props.renamed_classes.iter())
+            .find(|(class, previous)| had.contains(class) && had.contains(previous))?;
+        Some(format!(
+            "the Durable Object class {class} cannot take the objects of {previous}, since this Worker already has a class {class} with objects of its own: rename {previous} to a class the Worker does not have, or drop .class_renamed_from({previous:?}) to delete {previous}"
+        ))
     }
 
     /// The [declarative exports](https://developers.cloudflare.com/durable-objects/reference/durable-objects-migrations/#the-declarative-exports-field)

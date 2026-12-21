@@ -396,6 +396,9 @@ impl<B: Bindings<Worker>> Provider<Worker<B>> for Cloudflare {
                 .unknown(|w| &w.version);
             if let Some(props) = request.props {
                 let prior = request.prior.map(|prior| prior.props);
+                if let Some(occupied) = crate::durable::occupied(props, prior) {
+                    return Err(Error::invalid(occupied));
+                }
                 for note in crate::durable::notes(props, prior) {
                     forecast = forecast.note(note);
                 }
