@@ -21,6 +21,17 @@ pub(crate) fn owner_tag(identity: Identity<'_>) -> String {
     format!("{}{}", super::OWNER_TAG, identity.instance)
 }
 
+/// The tags Spelter writes on `identity`'s Worker: the stack, stage,
+/// resource ID and instance it marks every object with.
+pub(crate) fn tags(identity: Identity<'_>) -> [String; 4] {
+    [
+        owner_tag(identity),
+        format!("{}{}", super::STACK_TAG, identity.stack),
+        format!("{}{}", super::STAGE_TAG, identity.stage),
+        format!("{}{}", super::ID_TAG, identity.id),
+    ]
+}
+
 /// Whose a Worker is, by what the Worker itself carries.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Whose {
@@ -246,7 +257,7 @@ impl Cloudflare {
         let mut metadata = metadata(identity, props, allow, secrets)?;
         let digest = digest(&metadata, props);
         let current = service.managed(api, &may_write).await?;
-        metadata["tags"] = json!([service.owner]);
+        metadata["tags"] = json!(tags(identity));
         metadata["annotations"] = json!({"workers/message": format!("spelter:{digest}")});
         let upload = async || {
             let form = modules(&props.module)?.part(

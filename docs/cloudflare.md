@@ -213,7 +213,10 @@ and the engine records that instance in state before it asks for the
 object, so an object found under exactly that name is this resource's. A
 domain is this stack's when it is the one recorded for it, or when it
 routes to the script its declaration names and that script carries the
-owner tag of a Worker this stage holds. Worker scripts carry that tag. A
+owner tag of a Worker this stage holds. Worker scripts carry that tag,
+`spelter-owner-<instance>`, with the marks every object Spelter can mark
+carries: `spelter-stack-<stack>`, `spelter-stage-<stage>` and
+`spelter-id-<id>`. A program adds no tags of its own. A
 domain that routes to a Worker Spelter made for another stack or stage
 is never taken, with `--adopt` or without. One that routes to another
 Worker of this stack and stage, or to a Worker made by hand, is taken

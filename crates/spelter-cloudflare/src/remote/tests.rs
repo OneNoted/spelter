@@ -50,6 +50,77 @@ fn a_worker_is_the_declared_one_only_by_its_single_owner_tag() {
     assert!(!declares("mine", &[]));
 }
 
+#[test]
+fn a_workers_marks_are_read_from_single_tags() {
+    use resources::Remote;
+    let tags = [
+        "team-a",
+        "spelter-owner-i1",
+        "spelter-stack-web",
+        "spelter-stage-prod",
+        "spelter-id-Team/Api.v2",
+    ];
+    let mark = owner_mark(tags);
+    assert_eq!(
+        mark,
+        Mark {
+            stack: Some("web".into()),
+            stage: Some("prod".into()),
+            id: Some("Team/Api.v2".into()),
+            instance: Some("i1".into()),
+            written_by_spelter: false,
+        }
+    );
+    let doubled = owner_mark([
+        "spelter-owner-i1",
+        "spelter-owner-i1",
+        "spelter-stack-web",
+        "spelter-stack-shop",
+        "spelter-stage-prod",
+        "spelter-id-Api",
+        "spelter-id-Api",
+    ]);
+    assert_eq!(
+        doubled,
+        Mark {
+            stage: Some("prod".into()),
+            ..Mark::default()
+        }
+    );
+    let parent = Parent {
+        kind: String::new(),
+        address: String::new(),
+        mark,
+    };
+    let domain = |owner: &str| -> <crate::worker::Domain as spelter::Resource>::Props {
+        serde_json::from_value(json!({"hostname": HOST, "worker": "web-api", "owner": owner}))
+            .unwrap()
+    };
+    let declares = |owner| <crate::worker::Domain as Remote>::declares(&domain(owner), &parent);
+    assert!(declares("spelter-owner-i1"));
+    assert!(!declares("spelter-owner-i2"));
+}
+
+#[tokio::test]
+async fn a_worker_script_is_made_and_uploaded_with_its_four_marks() {
+    let (_server, cloud, app) = fixture().await;
+    let opts = Options::stage("test");
+    let marks = |tags: &Value| {
+        let mut tags: Vec<String> = serde_json::from_value(tags.clone()).unwrap();
+        tags.sort();
+        assert!(tags[0].starts_with("spelter-id-Worker"), "{tags:?}");
+        assert!(tags[1].starts_with("spelter-owner-"), "{tags:?}");
+        assert_eq!(tags[2..], ["spelter-stack-web", "spelter-stage-test"]);
+        assert_eq!(tags.len(), 4);
+    };
+    cloud.lock().unwrap().lose_reservation_reply = true;
+    assert!(app.deploy(&opts).await.is_err());
+    marks(&cloud.lock().unwrap().metadata.as_ref().unwrap()["tags"]);
+    app.deploy(&opts).await.unwrap_err();
+    app.deploy(&opts).await.unwrap();
+    marks(&cloud.lock().unwrap().metadata.as_ref().unwrap()["tags"]);
+}
+
 #[tokio::test]
 async fn token_status_checks_only_the_selected_scope_and_projects_public_fields() {
     use wiremock::matchers::{header, path};

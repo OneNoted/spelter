@@ -33,7 +33,7 @@ pub use domain::*;
 pub(crate) use resources::{Remote, find_search_instance, find_secret};
 use website::Permit;
 pub use website::{Release, Website};
-pub(crate) use worker::{owner_tag, script_name, service_name};
+pub(crate) use worker::{owner_tag, script_name, service_name, tags};
 pub use zone::Zone;
 
 /// The managed target of a domain. The version can change without moving the domain.
@@ -472,7 +472,10 @@ impl Service {
             return Ok(None);
         };
         let evidence = Evidence {
-            mark: owner_mark(worker.tags.iter().map(String::as_str)),
+            mark: Mark {
+                instance: owner_mark(worker.tags.iter().map(String::as_str)).instance,
+                ..Mark::default()
+            },
             writes: Marks {
                 instance: true,
                 ..Marks::NONE
@@ -530,18 +533,29 @@ impl Service {
 }
 
 pub(crate) const OWNER_TAG: &str = "spelter-owner-";
+const STACK_TAG: &str = "spelter-stack-";
+const STAGE_TAG: &str = "spelter-stage-";
+const ID_TAG: &str = "spelter-id-";
 
-pub(crate) fn owner_mark<'a>(tags: impl IntoIterator<Item = &'a str>) -> Mark {
-    let mut owners = tags
-        .into_iter()
-        .filter_map(|tag| tag.strip_prefix(OWNER_TAG));
-    let instance = match (owners.next(), owners.next()) {
-        (Some(instance), None) => Some(instance.to_owned()),
-        _ => None,
+/// The marks a Worker's tags carry. A mark whose tag appears twice has no
+/// value.
+pub(crate) fn owner_mark<'a>(tags: impl IntoIterator<Item = &'a str> + Clone) -> Mark {
+    let single = |prefix: &str| {
+        let mut values = tags
+            .clone()
+            .into_iter()
+            .filter_map(|tag| tag.strip_prefix(prefix));
+        match (values.next(), values.next()) {
+            (Some(value), None) => Some(value.to_owned()),
+            _ => None,
+        }
     };
     Mark {
-        instance,
-        ..Mark::default()
+        stack: single(STACK_TAG),
+        stage: single(STAGE_TAG),
+        id: single(ID_TAG),
+        instance: single(OWNER_TAG),
+        written_by_spelter: false,
     }
 }
 
@@ -690,7 +704,7 @@ impl Provider<WorkerScript> for Cloudflare {
             .is_none_or(|a| a.digest.as_ref() != Some(&digest))
         {
             let mut metadata = p.metadata();
-            metadata["tags"] = json!([service.owner]);
+            metadata["tags"] = json!(tags(req.identity));
             metadata["annotations"] = json!({"workers/message":format!("spelter:{digest}")});
             let (form, assets) = p.upload_parts()?;
             if self.publication.is_none() && current.is_none() {
@@ -701,7 +715,7 @@ impl Provider<WorkerScript> for Cloudflare {
                 let _: Value = api
                     .send(api.request(Method::POST, &url).json(&json!({
                         "name": service.name,
-                        "tags": [service.owner],
+                        "tags": tags(req.identity),
                         "subdomain": {"enabled":false, "previews_enabled":false}
                     })))
                     .await?;

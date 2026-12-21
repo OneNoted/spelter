@@ -336,6 +336,23 @@ mod consumers {
     use std::future::Future;
 
     #[tokio::test]
+    async fn a_worker_is_uploaded_with_its_four_marks() {
+        let (server, account) = simulator::account().await;
+        let app = app(&server, &MemoryState::new(), |cx| {
+            cx.scope("team").add(Worker::new("Api").handler(jobs));
+        });
+        prebuilt(app.deploy(&Options::stage("prod"))).await.unwrap();
+        let account = account.lock().unwrap();
+        let script = account.scripts.values().next().unwrap();
+        let mut tags: Vec<String> =
+            serde_json::from_value(script.metadata["tags"].clone()).unwrap();
+        tags.sort();
+        assert_eq!(tags[0], "spelter-id-team/Api");
+        assert!(tags[1].starts_with("spelter-owner-"), "{tags:?}");
+        assert_eq!(tags[2..], ["spelter-stack-web", "spelter-stage-prod"]);
+    }
+
+    #[tokio::test]
     async fn saved_destroy_allows_a_delivery_that_already_ended() {
         let (server, account) = simulator::account().await;
         let app = app(&server, &MemoryState::new(), |cx| {

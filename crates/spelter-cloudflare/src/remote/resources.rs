@@ -1179,7 +1179,8 @@ impl Remote for Domain {
     }
 
     fn declares(props: &Self::Props, parent: &Parent) -> bool {
-        parent.mark.instance.is_some() && parent.mark == super::owner_mark([props.owner.as_str()])
+        parent.mark.instance.is_some()
+            && parent.mark.instance.as_deref() == props.owner.strip_prefix(super::OWNER_TAG)
     }
 
     fn found_name(attrs: &DomainAttrs) -> &str {
