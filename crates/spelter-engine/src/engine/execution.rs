@@ -1,7 +1,7 @@
 use super::admit::More;
 use super::{
     Amendment, Approver, Claims, Deployment, Engine, Event, Planned, approval, interrupted,
-    known_inputs, naming_id, walk,
+    naming_id, walk,
 };
 use crate::graph::{Graph, Reservations};
 use crate::plan::{Action, Change, Decided, Disposition, Going, Plan};
@@ -29,7 +29,6 @@ struct CyclePlan<'a> {
 }
 
 struct Rows<'a> {
-    repair: Option<&'a BTreeMap<String, Row>>,
     writer: &'a dyn spelter_core::StateWriter,
     ledger: &'a approval::Ledger,
     engine: &'a Engine<'a>,
@@ -42,7 +41,6 @@ struct Rows<'a> {
     named: BTreeMap<(String, String), Vec<Going>>,
     lost: BTreeSet<(Going, String)>,
     links: BTreeMap<String, Vec<spelter_core::InputLink>>,
-    secret_inputs: BTreeMap<String, BTreeSet<spelter_core::SecretUse>>,
 }
 
 fn shown(changes: &[Change]) -> BTreeSet<Going> {
@@ -288,11 +286,8 @@ impl Rows<'_> {
     fn recorded(&self, resource: &Resource) -> spelter_core::Recorded {
         spelter_core::Recorded {
             links: self.links[&resource.id].clone(),
-            secret_inputs: self.secret_inputs[&resource.id].clone(),
-            permission_text: self.repair.map_or_else(
-                || crate::inspection::joined_in_permissions(resource),
-                |rows| rows[&resource.id].current().permission_text().clone(),
-            ),
+            secret_inputs: resource.secret_inputs(),
+            permission_text: crate::inspection::joined_in_permissions(resource),
             destination: self
                 .claims
                 .borrow()
@@ -302,13 +297,15 @@ impl Rows<'_> {
     }
 
     async fn record(&self, id: &str, transition: Transition) -> Result<Option<Row>> {
-        if let Some(before) = self.repair
+        if let Some(repair) = &self.engine.options.repair
             && let Transition::Confirm { attrs, .. } = &transition
         {
+            let before = repair.rows();
             for (consumer, links) in &self.links {
                 if links.iter().any(|link| {
                     link.source.resource == id
-                        && crate::drift::changed_value(link, &before[id], attrs).is_some()
+                        && crate::drift::select(Some(attrs), &link.source.path)
+                            != crate::drift::recorded(before, &link.source)
                 }) && let Some(row) = self.get(consumer)
                     && row.status() == spelter_core::Status::Live
                 {
@@ -515,7 +512,7 @@ impl Engine<'_> {
             let (decision, action) = if decision.expect.is_some() {
                 (decision, action)
             } else {
-                let known = known_inputs(resource, &attrs.borrow(), plan.reserved);
+                let known = self.known_inputs(resource, &attrs.borrow(), plan.reserved);
                 let result = self
                     .plan_resource(
                         plan.document,
@@ -587,12 +584,7 @@ impl Engine<'_> {
             ..
         } = plan;
         let document = &work.document;
-        let repair = work.repair.then(|| work.rows.clone());
-        let mut graph = if let Some(before) = &repair {
-            Graph::recorded(document, before)?
-        } else {
-            Graph::new(document)?
-        };
+        let mut graph = Graph::new(document);
         let secrets = self.secrets(document).await?;
         let pins = self.pin_secrets(&secrets)?;
         if let Some(name) = pins
@@ -673,7 +665,6 @@ impl Engine<'_> {
             writer.replace_rows(&initial).await?;
         }
         let rows = Rows {
-            repair: repair.as_ref(),
             writer,
             ledger,
             engine: self,
@@ -685,31 +676,10 @@ impl Engine<'_> {
             forgotten: forgotten(&planned),
             named: named(&planned),
             lost: lost(&planned),
-            secret_inputs: document
-                .resources
-                .iter()
-                .map(|r| {
-                    (
-                        r.id.clone(),
-                        repair.as_ref().map_or_else(
-                            || r.secret_inputs(),
-                            |rows| rows[&r.id].current().secret_inputs().clone(),
-                        ),
-                    )
-                })
-                .collect(),
             links: document
                 .resources
                 .iter()
-                .map(|r| {
-                    (
-                        r.id.clone(),
-                        repair.as_ref().map_or_else(
-                            || crate::drift::links(r),
-                            |rows| rows[&r.id].links().to_owned(),
-                        ),
-                    )
-                })
+                .map(|r| (r.id.clone(), crate::drift::links(r)))
                 .collect(),
         };
         let attrs: RefCell<Attrs> = RefCell::new(Attrs::new());
@@ -749,7 +719,7 @@ impl Engine<'_> {
                 &work.decided[i],
             );
             Box::pin(async move {
-                let known = known_inputs(resource, &attrs.borrow(), reserved);
+                let known = self.known_inputs(resource, &attrs.borrow(), reserved);
                 let reservation = reserved.get(&resource.id);
                 let (planned, decided) = settled
                     .as_ref()
@@ -826,7 +796,7 @@ impl Engine<'_> {
             let mut doomed = Vec::new();
             for (id, row) in rows.rows.borrow().iter() {
                 let orphan = !declared.contains(id.as_str());
-                if orphan && (selection.is_some() || work.repair) {
+                if orphan && selection.is_some() {
                     continue;
                 }
                 if !orphan && row.retired().is_empty() {
@@ -856,7 +826,7 @@ impl Engine<'_> {
             }
             self.delete_all(&rows, doomed, &mut done, &mut failures)
                 .await;
-        } else if selection.is_none() && !work.repair {
+        } else if selection.is_none() {
             let pending = rows
                 .rows
                 .borrow()
@@ -900,7 +870,7 @@ impl Engine<'_> {
             outputs.insert(name.clone(), value);
         }
         let outputs: Data = Tree::Map(outputs);
-        if selection.is_none() && !work.repair {
+        if selection.is_none() {
             let recorded = crate::seal::recorded(document, &known(&outputs), self.runtime)?
                 .ok_or_else(|| Error::msg("spelter bug: a stack output is still unknown"))?;
             if serde_json::to_string(&recorded)? != serde_json::to_string(&work.outputs)? {

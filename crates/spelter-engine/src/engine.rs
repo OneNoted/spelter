@@ -149,6 +149,9 @@ pub struct Options {
     /// The plan destroys the stage, rather than deploy a program that
     /// declares nothing. Only what a refusal advises differs.
     pub destroying: bool,
+    /// The plan rebuilds what state recorded, to repair drift. Only
+    /// [`Engine::repair`] sets it.
+    pub repair: Option<crate::drift::Repair>,
 }
 
 impl Default for Options {
@@ -162,6 +165,7 @@ impl Default for Options {
             patience: Duration::from_secs(180),
             advise: Advice::plain,
             destroying: false,
+            repair: None,
         }
     }
 }
@@ -201,22 +205,6 @@ pub struct Engine<'a> {
     pub reporter: &'a dyn Reporter,
     pub runtime: &'a Runtime,
     pub options: Options,
-}
-
-fn known_inputs(resource: &Resource, attrs: &Attrs, reserved: &Reservations) -> Attrs {
-    resource
-        .upstream()
-        .into_iter()
-        .filter_map(|id| {
-            if let Some(reservation) = reserved.get(&resource.id)
-                && reservation.peers.contains(&id)
-            {
-                let stable = plain(&reserved[&id].attrs);
-                return Some((id, Rc::new(stable)));
-            }
-            attrs.get(&id).map(|value| (id, value.clone()))
-        })
-        .collect()
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -387,6 +375,26 @@ fn can_settle(row: &Row, resource: &Resource) -> bool {
 }
 
 impl Engine<'_> {
+    fn known_inputs(&self, resource: &Resource, attrs: &Attrs, reserved: &Reservations) -> Attrs {
+        let mut known: Attrs = resource
+            .upstream()
+            .into_iter()
+            .filter_map(|id| {
+                if let Some(reservation) = reserved.get(&resource.id)
+                    && reservation.peers.contains(&id)
+                {
+                    let stable = plain(&reserved[&id].attrs);
+                    return Some((id, Rc::new(stable)));
+                }
+                attrs.get(&id).map(|value| (id, value.clone()))
+            })
+            .collect();
+        if let Some(repair) = &self.options.repair {
+            repair.view(resource, &mut known);
+        }
+        known
+    }
+
     fn kept_replacement(&self, id: &str, notes: &[String]) -> Error {
         let advice = (self.options.advise)(&Advice::AllowReplacement { id: id.into() });
         let mut reason = format!(
@@ -403,15 +411,6 @@ impl Engine<'_> {
     pub(crate) fn protected(&self, action: &str) -> Error {
         let advice = (self.options.advise)(&Advice::Unprotect);
         Error::conflict(format!("{}. {advice}", crate::plan::protected(action)))
-    }
-
-    /// Why a repair stops at an object in place of the recorded one.
-    pub(crate) fn repair_takes_nothing(&self, occupant: Option<&Verdict>) -> Error {
-        let kept = matches!(occupant, Some(Verdict::Generation(_)));
-        let advice = (self.options.advise)(&Advice::Adopt { kept });
-        Error::conflict(format!(
-            "{OCCUPIED}, and a repair takes over nothing; {advice}"
-        ))
     }
 
     fn already_exists(&self) -> Error {
@@ -452,7 +451,7 @@ impl Engine<'_> {
         } else {
             ""
         };
-        Error::conflict(format!("{id} disappeared{occupied}. {open}"))
+        Error::conflict(format!("its object disappeared{occupied}. {open}"))
     }
 
     pub(crate) fn lost(&self, row: &Row, removed: bool, verdict: Option<&Verdict>) -> Error {
@@ -885,37 +884,6 @@ impl<'e> Engine<'e> {
                 Ok((name.clone(), Tree::Leaf(pin)))
             })
             .collect()
-    }
-
-    pub(crate) async fn repair_action(
-        &self,
-        identity: Identity<'_>,
-        row: &Row,
-        resource: &Resource,
-        inputs: &Inputs<Veil>,
-        observed: Drift,
-        generations: &Generations,
-    ) -> Result<Action> {
-        let provider = self.provider_of(row, row.current().provider())?;
-        let decision = self
-            .settle(
-                (identity, provider),
-                row,
-                (inputs, resource),
-                Some(crate::drift::Checked {
-                    drift: observed,
-                    verdict: None,
-                }),
-                generations,
-            )
-            .await?;
-        if decision.action == Action::Replace {
-            return Err(Error::conflict(format!(
-                "{} needs a replacement. Run deploy",
-                row.id()
-            )));
-        }
-        Ok(decision.action)
     }
 
     async fn settle(
@@ -1461,25 +1429,33 @@ impl<'e> Engine<'e> {
                 .map_err(opening)?;
             let engine = self.scoped(&runtime);
             let plan = engine.plan_pinned(document, None).await?;
-            if !approver.plan(&plan).await {
-                return Err(Error::conflict(
-                    "the plan was not approved; nothing was changed",
-                ));
-            }
-            let work = &plan.work;
-            let rows = work.migration.as_ref().map_or(&work.rows, |m| &m.rows);
-            let mut now = plan.changes.clone();
-            engine
-                .check_removals(&work.document, rows, &mut now)
-                .await?;
-            if let Some((change, _)) = plan.changes.iter().zip(&now).find(|(was, is)| was != is) {
-                return Err(replaced_since_planned(&change.id));
-            }
-            engine
-                .execute(writer, plan, approver, &Default::default())
-                .await
+            engine.run_plan(writer, plan, approver).await
         })
         .await
+    }
+
+    /// Ask `approver` about `plan`, check again what it removes, then do
+    /// what it shows, while the caller holds the stage.
+    pub(crate) async fn run_plan(
+        &self,
+        writer: &dyn spelter_core::StateWriter,
+        plan: Plan,
+        approver: &dyn Approver,
+    ) -> Result<Deployment> {
+        if !approver.plan(&plan).await {
+            return Err(Error::conflict(
+                "the plan was not approved; nothing was changed",
+            ));
+        }
+        let work = &plan.work;
+        let rows = work.migration.as_ref().map_or(&work.rows, |m| &m.rows);
+        let mut now = plan.changes.clone();
+        self.check_removals(&work.document, rows, &mut now).await?;
+        if let Some((change, _)) = plan.changes.iter().zip(&now).find(|(was, is)| was != is) {
+            return Err(replaced_since_planned(&change.id));
+        }
+        self.execute(writer, plan, approver, &Default::default())
+            .await
     }
 
     /// Delete everything a stage holds. Resources marked `retain` are

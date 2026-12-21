@@ -418,10 +418,10 @@ async fn a_protected_object_that_cannot_be_made_again_and_is_gone_can_be_forgott
             .await,
     ];
     for (refused, says) in refusals.into_iter().zip([
-        "Signing disappeared",
+        "Signing: its object disappeared",
         "protected",
         "protected",
-        "Signing disappeared",
+        "Signing: its object disappeared",
     ]) {
         let refused = refused.unwrap_err().to_string();
         assert!(refused.contains(says), "{refused}");
@@ -456,7 +456,7 @@ async fn a_gone_object_that_cannot_be_made_again_says_what_is_open_to_it() {
         } else {
             "Restore the original object or rotate to a new name before deploying"
         };
-        assert_eq!(refused, format!("Signing: Signing disappeared. {open}"));
+        assert_eq!(refused, format!("Signing: its object disappeared. {open}"));
     }
 
     let state = MemoryState::new();

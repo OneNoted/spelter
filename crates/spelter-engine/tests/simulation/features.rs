@@ -642,7 +642,9 @@ fn a_service_key_distinguishes_a_missing_object_from_the_next_occupant() -> Resu
     }
     let error = block_on(adopt.repair("sim", "sim")).unwrap_err();
     assert!(
-        error.to_string().contains("a repair takes over nothing"),
+        error
+            .to_string()
+            .contains("it already exists and has no ownership record in this state"),
         "{error}"
     );
     assert!(block_on(engine.apply_saved(&saved, saved.digest(), false)).is_err());

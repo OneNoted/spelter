@@ -1,6 +1,6 @@
 use super::{
     Claims, Engine, Generations, NOT_CONFIRMED, OCCUPANT_STAYS, Planned, Standing, action_result,
-    can_settle, interrupted, known_inputs, naming_id, plain, walk,
+    can_settle, interrupted, naming_id, plain, walk,
 };
 use crate::graph::{Graph, Reservation, Reservations};
 use crate::plan::{Action, Change, Decided, Diff, Line, Plan, Work, diff};
@@ -355,6 +355,11 @@ impl Engine<'_> {
                         attrs: result.attrs,
                     });
                 }
+                if self.options.repair.is_some() {
+                    return Err(Error::conflict(
+                        "repairing it needs a replacement. Run deploy",
+                    ));
+                }
                 if row.protect() || resource.protect {
                     return Err(self.protected("replace"));
                 }
@@ -456,7 +461,7 @@ impl Engine<'_> {
             for &i in group {
                 let resource = &document.resources[i];
                 let row = rows.get(&resource.id);
-                let known = known_inputs(resource, &attrs.borrow(), reserved);
+                let known = self.known_inputs(resource, &attrs.borrow(), reserved);
                 let plan = self
                     .plan_resource(
                         document,
@@ -515,7 +520,7 @@ impl Engine<'_> {
         self.scoped(&runtime).plan_pinned(document, None).await
     }
 
-    pub(super) async fn plan_pinned(
+    pub(crate) async fn plan_pinned(
         &self,
         document: &Document,
         approved: Option<&BTreeMap<String, Decided>>,
@@ -528,13 +533,15 @@ impl Engine<'_> {
         document: &Document,
         approved: Option<&BTreeMap<String, Decided>>,
     ) -> Result<Plan> {
-        document.check()?;
+        if self.options.repair.is_none() {
+            document.check()?;
+        }
         if let Some(selection) = &self.options.selection {
             selection.check(document)?;
         }
         self.check_targets(document)?;
         self.check_providers(document)?;
-        let graph = Graph::new(document)?;
+        let graph = Graph::new(document);
         let (saved, outputs) = self.read_stage(&document.stack, &document.stage).await?;
         let declared: BTreeMap<_, _> = document
             .resources
@@ -550,7 +557,10 @@ impl Engine<'_> {
                 )));
             }
         }
-        let migration = crate::rename::resolve(document, &saved, self.providers, self.runtime)?;
+        let migration = match self.options.repair {
+            Some(_) => None,
+            None => crate::rename::resolve(document, &saved, self.providers, self.runtime)?,
+        };
         if migration.is_some() && self.options.selection.is_some() {
             return Err(Error::invalid(
                 "a rename or provider state upgrade requires a full deployment",
@@ -828,7 +838,6 @@ impl Engine<'_> {
             first_key: self.runtime.installing && (!saved.is_empty() || outputs.is_some()),
             work: Work {
                 key: self.runtime.record.clone(),
-                repair: false,
                 claims,
                 document: document.clone(),
                 rows: saved,

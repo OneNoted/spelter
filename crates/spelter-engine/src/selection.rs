@@ -110,6 +110,15 @@ impl Selection {
         Ok(())
     }
 
+    /// Every resource of `doc` and nothing outside it, as a plan rebuilt
+    /// from state holds.
+    pub(crate) fn of(doc: &Document) -> Self {
+        Self {
+            selected: members(doc),
+            outside: BTreeMap::new(),
+        }
+    }
+
     pub(crate) fn contains(&self, id: &str) -> bool {
         self.selected.contains_key(id)
     }

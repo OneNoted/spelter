@@ -45,12 +45,7 @@ impl Engine<'_> {
         approver: &dyn Approver,
         reservation: Option<&Reservation>,
     ) -> Result<(Action, Data)> {
-        let partial = if let Some(before) = rows.repair {
-            let sealed = crate::drift::rewire(&before[&resource.id], before, &rows.rows.borrow())?;
-            crate::drift::recover(&sealed, &resource.id, self.options.advise)?
-        } else {
-            resolver.inputs(&resource.inputs, attrs).await?
-        };
+        let partial = resolver.inputs(&resource.inputs, attrs).await?;
         let inputs = complete_inputs(&partial).ok_or_else(|| {
             Error::msg(format!(
                 "the inputs of {} depend on a value that is still unknown after everything it depends on was deployed",
@@ -66,10 +61,7 @@ impl Engine<'_> {
         let sealed = settled_inputs(&veiled).ok_or_else(|| {
             Error::msg("spelter bug: resolved inputs still hold an unknown value")
         })?;
-        let upstream: Vec<String> = rows.repair.map_or_else(
-            || resource.upstream().into_iter().collect(),
-            |before| before[&resource.id].current().upstream().to_owned(),
-        );
+        let upstream: Vec<String> = resource.upstream().into_iter().collect();
         let identity = |instance| Identity {
             stack: &document.stack,
             stage: &document.stage,
@@ -77,10 +69,7 @@ impl Engine<'_> {
             instance,
             naming_id: naming_id(row.as_ref(), instance),
         };
-        if rows.repair.is_none()
-            && reservation.is_some()
-            && decided.expect.as_ref() != Some(&sealed)
-        {
+        if reservation.is_some() && decided.expect.as_ref() != Some(&sealed) {
             return Err(Error::conflict(
                 "the inputs of a binding cycle changed after planning. Plan again",
             ));
@@ -209,41 +198,7 @@ impl Engine<'_> {
             })
         };
 
-        let (action, delete_first, instance, diff) = if let Some(before) = rows.repair {
-            let old = &before[&resource.id];
-            let current = identity(old.current().instance());
-            let key = provider.physical_key(current, &sealed.props)?;
-            if key != provider.physical_key(current, &old.current().inputs().props)? {
-                return Err(Error::conflict("repair needs a replacement. Run deploy"));
-            }
-            if old.current().access().is_some() {
-                let access = crate::inspection::inspect(
-                    provider,
-                    &sealed,
-                    &key,
-                    old.current().destination(),
-                )
-                .access;
-                if !crate::inspection::same_statement(access.as_ref(), old.current().access()) {
-                    return Err(Error::conflict(
-                        "repair needs different permissions. Review a new plan",
-                    ));
-                }
-            }
-            let action = if &sealed != old.current().inputs() {
-                let drift = if planned.action == Action::Create {
-                    crate::Drift::Missing
-                } else {
-                    crate::Drift::Changed
-                };
-                let generations = super::super::generations(before.values(), None);
-                self.repair_action(current, old, resource, &veiled, drift, &generations)
-                    .await?
-            } else {
-                planned.action
-            };
-            (action, false, decided.instance.clone(), None)
-        } else if let Some(row) = &row
+        let (action, delete_first, instance, diff) = if let Some(row) = &row
             && can_settle(row, resource)
             && decided.expect.as_ref() != Some(&sealed)
         {
@@ -343,9 +298,6 @@ impl Engine<'_> {
             if decided.adoption.is_some() && !now.adopting {
                 return Err(Error::conflict("the adoption target changed. Plan again"));
             }
-            if now.adopting && rows.repair.is_some() {
-                return Err(self.repair_takes_nothing(verdict));
-            }
         }
         let fresh = target
             .as_ref()
@@ -422,6 +374,20 @@ impl Engine<'_> {
                 .await?;
             }
             return Ok((Action::Noop, reported));
+        }
+        if self.options.repair.is_some()
+            && let Some(row) = &row
+            && row.current().access().is_some()
+        {
+            let key = provider.physical_key(identity(instance), &sealed.props)?;
+            let access =
+                crate::inspection::inspect(provider, &sealed, &key, row.current().destination())
+                    .access;
+            if !crate::inspection::same_statement(access.as_ref(), row.current().access()) {
+                return Err(Error::conflict(
+                    "repair needs different permissions. Review a new plan",
+                ));
+            }
         }
         let prior = updating.and_then(|row| {
             let attrs = row.current().attrs()?;

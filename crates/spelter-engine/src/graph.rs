@@ -66,27 +66,14 @@ fn check_refs(expr: &Expr, peers: &BTreeSet<String>, reserved: &Reservations) ->
 }
 
 impl Graph {
-    pub fn new(document: &Document) -> Result<Self> {
+    pub fn new(document: &Document) -> Self {
         Self::build(document, |r| r.upstream())
-    }
-
-    pub fn recorded(document: &Document, rows: &BTreeMap<String, Row>) -> Result<Self> {
-        let ids: BTreeSet<_> = document.resources.iter().map(|r| &r.id).collect();
-        Self::build(document, |r| {
-            rows[&r.id]
-                .current()
-                .upstream()
-                .iter()
-                .filter(|id| ids.contains(*id))
-                .cloned()
-                .collect()
-        })
     }
 
     fn build(
         document: &Document,
         dependencies: impl Fn(&spelter_core::Resource) -> BTreeSet<String>,
-    ) -> Result<Self> {
+    ) -> Self {
         let n = document.resources.len();
         let indices: BTreeMap<_, _> = document
             .resources
@@ -98,9 +85,9 @@ impl Graph {
         let mut reverse = vec![vec![]; n];
         for (i, r) in document.resources.iter().enumerate() {
             for id in dependencies(r) {
-                let &j = indices.get(&id).ok_or_else(|| {
-                    Error::invalid(format!("{} depends on undeclared {id}", r.id))
-                })?;
+                let Some(&j) = indices.get(&id) else {
+                    continue;
+                };
                 edges[i].push(j);
                 reverse[j].push(i);
             }
@@ -127,12 +114,12 @@ impl Graph {
         for targets in &mut downstream {
             targets.sort_unstable()
         }
-        Ok(Graph {
+        Graph {
             upstream,
             downstream,
             groups,
             component,
-        })
+        }
     }
 
     pub fn group(&self, index: usize) -> &[usize] {
