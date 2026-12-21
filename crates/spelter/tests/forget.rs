@@ -226,6 +226,96 @@ async fn a_protected_row_with_unfinished_work_whose_object_was_replaced_is_forgo
     assert_eq!(cloud.get(&name).unwrap().owner, None);
 }
 
+fn regional(cloud: &Cloud, state: &MemoryState, region: Option<&'static str>) -> spelter::App {
+    app(cloud, state, move |cx| async move {
+        if let Some(region) = region {
+            cx.add(Widget::new("Data").region(region));
+        }
+        Ok(outputs! {})
+    })
+}
+
+/// Deploys Data, replaces it with a new generation whose predecessor
+/// cannot be deleted yet, and has someone replace the new generation's
+/// object. Gives the earlier generation's object and the current one.
+async fn unfinished_and_replaced(cloud: &Cloud, state: &MemoryState) -> (String, String) {
+    let first = regional(cloud, state, Some("eu"));
+    first.deploy(&options()).await.unwrap();
+    let earlier = data_name(&first).await;
+    cloud.0.lock().unwrap().refuse_delete = true;
+    let moved = regional(cloud, state, Some("us"));
+    let interrupted = moved.deploy(&options()).await.unwrap_err().to_string();
+    assert!(
+        interrupted.contains("deletion interrupted"),
+        "{interrupted}"
+    );
+    cloud.0.lock().unwrap().refuse_delete = false;
+    let rows = moved.resources(&options()).await.unwrap();
+    assert_eq!(rows[0].retired().len(), 1);
+    let current = data_name(&moved).await;
+    assert_ne!(current, earlier);
+    let mut cloud = cloud.0.lock().unwrap();
+    cloud.widgets.get_mut(&current).unwrap().owner = None;
+    cloud.replaced.insert(current.clone());
+    (earlier, current)
+}
+
+#[tokio::test]
+async fn an_unprotected_unfinished_row_whose_object_was_replaced_is_finished_by_its_removal() {
+    let (cloud, state) = (Cloud::default(), MemoryState::new());
+    let (earlier, current) = unfinished_and_replaced(&cloud, &state).await;
+    let app = regional(&cloud, &state, Some("us"));
+    let (result, asked) = forget(&app).await;
+    assert_eq!(
+        result.map_err(|error| error.to_string()),
+        Err("cannot forget unfinished resource Data: its recorded object is gone and another stands in its place. Remove Data from the program and run cargo spelter deploy --stage unit, which forgets it, leaves that other object where it is and deletes what its earlier generations left".to_owned())
+    );
+    assert_eq!(asked, None);
+    assert_eq!(app.resources(&options()).await.unwrap().len(), 1);
+    assert!(cloud.get(&earlier).is_some());
+
+    cloud.clear_log();
+    let removal = regional(&cloud, &state, None);
+    let plan = removal.plan(&options()).await.unwrap();
+    assert_eq!(
+        plan.change("Data").unwrap().action,
+        Action::Forget,
+        "{plan}"
+    );
+    removal.deploy(&options()).await.unwrap();
+    assert!(removal.resources(&options()).await.unwrap().is_empty());
+    assert_eq!(cloud.log(), ["delete Data"]);
+    assert!(cloud.get(&earlier).is_none());
+    assert_eq!(cloud.get(&current).unwrap().owner, None);
+}
+
+#[tokio::test]
+async fn a_protected_row_whose_object_was_replaced_is_forgotten_with_generations_left_to_delete() {
+    let (cloud, state) = (Cloud::default(), MemoryState::new());
+    let (earlier, current) = unfinished_and_replaced(&cloud, &state).await;
+    let app = regional(&cloud, &state, Some("us"));
+    let rows = app.resources(&options()).await.unwrap();
+    let mut row = spelter::serde_json::to_value(&rows[0]).unwrap();
+    row["protect"] = spelter::serde_json::json!(true);
+    let row: spelter::Row = spelter::serde_json::from_value(row).unwrap();
+    assert!(row.protect() && row.retired().len() == 1);
+    let lock = spelter::StateStore::lock(&state, "test", "unit")
+        .await
+        .unwrap();
+    lock.put(&row).await.unwrap();
+    drop(lock);
+    let (result, asked) = forget(&app).await;
+    assert!(result.unwrap(), "{asked:?}");
+    assert!(
+        asked.unwrap().contains(
+            "Its recorded object is gone and another stands in its place; that one stays."
+        )
+    );
+    assert!(app.resources(&options()).await.unwrap().is_empty());
+    assert!(cloud.get(&earlier).is_some());
+    assert_eq!(cloud.get(&current).unwrap().owner, None);
+}
+
 #[tokio::test]
 async fn a_row_whose_object_cannot_be_read_stays_and_says_why() {
     let (cloud, state) = (Cloud::default(), MemoryState::new());

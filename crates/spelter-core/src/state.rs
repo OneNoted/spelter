@@ -865,17 +865,23 @@ pub enum Exemption {
     /// other rows depend on it, which the next deploy updates.
     NoLongerOurs,
     /// Its recorded object is gone and another stands in its place. Nothing
-    /// can be given back to it and no deploy of it can finish, so it may be
-    /// forgotten even when protected, unfinished or depended on.
+    /// can be given back to it, so it may be forgotten even when protected
+    /// or depended on. Protection keeps it at its address, so no deploy can
+    /// finish its unfinished work either; without protection, removing it
+    /// from the program finishes that work.
     Replaced,
 }
 
 impl Exemption {
     /// It may be forgotten while protected or while a deploy of it is
-    /// unfinished. Every exemption lets it go while other rows depend on
-    /// it.
-    fn passes_protection(self) -> bool {
-        matches!(self, Self::Unreadable | Self::Replaced)
+    /// unfinished, for a row that is `protected` or not. Every exemption
+    /// lets it go while other rows depend on it.
+    fn passes(self, protected: bool) -> bool {
+        match self {
+            Self::Unreadable => true,
+            Self::Replaced => protected,
+            Self::NoLongerOurs => false,
+        }
     }
 }
 
@@ -1013,13 +1019,11 @@ impl StateArchive {
             .map(Row::id)
     }
 
-    /// Whether `id` is kept only by checks that an object no longer this
-    /// stack's lifts: its protection, or the rows that depend on it.
+    /// Whether what Spelter finds of `id`'s object can change the answer
+    /// to forgetting it: without an exemption it is refused, for its
+    /// protection, its unfinished work or the rows that depend on it.
     pub fn exemptable(&self, id: &str) -> bool {
         self.forget_question(id, None, false).is_err()
-            && self
-                .forget_question(id, Some(Exemption::Replaced), false)
-                .is_ok()
     }
 
     /// What to ask before forgetting `id`, or why it may not be forgotten.
@@ -1045,7 +1049,12 @@ impl StateArchive {
             Some(Exemption::Unreadable)
         };
         let unfinished = row.status() != Status::Live || !row.retired().is_empty();
-        if (row.protect() || unfinished) && !exemption.is_some_and(Exemption::passes_protection) {
+        if (row.protect() || unfinished) && !exemption.is_some_and(|e| e.passes(row.protect())) {
+            if exemption == Some(Exemption::Replaced) {
+                return Err(Error::conflict(format!(
+                    "cannot forget unfinished resource {id}: its recorded object is gone and another stands in its place. Remove {id} from the program and run cargo spelter deploy --stage {stage}, which forgets it, leaves that other object where it is and deletes what its earlier generations left"
+                )));
+            }
             return Err(Error::conflict(format!(
                 "cannot forget protected or unfinished resource {id}. Lift protection in the program and run cargo spelter deploy --stage {stage} to finish outstanding work"
             )));

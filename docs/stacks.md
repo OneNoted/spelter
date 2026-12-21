@@ -356,10 +356,14 @@ each dependent to it; the old object stays where it is. If the object
 cannot be read, nothing is forgotten and the refusal gives the provider's
 reason. A resource others depend on whose object is still this stack's
 stays. A resource whose object was replaced, which drift reports as
-`replaced`, is forgotten the same way even when protected or unfinished:
-nothing can be given back to it, no deploy of it can finish, and the
-object in its place stays. A protected resource
-whose own object someone else holds now stays until protection is lifted.
+`replaced`, is forgotten the same way even when protected: nothing can be
+given back to it, and the object in its place stays. When it is also
+unfinished, it is forgotten only while protected, since protection keeps
+it at its address and no deploy can finish its work. An unprotected one
+is refused: remove it from the program and deploy, which forgets it,
+leaves the object in its place and deletes what its earlier generations
+left. A protected resource whose own object someone else holds now stays
+until protection is lifted.
 
 A refused row or one that refers to a missing row can be forgotten even
 if protected, unfinished or in use. Those rows can block the deploy that
