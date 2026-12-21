@@ -413,7 +413,7 @@ mod deploy {
     use std::collections::BTreeMap;
 
     use serde_json::{Map, Value, json};
-    use spelter::Inside;
+    use spelter::Unseen;
 
     use crate::worker::WorkerProps;
 
@@ -552,14 +552,19 @@ mod deploy {
             .collect()
     }
 
-    /// The storage of each of the Worker `script`'s `classes`, as what a
-    /// deletion takes with it.
-    pub(crate) fn storage(account: &str, script: &str, classes: Vec<&String>) -> Vec<Inside> {
+    /// The storage of each of the Worker `script`'s `classes`, which goes
+    /// with the class. Cloudflare does not show it: a namespace lists no
+    /// objects even when they store data, so it needs the program's word.
+    pub(crate) fn storage<'a>(
+        script: &str,
+        classes: impl IntoIterator<Item = &'a String>,
+    ) -> Vec<Unseen> {
         (classes.into_iter())
-            .map(|class| Inside {
-                loses: Some("the storage of every object of the class".to_owned()),
-                kind: Some("Durable Object class".to_owned()),
-                ..Inside::at(format!("{account}/workers/{script}/classes/{class}"))
+            .map(|class| Unseen {
+                what: format!(
+                    "the storage of every object of the Durable Object class {class} in the Worker {script}"
+                ),
+                why: "Cloudflare does not show what a class's objects store".to_owned(),
             })
             .collect()
     }

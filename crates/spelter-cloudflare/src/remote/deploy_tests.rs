@@ -3512,74 +3512,55 @@ mod durable_objects {
 
     #[tokio::test]
     async fn a_class_or_its_worker_goes_with_its_storage_only_on_the_programs_word() {
+        let storage = "the storage of every object of the Durable Object class Room";
         for whole in [false, true] {
             let (server, account) = simulator::account().await;
             let state = MemoryState::new();
             let options = Options::stage("prod");
-            built(
-                app(&server, &state, |cx| {
-                    cx.resolve::<Chat>();
-                })
-                .deploy(&options),
-            )
-            .await
-            .unwrap();
-            let without = move |destroy: bool| {
+            let program = move |hosted: bool, destroy: bool| {
                 app(&server, &state, move |cx| {
-                    if whole {
-                        return;
+                    if hosted {
+                        let worker = Worker::new("Chat").handler(chat).hosts::<Room>();
+                        cx.add(if destroy { worker.destroy() } else { worker });
+                    } else if !whole {
+                        let worker = Worker::new("Chat").handler(super::serve);
+                        cx.add(if destroy { worker.destroy() } else { worker });
                     }
-                    let chat = Worker::new("Chat").handler(super::serve);
-                    cx.add(if destroy { chat.destroy() } else { chat });
                 })
             };
-            let says = if whole {
-                "the storage of every object of its Durable Object classes"
-            } else {
-                "deletes the Durable Object class Room and the storage of all its objects"
-            };
-            for (object, stored) in [(None, false), (Some("a".repeat(64)), false)] {
-                if let Some(object) = object {
-                    let mut account = account.lock().unwrap();
-                    let namespace = account.namespaces.values_mut().next().unwrap();
-                    namespace.objects.insert(object, stored);
-                }
-                let plan = built(without(false).plan(&options)).await.unwrap();
-                assert!(plan.to_string().contains(says), "{plan}");
-            }
-            {
-                let mut account = account.lock().unwrap();
-                let namespace = account.namespaces.values_mut().next().unwrap();
-                namespace.objects.insert("b".repeat(64), true);
-            }
+            built(program(true, false).deploy(&options)).await.unwrap();
             let before = account.lock().unwrap().writes.len();
-            let refused = built(without(false).deploy(&options))
+            let refused = built(program(false, false).deploy(&options))
                 .await
                 .unwrap_err()
                 .to_string();
             assert!(
-                refused.contains("/classes/Room (the storage of every object of the class)")
-                    && refused.contains(".destroy()"),
+                refused.contains(storage) && refused.contains(".destroy()"),
                 "{refused}"
             );
             assert_eq!(account.lock().unwrap().writes.len(), before);
             assert_eq!(namespaces(&account).len(), 1);
             if whole {
-                continue;
+                built(program(true, true).deploy(&options)).await.unwrap();
             }
-            let plan = built(without(true).plan(&options)).await.unwrap();
+            let plan = built(program(false, true).plan(&options)).await.unwrap();
+            let text = plan.to_string();
+            let removed =
+                "deletes the Durable Object class Room and the storage of all its objects";
             assert!(
-                plan.to_string().contains(
-                    "\n    deletes the Durable Object class Room and the storage of all its objects\n"
-                ),
+                text.contains(&format!(
+                    "also deletes what could not be looked into: {storage}"
+                )) && (whole || text.contains(removed)),
                 "{plan}"
             );
-            built(without(true).deploy(&options)).await.unwrap();
-            assert_eq!(
-                uploaded(&account, "web-chat-prod-")["exports"],
-                serde_json::json!({"Room": {"type": "durable-object", "state": "deleted"}})
-            );
+            built(program(false, true).deploy(&options)).await.unwrap();
             assert!(namespaces(&account).is_empty());
+            let account = account.lock().unwrap();
+            assert!(
+                (account.reads.iter()).all(|read| !read.contains("durable_objects")),
+                "{:?}",
+                account.reads
+            );
         }
     }
 

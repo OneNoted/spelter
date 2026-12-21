@@ -23,8 +23,6 @@ pub struct ObjectNamespace {
     pub script: String,
     pub class: String,
     pub use_sqlite: bool,
-    /// Its objects, by ID, and whether each has stored data.
-    pub objects: BTreeMap<String, bool>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -246,7 +244,6 @@ impl Account {
                     script: script.to_owned(),
                     class: class.clone(),
                     use_sqlite: entry["storage"] == "sqlite",
-                    objects: BTreeMap::new(),
                 };
                 namespaces.insert(self.id(32), namespace);
             }
@@ -669,32 +666,6 @@ impl Account {
                 Some(_) => ok(Value::Null),
                 None => fail(404, 3000),
             },
-            ("GET", ["workers", "durable_objects", "namespaces"]) => {
-                let items = (self.namespaces.iter())
-                    .map(|(id, n)| json!({"id": id, "class": n.class, "name": format!("{}_{}", n.script, n.class), "script": n.script, "use_sqlite": n.use_sqlite}))
-                    .collect();
-                page(req, items, 20, (1, 1000)).unwrap_or_else(refused)
-            }
-            ("GET", ["workers", "durable_objects", "namespaces", id, "objects"]) => {
-                let Some(namespace) = self.namespaces.get(*id) else {
-                    return fail(404, 10066);
-                };
-                let limit: usize = query(req, "limit").map_or(1000, |n| n.parse().unwrap());
-                if !(10..=10000).contains(&limit) {
-                    return refused();
-                }
-                let after = query(req, "cursor").unwrap_or_default();
-                let page: Vec<(&String, &bool)> = (namespace.objects.iter())
-                    .filter(|(id, _)| after.is_empty() || id.as_str() > after.as_str())
-                    .take(limit)
-                    .collect();
-                let last = page.last().map(|(id, _)| id.as_str()).filter(|_| page.len() == limit);
-                ResponseTemplate::new(200).set_body_json(json!({
-                    "success": true, "errors": [], "messages": [],
-                    "result": page.iter().map(|(id, stored)| json!({"id": id, "hasStoredData": stored})).collect::<Vec<_>>(),
-                    "result_info": {"count": page.len(), "cursor": last.unwrap_or_default()},
-                }))
-            }
             ("GET", ["workers", "subdomain"]) => match &self.subdomain {
                 Some(subdomain) => ok(json!({"subdomain": subdomain})),
                 None => fail(404, 10007),

@@ -118,10 +118,10 @@ A deploy writes the classes as Cloudflare's
 and the plan says what each change does to them: a class made, renamed or
 deleted. `.class_renamed_from("Room")` after the `.hosts()` of its new name
 renames a class, and its objects keep their storage. Removing a class
-deletes the storage of all its objects. When an object of it has stored
-data, the plan refuses without `.destroy()` on the Worker, and so does a
-deletion of the Worker, which takes its classes with it. Cloudflare lists a
-namespace's objects, and one counts unless it says it stored nothing.
+deletes the storage of all its objects, and so does deleting the Worker,
+which takes its classes with it. Cloudflare does not show whether a class
+holds anything, so both need `.destroy()` on the Worker, also to destroy a
+stage, where an empty KV namespace or D1 database needs nothing.
 Moving a class from one Worker to another is not supported yet and is
 refused. After a deploy, an object that is being called can answer with
 the old code for up to a minute, on the same storage, while Cloudflare
@@ -347,8 +347,8 @@ verification.
   delete responses and second consumers.
 - Deletion of Workers in use by domains or service bindings, forced
   deletion and old endpoint annotations.
-- Removing a Durable Object class that another Worker binds, `hasStoredData`
-  on SQLite objects, and alarms and hibernating WebSockets through Wasm.
+- Removing a Durable Object class that another Worker binds, and alarms
+  and hibernating WebSockets through Wasm.
 - Persisted application versus invocation logs, AI decisions, Search response
   shapes, Vectorize mutations and delayed metadata indexing.
 

@@ -28,7 +28,8 @@ spelter::declare! {
         .max_retries(5)
         .handler(nightly)
         .cron("0 3 * * *")
-        .hosts::<Visits>();
+        .hosts::<Visits>()
+        .destroy();
 }
 
 #[derive(Bindings)]
