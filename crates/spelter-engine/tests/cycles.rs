@@ -369,6 +369,37 @@ fn protection_on_one_peer_blocks_all_changes_to_the_cycle() {
 }
 
 #[test]
+fn an_adoption_in_a_cycle_survives_the_reservation_before_its_write() {
+    let mut world = nodes();
+    world.deploy(&pair("eu")).unwrap();
+    let a = world.row("A").unwrap();
+    let name = a.current().attrs().unwrap()["name"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    world.cloud.replace_by_hand(&name);
+    let uid = {
+        let mut cloud = world.cloud.state();
+        let copy = cloud.widgets.get_mut(&name).unwrap();
+        copy.owner = Some("test".into());
+        copy.writer = Some(a.current().instance().into());
+        copy.uid
+    };
+    world.options.force = true;
+    let error = world.plan(&pair("eu")).unwrap_err().to_string();
+    assert!(error.contains("its recorded object is gone"), "{error}");
+    world.options.adopt = true;
+    let plan = world.plan(&pair("eu")).unwrap();
+    assert!(plan.change("A").unwrap().adopting, "{plan}");
+    world.deploy(&pair("eu")).unwrap();
+    let taken = world.cloud.get(&name).unwrap();
+    assert_eq!(taken.uid, uid);
+    assert_eq!(world.row("A").unwrap().status(), Status::Live);
+    world.options.adopt = false;
+    assert!(world.plan(&pair("eu")).unwrap().is_noop());
+}
+
+#[test]
 fn an_explicit_adoption_can_take_over_a_newly_occupied_peer() {
     let mut world = nodes();
     world.options.adopt = true;

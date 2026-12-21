@@ -327,8 +327,14 @@ impl Engine<'_> {
                 provider.physical_key(identity(&target.instance), &sealed.props)?,
                 &resource.id,
             )?;
-            let verdict = target.observed().map(|found| &found.verdict);
-            now.adopting = verdict.is_some_and(|verdict| *verdict != Verdict::Ours);
+            let found = target.observed();
+            let verdict = found.map(|found| &found.verdict);
+            let planned_adoption = decided
+                .adoption
+                .as_ref()
+                .is_some_and(|attrs| found.is_some_and(|found| &found.attrs == attrs));
+            now.adopting =
+                verdict.is_some_and(|verdict| *verdict != Verdict::Ours) || planned_adoption;
             now.action = match (&row, now.adopting) {
                 (None, true) => Action::Adopt,
                 (None, false) => Action::Create,
