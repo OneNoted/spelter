@@ -454,6 +454,21 @@ impl Service {
         }
     }
 
+    /// Writes `tags` on the Worker when it carries others, as one uploaded
+    /// before Workers carried all four marks does. The write makes no new
+    /// version.
+    async fn tag(&self, api: &Api, tags: &[String]) -> Result<()> {
+        let mut carried = self.worker(api).await?.map(|w| w.tags).unwrap_or_default();
+        carried.sort();
+        let mut wanted = tags.to_vec();
+        wanted.sort();
+        if carried != wanted {
+            let request = api.request(Method::PATCH, &self.worker_path());
+            let _: Value = api.send(request.json(&json!({"tags": tags}))).await?;
+        }
+        Ok(())
+    }
+
     fn carries_mark(&self, mark: &Mark) -> bool {
         mark.instance.is_some() && mark.instance.as_deref() == self.owner.strip_prefix(OWNER_TAG)
     }
@@ -767,6 +782,9 @@ impl Provider<WorkerScript> for Cloudflare {
                     "waiting for Cloudflare to report Worker URL settings",
                 ));
             }
+        }
+        if self.publication.is_none() {
+            service.tag(api, &tags(req.identity)).await?;
         }
         Ok(attrs)
     }

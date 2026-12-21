@@ -358,6 +358,10 @@ impl<B: Bindings<Worker>> Provider<Worker<B>> for Cloudflare {
         }
     }
 
+    fn version(&self) -> u32 {
+        u32::from(!self.is_local())
+    }
+
     fn physical_key(
         &self,
         identity: spelter::Identity<'_>,

@@ -216,7 +216,14 @@ routes to the script its declaration names and that script carries the
 owner tag of a Worker this stage holds. Worker scripts carry that tag,
 `spelter-owner-<instance>`, with the marks every object Spelter can mark
 carries: `spelter-stack-<stack>`, `spelter-stage-<stage>` and
-`spelter-id-<id>`. A program adds no tags of its own. A
+`spelter-id-<id>`. A program adds no tags of its own. A Worker deployed
+before Workers carried all four has only its owner tag. Run
+`cargo spelter deploy` to give it the rest: the plan shows it as an
+update, and when its code did not change the deploy writes only its tags,
+which replace any it had. Until then, a domain or queue consumer that
+points at it and is not the one state recorded is refused as another
+owner's, with `--adopt` or without. A Website's Worker gets its tags with
+its next upload. A
 domain that routes to a Worker with a Spelter tag is never taken, with
 `--adopt` or without, unless its tags mark it, each once, as a Worker of
 this stack and stage, even one renamed or kept on removal. That one, or a

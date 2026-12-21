@@ -1676,6 +1676,134 @@ mod consumers {
     }
 
     #[tokio::test]
+    async fn a_worker_made_before_its_marks_gets_them_through_the_planned_upgrade() {
+        let (server, account) = simulator::account().await;
+        with_zone(&account);
+        let state = MemoryState::new();
+        let options = Options::stage("prod");
+        let program = |site: bool| {
+            app(&server, &state, move |cx| {
+                cx.add(Worker::new("Api").handler(serve));
+                cx.add(Worker::new("Work").handler(jobs));
+                if site {
+                    cx.add(Worker::new("Site").handler(serve).domain("example.com"));
+                }
+            })
+        };
+        prebuilt(program(false).deploy(&options)).await.unwrap();
+        let api = script(&account, "web-api-prod-");
+        let owner_only = {
+            let mut held = account.lock().unwrap();
+            let tags = &mut held.scripts.get_mut(&api).unwrap().metadata["tags"];
+            let mut owner = tags.as_array().unwrap().clone();
+            owner.retain(|tag| tag.as_str().unwrap().starts_with("spelter-owner-"));
+            *tags = serde_json::json!(owner);
+            tags.clone()
+        };
+        let rows = program(false).resources(&options).await.unwrap();
+        let mut row = serde_json::to_value(rows.iter().find(|row| row.id() == "Api")).unwrap();
+        row["current"].as_object_mut().unwrap().remove("version");
+        let row: spelter::Row = serde_json::from_value(row).unwrap();
+        let lock = spelter::StateStore::lock(&state, "web", "prod")
+            .await
+            .unwrap();
+        lock.put(&row).await.unwrap();
+        drop(lock);
+
+        assert_eq!(program(false).drift(&options).await.unwrap().exit_code(), 0);
+        let plan = prebuilt(program(false).plan(&options)).await.unwrap();
+        let upgrade = plan.change("Api").unwrap();
+        assert_eq!(
+            (upgrade.action, upgrade.adopting),
+            (Action::Update, false),
+            "{plan}"
+        );
+        assert!(
+            plan.changes
+                .iter()
+                .all(|change| change.id == "Api" || change.action == Action::Noop),
+            "{plan}"
+        );
+
+        let held = format!(
+            "it already exists and is held by the owner of Worker {api}, and Spelter takes nothing from that holder, even when asked to adopt"
+        );
+        account.lock().unwrap().domains.insert(
+            "d".repeat(32),
+            ("example.com".into(), api.clone(), "z".repeat(32)),
+        );
+        let delivery = {
+            let mut held = account.lock().unwrap();
+            let consumer = held.consumers.values_mut().next().unwrap();
+            let delivery = consumer.clone();
+            consumer.id = "replacement".into();
+            consumer.script = api.clone();
+            delivery
+        };
+        let before = written(&account);
+        for adopt in [false, true] {
+            let mut options = options.clone();
+            options.adopt = adopt;
+            options.force = true;
+            let refused = prebuilt(program(false).plan(&options)).await.err();
+            assert_eq!(
+                refused.map(|error| error.to_string()),
+                Some(format!(
+                    "WorkJobsConsumer: its recorded object is gone and another is in its place: {held}"
+                ))
+            );
+        }
+        *account
+            .lock()
+            .unwrap()
+            .consumers
+            .values_mut()
+            .next()
+            .unwrap() = delivery;
+        for adopt in [false, true] {
+            let mut options = options.clone();
+            options.adopt = adopt;
+            let refused = prebuilt(program(true).plan(&options)).await.err();
+            assert_eq!(
+                refused.map(|error| error.to_string()),
+                Some(format!("SiteDomain: {held}"))
+            );
+        }
+        assert_eq!(written(&account), before);
+        assert_eq!(
+            account.lock().unwrap().scripts[&api].metadata["tags"],
+            owner_only
+        );
+
+        prebuilt(program(false).deploy(&options)).await.unwrap();
+        let writes = account.lock().unwrap().writes[before..].to_vec();
+        assert_eq!(writes, [format!("PATCH workers/workers/{api}")]);
+        let tags = account.lock().unwrap().scripts[&api].metadata["tags"].clone();
+        assert_eq!(tags.as_array().unwrap().len(), 4, "{tags}");
+        assert!(
+            tags.as_array()
+                .unwrap()
+                .contains(&serde_json::json!("spelter-id-Api"))
+        );
+        assert!(
+            prebuilt(program(false).plan(&options))
+                .await
+                .unwrap()
+                .is_noop()
+        );
+        let error = prebuilt(program(true).plan(&options))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with(
+                "SiteDomain: it already exists and has no ownership record in this state;"
+            ),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
     async fn a_domain_kept_on_a_renamed_worker_moves_only_with_adopt() {
         let (server, account) = simulator::account().await;
         with_zone(&account);

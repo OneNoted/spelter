@@ -275,6 +275,7 @@ impl Cloudflare {
             .ok_or_else(|| {
                 Error::not_ready("waiting for Cloudflare to report the deployed Worker")
             })?;
+        service.tag(api, &tags(identity)).await?;
         if deployed.workers_dev != props.public || deployed.preview_urls {
             service.set_route(api, props.public).await?;
         }
