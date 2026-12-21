@@ -217,10 +217,10 @@ owner tag of a Worker this stage holds. Worker scripts carry that tag,
 `spelter-owner-<instance>`, with the marks every object Spelter can mark
 carries: `spelter-stack-<stack>`, `spelter-stage-<stage>` and
 `spelter-id-<id>`. A program adds no tags of its own. A
-domain that routes to a Worker Spelter made for another stack or stage
-is never taken, with `--adopt` or without. One that routes to another
-Worker of this stack and stage, or to a Worker made by hand, is taken
-only with `--adopt`. A
+domain that routes to a Worker with a Spelter tag is never taken, with
+`--adopt` or without, unless its tags mark it, each once, as a Worker of
+this stack and stage, even one renamed or kept on removal. That one, or a
+Worker made by hand, is taken only with `--adopt`. A
 plan refuses to adopt a foreign `Worker`, `WorkerScript` or
 `CustomDomain`. Choose another script name or hostname, or have the owner
 remove the existing script or binding first. A Worker's `.adopt()` can
@@ -239,9 +239,9 @@ replaces it, even with one that delivers to the same script, the plan
 says that its recorded consumer is gone and requires `--adopt` to take
 the replacement over. A replacement that delivers to another Worker
 Spelter made is never taken, with `--adopt` or without. Spelter knows
-such a Worker by its owner tag. When the Worker also carries this stage
-and the script name this stack gives it, the plan names it and says what
-to write to move the queue. Deleting the old consumer leaves the
+such a Worker by its tags. When they mark it, each once, as a Worker of
+this stack and stage, the plan names it by its ID and says what to write
+to move the queue. Deleting the old consumer leaves the
 replacement in place. Before deleting a Worker, the plan checks the
 [account’s queues](https://developers.cloudflare.com/api/queues/methods/list/)
 for consumers still delivering to it. If the plan leaves one in place,

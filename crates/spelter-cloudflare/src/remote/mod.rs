@@ -536,6 +536,7 @@ pub(crate) const OWNER_TAG: &str = "spelter-owner-";
 const STACK_TAG: &str = "spelter-stack-";
 const STAGE_TAG: &str = "spelter-stage-";
 const ID_TAG: &str = "spelter-id-";
+const MARKS: [&str; 4] = [OWNER_TAG, STACK_TAG, STAGE_TAG, ID_TAG];
 
 /// The marks a Worker's tags carry. A mark whose tag appears twice has no
 /// value.

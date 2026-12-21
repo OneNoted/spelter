@@ -11,7 +11,7 @@ use spelter::{
 
 use super::Cloudflare;
 use super::api::Api;
-use super::worker::{Whose, whose};
+use super::worker::{Whose, tags_of, whose};
 use crate::ai::{SearchInstance, SearchInstanceAttrs};
 use crate::d1::{Database, DatabaseAttrs};
 use crate::kv::{Namespace, NamespaceAttrs};
@@ -318,17 +318,6 @@ fn as_recorded<R: Remote>(found: &PublicAttrs<R>, recorded: Option<&PublicAttrs<
         Some(recorded) if R::identifies(recorded) && R::identifies(found) => AsRecorded::Different,
         _ => AsRecorded::Unknown,
     }
-}
-
-async fn worker_owner(api: &Api, account: &str, script: &str) -> Result<spelter::Mark> {
-    let path = format!("/accounts/{account}/workers/workers/{script}");
-    let worker: Value = match api.get(&path).await {
-        Ok(worker) => worker,
-        Err(error) if error.kind() == spelter::ErrorKind::NotFound => Value::Null,
-        Err(error) => return Err(error),
-    };
-    let tags = worker["tags"].as_array().into_iter().flatten();
-    Ok(super::owner_mark(tags.filter_map(Value::as_str)))
 }
 
 fn changed<R: Remote>(found: &PublicAttrs<R>, recorded: Option<&PublicAttrs<R>>) -> Option<Error> {
@@ -1153,10 +1142,11 @@ impl Remote for Domain {
         if found.worker != props.worker {
             return Ok(None);
         }
+        let tags = tags_of(api, account, &found.worker).await?;
         Ok(Some(Parent {
             kind: crate::worker::TYPE.to_owned(),
             address: format!("{account}/workers/{}", found.worker),
-            mark: worker_owner(api, account, &found.worker).await?,
+            mark: super::owner_mark(tags.iter().map(String::as_str)),
         }))
     }
 

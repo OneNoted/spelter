@@ -7,7 +7,7 @@ use reqwest::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use spelter::{Artifact, Error, Evidence, Found, Identity, Result};
+use spelter::{Artifact, Error, Evidence, Found, Identity, Mark, Result};
 
 use super::{Cloudflare, Service};
 use crate::binding::{Allow, Binding, QUEUES_VAR, Secrets, queue_handlers};
@@ -32,69 +32,59 @@ pub(crate) fn tags(identity: Identity<'_>) -> [String; 4] {
     ]
 }
 
-/// Whose a Worker is, by what the Worker itself carries.
+/// Whose a Worker is, by the marks it carries.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Whose {
     /// A Worker of this stack in this stage, by its ID in the program.
     ThisStage(String),
-    /// A Worker that Spelter made for another stack or stage.
+    /// A Worker with a Spelter mark that does not show it to be this
+    /// stack and stage's.
     Spelter,
-    /// A Worker that Spelter did not make, or no Worker at all.
+    /// A Worker that Spelter did not mark, or no Worker at all.
     NotSpelter,
 }
 
-/// Whose the Worker `script` is, for the stack and stage of `identity`. A
-/// Worker carries no stack, so one of this stack and stage is one that
-/// carries a single owner tag and this stage, and whose script name is the
-/// one this stack gives the Worker its ID and that tag name. Any other
-/// Worker with an owner tag is Spelter's for someone else.
+/// The tags on the Worker `script`, and none when there is no such Worker.
+pub(crate) async fn tags_of(
+    api: &super::api::Api,
+    account: &str,
+    script: &str,
+) -> Result<Vec<String>> {
+    #[derive(Deserialize)]
+    struct Tagged {
+        #[serde(default)]
+        tags: Vec<String>,
+    }
+    let path = format!("/accounts/{account}/workers/workers/{script}");
+    match api.get::<Tagged>(&path).await {
+        Err(error) if error.kind() == spelter::ErrorKind::NotFound => Ok(Vec::new()),
+        found => Ok(found?.tags),
+    }
+}
+
+/// Whose the Worker `script` is, for the stack and stage of `identity`.
+/// Only single marks of this stack and stage, with an instance and an ID,
+/// show it to be this stage's.
 pub(crate) async fn whose(
     api: &super::api::Api,
     account: &str,
     script: &str,
     identity: Identity<'_>,
 ) -> Result<Whose> {
-    let path = format!("/accounts/{account}/workers/workers/{script}");
-    let worker: Value = match api.get(&path).await {
-        Err(error) if error.kind() == spelter::ErrorKind::NotFound => {
-            return Ok(Whose::NotSpelter);
+    let tags = tags_of(api, account, script).await?;
+    let mut tags = tags.iter().map(String::as_str);
+    Ok(match super::owner_mark(tags.clone()) {
+        Mark {
+            stack: Some(stack),
+            stage: Some(stage),
+            id: Some(id),
+            instance: Some(_),
+            ..
+        } if stack == identity.stack && stage == identity.stage => Whose::ThisStage(id),
+        _ if tags.any(|tag| super::MARKS.iter().any(|mark| tag.starts_with(mark))) => {
+            Whose::Spelter
         }
-        other => other?,
-    };
-    let tags: Vec<&str> = worker["tags"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .collect();
-    if !tags.iter().any(|tag| tag.starts_with(super::OWNER_TAG)) {
-        return Ok(Whose::NotSpelter);
-    }
-    let Some(instance) = super::owner_mark(tags).instance else {
-        return Ok(Whose::Spelter);
-    };
-    let version: Value = api.get(&format!("{path}/versions/latest")).await?;
-    let text = |name: &str| {
-        version["bindings"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|binding| binding["name"] == name && binding["type"] == "plain_text")
-            .and_then(|binding| binding["text"].as_str())
-    };
-    let (Some(stage), Some(id)) = (text("SPELTER_STAGE"), text("SPELTER_FUNCTION")) else {
-        return Ok(Whose::Spelter);
-    };
-    let named = script_name(Identity {
-        id,
-        instance: &instance,
-        naming_id: None,
-        ..identity
-    });
-    Ok(if stage == identity.stage && named == script {
-        Whose::ThisStage(id.to_owned())
-    } else {
-        Whose::Spelter
+        _ => Whose::NotSpelter,
     })
 }
 
