@@ -261,24 +261,12 @@ impl Engine<'_> {
             .filter(|(_, drift)| drift.needs_repair() || **drift == Drift::Unowned)
             .map(|(id, _)| id)
             .collect();
-        let mut consumers = BTreeMap::<&String, BTreeSet<&String>>::new();
-        for (id, row) in &rows {
-            if report.resources[id] != Drift::Skipped {
-                for link in row.links() {
-                    consumers
-                        .entry(&link.source.resource)
-                        .or_default()
-                        .insert(id);
-                }
-            }
-        }
-        let mut visit: Vec<_> = pending.iter().copied().collect();
-        while let Some(source) = visit.pop() {
-            for &id in consumers.get(source).into_iter().flatten() {
-                if pending.insert(id) {
-                    visit.push(id);
-                }
-            }
+        while let Some(id) = rows.iter().find_map(|(id, row)| {
+            let reads = |link: &InputLink| pending.contains(&link.source.resource);
+            let consumer = report.resources[id] != Drift::Skipped && row.links().iter().any(reads);
+            (consumer && !pending.contains(id)).then_some(id)
+        }) {
+            pending.insert(id);
         }
         let mut document = Document::empty(stack, stage);
         let mut computed = Vec::new();
@@ -315,14 +303,13 @@ impl Engine<'_> {
             },
             ..*self
         };
-        let plan =
-            engine
-                .plan_pinned(&document, None)
-                .await
-                .map_err(|error| match error.kind() {
-                    ErrorKind::Invalid => Error::conflict(error.to_string()),
-                    _ => error,
-                })?;
+        let plan = engine
+            .plan_pinned(&document, None)
+            .await
+            .map_err(|e| match e.kind() {
+                ErrorKind::Invalid => Error::conflict(e.to_string()),
+                _ => e,
+            })?;
         engine.unreviewed(&plan)?;
         let deployment = engine
             .run_plan(writer, plan, &crate::ApprovePlanned)
@@ -353,26 +340,21 @@ impl Engine<'_> {
         for (pointer, links) in at {
             let missing = || Error::invalid(format!("missing deployed input {id}{pointer}"));
             let slot = slot(&mut inputs, pointer).ok_or_else(missing)?;
-            let refs = links
-                .iter()
-                .map(|link| Tree::Leaf(Hole::Ref(link.source.clone())));
             let hole = if links[0].computed {
                 let closure = u32::try_from(computed.len()).map_err(|_| missing())?;
+                let read = |link: &&InputLink| {
+                    let source = &link.source;
+                    (source.resource.clone(), expected(row, rows, source))
+                };
                 computed.push(Computed {
                     at: format!("{id}{pointer}"),
-                    sources: (links.iter())
-                        .map(|link| {
-                            (
-                                link.source.resource.clone(),
-                                expected(row, rows, &link.source),
-                            )
-                        })
-                        .collect(),
+                    sources: links.iter().map(read).collect(),
                     value: slot.as_plain().unwrap_or_default(),
                 });
+                let args = links.iter().map(|link| Hole::Ref(link.source.clone()));
                 Hole::Call(Call {
                     closure,
-                    args: refs.collect(),
+                    args: args.map(Tree::Leaf).collect(),
                 })
             } else {
                 Hole::Ref(links[0].source.clone())
@@ -402,12 +384,8 @@ impl Engine<'_> {
         for change in &plan.changes {
             let earlier = (change.removals.iter())
                 .map(|removal| removal.target.clone().unwrap_or(removal.instance.clone()));
-            let going: BTreeSet<String> = change
-                .going()
-                .map(|going| going.to_string())
-                .chain(earlier)
-                .collect();
-            let going = Vec::from_iter(going);
+            let going = change.going().map(|going| going.to_string());
+            let going = Vec::from_iter(going.chain(earlier).collect::<BTreeSet<_>>());
             let refusal = if !going.is_empty() {
                 Error::conflict(format!(
                     "repairing it would delete {}. Run deploy to review that",
@@ -459,14 +437,11 @@ pub(crate) fn recorded(rows: &BTreeMap<String, Row>, source: &Ref) -> Value {
 /// gives something else in the repair.
 fn expected(row: &Row, rows: &BTreeMap<String, Row>, source: &Ref) -> Value {
     let direct = (row.links().iter()).find(|link| !link.computed && link.source == *source);
-    let input = |link: &InputLink| {
-        let inputs = &mut row.current().inputs().clone();
-        slot(inputs, &link.pointer).and_then(|input| input.as_plain())
+    let Some(link) = direct else {
+        return recorded(rows, source);
     };
-    direct.map_or_else(
-        || recorded(rows, source),
-        |link| input(link).unwrap_or_default(),
-    )
+    let input = slot(&mut row.current().inputs().clone(), &link.pointer).and_then(|v| v.as_plain());
+    input.unwrap_or_default()
 }
 
 /// The value at `pointer`, a pointer into [`Inputs::to_tree`]. The written
@@ -532,14 +507,12 @@ impl Repair {
                 continue;
             }
             let kept = expected(row, &self.0.rows, source);
-            let entry = attrs.entry(source.resource.clone()).or_insert_with(|| {
-                let base = self
-                    .0
-                    .rows
-                    .get(&source.resource)
-                    .and_then(|row| row.current().attrs());
-                Rc::new(base.map_or_else(Tree::map, |attrs| Tree::from(attrs.clone())))
-            });
+            let whole = Ref {
+                resource: source.resource.clone(),
+                path: Vec::new(),
+            };
+            let entry = (attrs.entry(source.resource.clone()))
+                .or_insert_with(|| Rc::new(Tree::from(recorded(&self.0.rows, &whole))));
             place(Rc::make_mut(entry), &source.path, Tree::from(kept));
         }
     }
