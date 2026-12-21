@@ -11,7 +11,8 @@ use spelter::{
 
 use super::Cloudflare;
 use super::api::Api;
-use super::worker::{Whose, tags_of, whose};
+use super::tags_of;
+use super::worker::Whose;
 use crate::ai::{SearchInstance, SearchInstanceAttrs};
 use crate::d1::{Database, DatabaseAttrs};
 use crate::kv::{Namespace, NamespaceAttrs};
@@ -70,25 +71,17 @@ pub(crate) trait Remote: Resource {
         true
     }
 
-    fn parent(
-        _: &Api,
-        _: &str,
-        _: &Self::Props,
-        _: &PublicAttrs<Self>,
-    ) -> impl Future<Output = Result<Option<Parent>>> + Send {
-        async { Ok(None) }
-    }
-
-    /// Whom the object found is held by when it is never to be taken, in
-    /// words that finish "it is held by ...".
-    fn holder(
+    /// What the object found says about the Worker it routes to: that
+    /// Worker as its parent, or whom it is held by when it is never to be
+    /// taken, in words that finish "it is held by ...".
+    fn held(
         _: &Api,
         _: &str,
         _: Identity<'_>,
         _: &Self::Props,
         _: &PublicAttrs<Self>,
-    ) -> impl Future<Output = Result<Option<String>>> + Send {
-        async { Ok(None) }
+    ) -> impl Future<Output = Result<(Option<Parent>, Option<String>)>> + Send {
+        async { Ok((None, None)) }
     }
 
     fn declares(_: &Self::Props, _: &Parent) -> bool {
@@ -192,18 +185,16 @@ impl Cloudflare {
         recorded: Option<&PublicAttrs<R>>,
     ) -> Result<Evidence> {
         let recorded = as_recorded::<R>(found, recorded);
+        let (parent, never_taken) = match recorded {
+            AsRecorded::Same => (None, None),
+            _ => R::held(api, account, identity, props, found).await?,
+        };
         Ok(Evidence {
             recorded,
             named_for_instance: R::generated(props)
                 && R::found_name(found) == R::name(identity, props),
-            parent: match recorded {
-                AsRecorded::Same => None,
-                _ => R::parent(api, account, props, found).await?,
-            },
-            never_taken: match recorded {
-                AsRecorded::Same => None,
-                _ => R::holder(api, account, identity, props, found).await?,
-            },
+            parent,
+            never_taken,
             ..Evidence::default()
         })
     }
@@ -1133,44 +1124,38 @@ impl Remote for Domain {
         found.id == recorded.id
     }
 
-    async fn parent(
-        api: &Api,
-        account: &str,
-        props: &Self::Props,
-        found: &DomainAttrs,
-    ) -> Result<Option<Parent>> {
-        if found.worker != props.worker {
-            return Ok(None);
-        }
-        let tags = tags_of(api, account, &found.worker).await?;
-        Ok(Some(Parent {
-            kind: crate::worker::TYPE.to_owned(),
-            address: format!("{account}/workers/{}", found.worker),
-            mark: super::owner_mark(tags.iter().map(String::as_str)),
-        }))
-    }
-
-    /// A domain that routes to a Worker Spelter made for another stack or
-    /// stage is that Worker's owner's. One that routes to another Worker
-    /// of this stack and stage, or to one Spelter did not make, is judged
-    /// as any other object found.
-    async fn holder(
+    /// A domain that routes to its declared Worker belongs to it. One that
+    /// routes to a Worker Spelter made for another stack or stage is that
+    /// Worker's owner's. One that routes to another Worker of this stack
+    /// and stage, or to one Spelter did not make, is judged as any other
+    /// object found.
+    async fn held(
         api: &Api,
         account: &str,
         identity: Identity<'_>,
         props: &Self::Props,
         found: &DomainAttrs,
-    ) -> Result<Option<String>> {
-        if found.worker == props.worker {
-            return Ok(None);
+    ) -> Result<(Option<Parent>, Option<String>)> {
+        let tags = tags_of(api, account, &found.worker).await?;
+        let worker = &found.worker;
+        if *worker == props.worker {
+            let address = format!("{account}/workers/{worker}");
+            let (kind, mark) = (crate::worker::TYPE.to_owned(), super::owner_mark(&tags));
+            return Ok((
+                Some(Parent {
+                    kind,
+                    address,
+                    mark,
+                }),
+                None,
+            ));
         }
-        let held = whose(api, account, &found.worker, identity).await? == Whose::Spelter;
-        Ok(held.then(|| format!("the owner of Worker {}", found.worker)))
+        let held = Whose::of(&tags, identity) == Whose::Spelter;
+        Ok((None, held.then(|| format!("the owner of Worker {worker}"))))
     }
 
     fn declares(props: &Self::Props, parent: &Parent) -> bool {
-        parent.mark.instance.is_some()
-            && parent.mark.instance.as_deref() == props.owner.strip_prefix(super::OWNER_TAG)
+        super::carries(&props.owner, &parent.mark)
     }
 
     fn found_name(attrs: &DomainAttrs) -> &str {

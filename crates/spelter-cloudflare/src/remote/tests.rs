@@ -29,10 +29,16 @@ fn a_worker_is_the_declared_one_only_by_its_single_owner_tag() {
     };
     let tagged = |tags: &[&str]| owner_mark(tags.iter().copied());
     let ours = service("spelter-owner-i1");
-    assert!(ours.carries_mark(&tagged(&["team-a", "spelter-owner-i1"])));
-    assert!(!ours.carries_mark(&tagged(&[])));
-    assert!(!ours.carries_mark(&tagged(&["spelter-owner-i1", "spelter-owner-i2"])));
-    assert!(!service("mine").carries_mark(&tagged(&[])));
+    assert!(carries(
+        &ours.owner,
+        &tagged(&["team-a", "spelter-owner-i1"])
+    ));
+    assert!(!carries(&ours.owner, &tagged(&[])));
+    assert!(!carries(
+        &ours.owner,
+        &tagged(&["spelter-owner-i1", "spelter-owner-i2"])
+    ));
+    assert!(!carries(&service("mine").owner, &tagged(&[])));
     let parent = |tags: &[&str]| Parent {
         kind: String::new(),
         address: String::new(),

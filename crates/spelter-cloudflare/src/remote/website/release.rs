@@ -203,7 +203,9 @@ impl Release {
         let service = &expected.service;
         let api = cloud.api().await?;
         let live = service
-            .managed(api, |found| service.carries_mark(&found.mark))
+            .managed(api, |found| {
+                crate::remote::carries(&service.owner, &found.mark)
+            })
             .await?;
         if expected.digest.as_deref() != Some(&policy.digest)
             || !live.is_some_and(|a| {

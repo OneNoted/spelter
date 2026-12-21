@@ -23,16 +23,12 @@ pub(crate) fn owner_tag(identity: Identity<'_>) -> String {
 
 /// The tags Spelter writes on `identity`'s Worker: the stack, stage,
 /// resource ID and instance it marks every object with.
-pub(crate) fn tags(identity: Identity<'_>) -> [String; 4] {
-    [
-        owner_tag(identity),
-        format!("{}{}", super::STACK_TAG, identity.stack),
-        format!("{}{}", super::STAGE_TAG, identity.stage),
-        format!("{}{}", super::ID_TAG, identity.id),
-    ]
+pub(crate) fn tags(of: Identity<'_>) -> [String; 4] {
+    let marks = [of.instance, of.stack, of.stage, of.id];
+    std::array::from_fn(|i| format!("{}{}", super::MARKS[i], marks[i]))
 }
 
-/// Whose a Worker is, by the marks it carries.
+/// Whose a Worker is, by the marks its tags carry.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Whose {
     /// A Worker of this stack in this stage, by its ID in the program.
@@ -44,48 +40,26 @@ pub(crate) enum Whose {
     NotSpelter,
 }
 
-/// The tags on the Worker `script`, and none when there is no such Worker.
-pub(crate) async fn tags_of(
-    api: &super::api::Api,
-    account: &str,
-    script: &str,
-) -> Result<Vec<String>> {
-    #[derive(Deserialize)]
-    struct Tagged {
-        #[serde(default)]
-        tags: Vec<String>,
-    }
-    let path = format!("/accounts/{account}/workers/workers/{script}");
-    match api.get::<Tagged>(&path).await {
-        Err(error) if error.kind() == spelter::ErrorKind::NotFound => Ok(Vec::new()),
-        found => Ok(found?.tags),
-    }
-}
-
-/// Whose the Worker `script` is, for the stack and stage of `identity`.
-/// Only single marks of this stack and stage, with an instance and an ID,
-/// show it to be this stage's.
-pub(crate) async fn whose(
-    api: &super::api::Api,
-    account: &str,
-    script: &str,
-    identity: Identity<'_>,
-) -> Result<Whose> {
-    let tags = tags_of(api, account, script).await?;
-    let mut tags = tags.iter().map(String::as_str);
-    Ok(match super::owner_mark(tags.clone()) {
-        Mark {
-            stack: Some(stack),
-            stage: Some(stage),
-            id: Some(id),
-            instance: Some(_),
-            ..
-        } if stack == identity.stack && stage == identity.stage => Whose::ThisStage(id),
-        _ if tags.any(|tag| super::MARKS.iter().any(|mark| tag.starts_with(mark))) => {
-            Whose::Spelter
+impl Whose {
+    /// Whose a Worker with `tags` is, for the stack and stage of
+    /// `identity`. Only single marks of this stack and stage, with an
+    /// instance and an ID, show it to be this stage's.
+    pub(crate) fn of(tags: &[String], identity: Identity<'_>) -> Whose {
+        let marked = tags
+            .iter()
+            .any(|t| super::MARKS.iter().any(|m| t.starts_with(m)));
+        match super::owner_mark(tags) {
+            Mark {
+                stack: Some(stack),
+                stage: Some(stage),
+                id: Some(id),
+                instance: Some(_),
+                ..
+            } if stack == identity.stack && stage == identity.stage => Whose::ThisStage(id),
+            _ if marked => Whose::Spelter,
+            _ => Whose::NotSpelter,
         }
-        _ => Whose::NotSpelter,
-    })
+    }
 }
 
 fn service(identity: Identity<'_>, account: &str) -> Service {

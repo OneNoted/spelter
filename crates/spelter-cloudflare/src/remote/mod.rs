@@ -112,10 +112,7 @@ impl Service {
 
     async fn worker(&self, api: &Api) -> Result<Option<WorkerRecord>> {
         self.validate()?;
-        match api.get(&self.worker_path()).await {
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-            other => other.map(Some),
-        }
+        worker_record(api, &self.worker_path()).await
     }
 
     async fn delete(&self, api: &Api) -> Result<()> {
@@ -140,7 +137,7 @@ impl Service {
             .worker(api)
             .await?
             .ok_or_else(|| Error::not_found(format!("there is no Worker {}", self.name)))?;
-        Ok(self.carries_mark(&owner_mark(worker.tags.iter().map(String::as_str))))
+        Ok(carries(&self.owner, &owner_mark(&worker.tags)))
     }
 
     fn conflict(&self) -> Error {
@@ -458,19 +455,12 @@ impl Service {
     /// before Workers carried all four marks does. The write makes no new
     /// version.
     async fn tag(&self, api: &Api, tags: &[String]) -> Result<()> {
-        let mut carried = self.worker(api).await?.map(|w| w.tags).unwrap_or_default();
-        carried.sort();
-        let mut wanted = tags.to_vec();
-        wanted.sort();
-        if carried != wanted {
+        let carried = self.worker(api).await?.map(|w| w.tags).unwrap_or_default();
+        if carried.len() != tags.len() || tags.iter().any(|tag| !carried.contains(tag)) {
             let request = api.request(Method::PATCH, &self.worker_path());
             let _: Value = api.send(request.json(&json!({"tags": tags}))).await?;
         }
         Ok(())
-    }
-
-    fn carries_mark(&self, mark: &Mark) -> bool {
-        mark.instance.is_some() && mark.instance.as_deref() == self.owner.strip_prefix(OWNER_TAG)
     }
 
     async fn parent(&self, api: &Api) -> Result<Parent> {
@@ -478,7 +468,7 @@ impl Service {
         Ok(Parent {
             kind: <WorkerScript as spelter::Resource>::TYPE.to_owned(),
             address: self.path(),
-            mark: owner_mark(tags.iter().flatten().map(String::as_str)),
+            mark: owner_mark(tags.iter().flatten()),
         })
     }
 
@@ -488,7 +478,7 @@ impl Service {
         };
         let evidence = Evidence {
             mark: Mark {
-                instance: owner_mark(worker.tags.iter().map(String::as_str)).instance,
+                instance: owner_mark(&worker.tags).instance,
                 ..Mark::default()
             },
             writes: Marks {
@@ -548,31 +538,45 @@ impl Service {
 }
 
 pub(crate) const OWNER_TAG: &str = "spelter-owner-";
-const STACK_TAG: &str = "spelter-stack-";
-const STAGE_TAG: &str = "spelter-stage-";
-const ID_TAG: &str = "spelter-id-";
-const MARKS: [&str; 4] = [OWNER_TAG, STACK_TAG, STAGE_TAG, ID_TAG];
+/// The prefixes of a Worker's instance, stack, stage and resource ID tags.
+const MARKS: [&str; 4] = [OWNER_TAG, "spelter-stack-", "spelter-stage-", "spelter-id-"];
+
+/// Whether `mark` is the one the owner tag `owner` writes.
+fn carries(owner: &str, mark: &Mark) -> bool {
+    mark.instance.is_some() && mark.instance.as_deref() == owner.strip_prefix(OWNER_TAG)
+}
 
 /// The marks a Worker's tags carry. A mark whose tag appears twice has no
 /// value.
-pub(crate) fn owner_mark<'a>(tags: impl IntoIterator<Item = &'a str> + Clone) -> Mark {
-    let single = |prefix: &str| {
-        let mut values = tags
-            .clone()
-            .into_iter()
-            .filter_map(|tag| tag.strip_prefix(prefix));
-        match (values.next(), values.next()) {
-            (Some(value), None) => Some(value.to_owned()),
-            _ => None,
-        }
-    };
+pub(crate) fn owner_mark(tags: impl IntoIterator<Item = impl AsRef<str>> + Clone) -> Mark {
+    let [instance, stack, stage, id] = MARKS.map(|prefix| {
+        let mut values = (tags.clone().into_iter())
+            .filter_map(|tag| tag.as_ref().strip_prefix(prefix).map(str::to_owned));
+        values.next().filter(|_| values.next().is_none())
+    });
     Mark {
-        stack: single(STACK_TAG),
-        stage: single(STAGE_TAG),
-        id: single(ID_TAG),
-        instance: single(OWNER_TAG),
+        stack,
+        stage,
+        id,
+        instance,
         written_by_spelter: false,
     }
+}
+
+async fn worker_record(api: &Api, path: &str) -> Result<Option<WorkerRecord>> {
+    match api.get(path).await {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        other => other.map(Some),
+    }
+}
+
+/// The tags on the Worker `script`, and none when there is no such Worker.
+pub(crate) async fn tags_of(api: &Api, account: &str, script: &str) -> Result<Vec<String>> {
+    let path = format!("/accounts/{account}/workers/workers/{script}");
+    Ok(worker_record(api, &path)
+        .await?
+        .map(|w| w.tags)
+        .unwrap_or_default())
 }
 
 #[derive(Deserialize)]
