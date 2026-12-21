@@ -3369,6 +3369,17 @@ mod durable_objects {
 
     spelter::declare! {
         pub Chat: Worker<ChatDeps> = Worker::new("Chat").handler(chat).hosts::<Room>();
+        pub Hub: Worker<ChatDeps> = Worker::new("Hub").handler(chat).hosts::<Room>().destroy();
+    }
+
+    #[allow(dead_code)]
+    #[derive(spelter::Bindings)]
+    pub struct LobbyDeps {
+        rooms: Objects<Room, On<Hub>>,
+    }
+
+    async fn lobby(_: &LobbyDeps, _: Request) -> spelter::Result<Response> {
+        Ok(Response::ok(""))
     }
 
     fn app(
@@ -3397,6 +3408,7 @@ mod durable_objects {
                 &<ChatDeps as Bindings<Worker>>::CONTRACT,
                 &<HallDeps as Bindings<Worker>>::CONTRACT,
                 &<FrontDeps as Bindings<Worker>>::CONTRACT,
+                &<LobbyDeps as Bindings<Worker>>::CONTRACT,
             ] {
                 wasm.extend_from_slice(&crate::build::evidence(contract)[8..]);
             }
@@ -3612,6 +3624,54 @@ mod durable_objects {
                 account.reads
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_class_another_worker_still_binds_is_refused_in_words_that_say_what_to_do() {
+        let (server, account) = simulator::account().await;
+        let state = MemoryState::new();
+        let options = Options::stage("prod");
+        let program = move |binder: bool, room: bool| {
+            app(&server, &state, move |cx| {
+                if room {
+                    cx.resolve::<Hub>();
+                } else {
+                    cx.add(Worker::new("Hub").handler(super::serve).destroy());
+                }
+                if binder {
+                    cx.add(Worker::new("Front").handler(lobby));
+                }
+            })
+        };
+        built(program(true, true).deploy(&options)).await.unwrap();
+        let ours = "Cloudflare keeps the Durable Object class Room, which the Worker Front of this stack and stage still binds. When this deploy drops that binding, deploy again once it has landed, which finishes the removal; when it deletes Front, keep hosting Room until a deploy has deleted Front, since a deploy that fails deletes nothing";
+        for _ in 0..2 {
+            let refused = built(program(false, false).deploy(&options)).await;
+            let refused = refused.unwrap_err().to_string();
+            assert!(refused.contains(ours), "{refused}");
+        }
+        built(program(false, true).deploy(&options)).await.unwrap();
+        let outsider = simulator::Script {
+            metadata: serde_json::json!({"bindings": [{
+                "name": "ROOM", "type": "durable_object_namespace", "class_name": "Room",
+                "script_name": uploaded_name(&account, "web-hub-prod-"),
+            }]}),
+            ..Default::default()
+        };
+        (account.lock().unwrap().scripts).insert("outsider".into(), outsider);
+        let refused = built(program(false, false).deploy(&options)).await;
+        let theirs = "Cloudflare keeps the Durable Object class Room, which the Worker outsider, outside this stack and stage, still binds: remove that binding, then deploy again";
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains(theirs), "{refused}");
+        account.lock().unwrap().scripts.remove("outsider");
+        built(program(false, false).deploy(&options)).await.unwrap();
+        assert!(namespaces(&account).is_empty());
+    }
+
+    fn uploaded_name(account: &std::sync::Mutex<simulator::Account>, prefix: &str) -> String {
+        let account = account.lock().unwrap();
+        let mut names = account.scripts.keys();
+        names.find(|name| name.starts_with(prefix)).unwrap().clone()
     }
 
     #[tokio::test]

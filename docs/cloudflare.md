@@ -122,6 +122,11 @@ deletes the storage of all its objects, and so does deleting the Worker,
 which takes its classes with it. Cloudflare does not show whether a class
 holds anything, so both need `.destroy()` on the Worker, also to destroy a
 stage, where an empty KV namespace or D1 database needs nothing.
+Cloudflare keeps a class that another Worker still binds, and the deploy
+that removes it fails and names that Worker. When the same deploy drops
+the binding, deploying again finishes the removal; when it deletes that
+Worker, keep the class until a deploy has deleted it, since a deploy that
+fails deletes nothing.
 Moving a class from one Worker to another is not supported yet and is
 refused. After a deploy, an object that is being called can answer with
 the old code for up to a minute, on the same storage, while Cloudflare
@@ -347,8 +352,7 @@ verification.
   delete responses and second consumers.
 - Deletion of Workers in use by domains or service bindings, forced
   deletion and old endpoint annotations.
-- Removing a Durable Object class that another Worker binds, and alarms
-  and hibernating WebSockets through Wasm.
+- Hibernating WebSockets of a Durable Object through Wasm.
 - Persisted application versus invocation logs, AI decisions, Search response
   shapes, Vectorize mutations and delayed metadata indexing.
 

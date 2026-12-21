@@ -198,12 +198,22 @@ pub fn created_at(n: u64) -> String {
     )
 }
 
+/// A refusal of an upload's exports, with the details Cloudflare gives
+/// for the class, among them the [scripts that still bind it](https://developers.cloudflare.com/durable-objects/reference/durable-objects-migrations/).
+fn unreconciled(scenario: &str, class: &str, scripts: Vec<String>) -> ResponseTemplate {
+    let detail = json!({"scenario": scenario, "class": class, "message": "simulated", "referencing_scripts": scripts});
+    ResponseTemplate::new(400).set_body_json(json!({
+        "success": false, "messages": [], "result": null,
+        "errors": [{"code": 100402, "message": "simulated", "meta": {"details": [detail]}}],
+    }))
+}
+
 impl Account {
     /// Applies an upload's [exports](https://developers.cloudflare.com/durable-objects/reference/durable-objects-migrations/#the-declarative-exports-field)
     /// to the script's namespaces as Cloudflare did when checked live:
-    /// a tombstone without its type is refused with 100404, and a
-    /// provisioned class the upload leaves out, or a live class not in
-    /// its code, with 100402.
+    /// a tombstone without its type is refused with 100404; a provisioned
+    /// class the upload leaves out, a live class not in its code, or a
+    /// deleted class another script binds, with 100402.
     fn reconcile(&mut self, script: &str, exports: &Value, code: &str) -> Option<ResponseTemplate> {
         let entries = exports.as_object().cloned().unwrap_or_default();
         if entries.values().any(|entry| entry.get("type").is_none()) {
@@ -219,15 +229,35 @@ impl Account {
             .collect();
         for (id, class) in mine {
             let Some(entry) = entries.get(&class) else {
-                return Some(fail(400, 100402));
+                let missing = match in_code.contains(&class.as_str()) {
+                    true => "provisioned_class_missing_from_config",
+                    false => "orphaned_provisioned_namespace",
+                };
+                return Some(unreconciled(missing, &class, vec![]));
             };
             match entry["state"].as_str() {
-                Some("deleted") => drop(namespaces.remove(&id)),
+                Some("deleted") => {
+                    let binds = |b: &Value| b["class_name"] == class && b["script_name"] == script;
+                    let binders: Vec<String> = (self.scripts.iter())
+                        .filter(|(_, other)| {
+                            let bindings = other.metadata["bindings"].as_array();
+                            bindings.into_iter().flatten().any(binds)
+                        })
+                        .map(|(name, _)| name.clone())
+                        .collect();
+                    if !binders.is_empty() {
+                        let blocked = "tombstone_delete_blocked_by_external_bindings";
+                        return Some(unreconciled(blocked, &class, binders));
+                    }
+                    namespaces.remove(&id);
+                }
                 Some("renamed") => {
                     let to = entry["renamed_to"].as_str().unwrap_or_default();
                     namespaces.get_mut(&id).unwrap().class = to.to_owned();
                 }
-                _ if !in_code.contains(&class.as_str()) => return Some(fail(400, 100402)),
+                _ if !in_code.contains(&class.as_str()) => {
+                    return Some(unreconciled("config_export_not_in_code", &class, vec![]));
+                }
                 _ => {}
             }
         }
@@ -238,7 +268,7 @@ impl Account {
             let made = |n: &ObjectNamespace| n.script == script && n.class == *class;
             if live && !namespaces.values().any(made) {
                 if !in_code.contains(&class.as_str()) {
-                    return Some(fail(400, 100402));
+                    return Some(unreconciled("config_export_not_in_code", class, vec![]));
                 }
                 let namespace = ObjectNamespace {
                     script: script.to_owned(),

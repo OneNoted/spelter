@@ -580,6 +580,102 @@ mod deploy {
             .collect()
     }
 
+    /// The reasons in Cloudflare's refusal of a Worker's exports, each as
+    /// its scenario, its class and the scripts that still bind the class:
+    /// from the [details](https://developers.cloudflare.com/durable-objects/reference/durable-objects-migrations/)
+    /// of each error, else from the `[scenario] class 'Name'` in its
+    /// message.
+    pub(crate) fn reasons(errors: &[Value]) -> Vec<(String, String, Vec<String>)> {
+        let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+        let mut reasons = Vec::new();
+        for error in errors {
+            if let Some(details) = error["meta"]["details"].as_array() {
+                for detail in details {
+                    let scripts = detail["referencing_scripts"]
+                        .as_array()
+                        .into_iter()
+                        .flatten();
+                    let scripts = scripts.map(text).collect();
+                    reasons.push((text(&detail["scenario"]), text(&detail["class"]), scripts));
+                }
+                continue;
+            }
+            for part in text(&error["message"]).split('[').skip(1) {
+                let Some((scenario, rest)) = part.split_once(']') else {
+                    continue;
+                };
+                let class = rest
+                    .strip_prefix(" class '")
+                    .and_then(|r| r.split_once('\''));
+                let class = class.map_or("", |(class, _)| class).to_owned();
+                reasons.push((scenario.to_owned(), class, Vec::new()));
+            }
+        }
+        reasons.retain(|(scenario, _, _)| {
+            !scenario.is_empty()
+                && scenario
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b == b'_')
+        });
+        reasons
+    }
+
+    /// One reason of a refusal in Spelter's words. `ours` are the
+    /// Workers of this stack and stage that still bind the class, by ID,
+    /// and `theirs` the other scripts that do.
+    pub(crate) fn unreconciled(
+        scenario: &str,
+        class: &str,
+        ours: &[String],
+        theirs: &[String],
+    ) -> String {
+        let class = match class {
+            "" => "of this Worker".to_owned(),
+            class => class.to_owned(),
+        };
+        let who = |names: &[String]| match names {
+            [one] => (
+                format!("the Worker {one}"),
+                "binds",
+                "that binding",
+                one.clone(),
+            ),
+            _ => (
+                format!("the Workers {}", names.join(" and ")),
+                "bind",
+                "those bindings",
+                "them".to_owned(),
+            ),
+        };
+        let mut said = Vec::new();
+        if scenario == "tombstone_delete_blocked_by_external_bindings" && !ours.is_empty() {
+            let (who, binds, that, them) = who(ours);
+            said.push(format!(
+                "Cloudflare keeps the Durable Object class {class}, which {who} of this stack and stage still {binds}. When this deploy drops {that}, deploy again once it has landed, which finishes the removal; when it deletes {them}, keep hosting {class} until a deploy has deleted {them}, since a deploy that fails deletes nothing"
+            ));
+        }
+        if scenario == "tombstone_delete_blocked_by_external_bindings" && !theirs.is_empty() {
+            let (who, binds, that, _) = who(theirs);
+            said.push(format!(
+                "Cloudflare keeps the Durable Object class {class}, which {who}, outside this stack and stage, still {binds}: remove {that}, then deploy again"
+            ));
+        }
+        if !said.is_empty() {
+            return said.join("; ");
+        }
+        match scenario {
+            "orphaned_provisioned_namespace" | "provisioned_class_missing_from_config" => format!(
+                "Cloudflare has objects of the Durable Object class {class} on this Worker, which the stage's state does not record: host {class} again with .hosts() and deploy, then remove it"
+            ),
+            "tombstone_renamed_to_occupied" => format!(
+                "Cloudflare already has a Durable Object class {class} on this Worker, so no class can be renamed into it"
+            ),
+            _ => format!(
+                "Cloudflare refused the Durable Object class {class} of this Worker ({scenario})"
+            ),
+        }
+    }
+
     /// The storage of each of the Worker `script`'s `classes`, which goes
     /// with the class. Cloudflare does not show it: a namespace lists no
     /// objects even when they store data, so it needs the program's word.
@@ -601,6 +697,18 @@ mod deploy {
 #[cfg(all(test, feature = "testing"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refusal_without_details_is_read_from_its_message() {
+        let message = "Durable Object exports reconciliation failed: [orphaned_provisioned_namespace] class 'Bar': A namespace exists for 'Bar' but no `exports` entry declares it. [see the docs]";
+        let errors = [serde_json::json!({"code": 100402, "message": message})];
+        let read = vec![(
+            "orphaned_provisioned_namespace".into(),
+            "Bar".into(),
+            vec![],
+        )];
+        assert_eq!(reasons(&errors), read);
+    }
 
     #[tokio::test]
     async fn answering_objects_tell_their_objects_apart_and_pass_errors_on() {

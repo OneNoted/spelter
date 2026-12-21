@@ -106,6 +106,37 @@ impl Whose {
     }
 }
 
+/// The code of Cloudflare's refusal of a Worker's [exports](https://developers.cloudflare.com/durable-objects/reference/durable-objects-migrations/).
+const UNRECONCILED: u64 = 100402;
+
+/// Cloudflare's refusal of a Worker's exports in Spelter's words, with
+/// each script that still binds a class named by its ID when it is a
+/// Worker of this stack and stage.
+async fn unreconciled(
+    api: &super::api::Api,
+    account: &str,
+    identity: Identity<'_>,
+    errors: &[Value],
+) -> Result<Error> {
+    let mut said = Vec::new();
+    for (scenario, class, scripts) in crate::durable::reasons(errors) {
+        let (mut ours, mut theirs) = (Vec::new(), Vec::new());
+        for script in scripts {
+            match Whose::of(api, account, &script, identity).await? {
+                Whose::ThisStage(id) => ours.push(id),
+                _ => theirs.push(script),
+            }
+        }
+        said.push(crate::durable::unreconciled(
+            &scenario, &class, &ours, &theirs,
+        ));
+    }
+    if said.is_empty() {
+        said.push(format!("Cloudflare refused the Durable Object classes of this Worker and gave no reason (code {UNRECONCILED})"));
+    }
+    Ok(Error::conflict(said.join("; ")))
+}
+
 fn service(identity: Identity<'_>, account: &str) -> Service {
     Service {
         account_id: account.to_owned(),
@@ -288,8 +319,11 @@ impl Cloudflare {
                 Part::text(with_secrets(metadata.clone(), secrets).to_string())
                     .mime_str("application/json")?,
             );
-            api.send::<Value>(api.request(Method::PUT, &service.path()).multipart(form))
-                .await
+            let request = api.request(Method::PUT, &service.path()).multipart(form);
+            match api.send_or_refused(request, UNRECONCILED).await? {
+                Ok(_) => Ok(()),
+                Err(errors) => Err(unreconciled(api, &account, identity, &errors).await?),
+            }
         };
         let stale = current
             .as_ref()
