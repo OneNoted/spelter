@@ -753,3 +753,44 @@ fn a_secret_joined_into_permissions_under_the_first_scheme_is_refused_before_any
     assert_eq!(snapshot(&world), before);
     assert!(world.cloud.log().is_empty(), "{:?}", world.cloud.log());
 }
+
+/// A consumer that reads `Source.size` both directly and through a function
+/// at `computed_key`, and lags behind a later partial deploy of `Source`.
+fn lagging_twice(computed_key: &str) -> World {
+    let mut world = World::new();
+    let app = |size| {
+        document(json!([
+            widget("Source", json!({ "name": "source", "size": size })),
+            widget(
+                "User",
+                json!({
+                    "name": "user",
+                    "size": reference("Source", "size"),
+                    computed_key: computed("Source", "size"),
+                })
+            ),
+        ]))
+    };
+    world.deploy(&app(1)).unwrap();
+    let mut doc = Document::read(&app(2)).unwrap();
+    world.options.selection = Selection::project(&mut doc, &["Source".into()], &[]).unwrap();
+    block_on(world.engine().deploy(&doc, &ApproveAll)).unwrap();
+    world.options.selection = None;
+    resize(&world, "user", 9);
+    world
+}
+
+#[test]
+fn a_consumer_behind_its_source_through_a_direct_and_a_computed_link_keeps_both() {
+    for computed_key in ["label", "tag"] {
+        let world = lagging_twice(computed_key);
+        let recorded = world.row("User").unwrap();
+        let report = repair(&world).unwrap();
+        assert_eq!(report.resources["User"], Drift::Repaired);
+        assert_eq!(world.cloud.get("user").unwrap().size, 1);
+        assert_eq!(
+            world.row("User").unwrap().current().inputs(),
+            recorded.current().inputs()
+        );
+    }
+}

@@ -361,7 +361,12 @@ impl Engine<'_> {
                 computed.push(Computed {
                     at: format!("{id}{pointer}"),
                     sources: (links.iter())
-                        .map(|link| (link.source.resource.clone(), recorded(rows, &link.source)))
+                        .map(|link| {
+                            (
+                                link.source.resource.clone(),
+                                expected(row, rows, &link.source),
+                            )
+                        })
                         .collect(),
                     value: slot.take(),
                 });
@@ -448,6 +453,21 @@ pub(crate) fn recorded(rows: &BTreeMap<String, Row>, source: &Ref) -> Value {
     select(row.and_then(|row| row.current().attrs()), &source.path)
 }
 
+/// What `row` read from `source` when it was deployed: the value it
+/// recorded for a direct link to that attribute, or else the attribute as
+/// state recorded it. A computed input is refused only when its source
+/// gives something else in the repair.
+fn expected(row: &Row, rows: &BTreeMap<String, Row>, source: &Ref) -> Value {
+    let direct = (row.links().iter()).find(|link| !link.computed && link.source == *source);
+    direct.map_or_else(
+        || recorded(rows, source),
+        |link| {
+            let inputs = row.current().inputs().write();
+            inputs.pointer(&link.pointer).cloned().unwrap_or_default()
+        },
+    )
+}
+
 fn place(tree: &mut Partial, path: &[String], value: Partial) {
     let Some((key, rest)) = path.split_first() else {
         *tree = value;
@@ -474,7 +494,6 @@ impl Repair {
         let Some(row) = self.0.rows.get(&resource.id) else {
             return;
         };
-        let inputs = row.current().inputs().write();
         for link in row.links() {
             let source = &link.source;
             let before = recorded(&self.0.rows, source);
@@ -483,10 +502,7 @@ impl Repair {
             }) {
                 continue;
             }
-            let kept = match link.computed {
-                true => before,
-                false => inputs.pointer(&link.pointer).cloned().unwrap_or_default(),
-            };
+            let kept = expected(row, &self.0.rows, source);
             let entry = attrs.entry(source.resource.clone()).or_insert_with(|| {
                 let base = self
                     .0
