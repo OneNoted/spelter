@@ -262,19 +262,8 @@ private def binding (name kind : String) (values : List String) : Statement :=
 
 private def remote (name : String) (j : Json) : Read Statement := do
   let kind ← string j "type"
-  let keys ← match kind with
-    | "ai" => pure []
-    | "ai_search" => pure ["instance_name"]
-    | "vectorize" => pure ["index_name"]
-    | "d1" => pure ["id"]
-    | "kv_namespace" => pure ["namespace_id"]
-    | "r2_bucket" => pure ["bucket_name"]
-    | "queue" => pure ["queue_name"]
-    | "service" => pure ["service"]
-    | "secrets_store_secret" => pure ["store_id", "secret_name"]
-    | _ => throw s!"unsupported Worker binding {repr kind}"
-  fields j ("type" :: keys)
-  return binding name kind (← keys.mapM (string j))
+  let targets := (← j.getObj?).toList.filter (·.1 != "type")
+  return binding name kind (← targets.mapM fun (_, value) => value.getStr?)
 
 def additional (kind : String) (j : Json) : Read (List Statement) := do
   let mut result := []
