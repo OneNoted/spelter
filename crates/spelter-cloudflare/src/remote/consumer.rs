@@ -110,9 +110,9 @@ async fn stack_worker(
 
 fn evidence(recorded: Option<&ConsumerAttrs>, consumer: &ConsumerRecord) -> Evidence {
     Evidence {
-        recorded: match recorded.map(|recorded| recorded.consumer_id.as_ref()) {
+        recorded: match recorded.and_then(|recorded| recorded.consumer_id.as_ref()) {
             None => AsRecorded::Unknown,
-            Some(id) if id == Some(&consumer.consumer_id) => AsRecorded::Same,
+            Some(id) if *id == consumer.consumer_id => AsRecorded::Same,
             Some(_) => AsRecorded::Different,
         },
         ..Evidence::default()
@@ -370,5 +370,30 @@ impl Cloudflare {
             queue.queue_id, consumer.consumer_id
         );
         api.delete(&path).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_recorded_consumer_without_an_id_says_nothing_about_the_one_found() {
+        let found = ConsumerRecord {
+            consumer_id: "c2".into(),
+            kind: None,
+            script_name: None,
+        };
+        let recorded = |id: Option<&str>| -> ConsumerAttrs {
+            serde_json::from_value(serde_json::json!({
+                "queue": "jobs", "script": "api", "consumer_id": id
+            }))
+            .unwrap()
+        };
+        let compare = |id| evidence(Some(&recorded(id)), &found).recorded;
+        assert_eq!(compare(Some("c2")), AsRecorded::Same);
+        assert_eq!(compare(Some("c1")), AsRecorded::Different);
+        assert_eq!(compare(None), AsRecorded::Unknown);
+        assert_eq!(evidence(None, &found).recorded, AsRecorded::Unknown);
     }
 }

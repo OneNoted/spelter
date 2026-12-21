@@ -65,7 +65,7 @@ pub(crate) trait Remote: Resource {
 
     fn same(found: &PublicAttrs<Self>, recorded: &PublicAttrs<Self>) -> bool;
 
-    fn identifies(_recorded: &PublicAttrs<Self>) -> bool {
+    fn identifies(_attrs: &PublicAttrs<Self>) -> bool {
         true
     }
 
@@ -178,11 +178,7 @@ impl Cloudflare {
         found: &PublicAttrs<R>,
         recorded: Option<&PublicAttrs<R>>,
     ) -> Result<Evidence> {
-        let recorded = match recorded {
-            Some(recorded) if R::same(found, recorded) => AsRecorded::Same,
-            Some(recorded) if R::identifies(recorded) => AsRecorded::Different,
-            _ => AsRecorded::Unknown,
-        };
+        let recorded = as_recorded::<R>(found, recorded);
         Ok(Evidence {
             recorded,
             named_for_instance: R::generated(props)
@@ -299,10 +295,19 @@ impl Cloudflare {
     }
 }
 
+fn as_recorded<R: Remote>(found: &PublicAttrs<R>, recorded: Option<&PublicAttrs<R>>) -> AsRecorded {
+    match recorded {
+        Some(recorded) if R::same(found, recorded) => AsRecorded::Same,
+        Some(recorded) if R::identifies(recorded) && R::identifies(found) => AsRecorded::Different,
+        _ => AsRecorded::Unknown,
+    }
+}
+
 fn changed<R: Remote>(found: &PublicAttrs<R>, recorded: Option<&PublicAttrs<R>>) -> Option<Error> {
-    let recorded = recorded.filter(|recorded| R::identifies(recorded))?;
+    let recorded = recorded?;
     let name = R::found_name(found);
-    (name == R::found_name(recorded)).then(|| {
+    let replaced = as_recorded::<R>(found, Some(recorded)) == AsRecorded::Different;
+    (replaced && name == R::found_name(recorded)).then(|| {
         Error::conflict(format!(
             "{} {name} changed since it was planned. Plan again",
             R::TYPE
@@ -497,8 +502,8 @@ impl<T: 'static> Remote for Queue<T> {
         found.id.is_some() && found.id == recorded.id
     }
 
-    fn identifies(recorded: &QueueAttrs) -> bool {
-        recorded.id.is_some()
+    fn identifies(attrs: &QueueAttrs) -> bool {
+        attrs.id.is_some()
     }
 
     async fn find(
@@ -623,8 +628,8 @@ impl Remote for Bucket {
             && (recorded.created.is_none() || found.created == recorded.created)
     }
 
-    fn identifies(recorded: &BucketAttrs) -> bool {
-        recorded.created.is_some()
+    fn identifies(attrs: &BucketAttrs) -> bool {
+        attrs.created.is_some()
     }
 
     /// The list of buckets comes in pages a [cursor](https://developers.cloudflare.com/api/r2/buckets/methods/list/) continues.
@@ -899,8 +904,8 @@ impl Remote for Index {
             && (recorded.created.is_none() || found.created == recorded.created)
     }
 
-    fn identifies(recorded: &IndexAttrs) -> bool {
-        recorded.created.is_some()
+    fn identifies(attrs: &IndexAttrs) -> bool {
+        attrs.created.is_some()
     }
 
     async fn find(
@@ -1269,4 +1274,34 @@ pub(crate) async fn find_secret(
             };
             Found::new(attrs, Evidence::default())
         }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_identity_differs_only_where_both_sides_have_one() {
+        let bucket = |created: Option<&str>| -> crate::r2::BucketAttrs {
+            serde_json::from_value(serde_json::json!({"name": "files", "created": created}))
+                .unwrap()
+        };
+        let index = |created: Option<&str>| -> crate::vectorize::IndexAttrs {
+            serde_json::from_value(serde_json::json!({"name": "docs", "created": created})).unwrap()
+        };
+        let made = Some("2026-12-20T10:00:00Z");
+        let again = Some("2026-12-21T10:00:00Z");
+        let compare = |found, recorded| {
+            as_recorded::<crate::r2::Bucket>(&bucket(found), Some(&bucket(recorded)))
+        };
+        assert_eq!(compare(made, made), AsRecorded::Same);
+        assert_eq!(compare(again, made), AsRecorded::Different);
+        assert_eq!(compare(None, made), AsRecorded::Unknown);
+        assert_eq!(compare(made, None), AsRecorded::Same);
+        let compare = |found, recorded| {
+            as_recorded::<crate::vectorize::Index>(&index(found), Some(&index(recorded)))
+        };
+        assert_eq!(compare(again, made), AsRecorded::Different);
+        assert_eq!(compare(None, made), AsRecorded::Unknown);
+    }
 }
