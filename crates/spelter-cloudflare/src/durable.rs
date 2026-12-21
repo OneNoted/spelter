@@ -428,8 +428,12 @@ mod deploy {
         all + &class_exports(&module, classes)
     }
 
-    /// Each class as a named export of `module`, which is quoted.
+    /// Each class as a named export of `module`, which is quoted, and
+    /// nothing when there is no class.
     pub(crate) fn class_exports(module: &str, classes: &[String]) -> String {
+        if classes.is_empty() {
+            return String::new();
+        }
         let mut source = format!("import {{ durable }} from {module};\n");
         for class in classes {
             source.push_str(&format!("export const {class} = durable({class:?});\n"));

@@ -723,6 +723,16 @@ mod tests {
             Ok(Response::ok(""))
         }
 
+        #[allow(dead_code)]
+        #[derive(spelter::Bindings)]
+        pub struct AskDeps {
+            ai: crate::ai::Run,
+        }
+
+        pub async fn ask(_: &AskDeps, _: Request) -> spelter::Result<Response> {
+            Ok(Response::ok(""))
+        }
+
         spelter::declare! {
             pub Chat: Worker<ChatDeps> = Worker::new("Chat").handler(chat).hosts::<Room>();
         }
@@ -739,14 +749,17 @@ mod tests {
         for contract in [
             &<objects::ChatDeps as Bindings<Worker>>::CONTRACT,
             &<objects::FrontDeps as Bindings<Worker>>::CONTRACT,
+            &<objects::AskDeps as Bindings<Worker>>::CONTRACT,
         ] {
             wasm.extend_from_slice(&crate::build::evidence(contract)[8..]);
         }
         std::fs::write(module.join("index_bg.wasm"), wasm).unwrap();
+        let imported = std::path::absolute(module.join("index.js")).unwrap();
         let module = Artifact::from_path(&module).unwrap();
         let store = LocalState::new(dir.path().join("state"));
         let app = Stack::new("inbox").program(move |cx| async move {
             cx.add(Worker::new("Front").handler(objects::front));
+            cx.add(Worker::new("Ask").handler(objects::ask));
             Ok(())
         });
         let deployment = super::ROOT
@@ -778,12 +791,21 @@ mod tests {
             main.contains("export const Room = durable(\"Room\");"),
             "{main}"
         );
+        let front = config("Front");
         assert_eq!(
-            config("Front")["durable_objects"],
+            front["durable_objects"],
             serde_json::json!({"bindings": [
                 {"name": "CHAT_ROOM", "class_name": "Room", "script_name": workers["Chat"].name}
             ]})
         );
+        assert!(front.get("exports").is_none() && front["no_bundle"] == true);
+        assert_eq!(front["main"], serde_json::json!(imported));
+        let ask = config("Ask");
+        assert!(ask.get("exports").is_none() && ask.get("durable_objects").is_none());
+        let main = std::fs::read_to_string(ask["main"].as_str().unwrap()).unwrap();
+        let imported = imported.to_string_lossy().replace('\\', "/");
+        let stand_in = include_str!("local/ai.mjs").replace("./handler.js", &imported);
+        assert!(main.ends_with(&stand_in), "{main}");
     }
 
     #[test]
