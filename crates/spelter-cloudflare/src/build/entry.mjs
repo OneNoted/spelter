@@ -32,30 +32,55 @@ for (const name of ["fetch", "queue", "scheduled", "email"]) {
 export default Worker;
 
 export function durable(name) {
-  class Hosted extends DurableObject {
+  return class extends DurableObject {
+    #instance;
+    #starting;
+
     constructor(ctx, env) {
       super(ctx, env);
-      ctx.blockConcurrencyWhile(() => this.started());
+      ctx.blockConcurrencyWhile(() => this.#started());
     }
-    started() {
+
+    #started() {
       const instance = reset();
-      if (this.instance !== instance) {
-        this.instance = instance;
-        this.starting = run(() => bindings.spelter_durable_start(name, this.ctx, this.env));
-        this.starting.catch(() => {
-          if (this.instance === instance) this.instance = undefined;
+      if (this.#instance !== instance) {
+        this.#instance = instance;
+        this.#starting = run(() => bindings.spelter_durable_start(name, this.ctx, this.env));
+        this.#starting.catch(() => {
+          if (this.#instance === instance) this.#instance = undefined;
         });
       }
-      return this.starting;
+      return this.#starting;
     }
-  }
-  const methods = ["fetch", "alarm", "webSocketMessage", "webSocketClose", "webSocketError", "spelterCall"];
-  for (const method of methods) {
-    Hosted.prototype[method] = async function (...args) {
-      let object = await this.started();
-      while (this.instance !== reset()) object = await this.started();
+
+    async #run(method, args) {
+      let object = await this.#started();
+      while (this.#instance !== reset()) object = await this.#started();
       return run(() => object[method](...args));
-    };
-  }
-  return Hosted;
+    }
+
+    fetch(...args) {
+      return this.#run("fetch", args);
+    }
+
+    alarm(...args) {
+      return this.#run("alarm", args);
+    }
+
+    webSocketMessage(...args) {
+      return this.#run("webSocketMessage", args);
+    }
+
+    webSocketClose(...args) {
+      return this.#run("webSocketClose", args);
+    }
+
+    webSocketError(...args) {
+      return this.#run("webSocketError", args);
+    }
+
+    spelterCall(...args) {
+      return this.#run("spelterCall", args);
+    }
+  };
 }

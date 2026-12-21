@@ -70,3 +70,13 @@ test("a call reaches the object's call through the same start", async () => {
   const room = new Room({ blockConcurrencyWhile: (start) => start() }, {});
   assert.equal(await room.spelterCall("say", '["hello"]'), 'say ["hello"] answered by instance 1');
 });
+
+test("a stub reaches only the class's entry points, nothing of its own", async () => {
+  const { durable } = await import(pathToFileURL(join(dir, "entry.mjs")));
+  const Room = durable("Room");
+  const room = new Room({ blockConcurrencyWhile: (start) => start() }, {});
+  await room.fetch("hello");
+  const entries = ["alarm", "constructor", "fetch", "spelterCall", "webSocketClose", "webSocketError", "webSocketMessage"];
+  assert.deepEqual(Object.getOwnPropertyNames(Room.prototype).sort(), entries);
+  assert.deepEqual(Object.keys(room).sort(), ["ctx", "env"]);
+});
