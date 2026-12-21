@@ -190,7 +190,8 @@ impl Engine<'_> {
     }
 
     /// Why the object state records for `id` may be forgotten past the
-    /// checks that keep it: drift reports it unowned, or replaced. It
+    /// checks that keep it: drift reports it unowned, or replaced, or
+    /// missing where its kind cannot be made again. It
     /// reads that one object through the row's recorded provider
     /// configuration and writes nothing.
     pub async fn exemption(
@@ -203,10 +204,8 @@ impl Engine<'_> {
             .get(id)
             .ok_or_else(|| Error::invalid("no such resource in state"))?;
         self.pinned(row).await?;
-        let observation = self
-            .provider_of(row, row.current().provider())?
-            .observation();
-        if row.kind() == ACTION || observation == spelter_core::Observation::StateOnly {
+        let provider = self.provider_of(row, row.current().provider())?;
+        if row.kind() == ACTION || provider.observation() == spelter_core::Observation::StateOnly {
             return Ok(None);
         }
         let generations = generations(rows.values(), None);
@@ -214,6 +213,7 @@ impl Engine<'_> {
         Ok(match checked.await?.drift {
             Drift::Unowned => Some(Exemption::NoLongerOurs),
             Drift::Replaced => Some(Exemption::Replaced),
+            Drift::Missing if !provider.recreate_missing() => Some(Exemption::Gone),
             _ => None,
         })
     }
@@ -298,7 +298,7 @@ impl Engine<'_> {
                 if matches!(status, Drift::Missing | Drift::Replaced)
                     && !provider.recreate_missing()
                 {
-                    return Err(crate::engine::missing(id, *status));
+                    return Err(self.missing(id, *status, row.protect()));
                 }
                 if *status == Drift::Replaced {
                     return Err(self

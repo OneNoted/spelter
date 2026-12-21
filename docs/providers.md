@@ -182,7 +182,9 @@ prior private attributes.
 
 For generated private attributes, `recreate_missing()` defaults to false.
 Spelter checks for loss even on an unchanged plan. Recover the object or
-rotate the credential explicitly. State-only drift repair cannot issue
+rotate the credential explicitly. A protected resource keeps its name, so
+rotating is not open to it: `state delete` forgets it once its object is
+gone, with the private attributes state holds for it. State-only drift repair cannot issue
 new credentials. See the [provider tests](../crates/spelter/tests/encrypted.rs)
 and [state key setup](stacks.md#secrets).
 

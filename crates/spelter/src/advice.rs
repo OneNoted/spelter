@@ -61,6 +61,7 @@ pub(crate) fn rust(advice: &Advice) -> String {
         Advice::Forget { id } => {
             format!("To leave it and forget {id}: cargo spelter state delete {id}")
         }
+        Advice::ForgetGone { id } => format!("To forget {id}: cargo spelter state delete {id}"),
         Advice::Unprotect => "Deploy it without .protect() first".to_owned(),
         Advice::Adopt { kept: false } => "if you moved state, run cargo spelter --backend NAME plan. Only use cargo spelter deploy --adopt for an unmanaged object".to_owned(),
         Advice::Adopt { kept: true } => "deploy with --adopt to take it back".to_owned(),
@@ -134,6 +135,7 @@ mod tests {
             },
             Advice::AllowReplacement { id: "data".into() },
             Advice::Forget { id: "data".into() },
+            Advice::ForgetGone { id: "data".into() },
             Advice::Unprotect,
             Advice::Adopt { kept: false },
             Advice::Adopt { kept: true },

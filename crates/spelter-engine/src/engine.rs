@@ -428,6 +428,33 @@ impl Engine<'_> {
         ))
     }
 
+    /// The refusal for an object of a kind that cannot be made again,
+    /// which is gone, with another in its place or without. A protected
+    /// resource keeps its name, so only restoring it or forgetting it is
+    /// open to it.
+    pub(crate) fn missing(&self, id: &str, drift: Drift, protected: bool) -> Error {
+        let occupied = drift == Drift::Replaced;
+        let open = if protected {
+            let id = id.to_owned();
+            let forget = (self.options.advise)(&if occupied {
+                Advice::Forget { id: id.clone() }
+            } else {
+                Advice::ForgetGone { id: id.clone() }
+            });
+            format!(
+                "Restore the original object. While {id} is protected, a new name is not open to it. {forget}"
+            )
+        } else {
+            "Restore the original object or rotate to a new name before deploying".to_owned()
+        };
+        let occupied = if occupied {
+            ", and another object stands at its address"
+        } else {
+            ""
+        };
+        Error::conflict(format!("{id} disappeared{occupied}. {open}"))
+    }
+
     pub(crate) fn lost(&self, row: &Row, removed: bool, verdict: Option<&Verdict>) -> Error {
         let id = row.id();
         let advice = self.lost_advice(row, removed);
@@ -1064,7 +1091,8 @@ impl<'e> Engine<'e> {
             });
         }
         if !provider.recreate_missing() {
-            return Err(missing(identity.id, checked.drift));
+            let protected = row.protect() || resource.protect;
+            return Err(self.missing(identity.id, checked.drift, protected));
         }
         let occupant = checked
             .verdict
@@ -1488,16 +1516,5 @@ fn configuration(config: &spelter_core::ProviderConfig) -> String {
 pub(crate) fn replaced_since_planned(id: &str) -> Error {
     Error::conflict(format!(
         "{id}: its recorded object was replaced after the plan was made. Plan again"
-    ))
-}
-
-pub(crate) fn missing(id: &str, drift: Drift) -> Error {
-    let occupied = if drift == Drift::Replaced {
-        ", and another object stands at its address"
-    } else {
-        ""
-    };
-    Error::conflict(format!(
-        "{id} disappeared{occupied}. Restore the original object or rotate to a new name before deploying"
     ))
 }

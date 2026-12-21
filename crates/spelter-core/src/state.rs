@@ -870,6 +870,11 @@ pub enum Exemption {
     /// finish its unfinished work either; without protection, removing it
     /// from the program finishes that work.
     Replaced,
+    /// Its object is gone and its kind cannot be made again, so no deploy
+    /// can bring it back at its address. It may be forgotten when protected
+    /// or depended on, and with unfinished work only while protected, as
+    /// with [`Exemption::Replaced`].
+    Gone,
 }
 
 impl Exemption {
@@ -879,7 +884,7 @@ impl Exemption {
     fn passes(self, protected: bool) -> bool {
         match self {
             Self::Unreadable => true,
-            Self::Replaced => protected,
+            Self::Replaced | Self::Gone => protected,
             Self::NoLongerOurs => false,
         }
     }
@@ -1050,14 +1055,20 @@ impl StateArchive {
         };
         let unfinished = row.status() != Status::Live || !row.retired().is_empty();
         if (row.protect() || unfinished) && !exemption.is_some_and(|e| e.passes(row.protect())) {
-            if exemption == Some(Exemption::Replaced) {
-                return Err(Error::conflict(format!(
-                    "cannot forget unfinished resource {id}: its recorded object is gone and another stands in its place. Remove {id} from the program and run cargo spelter deploy --stage {stage}, which forgets it, leaves that other object where it is and deletes what its earlier generations left"
-                )));
-            }
-            return Err(Error::conflict(format!(
-                "cannot forget protected or unfinished resource {id}. Lift protection in the program and run cargo spelter deploy --stage {stage} to finish outstanding work"
-            )));
+            let remove = format!(
+                "Remove {id} from the program and run cargo spelter deploy --stage {stage}, which forgets it"
+            );
+            return Err(Error::conflict(match exemption {
+                Some(Exemption::Replaced) => format!(
+                    "cannot forget unfinished resource {id}: its recorded object is gone and another stands in its place. {remove}, leaves that other object where it is and deletes what its earlier generations left"
+                ),
+                Some(Exemption::Gone) => format!(
+                    "cannot forget unfinished resource {id}: its object is gone and cannot be made again. {remove} and deletes what its earlier generations left"
+                ),
+                _ => format!(
+                    "cannot forget protected or unfinished resource {id}. Lift protection in the program and run cargo spelter deploy --stage {stage} to finish outstanding work"
+                ),
+            }));
         }
         let mut question = format!(
             "Forget {id} ({}) in stage {stage}? Its current and retired objects, if any, stay in place and will no longer be managed.",
@@ -1069,10 +1080,17 @@ impl StateArchive {
         if generator {
             question.push_str(" Its credential stays live until you revoke it.");
         }
-        if exemption == Some(Exemption::Replaced) {
-            question.push_str(
+        match exemption {
+            Some(Exemption::Replaced) => question.push_str(
                 " Its recorded object is gone and another stands in its place; that one stays.",
-            );
+            ),
+            Some(Exemption::Gone) if row.current().encrypted_attrs().is_some() => question.push_str(
+                " Its object is gone and cannot be made again, and the secret state holds for it is forgotten with it.",
+            ),
+            Some(Exemption::Gone) => {
+                question.push_str(" Its object is gone and cannot be made again.");
+            }
+            _ => (),
         }
         for name in self.dependents(id) {
             match exemption {
@@ -1085,7 +1103,7 @@ impl StateArchive {
                 Some(Exemption::Unreadable) => question.push_str(&format!(
                     " {name} refers to {id}. Check the next plan for changes to {name}."
                 )),
-                Some(Exemption::NoLongerOurs | Exemption::Replaced) => question.push_str(&format!(
+                Some(Exemption::NoLongerOurs | Exemption::Replaced | Exemption::Gone) => question.push_str(&format!(
                     " {name} depends on {id}: if {id} is still declared, the next deploy makes it again and updates {name} to it."
                 )),
             }

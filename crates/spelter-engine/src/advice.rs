@@ -69,6 +69,12 @@ pub enum Advice {
         /// The resource whose object someone else holds.
         id: String,
     },
+    /// The object of `id` is gone and its kind cannot be made again: the
+    /// stack can stop managing it.
+    ForgetGone {
+        /// The resource whose object is gone.
+        id: String,
+    },
     /// A protected resource cannot be deleted or replaced: lift its
     /// protection in a deploy first.
     Unprotect,
@@ -187,6 +193,7 @@ impl Advice {
             Advice::Forget { id } => {
                 format!("To leave it and forget {id}, remove {id} from the stage's state")
             }
+            Advice::ForgetGone { id } => format!("To forget {id}, remove {id} from the stage's state"),
             Advice::Unprotect => "Deploy it without protection first".to_owned(),
             Advice::Adopt { kept: false } => "deploy allowing adoption to take it over".to_owned(),
             Advice::Adopt { kept: true } => "deploy allowing adoption to take it back".to_owned(),

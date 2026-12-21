@@ -362,8 +362,12 @@ unfinished, it is forgotten only while protected, since protection keeps
 it at its address and no deploy can finish its work. An unprotected one
 is refused: remove it from the program and deploy, which forgets it,
 leaves the object in its place and deletes what its earlier generations
-left. A protected resource whose own object someone else holds now stays
-until protection is lifted.
+left. A resource whose object is gone and whose kind cannot be made
+again, such as a generated credential, is forgotten under the same rules:
+protection keeps it at its address, where no deploy can bring it back,
+and the question says that the secrets state holds for it go with it. A
+protected resource whose own object someone else holds now stays until
+protection is lifted.
 
 A refused row or one that refers to a missing row can be forgotten even
 if protected, unfinished or in use. Those rows can block the deploy that

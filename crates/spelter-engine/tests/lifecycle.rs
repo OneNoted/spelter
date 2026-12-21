@@ -2003,10 +2003,15 @@ fn a_missing_object_that_comes_back_before_the_write_is_planned_again() {
 
 #[test]
 fn an_object_that_cannot_be_made_again_says_whether_another_stands_in_its_place() {
-    for replaced in [false, true] {
+    for (replaced, protect) in [(false, false), (true, false), (false, true), (true, true)] {
         let world = World::new();
         world.cloud.state().irreplaceable = true;
-        world.deploy(&named("target")).unwrap();
+        let app = if protect {
+            protected("target")
+        } else {
+            named("target")
+        };
+        world.deploy(&app).unwrap();
         if replaced {
             world.cloud.replace_by_hand("target");
         } else {
@@ -2017,19 +2022,22 @@ fn an_object_that_cannot_be_made_again_says_whether_another_stands_in_its_place(
         } else {
             ""
         };
+        let open = match (protect, replaced) {
+            (false, _) => {
+                "Restore the original object or rotate to a new name before deploying".to_owned()
+            }
+            (true, true) => "Restore the original object. While Data is protected, a new name is not open to it. To leave it and forget Data, remove Data from the stage's state".to_owned(),
+            (true, false) => "Restore the original object. While Data is protected, a new name is not open to it. To forget Data, remove Data from the stage's state".to_owned(),
+        };
         assert_eq!(
-            world.plan(&named("target")).unwrap_err().to_string(),
-            format!(
-                "Data: Data disappeared{occupied}. Restore the original object or rotate to a new name before deploying"
-            )
+            world.plan(&app).unwrap_err().to_string(),
+            format!("Data: Data disappeared{occupied}. {open}")
         );
         assert_eq!(
             block_on(world.engine().repair("test", "unit"))
                 .unwrap_err()
                 .to_string(),
-            format!(
-                "Data disappeared{occupied}. Restore the original object or rotate to a new name before deploying"
-            )
+            format!("Data disappeared{occupied}. {open}")
         );
     }
 }

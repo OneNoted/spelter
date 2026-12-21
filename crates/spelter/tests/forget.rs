@@ -1,7 +1,7 @@
 mod common;
 
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
 use common::{Cloud, Widget, app, options};
@@ -61,6 +61,90 @@ impl Provider<Host> for Hosts {
             .remove(&request.identity.physical_name());
         Ok(())
     }
+}
+
+static KEYS: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+
+#[derive(Clone, Default)]
+struct Keys;
+
+#[spelter::attrs]
+struct KeyAttrs {
+    name: String,
+    value: Secret,
+}
+
+/// A key whose value only state holds, so it cannot be made again.
+#[spelter::resource("Test.Key", attrs = KeyAttrs, provider = Keys)]
+struct Key {
+    #[prop(immutable)]
+    name: String,
+}
+
+spelter::manages!(Keys: Key);
+
+impl Provider<Key> for Keys {
+    fn physical_key(&self, _: Identity<'_>, props: &KeyProps) -> Result<String> {
+        Ok(props.name.clone())
+    }
+
+    async fn observe(&self, request: Observe<'_, Key>) -> Result<Option<Found<PublicKeyAttrs>>> {
+        let name = request.props.name.clone();
+        let owner = KEYS.lock().unwrap().get(&name).cloned();
+        Ok(owner.map(|owner| {
+            let evidence = Evidence {
+                mark: Mark {
+                    instance: Some(owner),
+                    ..Mark::default()
+                },
+                writes: Marks {
+                    instance: true,
+                    ..Marks::NONE
+                },
+                ..Evidence::default()
+            };
+            Found::new(PublicKeyAttrs { name }, evidence)
+        }))
+    }
+
+    async fn apply(&self, request: Apply<'_, Key>) -> Result<KeyAttrs> {
+        let name = request.props.name.clone();
+        let instance = request.identity.instance.to_owned();
+        KEYS.lock().unwrap().insert(name.clone(), instance);
+        Ok(KeyAttrs {
+            name,
+            value: Secret::new("only state holds this".to_owned()),
+        })
+    }
+
+    async fn delete(&self, request: Delete<'_, Key>) -> Result<()> {
+        KEYS.lock().unwrap().remove(&request.props.name);
+        Ok(())
+    }
+}
+
+fn keyed(state: &MemoryState, key: Option<(&'static str, bool)>) -> spelter::App {
+    Stack::new("test")
+        .provide(Keys)
+        .state(state.clone())
+        .state_key(Secret::new([3; 32]))
+        .program(move |cx| async move {
+            if let Some((name, protect)) = key {
+                cx.add(Key::new("Signing").name(name).protect_if(protect));
+            }
+            Ok(outputs! {})
+        })
+}
+
+async fn forget_signing(app: &spelter::App) -> (spelter::Result<bool>, Option<String>) {
+    let asked = RefCell::new(None);
+    let result = app
+        .confirm_forget(&options(), "Signing", |question| {
+            *asked.borrow_mut() = Some(question.to_owned());
+            true
+        })
+        .await;
+    (result, asked.into_inner())
 }
 
 fn site(cloud: &Cloud, state: &MemoryState, protect: bool) -> spelter::App {
@@ -314,6 +398,88 @@ async fn a_protected_row_whose_object_was_replaced_is_forgotten_with_generations
     assert!(app.resources(&options()).await.unwrap().is_empty());
     assert!(cloud.get(&earlier).is_some());
     assert_eq!(cloud.get(&current).unwrap().owner, None);
+}
+
+#[tokio::test]
+async fn a_protected_object_that_cannot_be_made_again_and_is_gone_can_be_forgotten() {
+    let state = MemoryState::new();
+    let protected = keyed(&state, Some(("signing-gone", true)));
+    protected.deploy(&options()).await.unwrap();
+    KEYS.lock().unwrap().remove("signing-gone");
+
+    let refusals = [
+        protected.deploy(&options()).await,
+        keyed(&state, Some(("signing-rotated", true)))
+            .deploy(&options())
+            .await,
+        keyed(&state, None).deploy(&options()).await,
+        keyed(&state, Some(("signing-gone", false)))
+            .deploy(&options())
+            .await,
+    ];
+    for (refused, says) in refusals.into_iter().zip([
+        "Signing disappeared",
+        "protected",
+        "protected",
+        "Signing disappeared",
+    ]) {
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains(says), "{refused}");
+    }
+
+    let (result, asked) = forget_signing(&protected).await;
+    assert_eq!(result.map_err(|error| error.to_string()), Ok(true));
+    let asked = asked.unwrap();
+    assert!(
+        asked.contains(
+            " Its object is gone and cannot be made again, and the secret state holds for it is forgotten with it."
+        ),
+        "{asked}"
+    );
+    assert!(protected.resources(&options()).await.unwrap().is_empty());
+    protected.deploy(&options()).await.unwrap();
+    assert!(KEYS.lock().unwrap().contains_key("signing-gone"));
+    assert!(protected.plan(&options()).await.unwrap().is_noop());
+}
+
+#[tokio::test]
+async fn a_gone_object_that_cannot_be_made_again_says_what_is_open_to_it() {
+    for protect in [false, true] {
+        let state = MemoryState::new();
+        let name = if protect { "open-protected" } else { "open" };
+        let app = keyed(&state, Some((name, protect)));
+        app.deploy(&options()).await.unwrap();
+        KEYS.lock().unwrap().remove(name);
+        let refused = app.deploy(&options()).await.unwrap_err().to_string();
+        let open = if protect {
+            "Restore the original object. While Signing is protected, a new name is not open to it. To forget Signing: cargo spelter state delete Signing"
+        } else {
+            "Restore the original object or rotate to a new name before deploying"
+        };
+        assert_eq!(refused, format!("Signing: Signing disappeared. {open}"));
+    }
+
+    let state = MemoryState::new();
+    let app = keyed(&state, Some(("unfinished", false)));
+    app.deploy(&options()).await.unwrap();
+    KEYS.lock().unwrap().remove("unfinished");
+    let rows = app.resources(&options()).await.unwrap();
+    let mut row = spelter::serde_json::to_value(&rows[0]).unwrap();
+    row["status"] = spelter::serde_json::json!({"pending": "update"});
+    let row: spelter::Row = spelter::serde_json::from_value(row).unwrap();
+    let lock = spelter::StateStore::lock(&state, "test", "unit")
+        .await
+        .unwrap();
+    lock.put(&row).await.unwrap();
+    drop(lock);
+    let (result, asked) = forget_signing(&app).await;
+    assert_eq!(
+        result.map_err(|error| error.to_string()),
+        Err("cannot forget unfinished resource Signing: its object is gone and cannot be made again. Remove Signing from the program and run cargo spelter deploy --stage unit, which forgets it and deletes what its earlier generations left".to_owned())
+    );
+    assert_eq!(asked, None);
+    keyed(&state, None).deploy(&options()).await.unwrap();
+    assert!(app.resources(&options()).await.unwrap().is_empty());
 }
 
 #[tokio::test]
