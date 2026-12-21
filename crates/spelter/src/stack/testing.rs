@@ -7,17 +7,16 @@ use spelter_engine::{ApproveAll, Silent};
 
 use super::{App, Deployment, Options, default_stage};
 
-/// A reusable test stage. Use [`Self::run`] for automatic teardown of a
-/// fresh, isolated copy, or [`Self::deploy`] and [`Self::destroy`] to
-/// manage the named stage across several tests.
+/// A test stage. [`Self::run`] tears down a fresh isolated copy.
+/// [`Self::deploy`] and [`Self::destroy`] manage the named stage across tests.
 pub struct TestStack<'a> {
     app: &'a App,
     options: Options,
 }
 
 impl App {
-    /// Select `SPELTER_TEST_STAGE` or `test_$USER`, independent of the deploy
-    /// stage. By default tests use the stack's normal provider configuration.
+    /// `SPELTER_TEST_STAGE` or `test_$USER`, independent of the deploy stage,
+    /// with the stack's normal providers.
     pub fn test(&self) -> TestStack<'_> {
         TestStack {
             app: self,
@@ -27,34 +26,33 @@ impl App {
 }
 
 impl TestStack<'_> {
-    /// Override the shared stage name, also used as the prefix for isolated tests.
+    /// Also the prefix for isolated runs.
     #[must_use]
     pub fn stage(mut self, name: impl Into<String>) -> Self {
         self.options.stage = Some(name.into());
         self
     }
 
-    /// Use local providers by default. Explicit remote declarations stay remote.
+    /// Use local providers by default. Explicit remote declarations stay
+    /// remote.
     #[must_use]
     pub fn local(mut self) -> Self {
         self.options.local = true;
         self
     }
 
-    /// Deploy the shared test stage. Repeated calls reuse its state.
+    /// Repeated calls reuse its state.
     pub async fn deploy(&self) -> Result<Deployment> {
         self.app.deploy(&self.options).await
     }
 
-    /// Explicitly tear down the shared test stage.
     pub async fn destroy(&self) -> Result<Deployment> {
         self.app.destroy(&self.options).await
     }
 
-    /// Deploy an isolated stage and run assertions against its outputs.
-    /// Always attempt teardown on success, error or an unwinding panic.
-    /// Cancellation or process death can leave a stage for manual cleanup.
-    /// Resource protection and retention policies still apply.
+    /// Deploy an isolated stage and run `check` against it. Teardown runs after
+    /// success, an error or an unwinding panic. Cancellation or process death
+    /// can leave the stage behind. Protection and retention still apply.
     pub async fn run<T, F, Fut>(&self, check: F) -> Result<T>
     where
         F: FnOnce(Deployment) -> Fut,

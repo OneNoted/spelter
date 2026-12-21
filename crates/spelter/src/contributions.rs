@@ -7,8 +7,8 @@ use spelter_core::{Error, LocalState, Result, StateStore};
 
 use crate::Registration;
 
-/// Public identity labels verified by the provider. Never put tokens, raw
-/// SDK responses or credential paths in these fields.
+/// Public identity labels the provider verified. Never put tokens, raw SDK
+/// responses or credential paths here.
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct AuthIdentity {
     pub principal: String,
@@ -16,17 +16,18 @@ pub struct AuthIdentity {
     pub destination: Option<String>,
 }
 
-/// Local selectors understood by a provider. Listing these must not start
-/// a login, run a credential plugin, or contact a service.
+/// Local selectors a provider understands. Listing them must not start a login,
+/// run a credential plugin or contact a service.
 #[derive(Debug, serde::Serialize)]
 pub struct AuthProfiles {
-    /// An explicit selector, if any. This does not verify its identity.
+    /// An explicit selector, if any. Its identity is not verified.
     pub selected: Option<String>,
     pub names: std::collections::BTreeSet<String>,
 }
 
-/// Add desktop settings to a native sign-in tool after [`crate::tool_environment`].
-/// This lets the tool open a browser and find its own configuration.
+/// Add desktop settings to a native sign-in tool after
+/// [`crate::tool_environment`], so it can open a browser and find its
+/// configuration.
 pub fn login_environment(command: &mut std::process::Command) {
     for key in [
         "BROWSER",
@@ -48,49 +49,48 @@ pub fn login_environment(command: &mut std::process::Command) {
     }
 }
 
-/// A provider's native sign-in flow, given the requested scopes.
+/// Given the requested scopes.
 pub type AuthLogin = fn(&[String]) -> Result<()>;
 
-/// Authentication for a provider's default client. Register this separately
-/// with [`crate::contribute!`]. Discovery lists the names of configuration
-/// variables. Only `auth status NAME` runs the credential check.
+/// Sign-in for a provider's default client. Register it with
+/// [`crate::contribute!`]. Only `auth status NAME` runs the credential check.
 pub struct AuthProvider {
     pub name: &'static str,
     pub environment: &'static [&'static str],
-    /// Guidance for a failed check. The CLI intentionally suppresses the
-    /// underlying error because it can include a service response.
+    /// Shown when the check fails. The underlying error is suppressed because
+    /// it can include a service response.
     pub setup: &'static str,
     pub status: fn() -> BoxFuture<'static, Result<AuthIdentity>>,
-    /// List local profile names. Do not return credentials or file contents.
+    /// Never return credentials or file contents.
     pub profiles: Option<fn() -> Result<AuthProfiles>>,
-    /// Explicit interactive sign-in with a provider's native tool. Receives
-    /// only the scopes the user requested. The tool owns any stored session.
+    /// Interactive sign-in with the provider's native tool, given only the
+    /// requested scopes. The tool owns any stored session.
     pub login: Option<AuthLogin>,
 }
 
 inventory::collect!(AuthProvider);
 
-/// A command exposed under `provider NAME COMMAND`. Its result is printed as JSON.
+/// Run as `provider NAME COMMAND`. The result is printed as JSON.
 pub struct ProviderCommand {
     pub name: &'static str,
     pub description: &'static str,
     pub run: fn(Vec<String>) -> BoxFuture<'static, Result<Value>>,
 }
 
-/// A state backend selected by `--backend NAME`.
+/// Selected by `--backend NAME`.
 pub struct StateBackend {
     pub name: &'static str,
     pub description: &'static str,
     pub connect: fn() -> BoxFuture<'static, Result<Arc<dyn StateStore>>>,
 }
 
-/// A local session owns its provider processes until the requested work finishes.
+/// A local session owns its provider processes until the requested work
+/// finishes.
 pub struct Dev {
     pub stage: String,
     pub target: DevTarget,
 }
 
-/// Serve the stack or start a command inside the provider environment.
 pub enum DevTarget {
     /// Build the local configuration without starting a listener.
     Prepare {
@@ -108,9 +108,8 @@ pub enum DevTarget {
 
 pub type DevService = fn(&crate::App, Dev) -> LocalBoxFuture<'_, Result<()>>;
 
-/// Additional services supplied by a linked provider crate. Register one
-/// with [`crate::contribute!`]. Resource types are already discovered from
-/// [`crate::manages!`].
+/// Services a linked provider crate adds to the CLI. Register it with
+/// [`crate::contribute!`]. Resource types come from [`crate::manages!`].
 pub struct Contribution {
     pub name: &'static str,
     pub commands: &'static [ProviderCommand],
@@ -120,20 +119,18 @@ pub struct Contribution {
 
 inventory::collect!(Contribution);
 
-/// What `cargo spelter build` runs for a stack that registers no build of
-/// its own with [`App::on_build`](crate::App::on_build): the stage, and
-/// where to put what it builds. It must not need provider credentials.
-/// It answers whether it built anything: `false` for a stack that declares
-/// nothing this provider builds.
+/// What `cargo spelter build` runs for a stack without its own
+/// [`App::on_build`](crate::App::on_build), given the stage and the output
+/// directory. It must not need provider credentials. Returns `false` when the
+/// stack declares nothing this provider builds.
 pub type BuildService = for<'a> fn(
     &'a crate::App,
     &'a str,
     Option<&'a std::path::Path>,
 ) -> LocalBoxFuture<'a, Result<bool>>;
 
-/// A standalone build supplied by a linked provider crate, for the kinds
-/// of resource it manages, such as the module of a stack's Workers.
-/// Register one with [`crate::contribute!`].
+/// A standalone build for the resource kinds a provider crate manages, such as
+/// a stack's Worker module. Register it with [`crate::contribute!`].
 pub struct ProviderBuild {
     pub name: &'static str,
     pub build: BuildService,
@@ -375,14 +372,13 @@ pub(crate) fn set_profile(name: String) -> Result<()> {
         .map_err(|_| Error::invalid("the profile was already selected"))
 }
 
-/// An explicit CLI profile or the process's `SPELTER_PROFILE`. An env file
-/// cannot redirect credentials to a different account.
+/// The CLI's `--profile` or the process's `SPELTER_PROFILE`. An env file cannot
+/// set it.
 pub fn profile() -> Option<String> {
     profile_for("SPELTER_PROFILE")
 }
 
-/// Resolve `--profile`, then a provider-specific process variable, then
-/// `SPELTER_PROFILE`. An explicit argument always wins over the environment.
+/// `--profile`, then the process variable `variable`, then `SPELTER_PROFILE`.
 pub fn profile_for(variable: &str) -> Option<String> {
     PROFILE.get().cloned().or_else(|| {
         [variable, "SPELTER_PROFILE"]

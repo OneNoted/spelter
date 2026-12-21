@@ -4,8 +4,8 @@ use ring::digest::{self, Context, SHA256};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-/// An executable and its arguments, without implicit shell expansion.
-/// Its arguments are public configuration and are persisted in state.
+/// An executable and its arguments, without shell expansion. The arguments are
+/// public and stored in state.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Command {
     program: String,
@@ -16,12 +16,12 @@ pub struct Command {
     output: Option<PathBuf>,
 }
 
-/// The file or directory produced by a successful build.
+/// The file or directory a successful build produced.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Artifact {
-    /// Output path relative to the process or absolute if configured that way.
+    /// Relative to the process, or absolute if configured that way.
     pub path: PathBuf,
-    /// Digest of the output contents and their relative paths.
+    /// Covers the contents and their relative paths.
     pub digest: String,
 }
 
@@ -36,8 +36,8 @@ impl Artifact {
         })
     }
 
-    /// Read and authenticate the same bytes. Opening the path a second time
-    /// after a digest check would allow a concurrent build to change them.
+    /// Reads and checks the bytes in one pass, so a concurrent build cannot
+    /// change them after the check.
     pub fn read_file(&self) -> crate::Result<Vec<u8>> {
         if !self.path.is_file() {
             return Err(crate::Error::invalid(format!(
@@ -56,8 +56,8 @@ impl Artifact {
         Ok(contents)
     }
 
-    /// Read a directory as relative paths and bytes. Only release the bytes
-    /// that actually passed the digest check, even if a build runs concurrently.
+    /// Relative paths and bytes. Returns only bytes that passed the digest
+    /// check, even during a concurrent build.
     pub fn read_dir(&self) -> crate::Result<std::collections::BTreeMap<PathBuf, Vec<u8>>> {
         if !self.path.is_dir() {
             return Err(crate::Error::invalid(format!(
@@ -80,12 +80,12 @@ impl Artifact {
         Ok(files)
     }
 
-    /// SHA-256 of a byte sequence, for providers that compare file contents.
+    /// SHA-256, for providers that compare file contents.
     pub fn content_digest(bytes: impl AsRef<[u8]>) -> String {
         hex(digest::digest(&SHA256, bytes.as_ref()))
     }
 
-    /// The digest on disk, or None if the output has been removed.
+    /// `None` if the output was removed.
     pub fn current_digest(&self) -> crate::Result<Option<String>> {
         self.path
             .try_exists()?
@@ -93,15 +93,14 @@ impl Artifact {
             .transpose()
     }
 
-    /// Check that the recorded file or directory still has its built contents.
     pub fn is_current(&self) -> crate::Result<bool> {
         Ok(self.current_digest()?.as_ref() == Some(&self.digest))
     }
 }
 
 impl Command {
-    /// By default, hash non-ignored files under the working directory plus
-    /// the nearest dependency lockfile. Explicit inputs replace this set.
+    /// By default the input digest covers non-ignored files under the working
+    /// directory and the nearest lockfile. Explicit inputs replace this set.
     pub fn new(program: impl Into<String>) -> Self {
         Self {
             program: program.into(),
@@ -112,7 +111,6 @@ impl Command {
             output: None,
         }
     }
-    /// Add one literal argument.
     pub fn arg(mut self, arg: impl Into<String>) -> Self {
         self.args.push(arg.into());
         self
@@ -121,24 +119,25 @@ impl Command {
         self.cwd = path.into();
         self
     }
-    /// Include a file or directory in the input digest. Keep outputs outside these paths.
+    /// Add a file or directory to the input digest. Keep outputs outside these
+    /// paths.
     pub fn input(mut self, path: impl Into<PathBuf>) -> Self {
         self.inputs.push(path.into());
         self
     }
 
-    /// Disable caching to run the command on every deploy.
+    /// `false` runs the command on every deploy.
     pub fn memo(mut self, enabled: bool) -> Self {
         self.memo = enabled;
         self
     }
 
-    /// Run for side effects, without persisting stdout or stderr.
+    /// Run for side effects. Stdout and stderr are not stored.
     pub fn exec(self, cx: &Scope, id: &str) -> Output<()> {
         self.register(cx, id).map(|_| ())
     }
 
-    /// Require and hash the output. A missing or changed artifact invalidates the cache.
+    /// A missing or changed artifact invalidates the cache.
     pub fn build(mut self, cx: &Scope, id: &str, output: impl Into<PathBuf>) -> Output<Artifact> {
         self.output = Some(output.into());
         self.register(cx, id)

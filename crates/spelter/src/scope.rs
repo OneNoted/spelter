@@ -15,22 +15,16 @@ use crate::settle::{Outcome, Targets};
 #[cfg(not(spelter_function))]
 use crate::value::Pending;
 
-/// Why Spelter is evaluating the program.
-///
-/// The same program runs when you deploy and again inside every function it
-/// deployed. Declaring resources means "record what should exist" in the
-/// first case and "nothing" in the second.
+/// Why Spelter is evaluating the program. The same program runs at deploy and
+/// again inside every function it deployed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Phase {
     /// Deploying, planning or destroying: declarations are collected.
     Plan,
-    /// Declaring an isolated local session with a local-only engine.
+    /// An isolated local session with a local-only engine.
     Dev,
     /// Running inside the deployed function with this ID.
-    Runtime {
-        /// The function this process is.
-        function: String,
-    },
+    Runtime { function: String },
 }
 
 struct Shared {
@@ -59,9 +53,8 @@ type Settling = (
 
 const SETTLE_ROUNDS: usize = 64;
 
-/// The stack a program is declaring resources on.
-///
-/// Cloning a scope is cheap and yields the same stack.
+/// The stack a program is declaring resources on. Cloning is cheap and yields
+/// the same stack.
 #[derive(Clone)]
 pub struct Scope {
     shared: Arc<Shared>,
@@ -241,9 +234,9 @@ impl Scope {
         }
     }
 
-    /// A scope that records nothing, for working out what a binding asks
-    /// for outside a run of a stack's program. Resources resolve to the
-    /// IDs their declarations give them; nothing is declared.
+    /// A scope that records nothing, for working out what a binding asks for
+    /// outside a stack's program. Resources resolve to the IDs their
+    /// declarations give them.
     pub fn detached(stack: &str, stage: &str) -> Self {
         Scope::new(
             stack,
@@ -255,8 +248,8 @@ impl Scope {
         )
     }
 
-    /// Capture the source location for an asynchronous helper. Call this
-    /// from a synchronous `#[track_caller]` wrapper before creating its future.
+    /// Capture the source location for an async helper. Call it from a
+    /// synchronous `#[track_caller]` wrapper before creating the future.
     #[cfg(not(spelter_function))]
     #[track_caller]
     pub fn at_caller(&self) -> Self {
@@ -274,12 +267,11 @@ impl Scope {
         &self.shared.info.name
     }
 
-    /// The stage being deployed, for example `prod` or `dev_sam`.
+    /// For example `prod` or `dev_sam`.
     pub fn stage(&self) -> &str {
         &self.shared.info.stage
     }
 
-    /// Whether the program is deploying or running inside a function.
     pub fn phase(&self) -> &Phase {
         &self.shared.phase
     }
@@ -289,9 +281,7 @@ impl Scope {
         matches!(self.shared.phase, Phase::Runtime { .. })
     }
 
-    /// A nested namespace. Resources declared on it get `name/` in front of
-    /// their ID, so two components can each have a resource called
-    /// `Bucket`.
+    /// Resources declared on it get `name/` in front of their ID.
     pub fn scope(&self, name: &str) -> Scope {
         let mut path = (*self.path).clone();
         path.push(name.to_string());
@@ -301,7 +291,7 @@ impl Scope {
         }
     }
 
-    /// The root of this stack, without local bindings or policy overrides.
+    /// Without local bindings or policy overrides.
     pub fn root(&self) -> Scope {
         Scope {
             shared: self.shared.clone(),
@@ -317,8 +307,8 @@ impl Scope {
         }
     }
 
-    /// Select a named configuration for all resources from this provider,
-    /// including resources introduced by bindings in child scopes.
+    /// Select a named configuration for every resource of this provider,
+    /// including ones bindings introduce in child scopes.
     #[must_use]
     pub fn with_provider<P: 'static>(&self, name: impl Into<String>) -> Self {
         let mut scope = self.clone();
@@ -335,13 +325,13 @@ impl Scope {
         }
     }
 
-    /// The removal policy inherited by resources added to this scope.
+    /// Inherited by resources added to this scope.
     pub fn removal_policy(&self) -> RemovalPolicy {
         self.removal.unwrap_or_default()
     }
 
-    /// Set the default for this scope and its children. Each resource
-    /// can select a more specific policy.
+    /// The default for this scope and its children. A resource can choose its
+    /// own.
     #[must_use]
     pub fn with_removal_policy(&self, policy: RemovalPolicy) -> Scope {
         Scope {
@@ -350,11 +340,10 @@ impl Scope {
         }
     }
 
-    /// The removal policy a resource gets when it is added to this scope:
-    /// its own choice, else whichever of the scope's and its type's
-    /// [`default_removal`](Resource::default_removal) keeps more. A
-    /// declaration that must know what will be kept asks here, so that it
-    /// and [`Scope::add`] agree.
+    /// The policy a resource gets when added here: its own choice, else
+    /// whichever of the scope's and its type's
+    /// [`default_removal`](Resource::default_removal) keeps more. Ask here to
+    /// agree with [`Scope::add`].
     pub fn removal_of<R: Resource>(&self, resource: &R) -> RemovalPolicy {
         resource
             .declaration()
@@ -363,8 +352,8 @@ impl Scope {
             .unwrap_or_default()
     }
 
-    /// Override the deploy's adoption flag for this scope and its children.
-    /// Individual resource declarations take precedence.
+    /// Override the deploy's adoption flag for this scope and its children. A
+    /// resource's own choice wins.
     #[must_use]
     pub fn with_adoption(&self, adopt: bool) -> Scope {
         Scope {
@@ -377,11 +366,11 @@ impl Scope {
         &self.shared.owner
     }
 
-    /// Return a scope where capabilities naming `D` use this particular
-    /// handle. Child scopes inherit the choice. Sibling scopes are unchanged.
+    /// Capabilities naming `D` in the returned scope and its children use
+    /// `target`. Sibling scopes are unchanged.
     ///
-    /// For example, `cx.scope("api").bind::<Photos>(&shared).add(api())`
-    /// lets that API use a bucket declared elsewhere in this stack.
+    /// For example, `cx.scope("api").bind::<Photos>(&shared).add(api())` lets
+    /// that API use a bucket declared elsewhere.
     #[must_use]
     pub fn bind<D: Declare + Default + 'static>(&self, target: &Handle<D::Resource>) -> Scope {
         #[cfg(not(spelter_function))]
@@ -398,15 +387,12 @@ impl Scope {
 
     /// The resource a capability naming `D` uses from this scope.
     ///
-    /// [`Scope::bind`] selects one explicitly. Otherwise it is the `D` that
-    /// this scope or the nearest scope above it adds. If no scope on the way
-    /// to the root adds one, `D` is declared at the root of the stack. The
-    /// answer is settled when the program has finished, so the order of the
-    /// calls in the program does not matter. It is settled the same way
-    /// when the program deploys and when it runs inside a function.
+    /// [`Scope::bind`] chooses one explicitly. Otherwise it is the `D` this
+    /// scope or the nearest scope above adds, or else a `D` declared at the
+    /// stack root. It is settled when the program finishes, the same way at
+    /// deploy and inside a function, so call order does not matter.
     ///
-    /// The handle is [`Unsettled`]: it has the resource's outputs, which
-    /// point at the right resource once that is decided, and no ID.
+    /// The handle is [`Unsettled`]: it has outputs and no ID.
     pub fn resolve<D: Declare + Default + 'static>(&self) -> Handle<D::Resource, Unsettled> {
         let named = std::any::type_name::<D>();
         if let Some(id) = self.bindings.get(&TypeId::of::<D>()) {
@@ -442,9 +428,9 @@ impl Scope {
         settings
     }
 
-    /// Refer to a resource declared elsewhere in this scope, even when
-    /// that declaration comes later. The complete document must contain a
-    /// resource of this type. A leading slash starts at the stack root.
+    /// Refer to a resource declared elsewhere in this scope, even later. The
+    /// document must contain a resource of this type. A leading slash starts at
+    /// the stack root.
     pub fn reference<R: Resource>(&self, name: &str) -> Handle<R> {
         let id = name
             .strip_prefix('/')
@@ -459,12 +445,11 @@ impl Scope {
         Handle::new(&id, &self.shared.owner)
     }
 
-    /// Give a resource this program already added a former ID, as
+    /// Give a resource already added a former ID, as
     /// [`ResourceExt::renamed_from`](crate::ResourceExt::renamed_from) does
-    /// before it is added: relative to the resource's scope, or from the
-    /// root after a leading slash. For a declaration that adds what it
-    /// builds at once and hands back the handle, such as `Namespace::apply`
-    /// in `spelter-kubernetes`.
+    /// before adding: relative to its scope, or from the root after a leading
+    /// slash. For declarations that add and return a handle at once, such as
+    /// `Namespace::apply` in `spelter-kubernetes`.
     #[track_caller]
     pub fn renamed_from<R: Resource>(&self, handle: &Handle<R>, previous: impl Into<String>) {
         let previous = previous.into();
@@ -504,7 +489,7 @@ impl Scope {
         locked(&self.shared.declared).check(self.qualify(name), Box::new(check));
     }
 
-    /// Run an async operation on deploy, saving its output until its resolved
+    /// Run an async operation on deploy and keep its output until its resolved
     /// input changes. Include every dependency in the input. A crash can
     /// interrupt saving the result, so the operation must be safe to repeat.
     #[track_caller]
@@ -553,9 +538,8 @@ impl Scope {
         crate::Output::reference(&id)
     }
 
-    /// Read an existing object through its provider. Its attributes and
-    /// bindings work like any handle. The stack never adopts or deletes it.
-    /// Capabilities that name `D` in this scope and below use it.
+    /// Read an existing object through its provider. The stack never adopts or
+    /// deletes it. Capabilities that name `D` in this scope and below use it.
     #[track_caller]
     pub fn lookup<D: Declare + 'static>(&self, declaration: D) -> Handle<D::Resource> {
         let mut resource = declaration.declare(self.info());
@@ -563,14 +547,12 @@ impl Scope {
         self.insert(TypeId::of::<D>(), resource)
     }
 
-    /// Declare that a resource should exist and get a typed handle to it.
+    /// Declare that a resource should exist. Nothing is created here: the
+    /// engine applies the difference from the last deploy. Declaring the same
+    /// resource twice is the same as once.
     ///
-    /// Nothing is created here. The engine compares everything declared with
-    /// the last deploy and applies the difference. Declaring the same
-    /// resource twice is the same as declaring it once.
-    ///
-    /// Capabilities that name `D` in this scope and in the scopes below it
-    /// use this resource. See [`Scope::resolve`].
+    /// Capabilities that name `D` in this scope and below use it. See
+    /// [`Scope::resolve`].
     #[track_caller]
     pub fn add<D: Declare + 'static>(&self, declaration: D) -> Handle<D::Resource> {
         let resource = declaration.declare(self.info());
@@ -760,28 +742,20 @@ impl Scope {
         })
     }
 
-    /// Run `work` once the program has finished, at the step that settles
-    /// what it declared.
+    /// Run `work` once the program has finished, before declared types are
+    /// settled, for declarations that depend on everything else the program
+    /// declares. `work` may declare resources on any scope.
     ///
-    /// This is for a provider whose declarations depend on everything else
-    /// the program declares, in any order, such as a workload that reads a
-    /// configuration declared after it. `work` may declare resources on any
-    /// scope.
+    /// - Work runs in the order asked for. Work asked for while settling runs
+    ///   after the work before it.
+    /// - It runs in the deployer and again in every running artifact, and must
+    ///   give the same result in both. It must do no I/O and use no clock or
+    ///   randomness the result depends on.
+    /// - Work that keeps asking for more work is stopped after a bounded number
+    ///   of rounds, with an error naming where it was asked for.
     ///
-    /// - Work runs in the order it was asked for, before the declared types
-    ///   that capabilities name are settled, so what it declares counts as
-    ///   added. Work asked for while settling runs after the work before it.
-    /// - It runs in the deployer, before it writes the document, and again
-    ///   in every running artifact, before it looks for its handler. It must
-    ///   give the same result in both, and must do no I/O: no files, no
-    ///   network, no clock or randomness that the result depends on.
-    /// - Work that keeps asking for more work, such as work that asks for
-    ///   itself again, is stopped after a bounded number of rounds, with an
-    ///   error that names where it was asked for.
-    ///
-    /// An error from `work` is a mistake in the program. The deployer
-    /// reports it with the program's other mistakes, and a running artifact
-    /// stops with it.
+    /// An error from `work` is reported with the program's other mistakes, and
+    /// stops a running artifact.
     #[track_caller]
     pub fn on_settle(&self, work: impl FnOnce() -> crate::Result<()> + Send + 'static) {
         let at = std::panic::Location::caller();
@@ -861,13 +835,11 @@ impl Scope {
         settled
     }
 
-    /// Claim `target` for the resource `holder` alone. Some resources can
-    /// serve only one other, such as a queue, which delivers to one
-    /// Worker. When the program has finished and `target` has settled on a
-    /// resource, a second holder of that resource makes the program fail
-    /// with `refusal(first holder, second holder, target)`, given their
-    /// IDs, before anything is planned or built. Claiming it again for the
-    /// same holder changes nothing.
+    /// Claim `target` for `holder` alone, for resources that can serve only one
+    /// other, such as a queue that delivers to one Worker. When the program
+    /// finishes, a second holder of the settled resource fails the program with
+    /// `refusal(first holder, second holder, target)`, before anything is
+    /// planned or built. Claiming again for the same holder changes nothing.
     #[cfg_attr(spelter_function, allow(unused_variables))]
     pub fn claim_alone<R: Resource, S>(
         &self,
@@ -883,24 +855,17 @@ impl Scope {
         });
     }
 
-    /// Require something of the resource `target` settles on, from what the
-    /// program declared: `check` is handed the ID it settled on and the
-    /// prop `prop` as it was declared, when it is plain data. When the
-    /// program has finished, a `check` that answers with a refusal makes
-    /// the program fail with it, before anything is planned or built.
+    /// When the program finishes, hand `check` the ID `target` settled on and
+    /// its prop `prop` as declared, when that is plain data. A refusal from
+    /// `check` fails the program before anything is planned or built.
     ///
-    /// A capability uses this for what its type cannot say, such as a
-    /// service binding that needs a Worker with an HTTP handler, so that
-    /// its grant can name the resource's attributes as they are.
+    /// Use it for what a type cannot say, such as a service binding that needs
+    /// a Worker with an HTTP handler.
     ///
-    /// It is a check of the program, made when the program runs: by
-    /// `plan`, `deploy` and `save_plan`, and by `dev` before it builds the
-    /// document it hands its session. It is not a check of a document. A
-    /// deploy from a closed document runs no program, so a document edited
-    /// by hand and deployed with `deploy_dev_document`, for example, is not
-    /// checked; a saved plan cannot be edited without its approval failing.
-    /// What must hold for every document, whoever wrote it, the provider
-    /// refuses while planning or applying.
+    /// It checks the program, so it runs in `plan`, `deploy`, `save_plan` and
+    /// `dev`. A deploy from a closed document, such as `deploy_dev_document`,
+    /// runs no program and is not checked. Rules every document must follow
+    /// belong in the provider.
     #[cfg_attr(spelter_function, allow(unused_variables))]
     pub fn require<R: Resource, S>(
         &self,

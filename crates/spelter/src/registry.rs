@@ -11,17 +11,13 @@ use spelter_core::{
 use crate::provider::{Apply, Changes, Delete, Found, Observe, Planning, Prior, Provider};
 use crate::resource::{Attrs, Resource};
 
-/// A provider says which resource types it manages.
-///
-/// The engine needs the list to delete a resource that is in state and no
-/// longer declared: no declaration is left to name its type. Implement it
-/// with [`manages!`](crate::manages). A type that is left out does not
-/// compile.
+/// The resource types a provider manages. The engine needs them to delete a
+/// resource that is no longer declared. Implement it with
+/// [`manages!`](crate::manages).
 pub trait Manages: Default + Clone + Send + Sync + 'static {
-    /// The resource types, as a list the compiler can check.
+    /// A list the compiler can check.
     type Kinds;
 
-    /// Add the provider of every resource type this manages.
     fn register(&self, registry: &mut Registry);
 }
 
@@ -51,8 +47,8 @@ where
 {
 }
 
-/// The providers of a deploy: the ones the program handed over, the ones
-/// built for what it declared, and the engine's view of both.
+/// The providers of a deploy: the ones the program handed over, the ones built
+/// for what it declared, and the engine's view of both.
 #[derive(Default)]
 pub struct Registry {
     instances: HashMap<TypeId, Box<dyn Any + Send + Sync>>,
@@ -106,7 +102,6 @@ impl Registry {
         }
     }
 
-    /// Add the provider of one resource type.
     pub fn add<R: Resource>(&mut self, provider: R::Provider) {
         if self.by_kind.contains(R::TYPE) {
             return;

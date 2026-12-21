@@ -6,26 +6,23 @@ use spelter_core::{Error, Result};
 
 use crate::value::Secret;
 
-/// A secret named in the program and read at deploy time.
-///
-/// Declare one with [`secret!`](crate::secret).
+/// A secret named in the program and read at deploy time. Declare one with
+/// [`secret!`](crate::secret).
 #[diagnostic::on_unimplemented(
     message = "`{Self}` is not a declared secret",
     label = "not declared with `spelter::secret!`",
     note = "declare it once, as `spelter::secret! {{ pub {Self} = \"NAME_IN_THE_DEPLOYER_ENVIRONMENT\"; }}`, and read it through a `spelter::SecretValue<{Self}>` field"
 )]
 pub trait SecretSource: 'static {
-    /// The name the value is looked up by: an environment variable, or a
-    /// key in `.env`.
+    /// An environment variable, or a key in `.env`.
     const NAME: &'static str;
 
-    /// Public guidance if reading fails. Set this for a custom reader.
-    /// The default explains how to set an environment secret. The engine
-    /// never displays the original reader error.
+    /// Public guidance if reading fails. Set it for a custom reader. The
+    /// reader's own error is never shown.
     const HELP: Option<&'static str> = None;
 
-    /// Read the current value. Spelter fingerprints it during planning and
-    /// reads again before applying. Return a stable value until it rotates.
+    /// Spelter reads it while planning and again before applying. Return the
+    /// same value until it rotates.
     fn read() -> Result<Secret<String>> {
         lookup(Self::NAME)
     }
@@ -118,8 +115,7 @@ pub(crate) fn help() -> String {
     format!("Export it or add it to {}", dotenv().display())
 }
 
-/// Read the secret called `name`: from the process environment, else from
-/// `.env` in the working directory.
+/// From the process environment, else from `.env` in the working directory.
 pub fn lookup(name: &str) -> Result<Secret<String>> {
     configured(name)
         .map(Secret::new)

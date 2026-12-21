@@ -18,8 +18,8 @@ mod testing;
 #[cfg(not(spelter_function))]
 pub use testing::TestStack;
 
-/// Set in a deployed function's environment to its ID. A program that
-/// finds it runs that function instead of the command line.
+/// Set in a deployed function's environment to its ID. A program that finds it
+/// runs that function instead of the command line.
 pub const FUNCTION_ENV: &str = "SPELTER_FUNCTION";
 /// Selects the stage. Also set in a deployed function's environment.
 pub const STAGE_ENV: &str = "SPELTER_STAGE";
@@ -62,8 +62,7 @@ pub struct Stack {
 }
 
 impl Stack {
-    /// A stack with this name. The name scopes state and is the first part
-    /// of every physical name.
+    /// The name scopes state and starts every physical name.
     pub fn new(name: impl Into<String>) -> Self {
         Stack {
             name: name.into(),
@@ -80,10 +79,9 @@ impl Stack {
 
     /// Use this provider for the resource types it manages.
     ///
-    /// A stack needs no provider handed to it: it builds each one with
-    /// `Default`, from the environment, the first time one of its
-    /// resources is declared. Call this to configure one yourself, for
-    /// example to point it at an emulator.
+    /// Without it, a stack builds each provider with `Default` from the
+    /// environment. Call this to configure one yourself, for example to point
+    /// it at an emulator.
     #[cfg(not(spelter_function))]
     pub fn provide<P: crate::registry::Manages>(mut self, provider: P) -> Self {
         self.provide.push(Box::new(move |scope| {
@@ -97,9 +95,8 @@ impl Stack {
         self
     }
 
-    /// Register the reader for a named secret without evaluating the program.
-    /// Use this on the reviewing host for an external document and when a
-    /// custom source must also be available during saved apply.
+    /// Register a named secret's reader without evaluating the program, for a
+    /// host that reviews an external document or applies a saved plan.
     pub fn provide_secret<S: crate::SecretSource>(self) -> Self {
         #[cfg(not(spelter_function))]
         {
@@ -113,8 +110,8 @@ impl Stack {
         self
     }
 
-    /// Register a named provider. Select it with `resource.provider("west")`
-    /// or use `scope.with_provider::<Aws>("west")` for a group of resources.
+    /// Select it with `resource.provider("west")`, or
+    /// `scope.with_provider::<Aws>("west")` for a group of resources.
     #[cfg(not(spelter_function))]
     pub fn provide_as<P: crate::Manages>(mut self, name: impl Into<String>, provider: P) -> Self {
         let config = crate::ProviderConfig {
@@ -132,8 +129,7 @@ impl Stack {
         self
     }
 
-    /// Register a named local implementation. A missing local name never
-    /// falls back to the default or to a live provider.
+    /// A missing local name never falls back to the default or a live provider.
     #[cfg(not(spelter_function))]
     pub fn provide_local_as<P: crate::Manages>(
         mut self,
@@ -155,8 +151,7 @@ impl Stack {
         self
     }
 
-    /// Register the local implementation for a provider's resources.
-    /// Use `.local()` on a resource or scope to select it.
+    /// Select it with `.local()` on a resource or scope.
     #[cfg(not(spelter_function))]
     pub fn provide_local<P: crate::registry::Manages>(mut self, provider: P) -> Self {
         self.provide
@@ -206,7 +201,7 @@ impl Stack {
         self
     }
 
-    /// Read the wrapping passphrase from a named secret only when needed.
+    /// Read the wrapping passphrase from a named secret, only when needed.
     pub fn state_passphrase<S: crate::SecretSource>(self) -> Self {
         #[cfg(not(spelter_function))]
         return self.key_source_with(|| {
@@ -216,7 +211,8 @@ impl Stack {
         self
     }
 
-    /// Read the wrapping passphrase from the environment or selected .env file.
+    /// Read the wrapping passphrase from the environment or selected `.env`
+    /// file.
     pub fn state_passphrase_env(self, name: impl Into<String>) -> Self {
         #[cfg(not(spelter_function))]
         {
@@ -230,7 +226,7 @@ impl Stack {
         }
     }
 
-    /// Destination for the explicit `state rewrap` command only.
+    /// Used only by `state rewrap`.
     #[cfg(not(spelter_function))]
     pub fn next_key_source(mut self, source: impl crate::KeySource) -> Self {
         self.next = Some(Arc::new(source));
@@ -242,7 +238,7 @@ impl Stack {
         self
     }
 
-    /// Keep state in this store instead of on the local disk.
+    /// Instead of the local disk.
     pub fn state(mut self, store: impl StateStore) -> Self {
         #[cfg(not(spelter_function))]
         {
@@ -255,12 +251,11 @@ impl Stack {
         self
     }
 
-    /// The program: an async function that declares resources on the scope
-    /// it is given and returns the stack's outputs.
+    /// An async function that declares resources on the scope it is given and
+    /// returns the stack's outputs.
     ///
-    /// A normal plan or deployment evaluates this function. Lambda also
-    /// evaluates it to find a handler. Applying a saved plan uses its closed
-    /// document instead. Keep side effects out of the declaration.
+    /// Plans, deploys and Lambda's handler lookup run it. Applying a saved plan
+    /// does not. Keep side effects out of it.
     pub fn program<F, Fut, O>(self, program: F) -> App
     where
         F: Fn(Scope) -> Fut + 'static,
@@ -282,31 +277,31 @@ impl Stack {
     }
 }
 
-/// How to run an operation on a stack.
 #[derive(Clone, Debug, Default)]
 pub struct Options {
-    /// Select paths, unique IDs or globs together with their dependencies.
+    /// Paths, unique IDs or globs, with their dependencies.
     pub include: Vec<String>,
-    /// Block these paths, IDs or globs even when required as dependencies.
+    /// Paths, IDs or globs to leave out, even when required as dependencies.
     pub exclude: Vec<String>,
-    /// The stage to target. Defaults to `$SPELTER_STAGE`, then `live_$USER`.
+    /// Defaults to `$SPELTER_STAGE`, then `live_$USER`.
     pub stage: Option<String>,
-    /// Default to registered local providers. An explicit `.remote()` still wins.
+    /// Default to registered local providers. An explicit `.remote()` still
+    /// wins.
     pub local: bool,
-    /// Take over resources that exist but were not created by this stack.
+    /// Take over objects this stack did not create.
     pub adopt: bool,
     /// Check live objects for drift and rerun unchanged actions.
     pub force: bool,
 }
 
 impl Options {
-    /// Add a root to a partial deployment. Multiple includes form a union.
+    /// Add a root to a partial deployment. Includes form a union.
     pub fn include(mut self, pattern: impl Into<String>) -> Self {
         self.include.push(pattern.into());
         self
     }
 
-    /// Exclude matching resources. Planning fails if a selected resource needs one.
+    /// Planning fails if a selected resource needs one.
     pub fn exclude(mut self, pattern: impl Into<String>) -> Self {
         self.exclude.push(pattern.into());
         self
@@ -327,7 +322,6 @@ impl Options {
         Ok(())
     }
 
-    /// Options targeting this stage.
     pub fn stage(stage: impl Into<String>) -> Self {
         Options {
             stage: Some(stage.into()),
@@ -373,9 +367,8 @@ impl App {
         self
     }
 
-    /// Produce artifacts without planning or touching state: the build the
-    /// program registered with [`App::on_build`], or else what each linked
-    /// provider builds, such as the module of the stack's Workers.
+    /// Build artifacts without planning or touching state: the build from
+    /// [`App::on_build`], or else what each linked provider builds.
     #[cfg(not(spelter_function))]
     pub async fn build(&self, options: &Options, out: Option<&std::path::Path>) -> Result<()> {
         let stage = self.stage(options)?;
@@ -394,7 +387,6 @@ impl App {
         &self.name
     }
 
-    /// The stage an operation with these options targets.
     pub fn stage(&self, options: &Options) -> Result<String> {
         let stage = options.stage.clone().unwrap_or_else(|| {
             default_stage(STAGE_ENV, if options.local { "dev" } else { "live" })
@@ -403,21 +395,17 @@ impl App {
         Ok(stage)
     }
 
-    /// Run as the deployed function `function`: find its code in the
-    /// program and serve until the process ends.
-    ///
-    /// The function is found by the rule the deployer declared it by: the
-    /// program runs, what it names but never adds is declared at the root,
-    /// and the function is the resource, added or declared that way, whose
-    /// ID is `function`.
+    /// Serve the deployed function `function` until the process ends. It is
+    /// found the way the deployer declared it: the program runs, types it names
+    /// but never adds are declared at the root, and the resource with ID
+    /// `function` runs.
     pub async fn serve(&self, function: &str) -> Result<()> {
         let stage = self.stage(&Options::default())?;
         self.serve_stage(&stage, function).await
     }
 
-    /// Run as the function `function` of `stage`, for a host that hands
-    /// the stage over itself rather than through the process environment,
-    /// as a Worker's bindings do.
+    /// [`App::serve`] for a host that passes the stage itself rather than in
+    /// the environment, as a Worker's bindings do.
     pub async fn serve_stage(&self, stage: &str, function: &str) -> Result<()> {
         Document::empty(&self.name, stage).check()?;
         let scope = Scope::new(
@@ -442,22 +430,16 @@ impl App {
         run().await
     }
 
-    /// The program a WebAssembly module installed when it started, for the
-    /// host's entry points to serve events with. A Worker's module runs
-    /// `main` once at start; `main` returns the [`App`] and this keeps it.
     #[cfg(all(target_family = "wasm", spelter_function))]
     pub fn installed() -> Option<&'static App> {
         INSTALLED.with(std::cell::Cell::get)
     }
 
-    /// The entry point of the binary. Inside a deployed function it serves
-    /// that function. Anywhere else it is the command line: `deploy`,
-    /// `plan`, `destroy`, `state`, `outputs`.
+    /// The binary's entry point. Inside a deployed function it serves that
+    /// function; elsewhere it is the command line.
     ///
-    /// In a WebAssembly module built to run as a function, such as a
-    /// Worker, there is no process to serve from: the host calls the
-    /// module for each event. `main` then keeps the program for
-    /// `App::installed` and returns.
+    /// In a WebAssembly module such as a Worker, the host calls the module for
+    /// each event, so `main` keeps the program and returns.
     pub fn main(self) -> ExitCode {
         #[cfg(all(target_family = "wasm", spelter_function))]
         {
