@@ -694,7 +694,7 @@ impl Account {
                     return fail(404, 10007);
                 };
                 if body["tags"].as_array().is_some_and(|tags| tags.len() > 10) {
-                    return fail(400, 100103);
+                    return fail(403, 100103);
                 }
                 script.metadata["tags"] = body["tags"].clone();
                 ok(json!({"id": format!("{:0>32}", name.len()), "name": name, "tags": body["tags"]}))
