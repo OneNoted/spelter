@@ -314,18 +314,19 @@ impl Cloudflare {
         metadata["annotations"] = json!({"workers/message": format!("spelter:{digest}")});
         let upload = async |create: bool| {
             let mut metadata = with_secrets(metadata.clone(), secrets);
-            if let Some(files) = &props.assets {
+            let form = modules(&props.module, &props.classes)?;
+            let assets = props.assets.as_ref().map(super::assets::Assets::read);
+            if let Some(assets) = assets.transpose()? {
                 if create {
                     service.create(api, &marked).await?;
                 }
-                let assets = super::assets::Assets::read(files)?;
                 let version = current.as_ref().and_then(|w| w.version.as_ref());
                 let (jwt, _) = service
                     .upload_assets(api, assets, &may_write, version)
                     .await?;
                 metadata["assets"]["jwt"] = json!(jwt);
             }
-            let form = modules(&props.module, &props.classes)?.part(
+            let form = form.part(
                 "metadata",
                 Part::text(metadata.to_string()).mime_str("application/json")?,
             );

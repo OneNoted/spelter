@@ -529,3 +529,52 @@ async fn a_worker_taken_while_its_assets_upload_is_not_overwritten() {
     let tags = &account.scripts.values().next().unwrap().metadata["tags"];
     assert_eq!(tags, &json!(["someone-else"]));
 }
+
+#[tokio::test]
+async fn a_file_changed_since_the_plan_is_refused_before_anything_is_written() {
+    use spelter::Provider;
+    for changed in ["public/index.html", "module/index.js"] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut props: crate::worker::WorkerProps = serde_json::from_value(json!({
+            "module": module::<Deps>(dir.path()),
+            "compatibility_date": "2026-10-01",
+            "events": ["fetch"],
+            "assets": Artifact::from_path(site(dir.path())).unwrap(),
+        }))
+        .unwrap();
+        props.asset_handling = Some(Default::default());
+        fs::write(dir.path().join(changed), "changed").unwrap();
+        let (server, account) = simulator::account().await;
+        let cloud = Cloudflare::mock(server.uri()).account(ACCOUNT);
+        let (given, changes) = (Default::default(), spelter::Changes::default());
+        let apply = spelter::Apply {
+            adopting: false,
+            protected: false,
+            identity: spelter::Identity {
+                stack: "web",
+                stage: "prod",
+                id: "Api",
+                instance: "aaaaaaaaaaaa",
+                naming_id: None,
+            },
+            props: &props,
+            secrets: &(),
+            given: &given,
+            prior: None,
+            attrs: None,
+            expected: None,
+            changes: &changes,
+        };
+        let error = <Cloudflare as Provider<Worker<()>>>::apply(&cloud, apply).await;
+        let error = error.unwrap_err().to_string();
+        assert!(
+            error.contains("artifact changed since it was pinned"),
+            "{changed}: {error}"
+        );
+        assert_eq!(
+            account.lock().unwrap().writes,
+            Vec::<String>::new(),
+            "{changed}"
+        );
+    }
+}
