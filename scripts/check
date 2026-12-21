@@ -341,7 +341,7 @@ def parity():
         env.pop("SPELTER_PARITY_RECORDED", None)
         run("cargo", "run", "--quiet", "--locked", "-p", "worker-parity", "--", "dev", "--",
             "cargo", "test", "--locked", "-p", "worker-parity", "--test", "differential", "--",
-            "--ignored", "--nocapture", env=env)
+            "--ignored", "--nocapture", "--test-threads=1", env=env)
 
 
 if __name__ == "__main__":

@@ -127,6 +127,11 @@ method, its arguments and its answer where the call is made.
   then its arguments, and answers a `Result`. Arguments and answer travel
   as JSON over [Workers RPC](https://developers.cloudflare.com/workers/runtime-apis/rpc/),
   so they are owned types that serde writes and reads, at most 32 MiB.
+- A panic in a call, or in a class's `fetch` or `alarm`, reaches the caller
+  as an error that names the class and the event and says the Worker's code
+  panicked. Every event then running in that Worker ends the same way, since
+  they share its code, and the object starts again with its next event. A
+  panic in a Worker's handler answers 500.
 - An error a call returns reaches the caller with its kind and message. A
   refusal the caller should handle can be a value instead:
   `Result<Result<Paid, Declined>>`.
