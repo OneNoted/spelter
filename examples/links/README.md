@@ -22,10 +22,10 @@ and counts, exercises database and Redis permissions and runs cleanup.
 
 ## Follow one click
 
-[Gateway](src/gateway.rs) has no mounted editor credential but forwards bearer
-headers. Never log them. [Management](src/management.rs) checks the token.
-[Redirect](src/redirect.rs) queues each click before returning 307.
-A failed enqueue returns 503. [SQL privileges](src/permissions.sql) and
+[Gateway](src/gateway.rs) has no mounted editor credential but forwards
+bearer headers; never log them. [Management](src/management.rs) checks the
+token. [Redirect](src/redirect.rs) queues each click before returning 307,
+and answers 503 if the enqueue fails. [SQL privileges](src/permissions.sql) and
 [Redis ACLs](src/storage.rs) separate readers, writers, publishers and
 consumers. A [key route](../../docs/approvals.md#what-the-policy-permits)
 cannot prove those privileges.
@@ -37,6 +37,9 @@ acknowledging it. [Analytics](src/analytics.rs) drains pending deliveries
 first on restart. The stream ID prevents double counting. Cleanup drops
 clicks older than 30 days, so counts cover only retained rows.
 
-Use a dedicated test cluster. There is no public ingress. Namespace removal
-destroys everything in it. Even replacing a database or Redis pod can lose
-data. An unchanged migration Job will not rebuild an empty database.
+Use a dedicated test cluster:
+
+- There is no public ingress.
+- Removing the namespace destroys everything in it.
+- Even replacing a database or Redis pod can lose data.
+- An unchanged migration Job will not rebuild an empty database.
