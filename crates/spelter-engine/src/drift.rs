@@ -410,7 +410,7 @@ impl Engine<'_> {
                 expect: Some(row.current().inputs().clone()),
             });
         }
-        let graph = Graph::recorded(&document, &rows)?;
+        let graph = Graph::recorded(&document, &rows);
         let reserved = graph.reserve(&document, &rows, self)?;
         for (id, slot) in &reserved {
             for link in rows[id].links() {

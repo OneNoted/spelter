@@ -534,7 +534,7 @@ impl Engine<'_> {
         }
         self.check_targets(document)?;
         self.check_providers(document)?;
-        let graph = Graph::new(document)?;
+        let graph = Graph::new(document);
         let (saved, outputs) = self.read_stage(&document.stack, &document.stage).await?;
         let declared: BTreeMap<_, _> = document
             .resources

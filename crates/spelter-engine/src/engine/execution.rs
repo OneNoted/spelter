@@ -589,9 +589,9 @@ impl Engine<'_> {
         let document = &work.document;
         let repair = work.repair.then(|| work.rows.clone());
         let mut graph = if let Some(before) = &repair {
-            Graph::recorded(document, before)?
+            Graph::recorded(document, before)
         } else {
-            Graph::new(document)?
+            Graph::new(document)
         };
         let secrets = self.secrets(document).await?;
         let pins = self.pin_secrets(&secrets)?;
