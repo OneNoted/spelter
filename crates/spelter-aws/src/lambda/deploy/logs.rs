@@ -23,7 +23,8 @@ pub(super) fn source(aws: Aws, group: String, query: LogQuery) -> LogStream {
         let mut seen = BTreeMap::new();
         loop {
             let to = millis(SystemTime::now())?;
-            // FilterLogEvents accepts reverse pagination only since 2024-01-01.
+            // Newest first is refused for a start before 2024-01-01.
+            // https://docs.aws.amazon.com/AmazonCloudWatchLogs/latest/APIReference/API_FilterLogEvents.html
             let newest = !query.tail && from >= 1_704_067_200_000;
             let mut remaining = if newest { query.limit.unwrap_or(100) } else { usize::MAX };
             let mut token = None;
@@ -54,7 +55,6 @@ pub(super) fn source(aws: Aws, group: String, query: LogQuery) -> LogStream {
                         if remaining == 0 { break; }
                     }
                 }
-                // A short or empty page can still have a continuation token.
                 if page.next_token.is_none() || token == page.next_token { break; }
                 token = page.next_token;
             }

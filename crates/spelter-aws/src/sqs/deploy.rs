@@ -251,7 +251,8 @@ impl<T: 'static> Provider<Queue<T>> for Aws {
                 url
             }
         };
-        // CreateQueue may return an existing queue for matching attributes.
+        // CreateQueue returns an existing queue whose attributes match.
+        // https://docs.aws.amazon.com/AWSSimpleQueueService/latest/APIReference/API_CreateQueue.html
         let made = queue_evidence(&client, &url).await?;
         if judge(&made, request.identity, false, None).verdict != Verdict::Ours {
             return Err(Error::conflict(
@@ -568,14 +569,13 @@ impl Provider<Subscription> for Aws {
                 .enabled(!self.local_delivery)
                 .batch_size(batch_size as i32)
                 .maximum_batching_window_in_seconds(batch_window as i32)
-                // An empty configuration removes a limit set before.
+                // https://docs.aws.amazon.com/lambda/latest/api/API_ScalingConfig.html
                 .scaling_config(scaling)
                 .function_response_types(ReportBatchItemFailures)
                 .send()
                 .await
                 .map_err(|e| match crate::aws::code(&e) {
-                    // A mapping that is still being created or enabled
-                    // cannot be updated yet.
+                    // https://docs.aws.amazon.com/lambda/latest/api/API_UpdateEventSourceMapping.html
                     Some("ResourceInUseException") => {
                         Error::not_ready("the event source mapping is changing state")
                     }

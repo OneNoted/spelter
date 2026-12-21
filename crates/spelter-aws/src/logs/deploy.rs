@@ -40,8 +40,6 @@ async fn find(logs: &aws_sdk_cloudwatchlogs::Client, name: &str) -> Result<Optio
         .cloned())
 }
 
-/// CloudWatch Logs' older answers give a group's ARN only with the `:*`
-/// that names its streams.
 fn arn(group: &LogGroup) -> Result<String> {
     group
         .log_group_arn()

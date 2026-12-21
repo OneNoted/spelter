@@ -47,7 +47,6 @@ use crate::lambda::{self, Answer, Function, Respond, Trigger};
 #[cfg(not(spelter_function))]
 mod deploy;
 
-/// What a deployed queue reports.
 #[spelter::attrs]
 pub struct QueueAttrs {
     pub name: String,
@@ -75,19 +74,18 @@ pub struct Queue<T> {
     message: PhantomData<fn() -> T>,
 }
 
-/// The props of a [`Queue`] as its provider reads them.
 #[derive(Clone, Debug, Deserialize)]
 pub struct QueueProps {
     /// Omit for a unique name per generation.
     #[serde(default)]
     pub name: Option<String>,
-    /// Seconds before an unacknowledged message becomes visible again.
+    /// Seconds before an unacknowledged message is visible again.
     #[serde(default)]
     pub visibility_timeout: Option<u32>,
 }
 
 impl<T> Queue<T> {
-    /// Declare an `AWS.SQS.Queue` with this ID: its name within the stack.
+    /// Declare an `AWS.SQS.Queue` with this ID.
     pub fn new(id: impl Into<String>) -> Self {
         Queue {
             declaration: Declaration::new(id),
@@ -101,8 +99,8 @@ impl<T> Queue<T> {
         self
     }
 
-    /// Seconds before an unacknowledged message becomes visible again.
-    /// Give a consumer at least its timeout.
+    /// Seconds before an unacknowledged message is visible again. Give a
+    /// consumer at least its timeout.
     pub fn visibility_timeout(mut self, seconds: impl Into<Input<u32>>) -> Self {
         self.declaration.set::<u32>("visibility_timeout", seconds);
         self
@@ -151,11 +149,10 @@ impl<T: 'static> Resource for Queue<T> {
 
 spelter::__listed!(Queue<()>);
 
-/// The capability to send messages to the queue `Q`, and to no other:
-/// `sqs:SendMessage` on it.
+/// `sqs:SendMessage` on the queue `Q` and no other.
 ///
-/// With the `testing` feature, [`Send::memory`] gives one that keeps what
-/// is sent, for a native test to read back with [`Send::sent`].
+/// With the `testing` feature, [`Send::memory`] keeps what is sent for
+/// [`Send::sent`] to read back.
 pub struct Send<Q> {
     sink: Sink,
     queue: PhantomData<fn() -> Q>,
@@ -212,7 +209,7 @@ where
     Q: Declare<Resource = Queue<T>>,
     T: Serialize,
 {
-    /// A queue that keeps what is sent to it in memory, for a native test.
+    /// Keeps what is sent in memory, for a native test.
     #[cfg(all(feature = "testing", not(spelter_function)))]
     pub fn memory() -> Self {
         Send {
@@ -221,10 +218,9 @@ where
         }
     }
 
-    /// Send one message, and return the ID SQS gave it. A queue in memory
-    /// gives an ID of the same shape, and refuses what SQS refuses: a
-    /// message over 1 MiB as JSON, or one with a character SQS does not
-    /// carry, such as U+FFFE.
+    /// Returns the ID SQS gave the message. A queue in memory refuses what SQS
+    /// refuses: over 1 MiB as JSON, or a character SQS does not carry, such as
+    /// U+FFFE.
     pub async fn send(&self, message: &T) -> Result<String> {
         match &self.sink {
             Sink::Live { client, url } => {
@@ -249,8 +245,7 @@ where
         }
     }
 
-    /// What was sent to a queue in memory, in order. Always empty for a
-    /// real queue.
+    /// In order. Always empty for a real queue.
     #[cfg(all(feature = "testing", not(spelter_function)))]
     pub fn sent(&self) -> Vec<T>
     where
@@ -329,12 +324,11 @@ pub struct SubscriptionAttrs {
     /// Seconds Lambda gathers messages for. Lambda's default is 0.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub batch_window: u32,
-    /// The most invocations the queue may run at once, if limited.
+    /// If limited.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_concurrency: Option<u32>,
     pub partial_failures: bool,
-    /// Whether Lambda polls the queue. Off only for a stage whose messages
-    /// `dev` delivers itself.
+    /// Off only for a stage whose messages `dev` delivers itself.
     #[serde(default = "on")]
     pub enabled: bool,
 }
@@ -347,27 +341,24 @@ fn on() -> bool {
     true
 }
 
-/// The event source mapping that delivers a queue's messages to a
-/// function. A function whose handler takes a [`Batch`] declares its own,
-/// and its methods set what is optional here.
+/// The event source mapping that delivers a queue's messages to a function. A
+/// function whose handler takes a [`Batch`] declares its own.
 #[spelter::resource("AWS.Lambda.EventSourceMapping", attrs=SubscriptionAttrs, provider=Aws)]
 pub struct Subscription {
     #[prop(required, immutable)]
     pub queue_arn: String,
-    /// The function, by its alias ARN. Lambda changes it in place.
+    /// By its alias ARN. Lambda changes it in place.
     #[prop(required)]
     pub function_arn: String,
-    /// The most messages one invocation is handed, from 1 through 10,000.
-    /// Lambda's default is 10.
+    /// From 1 through 10,000. Lambda's default is 10.
     pub batch_size: Option<u32>,
     /// Seconds to gather messages before invoking, from 0 through 300.
     pub batch_window: Option<u32>,
-    /// The most invocations the queue may run at once, from 2 through
-    /// 1,000.
+    /// From 2 through 1,000.
     pub max_concurrency: Option<u32>,
-    /// The function's timeout in seconds, checked against the queue's.
+    /// In seconds, checked against the queue's.
     pub function_timeout: Option<u32>,
-    /// The queue's visibility timeout in seconds.
+    /// In seconds.
     pub visibility_timeout: Option<u32>,
 }
 
@@ -388,14 +379,12 @@ pub(crate) struct Records {
 
 /// A batch of messages from the queue `Q`, as Lambda delivers them.
 ///
-/// A function whose handler takes one consumes `Q`: adding it declares the
-/// event source mapping, with partial batch responses, and lets its role
-/// poll and delete from `Q`. The handler returns `spelter::Result<()>`.
-/// When it returns `Ok`, Lambda deletes every message except those it
-/// retried; when it fails, every message it did not acknowledge is
-/// delivered again. Acknowledge or retry one message with [`Message::ack`]
-/// and [`Message::retry`]; the first of the two wins. [`Batch::process`]
-/// does this for each message.
+/// A handler that takes one consumes `Q`: the event source mapping is declared
+/// with partial batch responses, and the role may poll and delete from `Q`.
+/// When the handler returns `Ok`, Lambda deletes every message it did not
+/// retry. When it fails, every message not acknowledged comes again.
+/// [`Message::ack`] or [`Message::retry`] decides one message, and the first
+/// call wins. [`Batch::process`] does this for each.
 pub struct Batch<Q> {
     records: Arc<Vec<Record>>,
     marks: Marks,
@@ -444,23 +433,22 @@ impl Marks {
 
 /// One message of a [`Batch`], its body decoded.
 pub struct Message<'a, T> {
-    /// The ID SQS gave the message.
     pub id: String,
-    /// How many times SQS has handed out the message, this time included.
+    /// How many times SQS has handed it out, this time included.
     pub attempts: u32,
     pub body: T,
     marks: &'a Marks,
 }
 
 impl<T> Message<'_, T> {
-    /// Acknowledge the message, so that it is not delivered again even if
-    /// the handler later fails. Ignored if the message was retried first.
+    /// It is not delivered again even if the handler fails. Ignored after
+    /// [`Message::retry`].
     pub fn ack(&self) {
         self.marks.mark(&self.id, false);
     }
 
-    /// Deliver the message again later, even if the handler succeeds.
-    /// Ignored if the message was acknowledged first.
+    /// Deliver it again later even if the handler succeeds. Ignored after
+    /// [`Message::ack`].
     pub fn retry(&self) {
         self.marks.mark(&self.id, true);
     }
@@ -475,16 +463,16 @@ impl<Q> Batch<Q> {
         self.records.is_empty()
     }
 
-    /// The batch for an event as Lambda sends it, to call a consumer in a
-    /// test: `{"Records": [{"messageId": "a", "body": "{...}"}]}`.
+    /// From an event as Lambda sends it, to call a consumer in a test:
+    /// `{"Records": [{"messageId": "a", "body": "{...}"}]}`.
     pub fn from_event(event: serde_json::Value) -> Result<Self> {
         let Records { records } = serde_json::from_value(event)
             .map_err(|error| spelter::Error::invalid(format!("not an SQS event: {error}")))?;
         Ok(Self::from(Records { records }))
     }
 
-    /// The IDs of the messages the handler retried, in the order of the
-    /// batch. A clone sees what the handler said of each message.
+    /// IDs of the messages the handler retried, in batch order. A clone sees
+    /// the same.
     pub fn retried(&self) -> Vec<String> {
         self.marks.retried(&self.records, false)
     }
@@ -514,8 +502,7 @@ impl<Q, T> Batch<Q>
 where
     Q: Declare<Resource = Queue<T>>,
 {
-    /// A batch of these messages, to call a consumer in a test. The IDs
-    /// are their positions.
+    /// For calling a consumer in a test. The IDs are their positions.
     pub fn new(messages: impl IntoIterator<Item = T>) -> Self
     where
         T: Serialize,
@@ -532,8 +519,7 @@ where
         Self::from(Records { records })
     }
 
-    /// Each message, its body decoded as `T`. A body that is not a `T` is
-    /// an error for that message alone.
+    /// A body that is not a `T` is an error for that message alone.
     pub fn messages(&self) -> impl Iterator<Item = Result<Message<'_, T>>>
     where
         T: DeserializeOwned,
@@ -607,8 +593,8 @@ where
     }
 }
 
-/// How a queue's messages reach its consumer. Set it with the methods of
-/// a [`Function`] whose handler takes a [`Batch`].
+/// How a queue's messages reach its consumer. Set it with the methods of a
+/// [`Function`] whose handler takes a [`Batch`].
 #[derive(Default)]
 pub struct Delivery {
     former: Vec<String>,
@@ -622,51 +608,45 @@ where
     Q: Declare<Resource = Queue<T>> + Default + 'static,
     T: 'static,
 {
-    /// Claim the state of this consumer's subscription, its event source
-    /// mapping, under an ID it had before. Relative to the function's
-    /// scope; a leading slash starts at the root of the stack.
+    /// Claim the state of this consumer's event source mapping under an earlier
+    /// ID, relative to the function's scope, or from the stack root after a
+    /// leading slash.
     ///
-    /// The subscription's ID is the function's ID followed by
-    /// `Subscription`. A consumer deployed when the program named the
-    /// subscription itself, as in `.subscribe(&cx, "Delivery")`, says that
-    /// name here, and its mapping is renamed instead of created again.
-    /// Renaming the function renames the subscription without this. Call
-    /// it repeatedly with the most recent ID first.
+    /// The subscription's ID is the function's followed by `Subscription`. A
+    /// consumer deployed when the program named it, as in `.subscribe(&cx,
+    /// "Delivery")`, gives that name here so the mapping is renamed instead of
+    /// recreated. Renaming the function renames it without this. Call
+    /// repeatedly, most recent first.
     pub fn subscription_renamed_from(mut self, previous: impl Into<String>) -> Self {
         self.options_mut().former.push(previous.into());
         self
     }
 
-    /// The most messages one invocation is handed, from 1 through 10,000.
-    /// Lambda's default is 10. Above 10, Lambda also needs a
-    /// [`batch_window`](Self::batch_window) of at least a second.
+    /// From 1 through 10,000. Lambda's default is 10. Above 10, Lambda also
+    /// needs a [`batch_window`](Self::batch_window) of at least a second.
     pub fn batch_size(mut self, messages: impl Into<Input<u32>>) -> Self {
         self.options_mut().batch_size = Some(messages.into());
         self
     }
 
-    /// How long Lambda gathers messages before it invokes the function, in
-    /// seconds, from 0 through 300. Lambda's default is 0. AWS recommends
-    /// adding it to the queue's visibility timeout.
+    /// Seconds Lambda gathers messages before invoking, from 0 through 300.
+    /// Lambda's default is 0. AWS recommends adding it to the queue's
+    /// visibility timeout.
     pub fn batch_window(mut self, seconds: impl Into<Input<u32>>) -> Self {
         self.options_mut().batch_window = Some(seconds.into());
         self
     }
 
-    /// The most invocations this queue may run at once, from 2 through
-    /// 1,000. Without it, Lambda scales up to its own limit.
+    /// From 2 through 1,000. Without it, Lambda scales to its own limit.
     pub fn max_concurrency(mut self, invocations: impl Into<Input<u32>>) -> Self {
         self.options_mut().max_concurrency = Some(invocations.into());
         self
     }
 }
 
-/// A consumer of `Q` may poll and delete from it, and has an event source
-/// mapping that always reports partial batch failures.
-///
-/// The mapping is given the function's timeout and the queue's visibility
-/// timeout, so that planning refuses a consumer that may run longer than
-/// the queue hides a message it hands out, whichever of the two changed.
+/// A consumer may poll and delete from `Q`, and its event source mapping always
+/// reports partial batch failures. Planning refuses a consumer whose timeout
+/// exceeds the queue's visibility timeout, whichever of the two changed.
 impl<Q, T> Trigger for Batch<Q>
 where
     Q: Declare<Resource = Queue<T>> + Default + 'static,
@@ -704,8 +684,6 @@ where
         cx.add(subscription);
     }
 
-    /// When an invocation fails, Lambda retries the whole batch and counts
-    /// the error.
     fn serve<B: core::marker::Send + Sync + 'static>(
         given: B,
         respond: Respond<B, Self, ()>,

@@ -51,7 +51,6 @@ aws-sdk-lambda = { version = "1.165.0", optional = true }
 aws-config = { version = "1.14.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
 
 [dev-dependencies]
-# rustc lists the enabled bindings in compile-fail diagnostics.
 spelter-aws = { workspace = true, features = ["invoke", "sqs", "testing"] }
 trybuild = "1.0.127"
 

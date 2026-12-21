@@ -22,15 +22,12 @@ struct Inner {
     identity: OnceCell<Identity>,
 }
 
-/// The AWS account and region a stack deploys to, and the provider of every
-/// AWS resource in this crate.
+/// The AWS account and region a stack deploys to, and the provider of every AWS
+/// resource in this crate.
 ///
-/// A stack builds one from the environment the first time an AWS resource
-/// is declared. Hand it one with `Stack::provide` to configure it
-/// yourself.
-///
-/// Nothing is loaded until AWS is first called, so a program that only
-/// plans an empty stack needs no credentials.
+/// A stack builds one from the environment when the first AWS resource is
+/// declared. Pass one to `Stack::provide` to configure it. Nothing loads until
+/// AWS is first called, so planning an empty stack needs no credentials.
 #[derive(Clone)]
 pub struct Aws {
     inner: Arc<Inner>,
@@ -56,15 +53,14 @@ impl Default for Aws {
 }
 
 impl Aws {
-    /// Use the standard AWS configuration: environment variables, the
-    /// shared config and credentials files, SSO, and so on. `AWS_PROFILE`
-    /// and `AWS_REGION` select a profile and a region.
+    /// The standard AWS configuration chain. `AWS_PROFILE` and `AWS_REGION`
+    /// select a profile and a region.
     pub fn from_env() -> Self {
         Self::new(None)
     }
 
-    /// Use this profile and region for one named client. This selection
-    /// takes precedence over CLI arguments and ambient credentials.
+    /// For one named client. Takes precedence over CLI arguments and ambient
+    /// credentials.
     #[cfg(not(spelter_function))]
     pub fn profile(name: impl Into<String>, region: impl Into<String>) -> Self {
         Self {
@@ -73,8 +69,7 @@ impl Aws {
         }
     }
 
-    /// Use an SDK configuration you built yourself, for example one that
-    /// points at an emulator.
+    /// For example one that points at an emulator.
     pub fn from_config(config: SdkConfig) -> Self {
         Self::new(Some(config))
     }
@@ -116,7 +111,7 @@ impl Aws {
     }
 
     /// Verify the caller and report the account, region and endpoint
-    /// fingerprint pinned by a saved deployment.
+    /// fingerprint a saved plan pins.
     #[cfg(not(spelter_function))]
     pub async fn caller(&self) -> Result<spelter::AuthIdentity> {
         Ok(spelter::AuthIdentity {
@@ -125,8 +120,8 @@ impl Aws {
         })
     }
 
-    /// Connect to a deployed resource using this provider's credentials.
-    /// This does not assume the deployed function's role.
+    /// Connect to a deployed resource with this provider's credentials, not the
+    /// function's role.
     #[cfg(not(spelter_function))]
     pub async fn client<C: DeploymentClient>(
         &self,
@@ -138,7 +133,7 @@ impl Aws {
         C::connect(C::wiring(attrs), &env).await
     }
 
-    /// The SDK configuration, loaded on first use.
+    /// Loaded on first use.
     pub async fn config(&self) -> &SdkConfig {
         self.inner
             .config
@@ -151,8 +146,8 @@ impl Aws {
                     .map(|(name, _)| name.clone())
                     .or_else(spelter::profile)
                 {
-                    // profile_name alone leaves ambient credentials ahead of
-                    // the profile in the SDK's default credential chain.
+                    // The default chain reads access key variables before the profile.
+                    // https://docs.aws.amazon.com/sdk-for-rust/latest/dg/credproviders.html
                     let region = match &self.profile {
                         Some((_, region)) => Some(region.clone()),
                         None => {
@@ -261,7 +256,7 @@ fn kind_of(code: Option<&str>, status: Option<u16>) -> ErrorKind {
             | "ThrottlingException"
             | "TooManyRequestsException"
             | "RequestLimitExceeded"
-            // SQS reserves a deleted name for at least 60 seconds.
+            // https://docs.aws.amazon.com/AWSSimpleQueueService/latest/APIReference/API_CreateQueue.html
             | "QueueDeletedRecently"
             | "AWS.SimpleQueueService.QueueDeletedRecently"
             | "SlowDown"
@@ -291,17 +286,10 @@ fn kind_of(code: Option<&str>, status: Option<u16>) -> ErrorKind {
     }
 }
 
-/// Lambda reports a role it cannot assume yet, and a policy it cannot see
-/// yet, with `InvalidParameterValueException`, the code it uses for every
-/// invalid parameter, and IAM has no call that says a change has
-/// propagated, so the wording is all AWS leaves.
 fn waits_for_iam(code: Option<&str>, message: Option<&str>) -> bool {
     code == Some("InvalidParameterValueException")
         && message.is_some_and(|message| {
-            // CreateFunction and UpdateFunctionConfiguration with a new role.
             message.contains("cannot be assumed by Lambda")
-                // CreateEventSourceMapping before the role's new policy
-                // reached Lambda.
                 || message.contains("execution role does not have permissions")
                 // https://github.com/hashicorp/terraform-provider-aws/blob/main/internal/service/lambda/function.go
                 || message.contains("KMS key is invalid for CreateGrant")

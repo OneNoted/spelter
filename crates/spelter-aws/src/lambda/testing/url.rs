@@ -24,9 +24,6 @@ use super::HttpResponse;
 /// "Request must be smaller than 6291456 bytes".
 pub(crate) const REQUEST_LIMIT: usize = 6 * 1024 * 1024;
 
-/// The most a function may answer a synchronous invocation with: 6 MB, as
-/// documented. The exact count is observed, not documented: Lambda fails a
-/// larger answer with `Function.ResponseSizeTooLarge`, naming this size.
 pub(crate) const RESPONSE_LIMIT: usize = 6 * 1024 * 1024 + 100;
 
 const DOMAIN: &str = "local.lambda-url.us-east-1.on.aws";
@@ -70,7 +67,6 @@ pub(super) fn event(
     let mut cookies = Vec::new();
     for (name, value) in headers {
         let name = name.to_ascii_lowercase();
-        // Cookies arrive as a list of their own, not as a header.
         if name == "cookie" {
             cookies.extend(
                 value
@@ -83,7 +79,6 @@ pub(super) fn event(
         }
         let name = HeaderName::try_from(name.as_str())
             .map_err(|_| Error::invalid(format!("{name} is not a header name")))?;
-        // A repeated header is one value, its values joined by commas.
         let joined = match map.get(&name).and_then(|v| v.to_str().ok()) {
             Some(before) => format!("{before},{value}"),
             None => (*value).to_owned(),
@@ -139,7 +134,6 @@ pub(super) fn event(
     event.route_key = Some("$default".into());
     event.raw_path = Some(path.to_owned());
     event.raw_query_string = Some(query.to_owned());
-    // Repeated parameters are joined by commas when written.
     event.query_string_parameters = query.parse::<QueryMap>().unwrap_or_default();
     event.cookies = (!cookies.is_empty()).then_some(cookies);
     event.headers = map;
@@ -152,7 +146,6 @@ pub(super) fn event(
 pub(super) fn response(reply: &[u8]) -> Result<HttpResponse> {
     let value: serde_json::Value = serde_json::from_slice(reply)
         .map_err(|_| Error::msg("the function answered with something other than JSON"))?;
-    // An answer that is not a response is the body of one.
     if value.get("statusCode").is_none() {
         return Ok(HttpResponse {
             status: 200,
@@ -202,7 +195,6 @@ pub(super) fn response(reply: &[u8]) -> Result<HttpResponse> {
     })
 }
 
-/// A time as function URL events give it: `12/Mar/2020:19:03:58 +0000`.
 fn clock(seconds: u64) -> Result<String> {
     let time = jiff::Timestamp::from_second(seconds.try_into()?)
         .map_err(|e| Error::invalid(e.to_string()))?;

@@ -7,8 +7,6 @@ use aws_sdk_lambda::types::FunctionConfiguration;
 use aws_sdk_ssm::types::ResourceTypeForTagging;
 use spelter::{Evidence, Mark, Marks};
 
-/// A function, its execution role and its secrets parameter, as found, and
-/// what each one found says about who holds it, function first.
 pub(super) struct Components {
     pub function: Option<FunctionConfiguration>,
     pub role: Option<String>,
@@ -19,8 +17,6 @@ pub(super) struct Components {
 type Tagged<T> = Option<(T, Option<String>)>;
 
 impl Components {
-    /// Read all three. Fails only when one cannot be read, never because
-    /// of whom one belongs to.
     pub async fn read(aws: &Aws, id: Identity<'_>) -> Result<Self> {
         let config = aws.config().await;
         let name = function_name(&id);
@@ -49,9 +45,6 @@ impl Components {
         })
     }
 
-    /// What the function is judged by, for the generation `instance`: the
-    /// marks of the first of its objects not marked for it, or else the
-    /// function's own.
     pub fn evidence(&self, instance: &str) -> Option<Evidence> {
         let (first, _) = self.found.first()?;
         let other = |(e, _): &&(Evidence, String)| e.mark.instance.as_deref() != Some(instance);
@@ -59,8 +52,6 @@ impl Components {
         Some(differs.map_or(first, |(e, _)| e).clone())
     }
 
-    /// Refuse, naming the object, unless `may_write` allows a write to
-    /// every object found.
     pub fn check(&self, may_write: impl Fn(&Evidence) -> bool) -> Result<()> {
         let Some((evidence, what)) = self.found.iter().find(|(evidence, _)| !may_write(evidence))
         else {
@@ -74,8 +65,6 @@ impl Components {
     }
 }
 
-/// Spelter tags each of these with the instance it was made for and no
-/// other mark, and never takes one over, with adoption or without.
 fn seen(what: &str, instance: Option<&str>) -> Evidence {
     Evidence {
         mark: Mark {
