@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use spelter::prelude::*;
+use spelter_cloudflare::durable::{self, Objects, On, State};
 use spelter_cloudflare::worker::{Method, Request, Response, Service, StatusCode, Worker};
 use spelter_cloudflare::{d1, kv, queues, r2};
 
@@ -19,7 +20,7 @@ spelter::declare! {
     pub Files: r2::Bucket = r2::Bucket::new("Files");
     pub Rows: d1::Database = d1::Database::new("Rows");
     pub Letters: queues::Queue<Letter> = queues::Queue::new("Letters");
-    pub Echo: Worker<()> = Worker::new("Echo").handler(echo);
+    pub Echo: Worker<()> = Worker::new("Echo").handler(echo).hosts::<Fault>();
     pub Calls: Worker<CallsDeps> = Worker::new("Calls")
         .handler(calls)
         .handler(receive)
@@ -27,6 +28,32 @@ spelter::declare! {
         .max_retries(1)
         .max_concurrency(1)
         .public();
+}
+
+pub struct Fault;
+
+#[durable::object]
+impl durable::Object for Fault {
+    const CLASS: &'static str = "Fault";
+    type Given = ();
+
+    async fn start(_: State, _: &()) -> Result<Self> {
+        Ok(Fault)
+    }
+
+    async fn fetch(&self, _: &(), _: Request) -> Result<Response> {
+        panic!("the fetch of Fault panics on purpose")
+    }
+
+    #[call]
+    pub async fn fail(&self, _: &()) -> Result<()> {
+        panic!("the call fail of Fault panics on purpose")
+    }
+
+    #[call]
+    pub async fn alive(&self, _: &()) -> Result<String> {
+        Ok("alive".into())
+    }
 }
 
 pub struct Names(pub String);
@@ -72,6 +99,7 @@ pub struct CallsDeps {
     pub rows: d1::Sql<Rows>,
     pub letters: queues::Send<Letters>,
     pub echo: Service<Echo>,
+    pub faults: Objects<Fault, On<Echo>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -666,6 +694,17 @@ pub async fn run(deps: &CallsDeps, calls: &[Call]) -> Vec<(String, Answer)> {
 pub const CHUNK: usize = 200;
 
 async fn calls(deps: &CallsDeps, request: Request) -> Result<Response> {
+    let fault = || deps.faults.named("fault");
+    match request.path() {
+        "/panic/call" => return Ok(Response::ok(format!("{:?}", fault()?.fail().await))),
+        "/panic/fetch" => {
+            let fetched = fault()?.fetch(Request::get("/")).await;
+            return Ok(Response::ok(format!("{:?}", fetched.map(|r| r.status()))));
+        }
+        "/panic/alive" => return Ok(Response::ok(fault()?.alive().await?)),
+        "/panic/handler" => panic!("the handler of Calls panics on purpose"),
+        _ => {}
+    }
     if request.path() == "/arrived" {
         let rows = deps
             .rows

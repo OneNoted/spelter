@@ -12,7 +12,9 @@ const entry = readFileSync(new URL("./entry.mjs", import.meta.url), "utf8");
 writeFileSync(join(dir, "entry.mjs"), entry.replace('"cloudflare:workers"', '"./workers.mjs"'));
 writeFileSync(
   join(dir, "workers.mjs"),
-  `export class WorkerEntrypoint {}
+  `export class WorkerEntrypoint {
+  constructor(ctx, env) { this.ctx = ctx; this.env = env; }
+}
 export class DurableObject {
   constructor(ctx, env) { this.ctx = ctx; this.env = env; }
 }`,
@@ -23,6 +25,13 @@ writeFileSync(
 export const calls = { starts: 0, resets: 0 };
 export function __worker_init_state() { return state; }
 export function __wbg_reset_state() { calls.resets++; }
+function hang() {
+  state.criticalError = true;
+  return new Promise(() => {});
+}
+export async function fetch(event) {
+  return event === "panic" ? hang() : "fetched";
+}
 export async function spelter_durable_start() {
   calls.starts++;
   if (globalThis.startFails) throw new Error("the start failed");
@@ -33,6 +42,10 @@ export async function spelter_durable_start() {
       if (made !== state.instanceId) throw new Error("an object of reset memory was called");
       if (request === "panic") throw new WebAssembly.RuntimeError("unreachable");
       return "served by instance " + made;
+    },
+    async spelterCall(name, args) {
+      if (name === "hang") return hang();
+      return name + " " + args + " answered by instance " + made;
     },
   };
 }`,
@@ -59,4 +72,36 @@ test("an object whose start failed starts again on its next event", async () => 
   await assert.rejects(room.fetch("hello"), /the start failed/);
   globalThis.startFails = false;
   assert.equal(await room.fetch("hello"), "served by instance 1");
+});
+
+test("a call reaches the object's call through the same start", async () => {
+  const { durable } = await import(pathToFileURL(join(dir, "entry.mjs")));
+  const Room = durable("Room");
+  const room = new Room({ blockConcurrencyWhile: (start) => start() }, {});
+  assert.equal(await room.spelterCall("say", '["hello"]'), 'say ["hello"] answered by instance 1');
+});
+
+test("a stub reaches only the class's entry points, nothing of its own", async () => {
+  const { durable } = await import(pathToFileURL(join(dir, "entry.mjs")));
+  const Room = durable("Room");
+  const room = new Room({ blockConcurrencyWhile: (start) => start() }, {});
+  await room.fetch("hello");
+  const entries = ["alarm", "constructor", "fetch", "spelterCall", "webSocketClose", "webSocketError", "webSocketMessage"];
+  assert.deepEqual(Object.getOwnPropertyNames(Room.prototype).sort(), entries);
+  assert.deepEqual(Object.keys(room).sort(), ["ctx", "env"]);
+});
+
+test("a panic settles every event waiting on the code with an error that names it", async () => {
+  const entry = await import(pathToFileURL(join(dir, "entry.mjs")));
+  const Room = entry.durable("Room");
+  const room = new Room({ blockConcurrencyWhile: (start) => start() }, {});
+  await assert.rejects(room.spelterCall("hang", "[]"), {
+    message: "the call hang of the Durable Object class Room stopped because the Worker's code panicked; it starts again with its next event",
+  });
+  assert.match(await room.spelterCall("say", "[]"), /^say \[\] answered by instance \d+$/);
+  const worker = new entry.default({}, { SPELTER_FUNCTION: "Api" });
+  await assert.rejects(worker.fetch("panic"), {
+    message: "the fetch handler of the Worker Api stopped because the Worker's code panicked; it starts again with its next event",
+  });
+  assert.equal(await worker.fetch("hello"), "fetched");
 });

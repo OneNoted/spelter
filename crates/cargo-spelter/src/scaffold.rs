@@ -35,7 +35,10 @@ pub enum Template {
 
 pub fn new(template: Template) -> io::Result<ExitCode> {
     let (project, extra): (&Project, &[&str]) = match &template {
-        Template::Worker { project, .. } => (project, &["spelter-cloudflare"]),
+        Template::Worker { project, .. } => (
+            project,
+            &["spelter-cloudflare", "spelter-cloudflare-macros"],
+        ),
         Template::Provider(project) => (project, &[]),
         Template::Kubernetes(project) => (project, &["spelter-kubernetes"]),
     };

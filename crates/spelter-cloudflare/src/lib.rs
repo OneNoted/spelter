@@ -54,6 +54,8 @@
 //! creates the resources and uploads the Workers. The same `main` is the
 //! deployer and, built to WebAssembly, every Worker.
 
+extern crate self as spelter_cloudflare;
+
 pub mod ai;
 mod binding;
 pub mod cron;

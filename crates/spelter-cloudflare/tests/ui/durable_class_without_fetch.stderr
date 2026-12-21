@@ -1,0 +1,7 @@
+error[E0046]: not all trait items implemented, missing: `fetch`
+ --> tests/ui/durable_class_without_fetch.rs:5:1
+  |
+5 | impl durable::Object for Counter {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ missing `fetch` in implementation
+  |
+  = help: implement the missing item: `fn fetch(&self, _: &<Self as spelter_cloudflare::durable::Object>::Given, _: spelter_cloudflare::worker::Request) -> impl std::future::Future<Output = Result<Response, spelter::Error>> { todo!() }`

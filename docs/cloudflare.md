@@ -118,6 +118,36 @@ it hosts, bound as `ROOM`, and `Objects<Room, On<Chat>>` for one the Worker
 not host is refused before anything is planned. `named`, `unique` and
 `with_id` give a stub whose `fetch` reaches the object.
 
+`#[durable::object]` on the class's `impl durable::Object` block makes each
+method marked `#[call]` a method of its stub, in a trait named after the
+class: `RoomCalls` gives `room.say(line).await?`. The compiler checks the
+method, its arguments and its answer where the call is made.
+
+- A call is an `async fn` that takes `&self`, then what the class is given,
+  then its arguments, and answers a `Result`. Arguments and answer travel
+  as JSON over [Workers RPC](https://developers.cloudflare.com/workers/runtime-apis/rpc/),
+  so they are owned types that serde writes and reads, at most 32 MiB.
+- A panic in a call, or in a class's `fetch` or `alarm`, reaches the caller
+  as an error that names the class and the event and says the Worker's code
+  panicked. Every event then running in that Worker ends the same way, since
+  they share its code, and the object starts again with its next event. A
+  panic in a Worker's handler answers 500.
+- An error a call returns reaches the caller with its kind and message. A
+  refusal the caller should handle can be a value instead:
+  `Result<Result<Paid, Declined>>`.
+- During a rollout, an object can run the code of another deploy. Each call
+  and each answer carry the digest of their module, which a Worker that
+  hosts or binds a class gets as `SPELTER_BUILD`. When the two differ, a
+  call the class does not know, or arguments or an answer one side cannot
+  read, fails with `ErrorKind::NotReady`, so a caller can match on it and
+  try again. Within one build the same failure is a defect and fails with
+  `ErrorKind::Other`.
+- A Worker that binds a class with calls needs a compatibility date of
+  2024-04-03 or later, when [stubs gained RPC](https://developers.cloudflare.com/workers/configuration/compatibility-flags/).
+  The default is later, and an earlier one is refused before anything is
+  planned.
+- A class with calls needs no `fetch`.
+
 A deploy writes the classes as Cloudflare's
 [declarative exports](https://developers.cloudflare.com/durable-objects/reference/durable-objects-migrations/#the-declarative-exports-field),
 and the plan says what each change does to them: a class made, renamed or
@@ -142,9 +172,14 @@ deleted.
   code.
 
 Local Wrangler gets the live classes and no renames or deletions, so a
-class renamed in local development starts empty. `Objects::answering`
-gives a native test objects that hand each request to a function with the
-object's ID; a named object's ID is its name.
+class renamed in local development starts empty.
+
+In a native test, `Objects::answering` gives objects that hand each request
+to a function with the object's ID; a named object's ID is its name.
+`Objects::serving(given, |id| make(id))` runs the class's own code instead,
+one object per ID, with calls going through the same JSON as on Cloudflare.
+A class that holds its `State` cannot be made outside Cloudflare yet, so
+test it in local Wrangler.
 
 ## Variables and secrets
 

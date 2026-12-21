@@ -53,6 +53,7 @@ pub struct Visits {
     state: State,
 }
 
+#[durable::object]
 impl durable::Object for Visits {
     const CLASS: &'static str = "Visits";
     type Given = ApiDeps;
@@ -83,6 +84,14 @@ impl durable::Object for Visits {
         let sql = self.state.storage().sql();
         sql.exec("INSERT INTO rang VALUES (1)", None)?;
         Ok(())
+    }
+
+    /// How many visits the name has had, without counting one.
+    #[call]
+    pub async fn seen(&self, _: &ApiDeps) -> Result<u64> {
+        let sql = self.state.storage().sql();
+        let count: Count = sql.exec("SELECT COUNT(*) AS n FROM visits", None)?.one()?;
+        Ok(count.n)
     }
 }
 
@@ -135,6 +144,10 @@ async fn fetch(deps: &ApiDeps, request: Request) -> Result<Response> {
     let counted = key
         .strip_prefix("visits/")
         .or_else(|| key.strip_prefix("rang/"));
+    if let Some(name) = key.strip_prefix("seen/").filter(|_| read_only) {
+        let seen = deps.visits.named(name)?.seen().await?;
+        return Ok(Response::ok(seen.to_string()));
+    }
     if let Some(name) = counted.filter(|_| read_only) {
         return deps.visits.named(name)?.fetch(request).await;
     }

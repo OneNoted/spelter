@@ -1,0 +1,35 @@
+error[E0599]: no method named `shout` found for struct `Stub<C>` in the current scope
+  --> tests/ui/durable_call_the_class_does_not_have.rs:23:10
+   |
+23 |     room.shout("hello".to_owned()).await?;
+   |          ^^^^^ method not found in `Stub<Room>`
+
+error[E0308]: mismatched types
+  --> tests/ui/durable_call_the_class_does_not_have.rs:24:34
+   |
+24 |     let heard: String = room.say(5).await?;
+   |                              --- ^ expected `String`, found integer
+   |                              |
+   |                              arguments to this method are incorrect
+   |
+note: method defined here
+  --> tests/ui/durable_call_the_class_does_not_have.rs:16:18
+   |
+16 |     pub async fn say(&self, _: &(), line: String) -> Result<u64> {
+   |                  ^^^                ----
+help: try using a conversion method
+   |
+24 |     let heard: String = room.say(5.to_string()).await?;
+   |                                   ++++++++++++
+
+error[E0308]: `?` operator has incompatible types
+  --> tests/ui/durable_call_the_class_does_not_have.rs:24:25
+   |
+24 |     let heard: String = room.say(5).await?;
+   |                         ^^^^^^^^^^^^^^^^^^ expected `String`, found `u64`
+   |
+   = note: `?` operator cannot convert from `u64` to `std::string::String`
+help: try using a conversion method
+   |
+24 |     let heard: String = room.say(5).await?.to_string();
+   |                                           ++++++++++++

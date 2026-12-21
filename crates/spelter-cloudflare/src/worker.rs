@@ -123,6 +123,8 @@ pub struct Worker<B = NoHandler> {
     domains: Vec<String>,
     pub(crate) consumes: Vec<Consumption>,
     renamed: Vec<(Option<String>, String)>,
+    #[cfg_attr(spelter_function, allow(dead_code))]
+    compatibility_date: String,
     #[cfg_attr(not(all(target_arch = "wasm32", spelter_function)), allow(dead_code))]
     wiring: Arc<std::sync::OnceLock<spelter::Result<spelter::Wired>>>,
 }
@@ -177,6 +179,7 @@ impl Worker {
                 domains: Vec::new(),
                 consumes: Vec::new(),
                 renamed: Vec::new(),
+                compatibility_date: COMPATIBILITY_DATE.to_owned(),
                 wiring: Arc::default(),
             },
             slots: PhantomData,
@@ -357,6 +360,7 @@ impl<B: 'static, F, Q, S> Draft<B, F, Q, S> {
         self.worker
             .declaration
             .set::<String>("compatibility_date", date.to_owned());
+        self.worker.compatibility_date = date.to_owned();
         self
     }
 
@@ -677,9 +681,16 @@ where
     }
 
     fn given(&self, cx: &Scope) -> spelter::Result<Given> {
-        let handler = Given::of::<Worker, B>(cx)?;
+        #[cfg(not(spelter_function))]
+        let (handler, calling) = crate::durable::calling(|| Given::of::<Worker, B>(cx));
+        #[cfg(spelter_function)]
+        let handler = Given::of::<Worker, B>(cx);
+        let handler = handler?;
         #[cfg(not(spelter_function))]
         {
+            if let Some(refusal) = crate::durable::too_early(&calling, &self.compatibility_date) {
+                return Err(spelter::Error::invalid(refusal));
+            }
             let known = handler.known_allow();
             crate::binding::check_known(&known)?;
             let classes = self.classes();
@@ -779,6 +790,7 @@ impl<B> Clone for Worker<B> {
             domains: self.domains.clone(),
             consumes: self.consumes.clone(),
             renamed: self.renamed.clone(),
+            compatibility_date: self.compatibility_date.clone(),
             wiring: self.wiring.clone(),
         }
     }

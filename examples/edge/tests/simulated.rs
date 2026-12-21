@@ -101,6 +101,7 @@ async fn the_edge_stack_deploys_both_workers_and_what_they_are_given() {
                 ("MAX_NOTE_BYTES", "plain_text"),
                 ("NOTES", "kv_namespace"),
                 ("RECEIPTS", "kv_namespace"),
+                ("SPELTER_BUILD", "plain_text"),
                 ("SPELTER_FUNCTION", "plain_text"),
                 ("SPELTER_QUEUES", "plain_text"),
                 ("SPELTER_STAGE", "plain_text"),

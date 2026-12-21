@@ -68,6 +68,8 @@ pub enum Delivery {
 
 pub(crate) const QUEUES_VAR: &str = "SPELTER_QUEUES";
 
+pub(crate) const BUILD_VAR: &str = "SPELTER_BUILD";
+
 #[cfg(not(spelter_function))]
 pub(crate) fn queue_handlers(deliveries: &[Delivery]) -> Option<String> {
     let map: std::collections::BTreeMap<&str, &str> = deliveries
@@ -108,7 +110,8 @@ impl Allow {
 }
 
 #[cfg(not(spelter_function))]
-pub(crate) const PROVIDER_NAMES: [&str; 3] = ["SPELTER_FUNCTION", "SPELTER_STAGE", QUEUES_VAR];
+pub(crate) const PROVIDER_NAMES: [&str; 4] =
+    ["SPELTER_FUNCTION", "SPELTER_STAGE", QUEUES_VAR, BUILD_VAR];
 
 #[cfg(not(spelter_function))]
 pub(crate) fn check_names(

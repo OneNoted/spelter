@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use spelter::{Artifact, Error, Evidence, Found, Identity, Mark, Result};
 
 use super::{Cloudflare, Service};
-use crate::binding::{Allow, Binding, QUEUES_VAR, Secrets, queue_handlers};
+use crate::binding::{Allow, BUILD_VAR, Binding, QUEUES_VAR, Secrets, queue_handlers};
 use crate::worker::{WorkerAttrs, WorkerProps};
 
 pub(crate) fn script_name(identity: Identity<'_>) -> String {
@@ -156,10 +156,13 @@ pub(crate) fn metadata(
         );
     }
     let queues = queue_handlers(&deliveries);
+    let objects = !props.classes.is_empty()
+        || (all.values()).any(|binding| binding["type"] == "durable_object_namespace");
     for (name, text) in [
         ("SPELTER_FUNCTION", Some(identity.id)),
         ("SPELTER_STAGE", Some(identity.stage)),
         (QUEUES_VAR, queues.as_deref()),
+        (BUILD_VAR, objects.then_some(props.module.digest.as_str())),
     ] {
         let Some(text) = text else { continue };
         all.insert(

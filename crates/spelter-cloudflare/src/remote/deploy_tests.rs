@@ -3289,7 +3289,7 @@ async fn a_bucket_exchanged_after_approval_is_neither_deleted_nor_adopted() {
 
 mod durable_objects {
     use super::*;
-    use crate::durable::{Object, Objects, On, State};
+    use crate::durable::{Object, Objects, On, State, object};
     use std::future::Future;
 
     pub struct Room;
@@ -3370,6 +3370,64 @@ mod durable_objects {
         rooms: Objects<Room, On<Hub>>,
     }
 
+    pub struct Desk;
+
+    #[object]
+    impl Object for Desk {
+        const CLASS: &'static str = "Desk";
+        type Given = ();
+
+        async fn start(_: State, _: &()) -> spelter::Result<Self> {
+            Ok(Desk)
+        }
+
+        #[call]
+        async fn ring(&self, _: &()) -> spelter::Result<u64> {
+            Ok(1)
+        }
+    }
+
+    spelter::declare! {
+        pub Reception: Worker<()> = Worker::new("Reception").handler(super::serve).hosts::<Desk>();
+    }
+
+    #[allow(dead_code)]
+    #[derive(spelter::Bindings)]
+    pub struct CallerDeps {
+        desks: Objects<Desk, On<Reception>>,
+    }
+
+    async fn caller(_: &CallerDeps, _: Request) -> spelter::Result<Response> {
+        Ok(Response::ok(""))
+    }
+
+    pub struct Booth;
+
+    #[object]
+    impl Object for Booth {
+        const CLASS: &'static str = "Booth";
+        type Given = BoothDeps;
+
+        async fn start(_: State, _: &BoothDeps) -> spelter::Result<Self> {
+            Ok(Booth)
+        }
+
+        #[call]
+        async fn book(&self, _: &BoothDeps) -> spelter::Result<u64> {
+            Ok(1)
+        }
+    }
+
+    #[allow(dead_code)]
+    #[derive(spelter::Bindings)]
+    pub struct BoothDeps {
+        booths: Objects<Booth>,
+    }
+
+    async fn booths(_: &BoothDeps, _: Request) -> spelter::Result<Response> {
+        Ok(Response::ok(""))
+    }
+
     async fn lobby(_: &LobbyDeps, _: Request) -> spelter::Result<Response> {
         Ok(Response::ok(""))
     }
@@ -3401,6 +3459,8 @@ mod durable_objects {
                 &<HallDeps as Bindings<Worker>>::CONTRACT,
                 &<FrontDeps as Bindings<Worker>>::CONTRACT,
                 &<LobbyDeps as Bindings<Worker>>::CONTRACT,
+                &<CallerDeps as Bindings<Worker>>::CONTRACT,
+                &<BoothDeps as Bindings<Worker>>::CONTRACT,
             ] {
                 wasm.extend_from_slice(&crate::build::evidence(contract)[8..]);
             }
@@ -3434,6 +3494,7 @@ mod durable_objects {
         let program = || {
             app(&server, &state, |cx| {
                 cx.add(Worker::new("Front").handler(front));
+                cx.add(Worker::new("Plain").handler(super::serve));
             })
         };
         let options = Options::stage("prod");
@@ -3475,6 +3536,14 @@ mod durable_objects {
             bound,
             &serde_json::json!({"name": "CHAT_ROOM", "type": "durable_object_namespace", "class_name": "Room", "script_name": script})
         );
+        let build = |metadata: &serde_json::Value| {
+            let bindings = metadata["bindings"].as_array().unwrap().iter();
+            let mut builds = bindings.filter(|binding| binding["name"] == "SPELTER_BUILD");
+            builds.next().map(|binding| binding["text"].clone())
+        };
+        assert!(build(&chat).is_some_and(|build| build.as_str().is_some_and(|b| b.len() == 64)));
+        assert_eq!(build(&front), build(&chat));
+        assert_eq!(build(&uploaded(&account, "web-plain-prod-")), None);
         assert_eq!(namespaces(&account), [("Room".to_owned(), true)]);
         let modules = account.lock().unwrap().scripts[&script].modules.clone();
         assert!(modules.contains(&"spelter.mjs".to_owned()), "{modules:?}");
@@ -3664,6 +3733,50 @@ mod durable_objects {
         let account = account.lock().unwrap();
         let mut names = account.scripts.keys();
         names.find(|name| name.starts_with(prefix)).unwrap().clone()
+    }
+
+    #[tokio::test]
+    async fn a_worker_that_calls_a_class_needs_a_date_with_rpc() {
+        let (server, _account) = simulator::account().await;
+        let options = Options::stage("prod");
+        let program = |date: &'static str| {
+            app(&server, &MemoryState::new(), move |cx| {
+                cx.add(
+                    Worker::new("Caller")
+                        .handler(caller)
+                        .compatibility_date(date),
+                );
+                cx.add(Worker::new("Front").handler(front).compatibility_date(date));
+            })
+        };
+        let refused = built(program("2024-04-02").plan(&options))
+            .await
+            .unwrap_err();
+        assert!(
+            refused.to_string().contains("the binding RECEPTION_DESK makes calls to the Durable Object class Desk, which need a compatibility date of 2024-04-03 or later, and the Worker has 2024-04-02: write .compatibility_date(\"2024-04-03\") or a later date"),
+            "{refused}"
+        );
+        built(program("2024-04-03").plan(&options)).await.unwrap();
+        let own = |date: &'static str| {
+            app(&server, &MemoryState::new(), move |cx| {
+                let booths = Worker::new("Booths").handler(booths).hosts::<Booth>();
+                cx.add(booths.compatibility_date(date));
+            })
+        };
+        let refused = built(own("2024-04-02").plan(&options)).await.unwrap_err();
+        assert!(
+            refused.to_string().contains("the binding BOOTH makes calls to the Durable Object class Booth, which need a compatibility date of 2024-04-03 or later, and the Worker has 2024-04-02"),
+            "{refused}"
+        );
+        built(own("2024-04-03").plan(&options)).await.unwrap();
+        let fetching = app(&server, &MemoryState::new(), |cx| {
+            cx.add(
+                Worker::new("Front")
+                    .handler(front)
+                    .compatibility_date("2024-01-01"),
+            );
+        });
+        built(fetching.plan(&options)).await.unwrap();
     }
 
     #[tokio::test]

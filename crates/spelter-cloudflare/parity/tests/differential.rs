@@ -2,8 +2,8 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
-use spelter_cloudflare::worker::Service;
-use spelter_cloudflare::{d1, kv, queues, r2};
+use spelter_cloudflare::worker::{Response, Service};
+use spelter_cloudflare::{d1, durable, kv, queues, r2};
 use worker_parity::{Answer, Call, CallsDeps, Delivery, Letters, echo};
 
 fn memory() -> CallsDeps {
@@ -15,6 +15,7 @@ fn memory() -> CallsDeps {
         rows: d1::Sql::memory(),
         letters: queues::Send::memory(),
         echo: Service::answering(|request| echo(&(), request)),
+        faults: durable::Objects::answering(|_, _| async { Ok(Response::ok("")) }),
     }
 }
 
@@ -72,27 +73,31 @@ fn documented_limits(call: &Call) -> Option<(Answer, Answer)> {
 }
 
 fn get(path: &str) -> Vec<u8> {
+    answer(path, Duration::from_secs(300)).1
+}
+
+fn answer(path: &str, within: Duration) -> (String, Vec<u8>) {
     let url = std::env::var("SPELTER_URL").expect("run inside dev, which sets SPELTER_URL");
     let address = url
         .strip_prefix("http://")
         .expect("dev serves on http")
         .trim_end_matches('/');
     let mut stream = TcpStream::connect(address).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(300)))
-        .unwrap();
+    stream.set_read_timeout(Some(within)).unwrap();
     write!(
         stream,
         "GET {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
     )
     .unwrap();
     let mut stream = BufReader::new(stream);
-    let mut lines = stream
-        .by_ref()
-        .lines()
-        .map(|line| line.unwrap().to_ascii_lowercase());
-    let status = lines.next().unwrap();
-    assert!(status.starts_with("http/1.1 200"), "{status}");
+    let silent = |error: &dyn std::fmt::Display| -> ! {
+        panic!("{path} answered nothing within {within:?}: {error}")
+    };
+    let mut lines = (stream.by_ref().lines()).map(|line| {
+        line.unwrap_or_else(|error| silent(&error))
+            .to_ascii_lowercase()
+    });
+    let status = lines.next().unwrap_or_else(|| silent(&"the stream closed"));
     let mut length = None;
     let mut chunked = false;
     for line in lines.take_while(|line| !line.is_empty()) {
@@ -121,7 +126,37 @@ fn get(path: &str) -> Vec<u8> {
     } else {
         stream.read_to_end(&mut body).unwrap();
     }
-    body
+    if !path.starts_with("/panic/") {
+        assert!(status.starts_with("http/1.1 200"), "{status}");
+    }
+    (status, body)
+}
+
+#[test]
+#[ignore = "scripts/check edge runs it inside local Wrangler"]
+fn a_panic_comes_back_as_an_error_and_its_object_starts_again() {
+    let within = Duration::from_secs(30);
+    let text = |path: &str| {
+        let (status, body) = answer(path, within);
+        (status, String::from_utf8(body).unwrap())
+    };
+    let (_, called) = text("/panic/call");
+    assert!(
+        called.contains("the call fail of the Durable Object class Fault stopped because the Worker's code panicked"),
+        "{called}"
+    );
+    assert_eq!(text("/panic/alive").1, "alive");
+    let (_, fetched) = text("/panic/fetch");
+    assert!(
+        fetched.contains(
+            "the fetch of the Durable Object class Fault stopped because the Worker's code panicked"
+        ),
+        "{fetched}"
+    );
+    assert_eq!(text("/panic/alive").1, "alive");
+    let (status, _) = text("/panic/handler");
+    assert!(status.starts_with("http/1.1 500"), "{status}");
+    assert_eq!(text("/panic/alive").1, "alive");
 }
 
 #[tokio::test(flavor = "current_thread")]

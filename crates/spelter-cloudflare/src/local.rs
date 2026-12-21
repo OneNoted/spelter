@@ -7,7 +7,9 @@ use serde_json::{Value, json};
 use spelter::{Artifact, Error, Found, Identity, NameOptions, Result};
 
 use crate::ai::Fixtures;
-use crate::binding::{Allow, Allowed, Binding, Delivery, QUEUES_VAR, Secrets, queue_handlers};
+use crate::binding::{
+    Allow, Allowed, BUILD_VAR, Binding, Delivery, QUEUES_VAR, Secrets, queue_handlers,
+};
 use crate::worker::WorkerProps;
 
 tokio::task_local! {
@@ -336,6 +338,11 @@ impl LocalWorker {
         vars.insert("SPELTER_STAGE".to_owned(), identity.stage.to_owned());
         if let Some(queues) = queue_handlers(&deliveries) {
             vars.insert(QUEUES_VAR.to_owned(), queues);
+        }
+        let bound =
+            (bindings.values()).any(|b| matches!(b, Binding::DurableObjectNamespace { .. }));
+        if bound || !props.classes.is_empty() {
+            vars.insert(BUILD_VAR.to_owned(), props.module.digest.clone());
         }
         let (mut kv, mut d1, mut r2, mut producers, mut services, mut objects) =
             (vec![], vec![], vec![], vec![], vec![], vec![]);
@@ -756,6 +763,7 @@ mod tests {
         std::fs::write(module.join("index_bg.wasm"), wasm).unwrap();
         let imported = std::path::absolute(module.join("index.js")).unwrap();
         let module = Artifact::from_path(&module).unwrap();
+        let digest = module.digest.clone();
         let store = LocalState::new(dir.path().join("state"));
         let app = Stack::new("inbox").program(move |cx| async move {
             cx.add(Worker::new("Front").handler(objects::front));
@@ -778,6 +786,12 @@ mod tests {
             serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
         };
         let chat = config("Chat");
+        assert_eq!(chat["vars"]["SPELTER_BUILD"], serde_json::json!(digest));
+        assert_eq!(
+            config("Front")["vars"]["SPELTER_BUILD"],
+            serde_json::json!(digest)
+        );
+        assert!(config("Ask")["vars"].get("SPELTER_BUILD").is_none());
         assert_eq!(
             chat["durable_objects"],
             serde_json::json!({"bindings": [{"name": "ROOM", "class_name": "Room"}]})

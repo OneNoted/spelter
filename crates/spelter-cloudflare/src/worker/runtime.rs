@@ -24,6 +24,7 @@ trait Dispatch {
         &self,
         class: &str,
         state: State,
+        build: Option<String>,
     ) -> LocalBoxFuture<'static, spelter::Result<Rc<dyn Running>>>;
 }
 
@@ -67,11 +68,12 @@ impl<B: 'static> Dispatch for Ready<B> {
         &self,
         class: &str,
         state: State,
+        build: Option<String>,
     ) -> LocalBoxFuture<'static, spelter::Result<Rc<dyn Running>>> {
         let Some((_, start)) = self.handlers.classes.iter().find(|(c, _)| c == class) else {
             return missing(&format!("{class} Durable Object"));
         };
-        start(self.given.clone(), state)
+        start(self.given.clone(), state, build)
     }
 }
 
@@ -249,7 +251,8 @@ mod durable_export {
         env: Env,
     ) -> Result<SpelterObject, JsValue> {
         let ready = ready(&env).await.map_err(thrown)?;
-        let running = ready.start(&class, State::from(state)).await;
+        let build = super::text(&env, crate::binding::BUILD_VAR);
+        let running = ready.start(&class, State::from(state), build).await;
         Ok(SpelterObject(running.map_err(thrown)?))
     }
 
@@ -298,6 +301,12 @@ mod durable_export {
                 let done = running.close(socket.into(), code, reason, clean).await;
                 done.map(|()| JsValue::UNDEFINED)
             })
+        }
+
+        #[wasm_bindgen(js_name = spelterCall)]
+        pub fn call(&self, name: String, arguments: String, build: Option<String>) -> Promise {
+            let running = self.0.clone();
+            promise(async move { Ok(running.call(name, arguments, build).await.into()) })
         }
 
         #[wasm_bindgen(js_name = webSocketError)]
