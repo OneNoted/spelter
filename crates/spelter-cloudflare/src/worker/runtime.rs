@@ -300,6 +300,12 @@ mod durable_export {
             })
         }
 
+        #[wasm_bindgen(js_name = spelterCall)]
+        pub fn call(&self, name: String, arguments: String) -> Promise {
+            let running = self.0.clone();
+            promise(async move { Ok(running.call(name, arguments).await.into()) })
+        }
+
         #[wasm_bindgen(js_name = webSocketError)]
         pub fn web_socket_error(&self, socket: web_sys::WebSocket, error: JsValue) -> Promise {
             let running = self.0.clone();

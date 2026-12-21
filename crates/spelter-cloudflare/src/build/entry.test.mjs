@@ -34,6 +34,9 @@ export async function spelter_durable_start() {
       if (request === "panic") throw new WebAssembly.RuntimeError("unreachable");
       return "served by instance " + made;
     },
+    async spelterCall(name, args) {
+      return name + " " + args + " answered by instance " + made;
+    },
   };
 }`,
 );
@@ -59,4 +62,11 @@ test("an object whose start failed starts again on its next event", async () => 
   await assert.rejects(room.fetch("hello"), /the start failed/);
   globalThis.startFails = false;
   assert.equal(await room.fetch("hello"), "served by instance 1");
+});
+
+test("a call reaches the object's call through the same start", async () => {
+  const { durable } = await import(pathToFileURL(join(dir, "entry.mjs")));
+  const Room = durable("Room");
+  const room = new Room({ blockConcurrencyWhile: (start) => start() }, {});
+  assert.equal(await room.spelterCall("say", '["hello"]'), 'say ["hello"] answered by instance 1');
 });

@@ -410,6 +410,17 @@ fn kind_name(kind: spelter::ErrorKind) -> &'static str {
     }
 }
 
+#[cfg_attr(not(all(target_arch = "wasm32", spelter_function)), allow(dead_code))]
+pub(crate) fn reply(answered: spelter::Result<serde_json::Value>) -> String {
+    let reply = match answered {
+        Ok(value) => serde_json::json!({"ok": value}),
+        Err(error) => serde_json::json!({
+            "error": {"kind": kind_name(error.kind()), "message": error.to_string()}
+        }),
+    };
+    reply.to_string()
+}
+
 fn read<T: serde::de::DeserializeOwned>(
     class: &str,
     name: &str,
@@ -519,6 +530,7 @@ pub(crate) trait Running {
         socket: WebSocket,
         error: spelter::Error,
     ) -> LocalBoxFuture<'_, spelter::Result<()>>;
+    fn call(&self, name: String, arguments: String) -> LocalBoxFuture<'_, String>;
 }
 
 #[cfg_attr(not(all(target_arch = "wasm32", spelter_function)), allow(dead_code))]
@@ -559,6 +571,9 @@ impl<C: Object> Running for Live<C> {
         error: spelter::Error,
     ) -> LocalBoxFuture<'_, spelter::Result<()>> {
         Box::pin(self.object.websocket_error(&self.given, socket, error))
+    }
+    fn call(&self, name: String, arguments: String) -> LocalBoxFuture<'_, String> {
+        Box::pin(async move { reply(self.object.__call(&self.given, &name, &arguments).await) })
     }
 }
 
@@ -851,6 +866,20 @@ mod deploy {
 #[cfg(all(test, feature = "testing"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reply_reads_back_as_the_answer_or_the_error_with_its_kind() {
+        let answered = reply(Ok(serde_json::json!(["a", "b"])));
+        let lines: Vec<String> = read("Room", "said", &answered).unwrap();
+        assert_eq!(lines, ["a", "b"]);
+        let refused = reply(Err(spelter::Error::conflict("the room is closed")));
+        let refused = read::<Vec<String>>("Room", "said", &refused).unwrap_err();
+        assert_eq!(refused.kind(), spelter::ErrorKind::Conflict);
+        assert_eq!(refused.to_string(), "the room is closed");
+        let unknown = reply(__private::unknown("Room", "shout"));
+        let unknown = read::<()>("Room", "shout", &unknown).unwrap_err();
+        assert_eq!(unknown.kind(), spelter::ErrorKind::NotReady);
+    }
 
     #[test]
     fn an_answer_is_read_as_its_type_and_an_error_keeps_its_kind() {

@@ -49,7 +49,8 @@ export function durable(name) {
       return this.starting;
     }
   }
-  for (const method of ["fetch", "alarm", "webSocketMessage", "webSocketClose", "webSocketError"]) {
+  const methods = ["fetch", "alarm", "webSocketMessage", "webSocketClose", "webSocketError", "spelterCall"];
+  for (const method of methods) {
     Hosted.prototype[method] = async function (...args) {
       let object = await this.started();
       while (this.instance !== reset()) object = await this.started();
