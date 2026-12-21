@@ -30,9 +30,9 @@
 //! }
 //! ```
 //!
-//! Cloudflare counts [in each location separately and approximately](https://developers.cloudflare.com/workers/runtime-apis/bindings/rate-limit/):
-//! a key can pass more often than the limit while counts spread. Local
-//! Wrangler counts on the one machine.
+//! Cloudflare keeps the count [in each location](https://developers.cloudflare.com/workers/runtime-apis/bindings/rate-limit/),
+//! and it lags by seconds, so a burst passes more calls than the limit
+//! before refusals begin. Local Wrangler counts on the one machine.
 //!
 //! Every Worker of a stage that has a `Limiter<L>` shares its counts, and
 //! no other stage does. The namespace Cloudflare counts in is a number from
