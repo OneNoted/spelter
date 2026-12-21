@@ -311,6 +311,23 @@ fn a_missing_member_of_a_deployed_cycle_can_be_repaired_without_the_program() {
 }
 
 #[test]
+fn a_changed_member_of_a_deployed_cycle_is_the_only_one_repaired() {
+    let world = nodes();
+    let original = world.deploy(&pair("eu")).unwrap();
+    let a = original.resources["A"]["name"].as_str().unwrap();
+    let rows = world.rows("unit");
+    world.cloud.state().widgets.get_mut(a).unwrap().size = 9;
+    world.cloud.clear_log();
+    let report = block_on(world.engine().repair("test", "unit")).unwrap();
+    assert_eq!(report.resources["A"], Drift::Repaired);
+    assert_eq!(report.resources["B"], Drift::Unchanged);
+    assert_eq!(world.cloud.log(), ["update A"]);
+    assert_eq!(world.cloud.get(a).unwrap().size, 1);
+    assert_eq!(world.rows("unit"), rows);
+    assert!(world.plan(&pair("eu")).unwrap().is_noop());
+}
+
+#[test]
 fn replacing_both_peers_holds_back_consumers_until_the_cycle_recovers() {
     let mut world = nodes();
     world.options.concurrency = 1;
