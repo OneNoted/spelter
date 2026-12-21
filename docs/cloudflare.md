@@ -80,6 +80,10 @@ boundary behavior.
   reaches the caller as a 500 with the body `INTERNAL SERVER ERROR`.
 - Refusals keep the service's message, including SQLite's error details
   and codes, without the JavaScript stack or build paths.
+- A rate limiter's namespace and a dataset are checked against the other
+  types in the stage for as long as the process runs. Two programs of one
+  stack and stage in one test binary that give different types the same
+  name refuse each other, so give them different stack names.
 
 Vectorize is not on the list: local Wrangler has no Vectorize of its own,
 and local development answers from [recorded calls](workers-ai.md#local-fixture-format).
