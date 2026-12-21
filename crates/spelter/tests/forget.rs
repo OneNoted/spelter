@@ -200,6 +200,33 @@ async fn a_protected_row_whose_object_was_replaced_can_be_adopted_or_forgotten()
 }
 
 #[tokio::test]
+async fn a_protected_row_with_unfinished_work_whose_object_was_replaced_is_forgotten() {
+    let (cloud, state) = (Cloud::default(), MemoryState::new());
+    let app = site(&cloud, &state, true);
+    app.deploy(&options()).await.unwrap();
+    let name = data_name(&app).await;
+    let rows = app.resources(&options()).await.unwrap();
+    let mut row =
+        spelter::serde_json::to_value(rows.iter().find(|r| r.id() == "Data").unwrap()).unwrap();
+    row["status"] = spelter::serde_json::json!({"pending": "update"});
+    let row: spelter::Row = spelter::serde_json::from_value(row).unwrap();
+    let lock = spelter::StateStore::lock(&state, "test", "unit")
+        .await
+        .unwrap();
+    lock.put(&row).await.unwrap();
+    drop(lock);
+    {
+        let mut cloud = cloud.0.lock().unwrap();
+        cloud.widgets.get_mut(&name).unwrap().owner = None;
+        cloud.replaced.insert(name.clone());
+    }
+    let (result, asked) = forget(&app).await;
+    assert!(result.unwrap(), "{asked:?}");
+    assert_eq!(app.resources(&options()).await.unwrap().len(), 1);
+    assert_eq!(cloud.get(&name).unwrap().owner, None);
+}
+
+#[tokio::test]
 async fn a_row_whose_object_cannot_be_read_stays_and_says_why() {
     let (cloud, state) = (Cloud::default(), MemoryState::new());
     let app = site(&cloud, &state, false);

@@ -865,20 +865,17 @@ pub enum Exemption {
     /// other rows depend on it, which the next deploy updates.
     NoLongerOurs,
     /// Its recorded object is gone and another stands in its place. Nothing
-    /// can be given back to it, so it may be forgotten even when protected,
-    /// and while other rows depend on it.
+    /// can be given back to it and no deploy of it can finish, so it may be
+    /// forgotten even when protected, unfinished or depended on.
     Replaced,
 }
 
 impl Exemption {
-    /// It may be forgotten while protected.
+    /// It may be forgotten while protected or while a deploy of it is
+    /// unfinished. Every exemption lets it go while other rows depend on
+    /// it.
     fn passes_protection(self) -> bool {
         matches!(self, Self::Unreadable | Self::Replaced)
-    }
-
-    /// It may be forgotten while a deploy of it is unfinished.
-    fn passes_unfinished(self) -> bool {
-        self == Self::Unreadable
     }
 }
 
@@ -1048,9 +1045,7 @@ impl StateArchive {
             Some(Exemption::Unreadable)
         };
         let unfinished = row.status() != Status::Live || !row.retired().is_empty();
-        if row.protect() && !exemption.is_some_and(Exemption::passes_protection)
-            || unfinished && !exemption.is_some_and(Exemption::passes_unfinished)
-        {
+        if (row.protect() || unfinished) && !exemption.is_some_and(Exemption::passes_protection) {
             return Err(Error::conflict(format!(
                 "cannot forget protected or unfinished resource {id}. Lift protection in the program and run cargo spelter deploy --stage {stage} to finish outstanding work"
             )));

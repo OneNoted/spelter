@@ -356,8 +356,9 @@ each dependent to it; the old object stays where it is. If the object
 cannot be read, nothing is forgotten and the refusal gives the provider's
 reason. A resource others depend on whose object is still this stack's
 stays. A resource whose object was replaced, which drift reports as
-`replaced`, is forgotten the same way even when protected: nothing can be
-given back to it, and the object in its place stays. A protected resource
+`replaced`, is forgotten the same way even when protected or unfinished:
+nothing can be given back to it, no deploy of it can finish, and the
+object in its place stays. A protected resource
 whose own object someone else holds now stays until protection is lifted.
 
 A refused row or one that refers to a missing row can be forgotten even
