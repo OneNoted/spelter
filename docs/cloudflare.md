@@ -238,8 +238,10 @@ it as `HITS`, and `write(&point)` sends one point. The point's type fixes
 which value goes in which column, as Cloudflare needs.
 
 - The dataset of `Hits` in the stage `prod` of the stack `web` is
-  `web_prod_Hits`, which the plan shows. Cloudflare makes it on the first
-  write. Two types named `Hits` in one program are refused.
+  `web_prod_Hits_` and eight hex digits hashed from the stack, the stage and
+  the type's name, so no two stages or stacks share one. The plan shows the
+  full name. Cloudflare makes it on the first write. Two types named `Hits`
+  in one program are refused.
 - A point over [Cloudflare's limits](https://developers.cloudflare.com/analytics/analytics-engine/limits/)
   is refused before it is sent: one index of at most 96 bytes, 20 blobs of
   at most 16,000 bytes in all, and 20 doubles. Cloudflare also takes at

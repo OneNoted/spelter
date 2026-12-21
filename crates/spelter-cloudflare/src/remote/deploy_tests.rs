@@ -280,7 +280,10 @@ mod every_binding {
             "vectorize": [{"binding": "DOCS", "index_name": values["docs"]}],
             "version_metadata": {"binding": "VERSION"},
             "assets": {"directory": public.path(), "binding": "ASSETS"},
-            "analytics_engine_datasets": [{"binding": "VISITS", "dataset": "web_prod_Visits"}],
+            "analytics_engine_datasets": [{
+                "binding": "VISITS",
+                "dataset": analytics::dataset("web", "prod", "Visits"),
+            }],
             "ratelimits": [{
                 "name": "SIGNUPS",
                 "namespace_id": ratelimit::namespace("web", "prod", std::any::type_name::<Signups>()).to_string(),

@@ -48,7 +48,8 @@
 //! ```
 //!
 //! The dataset of `Hits` in the stage `prod` of the stack `web` is
-//! `web_prod_Hits`, which the plan shows. Cloudflare makes it on the first
+//! `web_prod_Hits_` and eight hex digits hashed from the three names, so no
+//! two stages or stacks share one; the plan shows it. Cloudflare makes it on the first
 //! write. Local Wrangler drops every write; with the `testing` feature,
 //! [`Write::recording`] keeps them for a native test.
 
@@ -135,7 +136,7 @@ impl<D: Dataset> Bindings<Worker> for Write<D> {
     fn grant(cx: &Scope) -> spelter::Result<Grant<Worker, String>> {
         let path = std::any::type_name::<D>();
         let name = binding_name(base_name(path));
-        let dataset = format!("{}_{}_{}", cx.stack(), cx.stage(), base_name(path));
+        let dataset = dataset(cx.stack(), cx.stage(), base_name(path));
         claim(cx, "datasets", &format!("the dataset {dataset}"), path)?;
         Ok(
             Grant::new("Cloudflare.Analytics.Write", name.clone()).allow(Allow::binding(
@@ -154,6 +155,11 @@ impl<D: Dataset> Bindings<Worker> for Write<D> {
             dataset: PhantomData,
         })
     }
+}
+
+pub(crate) fn dataset(stack: &str, stage: &str, name: &str) -> String {
+    let hash = crate::binding::hash([stack, stage, name]) as u32;
+    format!("{stack}_{stage}_{name}_{hash:08x}")
 }
 
 const LONGEST_INDEX: usize = 96;
@@ -227,5 +233,26 @@ impl<D: Dataset> Write<D> {
                 Ok(())
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dataset;
+
+    #[test]
+    fn a_dataset_name_is_unambiguous_across_stacks_stages_and_types() {
+        assert_ne!(dataset("a_b", "c", "Hits"), dataset("a", "b_c", "Hits"));
+        assert_ne!(
+            dataset("same", "prod", "Api_Hits"),
+            dataset("same", "prod_Api", "Hits")
+        );
+        let name = dataset("web", "prod", "Hits");
+        let hash = name.strip_prefix("web_prod_Hits_").unwrap();
+        assert!(
+            hash.len() == 8 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
+            "{name}"
+        );
+        assert_eq!(name, dataset("web", "prod", "Hits"));
     }
 }

@@ -86,11 +86,7 @@ enum Backend {
 }
 
 pub(crate) fn namespace(stack: &str, stage: &str, limit: &str) -> u32 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in [stack, stage, limit].join("\0").bytes() {
-        hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
-    }
-    (hash % 0x7fff_ffff) as u32 + 1
+    (crate::binding::hash([stack, stage, limit]) % 0x7fff_ffff) as u32 + 1
 }
 
 impl<L: Limit> Bindings<Worker> for Limiter<L> {

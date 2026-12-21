@@ -340,6 +340,14 @@ pub(crate) fn declared_name<D: spelter::Declare>() -> &'static str {
     }
 }
 
+pub(crate) fn hash(parts: [&str; 3]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in parts.join("\0").bytes() {
+        hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
 pub(crate) fn base_name(path: &str) -> &str {
     let base = path.split('<').next().unwrap_or(path);
     base.rsplit("::").next().unwrap_or(base)

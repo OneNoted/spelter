@@ -201,15 +201,17 @@ async fn a_rate_limiter_in_memory_lets_the_limit_pass_in_each_window() {
 async fn an_analytics_dataset_is_named_for_its_stage_and_type() {
     let dir = tempfile::tempdir().unwrap();
     let (plan, metadata) = uploaded(dir.path()).await;
+    let prod = crate::analytics::dataset("web", "prod", "Hits");
+    assert!(prod.starts_with("web_prod_Hits_"), "{prod}");
     assert_eq!(
         binding(&metadata, "HITS"),
-        &json!({"name": "HITS", "type": "analytics_engine", "dataset": "web_prod_Hits"})
+        &json!({"name": "HITS", "type": "analytics_engine", "dataset": prod})
     );
-    assert!(plan.contains("web_prod_Hits"), "{plan}");
+    assert!(plan.contains(&prod), "{plan}");
     let config = written(dir.path()).await;
     assert_eq!(
         config["analytics_engine_datasets"],
-        json!([{"binding": "HITS", "dataset": "web_dev_Hits"}])
+        json!([{"binding": "HITS", "dataset": crate::analytics::dataset("web", "dev", "Hits")}])
     );
 }
 
@@ -252,9 +254,11 @@ async fn two_datasets_of_one_name_in_a_stage_are_refused() {
         .to_string();
     let ours = std::any::type_name::<Hits>();
     let theirs = std::any::type_name::<elsewhere::Hits>();
+    let name = crate::analytics::dataset("clash", "prod", "Hits");
+    let said =
+        |a, b| format!("the datasets {a} and {b} both take the dataset {name} in the stage prod");
     assert!(
-        error.contains(&format!("the datasets {ours} and {theirs} both take the dataset clash_prod_Hits in the stage prod"))
-            || error.contains(&format!("the datasets {theirs} and {ours} both take the dataset clash_prod_Hits in the stage prod")),
+        error.contains(&said(ours, theirs)) || error.contains(&said(theirs, ours)),
         "{error}"
     );
 }
