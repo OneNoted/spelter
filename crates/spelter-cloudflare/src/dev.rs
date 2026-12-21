@@ -36,19 +36,10 @@ async fn build(app: &App, stage: &str, out: Option<&Path>) -> Result<bool> {
         )
         .await?;
     let workers = live.resources_of::<Worker<()>>()?;
-    let Some(attrs) = workers.values().next() else {
+    if workers.is_empty() {
         return Ok(false);
-    };
-    let config = attrs
-        .config
-        .as_ref()
-        .ok_or_else(|| Error::msg("the built Worker has no configuration"))?;
-    let config: serde_json::Value = serde_json::from_slice(&std::fs::read(config)?)?;
-    let module = config["main"]
-        .as_str()
-        .and_then(|main| Path::new(main).parent())
-        .ok_or_else(|| Error::msg("the built Worker names no module"))?
-        .to_path_buf();
+    }
+    let module = tokio::task::spawn_blocking(|| crate::build::build_program(false)).await??;
     let names: Vec<&str> = workers.keys().copied().collect();
     match out {
         Some(out) => {
@@ -58,8 +49,7 @@ async fn build(app: &App, stage: &str, out: Option<&Path>) -> Result<bool> {
                     out.display()
                 )));
             }
-            let artifact = spelter::Artifact::from_path(&module)?;
-            for (path, bytes) in artifact.read_dir()? {
+            for (path, bytes) in module.read_dir()? {
                 let dest = out.join(path);
                 std::fs::create_dir_all(dest.parent().unwrap())?;
                 std::fs::write(dest, bytes)?;
@@ -73,7 +63,7 @@ async fn build(app: &App, stage: &str, out: Option<&Path>) -> Result<bool> {
         None => eprintln!(
             "Built the module of {} at {}",
             names.join(", "),
-            module.display()
+            module.path.display()
         ),
     }
     Ok(true)
