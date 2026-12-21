@@ -198,10 +198,10 @@ pub enum Disposition {
     AfterDeployment,
     /// Forget the state entry without touching the object.
     Retain,
-    /// The object at its address is not this generation's: its recorded
-    /// object is gone and another stands in its place, or it never
-    /// confirmed one and someone else's is there. Forget the state entry
-    /// and leave that object where it is.
+    /// The object at its address is not shown to be this generation's: its
+    /// recorded object is gone and another stands in its place, or it never
+    /// confirmed one and nothing shows that the one there is this stack's.
+    /// Forget the state entry and leave that object where it is.
     Forget,
 }
 

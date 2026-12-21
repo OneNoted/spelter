@@ -1884,7 +1884,8 @@ fn a_replaced_object_is_forgotten_on_removal_and_its_occupant_stays() {
 }
 
 #[test]
-fn a_generation_never_confirmed_is_forgotten_when_someone_elses_object_is_at_its_address() {
+fn a_generation_never_confirmed_is_forgotten_when_nothing_shows_the_object_at_its_address_is_ours()
+{
     let empty = document(json!([]));
     let world = World::new();
     world.deploy(&named("target")).unwrap();
@@ -1905,7 +1906,7 @@ fn a_generation_never_confirmed_is_forgotten_when_someone_elses_object_is_at_its
     assert_eq!(change.action, Action::Forget, "{plan}");
     assert!(
         plan.to_string().contains(
-            "    Its object was never confirmed, and the one at its address is someone else's. That one stays.\n"
+            "    No object was ever confirmed for it, and nothing shows that the one at its address is this stack's. That one stays.\n"
         ),
         "{plan}"
     );

@@ -352,10 +352,9 @@ pub(crate) enum Standing {
 /// Why the object found at a recorded generation's address is not taken.
 const OCCUPIED: &str = "its recorded object is gone and another is in its place";
 
-/// Said of a generation that never confirmed an object and finds someone
-/// else's at its address, which a removal forgets.
-pub(crate) const NOT_CONFIRMED: &str =
-    "Its object was never confirmed, and the one at its address is someone else's. That one stays.";
+/// Said of a generation that never confirmed an object and finds one at its
+/// address that nothing shows to be this stack's, which a removal forgets.
+pub(crate) const NOT_CONFIRMED: &str = "No object was ever confirmed for it, and nothing shows that the one at its address is this stack's. That one stays.";
 
 /// Said of a generation whose object was replaced, which a removal forgets.
 pub(crate) const OCCUPANT_STAYS: &str =
