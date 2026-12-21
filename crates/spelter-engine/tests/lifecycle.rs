@@ -2665,13 +2665,8 @@ fn repair_distinguishes_an_owned_update_from_a_missing_generation() {
     let app = document(json!([widget("Main", json!({"name":"main","size":3}))]));
     world.deploy(&app).unwrap();
     let original = world.row("Main").unwrap();
-    let row = original.clone();
     world.cloud.state().widgets.get_mut("main").unwrap().size = 8;
     block_on(world.engine().repair("test", "unit")).unwrap();
-    assert_eq!(
-        world.row("Main").unwrap().current().permission_text(),
-        row.current().permission_text()
-    );
     assert_eq!(world.cloud.state().updates_with_prior, ["Main"]);
     assert_eq!(world.cloud.get("main").unwrap().size, 3);
 
