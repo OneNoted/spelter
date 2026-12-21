@@ -22,6 +22,8 @@ struct Shaped {
     guarded: bool,
     /// What a plan forecasts for an update, the arn reads differently.
     forecast_moves: bool,
+    /// What an update writes, the arn reads differently from its forecast.
+    write_moves: bool,
 }
 
 /// `attrs` with its arn read differently, as a provider that moves it would.
@@ -78,7 +80,15 @@ impl Provider for Shaped {
     }
 
     fn apply<'a>(&'a self, request: Apply<'a>) -> BoxFuture<'a, Result<Data>> {
-        self.cloud.apply(request)
+        let moves = self.write_moves && request.prior.is_some();
+        let applied = self.cloud.apply(request);
+        Box::pin(async move {
+            let mut attrs = applied.await?;
+            if moves {
+                moved(&mut attrs);
+            }
+            Ok(attrs)
+        })
     }
 
     fn delete<'a>(&'a self, request: Delete<'a>) -> BoxFuture<'a, Result<()>> {
@@ -914,4 +924,59 @@ fn a_permission_change_known_when_planning_is_refused_before_any_write() {
     assert_eq!(error.kind(), ErrorKind::Conflict);
     assert_eq!(snapshot(&world), before);
     assert!(world.cloud.log().is_empty(), "{:?}", world.cloud.log());
+}
+
+#[test]
+fn a_source_that_writes_other_than_its_forecast_leaves_its_consumer_to_a_deploy() {
+    let mut world = World::new();
+    shaped(
+        &mut world,
+        "Test.Shifty",
+        Shaped {
+            write_moves: true,
+            ..Shaped::default()
+        },
+    );
+    let app = document(json!([
+        of(
+            "Test.Shifty",
+            "Source",
+            json!({ "name": "source", "size": 3 })
+        ),
+        widget(
+            "User",
+            json!({ "name": "user", "label": reference("Source", "arn") })
+        ),
+    ]));
+    world.deploy(&app).unwrap();
+    resize(&world, "source", 8);
+    world.cloud.clear_log();
+
+    let error = repair(&world).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .starts_with("User: stopped before changing it"),
+        "{error}"
+    );
+    assert_eq!(world.cloud.log(), ["update Source"]);
+    assert_eq!(
+        world.cloud.get("user").unwrap().label,
+        "arn:test:widget/source"
+    );
+    let user = world.row("User").unwrap();
+    assert_eq!(
+        user.status(),
+        spelter_core::Status::Pending(spelter_core::Step::Update)
+    );
+
+    world.deploy(&app).unwrap();
+    assert_eq!(
+        world.cloud.get("user").unwrap().label,
+        "arn:test:widget/source-moved"
+    );
+    assert_eq!(
+        world.row("User").unwrap().status(),
+        spelter_core::Status::Live
+    );
 }
