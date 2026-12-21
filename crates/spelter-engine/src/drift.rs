@@ -222,16 +222,19 @@ impl Engine<'_> {
     pub async fn drift(&self, stack: &str, stage: &str) -> Result<DriftReport> {
         let runtime = self.existing_runtime(stack, stage).await?;
         let (rows, _) = self.scoped(&runtime).read_stage(stack, stage).await?;
-        crate::in_pass(self.inspect_rows(stack, stage, &rows)).await
+        let (report, _) = crate::in_pass(self.inspect_rows(stack, stage, &rows)).await?;
+        Ok(report)
     }
 
+    /// The drift of every row, and the verdict on each object found.
     async fn inspect_rows(
         &self,
         stack: &str,
         stage: &str,
         rows: &BTreeMap<String, Row>,
-    ) -> Result<DriftReport> {
+    ) -> Result<(DriftReport, BTreeMap<String, Verdict>)> {
         let mut resources = BTreeMap::new();
+        let mut verdicts = BTreeMap::new();
         let generations = generations(rows.values(), None);
         for row in rows.values() {
             let status = if row.status() != Status::Live || !row.retired().is_empty() {
@@ -244,13 +247,17 @@ impl Engine<'_> {
             {
                 Drift::Skipped
             } else {
-                self.current_drift((stack, stage), row, &generations)
-                    .await?
-                    .drift
+                let checked = self
+                    .current_drift((stack, stage), row, &generations)
+                    .await?;
+                if let Some(verdict) = checked.verdict {
+                    verdicts.insert(row.id().to_owned(), verdict);
+                }
+                checked.drift
             };
             resources.insert(row.id().to_owned(), status);
         }
-        Ok(DriftReport { resources })
+        Ok((DriftReport { resources }, verdicts))
     }
 
     /// Reconcile missing or changed resources with the last *confirmed*
@@ -274,7 +281,7 @@ impl Engine<'_> {
         stage: &str,
     ) -> Result<DriftReport> {
         let (rows, _) = self.read_stage(stack, stage).await?;
-        let mut report = crate::in_pass(self.inspect_rows(stack, stage, &rows)).await?;
+        let (mut report, verdicts) = crate::in_pass(self.inspect_rows(stack, stage, &rows)).await?;
         if report.resources.values().any(|d| *d == Drift::Interrupted) {
             return Ok(report);
         }
@@ -284,6 +291,11 @@ impl Engine<'_> {
                 return Err(Error::conflict(format!(
                     "{id} is no longer owned by this stage"
                 )));
+            }
+            if *status == Drift::Replaced {
+                return Err(self
+                    .repair_takes_nothing(verdicts.get(id))
+                    .context(id.clone()));
             }
             if status.needs_repair() {
                 let row = &rows[id];

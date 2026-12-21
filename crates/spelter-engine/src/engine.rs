@@ -401,6 +401,15 @@ impl Engine<'_> {
         Error::conflict(format!("{}. {advice}", crate::plan::protected(action)))
     }
 
+    /// Why a repair stops at an object in place of the recorded one.
+    pub(crate) fn repair_takes_nothing(&self, occupant: Option<&Verdict>) -> Error {
+        let kept = matches!(occupant, Some(Verdict::Generation(_)));
+        let advice = (self.options.advise)(&Advice::Adopt { kept });
+        Error::conflict(format!(
+            "{OCCUPIED}, and a repair takes over nothing; {advice}"
+        ))
+    }
+
     fn already_exists(&self) -> Error {
         let advice = (self.options.advise)(&Advice::Adopt { kept: false });
         Error::conflict(format!(

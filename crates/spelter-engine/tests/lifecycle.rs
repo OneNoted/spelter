@@ -1013,11 +1013,7 @@ fn a_repair_takes_over_nothing_and_says_so() {
                 && !error.contains("adoption is disabled on this resource"),
             "{error}"
         );
-        assert_eq!(
-            error.contains("a repair takes over nothing"),
-            adopt,
-            "{error}"
-        );
+        assert!(error.contains("a repair takes over nothing"), "{error}");
         assert_eq!(world.cloud.get(&name).unwrap().owner, None);
         assert!(world.cloud.log().is_empty(), "{:?}", world.cloud.log());
     }
@@ -1041,6 +1037,31 @@ fn a_repair_takes_over_nothing_and_says_so() {
         error.contains("a repair takes over nothing; deploy allowing adoption to take it back"),
         "{error}"
     );
+}
+
+#[test]
+fn a_repair_refuses_a_replaced_object_before_it_repairs_anything() {
+    for adopt in [false, true] {
+        let mut world = World::new();
+        let app = document(json!([
+            widget("Drifted", json!({ "name": "drifted", "size": 3 })),
+            widget("Gone", json!({ "name": "gone", "size": 3 })),
+        ]));
+        world.deploy(&app).unwrap();
+        world.cloud.state().widgets.get_mut("drifted").unwrap().size = 9;
+        world.cloud.replace_by_hand("gone");
+        world.cloud.clear_log();
+        world.options.adopt = adopt;
+        let error = block_on(world.engine().repair("test", "unit"))
+            .unwrap_err()
+            .to_string();
+        assert!(world.cloud.log().is_empty(), "{:?}", world.cloud.log());
+        assert_eq!(world.cloud.get("drifted").unwrap().size, 9);
+        assert_eq!(
+            error,
+            "Gone: its recorded object is gone and another is in its place, and a repair takes over nothing; deploy allowing adoption to take it over"
+        );
+    }
 }
 
 #[test]
