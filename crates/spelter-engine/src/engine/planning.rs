@@ -356,10 +356,9 @@ impl Engine<'_> {
                     });
                 }
                 if self.options.repair.is_some() {
-                    return Err(Error::conflict(format!(
-                        "{} needs a replacement. Run deploy",
-                        resource.id
-                    )));
+                    return Err(Error::conflict(
+                        "repairing it needs a replacement. Run deploy",
+                    ));
                 }
                 if row.protect() || resource.protect {
                     return Err(self.protected("replace"));

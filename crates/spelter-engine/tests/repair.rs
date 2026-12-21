@@ -415,7 +415,7 @@ fn a_repair_that_needs_a_replacement_is_refused_before_any_write() {
     assert!(
         error
             .to_string()
-            .contains("Fragile needs a replacement. Run deploy"),
+            .contains("Fragile: repairing it needs a replacement. Run deploy"),
         "{error}"
     );
     assert_eq!(error.kind(), ErrorKind::Conflict);

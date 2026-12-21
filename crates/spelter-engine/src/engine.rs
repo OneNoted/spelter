@@ -460,7 +460,7 @@ impl Engine<'_> {
         } else {
             ""
         };
-        Error::conflict(format!("{id} disappeared{occupied}. {open}"))
+        Error::conflict(format!("its object disappeared{occupied}. {open}"))
     }
 
     pub(crate) fn lost(&self, row: &Row, removed: bool, verdict: Option<&Verdict>) -> Error {

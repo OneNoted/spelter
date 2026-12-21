@@ -2036,13 +2036,13 @@ fn an_object_that_cannot_be_made_again_says_whether_another_stands_in_its_place(
         };
         assert_eq!(
             world.plan(&app).unwrap_err().to_string(),
-            format!("Data: Data disappeared{occupied}. {open}")
+            format!("Data: its object disappeared{occupied}. {open}")
         );
         assert_eq!(
             block_on(world.engine().repair("test", "unit"))
                 .unwrap_err()
                 .to_string(),
-            format!("Data: Data disappeared{occupied}. {open}")
+            format!("Data: its object disappeared{occupied}. {open}")
         );
     }
 }
