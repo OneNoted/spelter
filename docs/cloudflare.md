@@ -224,7 +224,8 @@ deployed before Workers carried all four has only its owner tag. Run
 `cargo spelter deploy` to give it the rest: the plan shows an update that
 writes its stack, stage and ID tags, and when its code did not change the
 deploy writes only its tags. A Website's Worker
-gets its tags with its next write. A Worker whose only Spelter tag is its
+gets its tags with its next write, whose update in the plan says it
+writes them. A Worker whose only Spelter tag is its
 owner tag, such as one kept on removal before the marks, which no deploy
 updates, is still judged as it was before them: it is this stack and
 stage's when its `SPELTER_STAGE` binding names this stage and its script

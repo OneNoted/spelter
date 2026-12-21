@@ -123,6 +123,35 @@ pub(super) fn owner_tag_only(cloud: &Mutex<Cloud>) -> Value {
 }
 
 #[tokio::test]
+async fn an_update_that_writes_a_worker_scripts_tags_says_so() {
+    let (_server, cloud, app) = fixture().await;
+    let opts = Options::stage("test");
+    assert!(app.deploy(&opts).await.is_err());
+    app.deploy(&opts).await.unwrap();
+    let marks = owner_tag_only(&cloud);
+    let writes = cloud.lock().unwrap().writes.len();
+    assert!(app.plan(&opts).await.unwrap().is_noop());
+    cloud.lock().unwrap().public_dev_url = true;
+    let mut forced = opts.clone();
+    forced.force = true;
+    let note = "\n    writes its stack, stage and ID tags\n";
+    let plan = app.plan(&forced).await.unwrap();
+    assert_eq!(
+        plan.change("Worker").unwrap().action,
+        spelter::Action::Update
+    );
+    assert!(plan.to_string().contains(note), "{plan}");
+    cloud.lock().unwrap().metadata.as_mut().unwrap()["tags"] = marks;
+    let plan = app.plan(&forced).await.unwrap();
+    assert_eq!(
+        plan.change("Worker").unwrap().action,
+        spelter::Action::Update
+    );
+    assert!(!plan.to_string().contains(note), "{plan}");
+    assert_eq!(cloud.lock().unwrap().writes.len(), writes);
+}
+
+#[tokio::test]
 async fn a_worker_script_with_only_its_owner_tag_gets_the_rest_when_nothing_is_uploaded() {
     let (_server, cloud, app) = fixture().await;
     let opts = Options::stage("test");
