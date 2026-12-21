@@ -217,7 +217,9 @@ owner tag of a Worker this stage holds. Worker scripts carry that tag. A
 plan refuses to adopt a foreign `Worker`, `WorkerScript` or
 `CustomDomain`. Choose another script name or hostname, or have the owner
 remove the existing script or binding first. A Worker's `.adopt()` can
-still take over a queue consumer.
+still take over a queue consumer that delivers to a Worker Spelter did
+not make, or to none. A consumer that delivers to another Worker that
+Spelter made, for this stack or any other, is never taken.
 
 For resources without tags, a create under a name fixed by hand, whose reply
 was lost, cannot be told from someone else's object of that name, so the
@@ -228,8 +230,12 @@ than left behind.
 A queue consumer is identified by its recorded consumer ID. If someone
 replaces it, even with one that delivers to the same script, the plan
 says that its recorded consumer is gone and requires `--adopt` to take
-the replacement over. Deleting the old consumer leaves the replacement
-in place. Before deleting a Worker, the plan checks the
+the replacement over. A replacement that delivers to another Worker
+Spelter made is never taken, with `--adopt` or without. Spelter knows
+such a Worker by its owner tag. When the Worker also carries this stage
+and the script name this stack gives it, the plan names it and says what
+to write to move the queue. Deleting the old consumer leaves the
+replacement in place. Before deleting a Worker, the plan checks the
 [account’s queues](https://developers.cloudflare.com/api/queues/methods/list/)
 for consumers still delivering to it. If the plan leaves one in place,
 it names the queue and consumer and refuses before the first deletion.

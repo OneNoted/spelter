@@ -21,6 +21,72 @@ pub(crate) fn owner_tag(identity: Identity<'_>) -> String {
     format!("{}{}", super::OWNER_TAG, identity.instance)
 }
 
+/// Whose a Worker is, by what the Worker itself carries.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Whose {
+    /// A Worker of this stack in this stage, by its ID in the program.
+    ThisStage(String),
+    /// A Worker that Spelter made for another stack or stage.
+    Spelter,
+    /// A Worker that Spelter did not make, or no Worker at all.
+    NotSpelter,
+}
+
+/// Whose the Worker `script` is, for the stack and stage of `identity`. A
+/// Worker carries no stack, so one of this stack and stage is one that
+/// carries a single owner tag and this stage, and whose script name is the
+/// one this stack gives the Worker its ID and that tag name. Any other
+/// Worker with an owner tag is Spelter's for someone else.
+pub(crate) async fn whose(
+    api: &super::api::Api,
+    account: &str,
+    script: &str,
+    identity: Identity<'_>,
+) -> Result<Whose> {
+    let path = format!("/accounts/{account}/workers/workers/{script}");
+    let worker: Value = match api.get(&path).await {
+        Err(error) if error.kind() == spelter::ErrorKind::NotFound => {
+            return Ok(Whose::NotSpelter);
+        }
+        other => other?,
+    };
+    let tags: Vec<&str> = worker["tags"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    if !tags.iter().any(|tag| tag.starts_with(super::OWNER_TAG)) {
+        return Ok(Whose::NotSpelter);
+    }
+    let Some(instance) = super::owner_mark(tags).instance else {
+        return Ok(Whose::Spelter);
+    };
+    let version: Value = api.get(&format!("{path}/versions/latest")).await?;
+    let text = |name: &str| {
+        version["bindings"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|binding| binding["name"] == name && binding["type"] == "plain_text")
+            .and_then(|binding| binding["text"].as_str())
+    };
+    let (Some(stage), Some(id)) = (text("SPELTER_STAGE"), text("SPELTER_FUNCTION")) else {
+        return Ok(Whose::Spelter);
+    };
+    let named = script_name(Identity {
+        id,
+        instance: &instance,
+        naming_id: None,
+        ..identity
+    });
+    Ok(if stage == identity.stage && named == script {
+        Whose::ThisStage(id.to_owned())
+    } else {
+        Whose::Spelter
+    })
+}
+
 fn service(identity: Identity<'_>, account: &str) -> Service {
     Service {
         account_id: account.to_owned(),

@@ -942,6 +942,226 @@ mod consumers {
         assert_eq!(change.action, Action::Forget, "{removal}");
     }
 
+    /// Where a consumer put in place by hand delivers.
+    #[derive(Clone, Copy, Debug)]
+    enum Elsewhere {
+        AnotherStack,
+        AnotherStage,
+        ByHand,
+        NoWorker,
+    }
+
+    /// Deploys `Api` with a handler for Jobs, then puts a new consumer in
+    /// place for Jobs that delivers to the Worker `elsewhere` names, and
+    /// gives that Worker's script. Without `recorded`, state forgets the
+    /// consumer it made.
+    async fn delivered_elsewhere(
+        server: &wiremock::MockServer,
+        account: &std::sync::Mutex<simulator::Account>,
+        state: &MemoryState,
+        (elsewhere, recorded): (Elsewhere, bool),
+    ) -> String {
+        let prod = Options::stage("prod");
+        prebuilt(
+            app(server, state, |cx| {
+                cx.add(Worker::new("Api").handler(jobs));
+            })
+            .deploy(&prod),
+        )
+        .await
+        .unwrap();
+        let made = |prefix: &str| {
+            let account = account.lock().unwrap();
+            let mut scripts = account.scripts.keys().filter(|s| s.starts_with(prefix));
+            scripts.next().unwrap().clone()
+        };
+        let script = match elsewhere {
+            Elsewhere::AnotherStack => {
+                let shop = Stack::new("shop")
+                    .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+                    .state(MemoryState::new())
+                    .program(|cx| async move {
+                        cx.add(Worker::new("Theirs").handler(serve));
+                        Ok(())
+                    });
+                prebuilt(shop.deploy(&prod)).await.unwrap();
+                made("shop-theirs-prod-")
+            }
+            Elsewhere::AnotherStage => {
+                let dev = app(server, &MemoryState::new(), |cx| {
+                    cx.add(Worker::new("Other").handler(serve));
+                });
+                prebuilt(dev.deploy(&Options::stage("dev"))).await.unwrap();
+                made("web-other-dev-")
+            }
+            Elsewhere::ByHand => {
+                account.lock().unwrap().scripts.insert(
+                    "by-hand".into(),
+                    simulator::Script {
+                        metadata: serde_json::json!({"tags": [], "bindings": []}),
+                        ..simulator::Script::default()
+                    },
+                );
+                "by-hand".into()
+            }
+            Elsewhere::NoWorker => "no-worker".into(),
+        };
+        {
+            let mut account = account.lock().unwrap();
+            let consumer = account.consumers.values_mut().next().unwrap();
+            consumer.id = "replacement".into();
+            consumer.script = script.clone();
+        }
+        if !recorded {
+            prebuilt(consuming(server, state).forget_state(&prod, "ApiJobsConsumer"))
+                .await
+                .unwrap();
+        }
+        script
+    }
+
+    fn consuming(server: &wiremock::MockServer, state: &MemoryState) -> spelter::App {
+        app(server, state, |cx| {
+            cx.add(Worker::new("Api").handler(jobs).max_retries(5));
+        })
+    }
+
+    #[tokio::test]
+    async fn a_consumer_of_a_worker_spelter_made_elsewhere_is_never_taken() {
+        for elsewhere in [Elsewhere::AnotherStack, Elsewhere::AnotherStage] {
+            for recorded in [true, false] {
+                let (server, account) = simulator::account().await;
+                let state = MemoryState::new();
+                let script =
+                    delivered_elsewhere(&server, &account, &state, (elsewhere, recorded)).await;
+                let before = account.lock().unwrap().writes.len();
+                for adopt in [true, false] {
+                    let mut options = Options::stage("prod");
+                    options.adopt = adopt;
+                    let app = consuming(&server, &state);
+                    let gone = if recorded {
+                        "its recorded object is gone and another is in its place: "
+                    } else {
+                        ""
+                    };
+                    let expected = format!(
+                        "ApiJobsConsumer: {gone}it already exists and is held by the owner of Worker {script}, and Spelter takes nothing from that holder, even when asked to adopt"
+                    );
+                    let planned = prebuilt(app.plan(&options)).await;
+                    let refused = planned.err().map(|error| error.to_string());
+                    assert_eq!(
+                        refused.as_deref(),
+                        Some(expected.as_str()),
+                        "{elsewhere:?}, recorded {recorded}, adopt {adopt}"
+                    );
+                    let deployed = prebuilt(app.deploy(&options)).await;
+                    let refused = deployed.err().map(|error| error.to_string());
+                    assert_eq!(
+                        refused.as_deref(),
+                        Some(expected.as_str()),
+                        "{elsewhere:?}, recorded {recorded}, adopt {adopt}"
+                    );
+                }
+                let account = account.lock().unwrap();
+                assert_eq!(account.writes.len(), before, "{elsewhere:?}");
+                let consumer = account.consumers.values().next().unwrap();
+                assert_eq!(consumer.id, "replacement");
+                assert_eq!(consumer.script, script);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_write_that_meets_a_consumer_of_another_owners_worker_does_not_offer_adoption() {
+        let (server, account) = simulator::account().await;
+        let state = MemoryState::new();
+        let elsewhere = (Elsewhere::AnotherStack, false);
+        let theirs = delivered_elsewhere(&server, &account, &state, elsewhere).await;
+        let (queue, script) = {
+            let account = account.lock().unwrap();
+            let queue = account.queues.values().next().unwrap().name.clone();
+            let mut scripts = account.scripts.keys();
+            let api = scripts.find(|s| s.starts_with("web-api-prod-")).unwrap();
+            (queue, api.clone())
+        };
+        let props: queues::ConsumerProps =
+            serde_json::from_value(serde_json::json!({"queue": queue, "script": script})).unwrap();
+        let before = account.lock().unwrap().writes.len();
+        let given = Default::default();
+        for adopting in [false, true] {
+            let error = Cloudflare::mock(server.uri())
+                .account(ACCOUNT)
+                .consumer_apply(spelter::Apply {
+                    adopting,
+                    protected: false,
+                    identity: spelter::Identity {
+                        stack: "web",
+                        stage: "prod",
+                        id: "ApiJobsConsumer",
+                        instance: "next",
+                        naming_id: None,
+                    },
+                    props: &props,
+                    secrets: &(),
+                    given: &given,
+                    prior: None,
+                    attrs: None,
+                    expected: None,
+                    changes: &spelter::Changes::default(),
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "the consumer of the queue {queue} is held by the owner of Worker {theirs}, and Spelter takes nothing from that holder, even when asked to adopt"
+                )
+            );
+        }
+        let account = account.lock().unwrap();
+        assert_eq!(account.writes.len(), before);
+        assert_eq!(account.consumers.values().next().unwrap().script, theirs);
+    }
+
+    #[tokio::test]
+    async fn a_consumer_of_a_worker_spelter_did_not_make_is_taken_only_with_adopt() {
+        for elsewhere in [Elsewhere::ByHand, Elsewhere::NoWorker] {
+            for recorded in [true, false] {
+                let (server, account) = simulator::account().await;
+                let state = MemoryState::new();
+                delivered_elsewhere(&server, &account, &state, (elsewhere, recorded)).await;
+                let before = account.lock().unwrap().writes.len();
+                let app = consuming(&server, &state);
+                let error = prebuilt(app.deploy(&Options::stage("prod")))
+                    .await
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    error.starts_with("ApiJobsConsumer: ")
+                        && error.contains(
+                            "it already exists and has no ownership record in this state;"
+                        )
+                        && error.ends_with(
+                            "Only use cargo spelter deploy --adopt for an unmanaged object"
+                        ),
+                    "{elsewhere:?}, recorded {recorded}: {error}"
+                );
+                assert_eq!(account.lock().unwrap().writes.len(), before);
+                let mut options = Options::stage("prod");
+                options.adopt = true;
+                prebuilt(app.deploy(&options)).await.unwrap();
+                let account = account.lock().unwrap();
+                let consumer = account.consumers.values().next().unwrap();
+                assert_eq!(consumer.id, "replacement", "{elsewhere:?}");
+                assert!(
+                    consumer.script.starts_with("web-api-prod-"),
+                    "{elsewhere:?}, recorded {recorded}: {}",
+                    consumer.script
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn a_queue_moves_to_a_renamed_or_another_worker_without_a_gap() {
         let (server, account) = simulator::account().await;
