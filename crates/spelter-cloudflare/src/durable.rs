@@ -73,6 +73,8 @@ use wasm_bindgen::{JsCast, JsValue};
 use crate::binding::{Allow, binding_name, binding_name_of};
 use crate::worker::{Env, Request, Response, Target, Worker};
 
+mod finite;
+
 /// A Durable Object class in Rust: what one object keeps and how it answers.
 /// Cloudflare makes an object on first use and runs one call of it at a time.
 pub trait Object: Sized + 'static {
@@ -504,6 +506,9 @@ pub(crate) fn reply(class: &str, name: &str, outcome: __private::Outcome) -> Str
     match outcome {
         Outcome::Answered(answer) => format!("{{\"ok\":{answer}}}"),
         Outcome::Failed(error) => refused(error),
+        Outcome::NotFinite => refused(spelter::Error::invalid(format!(
+            "the call {name} of the Durable Object class {class} cannot send its answer: it holds a number that is not finite, which JSON cannot carry"
+        ))),
         Outcome::Unknown => refused(spelter::Error::not_ready(format!(
             "the class {class} answers no call {name}: {SKEW}"
         ))),
@@ -559,6 +564,7 @@ pub mod __private {
     pub enum Outcome {
         Answered(String),
         Failed(spelter::Error),
+        NotFinite,
         Unknown,
         Unread(String),
     }
@@ -568,8 +574,12 @@ pub mod __private {
     }
 
     pub fn answer<T: Serialize>(answer: Result<T>) -> Outcome {
-        match answer.and_then(|answer| Ok(serde_json::to_string(&answer)?)) {
-            Ok(answer) => Outcome::Answered(answer),
+        match answer {
+            Ok(answer) if !super::finite::finite(&answer) => Outcome::NotFinite,
+            Ok(answer) => match serde_json::to_string(&answer) {
+                Ok(answer) => Outcome::Answered(answer),
+                Err(error) => Outcome::Failed(error.into()),
+            },
             Err(error) => Outcome::Failed(error),
         }
     }
@@ -579,7 +589,13 @@ pub mod __private {
         name: &'static str,
         arguments: A,
     ) -> impl Future<Output = Result<T>> + use<'a, C, A, T> {
-        let arguments = serde_json::to_string(&arguments);
+        let arguments = match super::finite::finite(&arguments) {
+            true => serde_json::to_string(&arguments).map_err(spelter::Error::from),
+            false => Err(spelter::Error::invalid(format!(
+                "the call {name} of the Durable Object class {} cannot send its arguments: they hold a number that is not finite, which JSON cannot carry",
+                C::CLASS
+            ))),
+        };
         async move {
             let reply = stub.calls.call(C::CLASS, name, arguments?).await?;
             super::read(C::CLASS, name, &reply)
@@ -1000,6 +1016,16 @@ mod tests {
         async fn big(&self, _: &(), n: u128) -> spelter::Result<u128> {
             Ok(n)
         }
+
+        #[call]
+        async fn echo(&self, _: &(), value: Option<f64>) -> spelter::Result<Option<f64>> {
+            Ok(value)
+        }
+
+        #[call]
+        async fn infinite(&self, _: &()) -> spelter::Result<Vec<f32>> {
+            Ok(vec![1.0, f32::NEG_INFINITY])
+        }
     }
 
     #[derive(Debug, PartialEq)]
@@ -1054,6 +1080,25 @@ mod tests {
         let ordered = Ordered(vec![("z".into(), 1), ("a".into(), 2)]);
         assert_eq!(one.ordered().await.unwrap(), ordered);
         assert_eq!(one.big(u128::MAX).await.unwrap(), u128::MAX);
+    }
+
+    #[tokio::test]
+    async fn a_number_that_is_not_finite_is_refused_where_it_is_written() {
+        let one = counters().named("one").unwrap();
+        let sent = one.echo(Some(f64::NAN)).await.unwrap_err();
+        assert_eq!(sent.kind(), spelter::ErrorKind::Invalid);
+        assert_eq!(
+            sent.to_string(),
+            "the call echo of the Durable Object class Counter cannot send its arguments: they hold a number that is not finite, which JSON cannot carry"
+        );
+        let answered = one.infinite().await.unwrap_err();
+        assert_eq!(answered.kind(), spelter::ErrorKind::Invalid);
+        assert_eq!(
+            answered.to_string(),
+            "the call infinite of the Durable Object class Counter cannot send its answer: it holds a number that is not finite, which JSON cannot carry"
+        );
+        assert_eq!(one.echo(Some(1.5)).await.unwrap(), Some(1.5));
+        assert_eq!(one.echo(None).await.unwrap(), None);
     }
 
     #[tokio::test]
