@@ -1179,7 +1179,7 @@ pub fn all() -> Vec<Scenario> {
                 Step::Deploy(vec![declared_map(&t, &a, "page")]),
             ],
             Op::SavedDestroy(vec![Step::Remake(a.clone(), "page".into())]),
-            "differs from the displayed review",
+            "its recorded object was replaced after the plan was made",
         );
     }
 

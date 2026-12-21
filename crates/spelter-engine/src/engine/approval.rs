@@ -729,6 +729,15 @@ impl Engine<'_> {
             {
                 return Err(more.refusal(was, is).context(&is.id));
             }
+            let forgets_a_deletion = is.removals.iter().any(|removal| {
+                removal.disposition == Disposition::Forget
+                    && was.removals.iter().any(|shown| {
+                        shown.instance == removal.instance && shown.disposition.deletes()
+                    })
+            });
+            if forgets_a_deletion {
+                return Err(super::replaced_since_planned(&is.id));
+            }
             if untouched && !displayed(was, is) {
                 return Err(Error::conflict(format!(
                     "{} differs from the displayed review. Plan again",

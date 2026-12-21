@@ -2024,6 +2024,33 @@ fn a_saved_removal_reviewed_before_a_replacement_is_refused_and_a_new_one_forget
 }
 
 #[test]
+fn a_resumed_saved_plan_never_forgets_what_its_review_showed_deleted() {
+    let world = World::new();
+    world
+        .deploy(&document(json!([widget("Old", json!({ "name": "old" }))])))
+        .unwrap();
+    let next = Document::read(&document(json!([widget("New", json!({ "name": "new" }))]))).unwrap();
+    let (_, saved) = block_on(world.engine().save(&next)).unwrap();
+    world.cloud.state().refuse_delete = true;
+    assert!(block_on(world.engine().apply_saved(&saved, saved.digest(), false)).is_err());
+    assert!(world.cloud.get("new").is_some() && world.cloud.get("old").is_some());
+    world.cloud.state().refuse_delete = false;
+    world.cloud.replace_by_hand("old");
+    let occupant = world.cloud.get("old").unwrap();
+    world.cloud.clear_log();
+    let error = block_on(world.engine().apply_saved(&saved, saved.digest(), false))
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        error,
+        "Old: its recorded object was replaced after the plan was made. Plan again"
+    );
+    assert!(world.row("Old").is_some());
+    assert_eq!(world.cloud.get("old"), Some(occupant));
+    assert!(world.cloud.log().is_empty(), "{:?}", world.cloud.log());
+}
+
+#[test]
 fn a_removal_approved_before_a_replacement_stops_and_deletes_nothing() {
     let world = World::new();
     world.deploy(&named("target")).unwrap();

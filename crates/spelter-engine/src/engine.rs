@@ -1407,10 +1407,7 @@ impl<'e> Engine<'e> {
                 .check_removals(&work.document, rows, &mut now)
                 .await?;
             if let Some((change, _)) = plan.changes.iter().zip(&now).find(|(was, is)| was != is) {
-                return Err(Error::conflict(format!(
-                    "{}: its recorded object was replaced after the plan was made. Plan again",
-                    change.id
-                )));
+                return Err(replaced_since_planned(&change.id));
             }
             engine
                 .execute(writer, plan, approver, &Default::default())
@@ -1446,6 +1443,14 @@ fn configuration(config: &spelter_core::ProviderConfig) -> String {
         Some(name) => format!("the {local}provider configuration {name:?}"),
         None => format!("the default {local}provider configuration"),
     }
+}
+
+/// Why a removal stops when what it would delete was replaced after the
+/// plan that shows the deletion was made.
+pub(crate) fn replaced_since_planned(id: &str) -> Error {
+    Error::conflict(format!(
+        "{id}: its recorded object was replaced after the plan was made. Plan again"
+    ))
 }
 
 pub(crate) fn missing(id: &str, drift: Drift) -> Error {
