@@ -10,8 +10,8 @@ use serde_json::Value;
 use spelter::{Error, Result};
 use tokio::sync::OnceCell;
 
-/// Cloudflare's REST API, or local Wrangler. Credentials stay on the
-/// provider, never in props or state.
+/// Cloudflare's REST API, or local Wrangler. Credentials stay on the provider,
+/// never in props or state.
 #[derive(Clone, Default)]
 pub struct Cloudflare {
     api: Arc<OnceCell<Api>>,
@@ -23,8 +23,8 @@ pub struct Cloudflare {
 }
 
 impl Cloudflare {
-    /// Stand every resource in for itself in local Wrangler, as
-    /// `cargo spelter dev` does. Nothing reaches Cloudflare.
+    /// Stand every resource in for itself in local Wrangler, as `cargo spelter
+    /// dev` does. Nothing reaches Cloudflare.
     pub fn local() -> Self {
         Self {
             local: true,
@@ -32,13 +32,12 @@ impl Cloudflare {
         }
     }
 
-    /// True for the local stand-in of [`Cloudflare::local`].
+    /// True for [`Cloudflare::local`].
     pub fn is_local(&self) -> bool {
         self.local
     }
 
-    /// Manage resources in this account. Without it, the provider reads
-    /// `CLOUDFLARE_ACCOUNT_ID`.
+    /// Without it, the provider reads `CLOUDFLARE_ACCOUNT_ID`.
     pub fn account(mut self, id: impl Into<String>) -> Self {
         self.account = Some(id.into());
         self
@@ -54,8 +53,8 @@ impl Cloudflare {
         }
     }
 
-    /// Use the current Wrangler login if CLOUDFLARE_API_TOKEN is unset.
-    /// The CLI is invoked only on the first request to Cloudflare.
+    /// Use the current Wrangler login if `CLOUDFLARE_API_TOKEN` is unset.
+    /// Wrangler runs only on the first request to Cloudflare.
     pub fn with_wrangler() -> Self {
         Self {
             wrangler: true,
@@ -63,8 +62,8 @@ impl Cloudflare {
         }
     }
 
-    /// Select a token by environment variable name for one named client.
-    /// The client never falls back to another token or a Wrangler login.
+    /// Read the token from this environment variable, for one named client. It
+    /// never falls back to another token or a Wrangler login.
     pub fn with_token_env(name: impl Into<String>) -> Self {
         Self {
             token_env: Some(name.into()),
@@ -144,7 +143,6 @@ impl Cloudflare {
             .await
     }
 
-    /// A provider that talks to a simulated account at `base`, for tests.
     #[cfg(any(test, feature = "testing"))]
     #[doc(hidden)]
     pub fn mock(base: String) -> Self {
@@ -322,8 +320,6 @@ impl Api {
             .retain(|url, _| !url.contains(prefix));
     }
 
-    /// Send a request, and give back Cloudflare's errors instead of an
-    /// error when it refuses the request with `code`, so they can be read.
     pub(super) async fn send_or_refused(
         &self,
         request: RequestBuilder,

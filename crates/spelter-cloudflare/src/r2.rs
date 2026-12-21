@@ -29,22 +29,20 @@ use spelter::{Bindings, Grant, Input};
 use crate::binding::{Allow, binding_name_of};
 use crate::worker::{Env, Worker};
 
-/// What a deployed bucket reports.
 #[spelter::attrs]
 pub struct BucketAttrs {
-    /// The bucket's name, which a binding names.
+    /// The name a binding uses.
     pub name: String,
-    /// The account it is in. `None` in local Wrangler.
+    /// `None` in local Wrangler.
     pub account_id: Option<String>,
-    /// The storage class new objects get.
+    /// For new objects.
     pub storage_class: Option<StorageClass>,
-    /// When Cloudflare created it, as Cloudflare reports it. A bucket of
-    /// the same name created at another time is another bucket. `None` in
-    /// local Wrangler.
+    /// As Cloudflare reports it. A bucket of the same name created at another
+    /// time is another bucket. `None` in local Wrangler.
     pub created: Option<String>,
 }
 
-/// The storage class of new objects in a bucket.
+/// For new objects in a bucket.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum StorageClass {
     #[default]
@@ -67,13 +65,14 @@ pub struct Bucket {
     pub storage_class: Option<StorageClass>,
 }
 
-/// The capability to read, write, list and delete the objects of the
-/// bucket `B`.
+/// Read, write, list and delete the objects of the bucket `B`.
 ///
-/// An [R2 binding](https://developers.cloudflare.com/r2/api/workers/workers-api-reference/#bucket-method-definitions) gives the Worker access to the whole bucket.
+/// An [R2
+/// binding](https://developers.cloudflare.com/r2/api/workers/workers-api-reference/#bucket-method-definitions)
+/// reaches the whole bucket.
 ///
-/// With the `testing` feature, [`Objects::memory`] gives a bucket in
-/// memory, so a handler can be called in a native test.
+/// With the `testing` feature, [`Objects::memory`] gives an in-memory bucket
+/// for native tests.
 pub struct Objects<B> {
     backend: Backend,
     declared: PhantomData<fn() -> B>,
@@ -129,7 +128,7 @@ fn refused(key: &str, operation: &str) -> spelter::Result<()> {
 }
 
 impl<B> Objects<B> {
-    /// A bucket in memory, empty, for a native test.
+    /// An empty in-memory bucket, for a native test.
     #[cfg(all(feature = "testing", not(spelter_function)))]
     pub fn memory() -> Self {
         Objects {
@@ -138,7 +137,7 @@ impl<B> Objects<B> {
         }
     }
 
-    /// The object `key`, or `None` if there is none.
+    /// `None` if absent.
     pub async fn get(&self, key: &str) -> spelter::Result<Option<Vec<u8>>> {
         match &self.backend {
             Backend::Live(bucket) => match bucket
@@ -161,7 +160,7 @@ impl<B> Objects<B> {
         }
     }
 
-    /// The object `key` as text, or `None` if there is none.
+    /// As text. `None` if absent.
     pub async fn get_text(&self, key: &str) -> spelter::Result<Option<String>> {
         match self.get(key).await? {
             Some(bytes) => Ok(Some(String::from_utf8(bytes)?)),
@@ -169,7 +168,6 @@ impl<B> Objects<B> {
         }
     }
 
-    /// Write the object `key`.
     pub async fn put(&self, key: &str, body: impl Into<Vec<u8>>) -> spelter::Result<()> {
         match &self.backend {
             Backend::Live(bucket) => {
@@ -189,8 +187,7 @@ impl<B> Objects<B> {
         }
     }
 
-    /// Delete the object `key`. Deleting one that is not there is not an
-    /// error.
+    /// Deleting an absent object is not an error.
     pub async fn delete(&self, key: &str) -> spelter::Result<()> {
         match &self.backend {
             Backend::Live(bucket) => bucket.delete(key).await.map_err(crate::refusal::worker),
@@ -203,7 +200,7 @@ impl<B> Objects<B> {
         }
     }
 
-    /// The key of every object that starts with `prefix`, in order.
+    /// Keys starting with `prefix`, in order.
     pub async fn list(&self, prefix: &str) -> spelter::Result<Vec<String>> {
         match &self.backend {
             Backend::Live(bucket) => {

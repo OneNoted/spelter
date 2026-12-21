@@ -19,27 +19,31 @@ SPELTER_STACK=sharing-is-caring SPELTER_DOMAIN=sharing.sh \
 jq -c .input receipt.json | (cd crates/spelter-cloudflare/proof && lean --run Worker.lean release)
 ```
 
-The first check reads the modules and assets, verifies the digests and
-target, reads the Wasm contract and checks each value against its Rust
-type. It sends Lean the handler identities, field names, kinds and the
-names of the bindings. The receipt contains this input, the policy hash
-and the artifact digests. The replay should print `verified`. Neither
-command needs credentials. The receipt is unsigned and conveys no right
-to deploy. Treat text, numeric and boolean values in the release as public.
+The check reads the modules and assets, verifies the digests and target,
+reads the Wasm contract and checks each value against its Rust type. It
+sends Lean the handler identities, field names, kinds and binding names.
+The receipt holds this input, the policy hash and the artifact digests.
+The replay should print `verified`. Neither command needs credentials. The
+receipt is unsigned and grants no right to deploy. Treat text, numeric and
+boolean values in the release as public.
 
 ## Permit scope
 
 The publisher checks the release before requesting state. Under lock,
 [Lean](Worker.lean) permits only an unchanged production site or one
-Worker update with an unchanged custom domain. Only the bundle, assets,
-public variables, CPU or subrequest limits and compatibility date can change.
-No grant, cleanup, rename, protection or retention changes are allowed.
-An unchanged decision permits no writes. Before an asset session or upload,
-the provider rechecks the exact operation, target, digest, typed bindings
-and active version with preview and workers.dev URLs disabled. A denial,
-missing checker or malformed reply stops publication. Rerun after any
-amendment. The provider checks the live version and digest afterwards.
-State writes are separate.
+Worker update with an unchanged custom domain:
+
+- Only the bundle, assets, public variables, CPU or subrequest limits and
+  compatibility date can change. Grants, cleanup, renames, protection and
+  retention cannot.
+- An unchanged decision permits no writes.
+- Before an asset session or upload, the provider rechecks the exact
+  operation, target, digest, typed bindings and active version, with
+  preview and workers.dev URLs disabled.
+- A denial, missing checker or malformed reply stops publication. Rerun
+  after any amendment.
+- Afterwards the provider checks the live version and digest. State writes
+  are separate.
 
 ## Trust boundary
 

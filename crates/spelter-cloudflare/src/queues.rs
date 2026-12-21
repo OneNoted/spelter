@@ -70,14 +70,12 @@ use spelter::{Bindings, Data, Declaration, Given, Grant, Input};
 use crate::binding::{Allow, binding_name_of, declared_name};
 use crate::worker::{self, Answer, Draft, Env, Trigger, Worker, slot};
 
-/// What a deployed queue reports.
 #[spelter::attrs]
 pub struct QueueAttrs {
     pub name: String,
-    /// Its ID on Cloudflare. `None` in local Wrangler, where a queue is
-    /// known by name.
+    /// `None` in local Wrangler, where a queue is known by name.
     pub id: Option<String>,
-    /// The account it is in. `None` in local Wrangler.
+    /// `None` in local Wrangler.
     pub account_id: Option<String>,
     /// Seconds every message waits before delivery.
     pub delivery_delay: Option<u32>,
@@ -85,19 +83,16 @@ pub struct QueueAttrs {
     pub message_retention_period: Option<u32>,
 }
 
-/// A Cloudflare queue whose messages are `T`, as JSON.
-///
-/// The provider creates it, named from the stack, stage and ID unless
-/// [`Queue::name`] says otherwise.
+/// A Cloudflare queue whose messages are `T`, as JSON. Its name comes from the
+/// stack, stage and ID unless [`Queue::name`] sets one.
 pub struct Queue<T> {
     declaration: Declaration,
     message: PhantomData<fn() -> T>,
 }
 
-/// The props of a [`Queue`] as its provider reads them.
 #[derive(Clone, Debug, serde::Deserialize, Serialize)]
 pub struct QueueProps {
-    /// Omit for a name generated from the stack, stage and ID.
+    /// Omit for a name from the stack, stage and ID.
     pub name: Option<String>,
     /// Seconds every message waits before delivery. [Cloudflare's default](https://developers.cloudflare.com/queues/configuration/configure-queues/#queue-configuration)
     /// if omitted.
@@ -108,7 +103,6 @@ pub struct QueueProps {
 }
 
 impl<T> Queue<T> {
-    /// Declare a queue with this ID.
     pub fn new(id: impl Into<String>) -> Self {
         Queue {
             declaration: Declaration::new(id),
@@ -116,13 +110,13 @@ impl<T> Queue<T> {
         }
     }
 
-    /// The queue's name. Changing it replaces the queue.
+    /// Changing it replaces the queue.
     pub fn name(mut self, name: impl Into<Input<String>>) -> Self {
         self.declaration.set::<String>("name", name);
         self
     }
 
-    /// Seconds every message waits before it is delivered.
+    /// Seconds every message waits before delivery.
     pub fn delivery_delay(mut self, seconds: impl Into<Input<u32>>) -> Self {
         self.declaration.set::<u32>("delivery_delay", seconds);
         self
@@ -178,13 +172,15 @@ impl<T: 'static> Resource for Queue<T> {
 
 spelter::__listed!(Queue<()>);
 
-/// The capability to send messages to the queue `Q`, and to no other.
+/// Send messages to the queue `Q`, and no other.
 ///
-/// A [producer binding](https://developers.cloudflare.com/queues/configuration/javascript-apis/#queue) can send messages and read queue metrics.
-/// It cannot read or delete messages. The binding is named after `Q`.
+/// A [producer
+/// binding](https://developers.cloudflare.com/queues/configuration/javascript-apis/#queue)
+/// can send messages and read queue metrics, but not read or delete messages.
+/// It is named after `Q`.
 ///
-/// With the `testing` feature, [`Send::memory`] gives one that keeps what
-/// is sent, for a native test to read back with [`Send::sent`].
+/// With the `testing` feature, [`Send::memory`] keeps what is sent for
+/// [`Send::sent`] to read back.
 pub struct Send<Q> {
     sink: Sink,
     target: PhantomData<fn() -> Q>,
@@ -289,7 +285,7 @@ where
     Q: Declare<Resource = Queue<T>>,
     T: Serialize,
 {
-    /// A queue that keeps what is sent to it in memory, for a native test.
+    /// Keeps what is sent in memory, for a native test.
     #[cfg(all(feature = "testing", not(spelter_function)))]
     pub fn memory() -> Self {
         Send {
@@ -298,7 +294,6 @@ where
         }
     }
 
-    /// Send one message.
     pub async fn send(&self, message: &T) -> spelter::Result<()> {
         match &self.sink {
             Sink::Live(queue) => queue.send(message).await.map_err(crate::refusal::worker),
@@ -311,7 +306,7 @@ where
         }
     }
 
-    /// Send several messages in one call.
+    /// In one call.
     pub async fn send_batch(&self, messages: impl IntoIterator<Item = T>) -> spelter::Result<()> {
         match &self.sink {
             Sink::Live(queue) => {
@@ -335,8 +330,7 @@ where
         }
     }
 
-    /// What was sent to a queue in memory, in order. Always empty for a
-    /// real queue.
+    /// In order. Always empty for a real queue.
     #[cfg(all(feature = "testing", not(spelter_function)))]
     pub fn sent(&self) -> Vec<T>
     where
@@ -354,32 +348,34 @@ where
     }
 }
 
-/// What a deployed consumer reports.
 #[spelter::attrs]
 pub struct ConsumerAttrs {
     /// The name of the queue it consumes.
     pub queue: String,
     /// The Worker script it delivers to.
     pub script: String,
-    /// Its ID on Cloudflare. `None` in local Wrangler.
+    /// `None` in local Wrangler.
     pub consumer_id: Option<String>,
-    /// The queue's ID on Cloudflare. `None` in local Wrangler.
+    /// `None` in local Wrangler.
     pub queue_id: Option<String>,
-    /// The account it is in. `None` in local Wrangler.
+    /// `None` in local Wrangler.
     pub account_id: Option<String>,
 }
 
-/// What delivers a queue's messages to a Worker. A Worker with a handler
-/// for the queue declares it beside itself, as `ApiChangesConsumer` for
-/// the Worker `Api` and the queue `Changes`; it is never declared by hand.
+/// What delivers a queue's messages to a Worker. A Worker with a handler for
+/// the queue declares it, as `ApiChangesConsumer` for the Worker `Api` and the
+/// queue `Changes`; never declare it by hand.
 ///
-/// A queue has [at most one consumer](https://developers.cloudflare.com/queues/reference/how-queues-works/#create-a-consumer-worker). A program in which two Workers
-/// consume one queue fails before planning or building. To [update the consumer](https://developers.cloudflare.com/api/queues/consumers/methods/replace/)
+/// A queue has [at most one
+/// consumer](https://developers.cloudflare.com/queues/reference/how-queues-works/#create-a-consumer-worker),
+/// and a program where two Workers consume one queue fails before planning. To
+/// [update the
+/// consumer](https://developers.cloudflare.com/api/queues/consumers/methods/replace/)
 /// in place, rename the Worker with `renamed_from` or call
 /// `.consumer_renamed_from("Old")` on the new handler.
 #[spelter::resource("Cloudflare.Queue.Consumer", attrs = ConsumerAttrs, provider = crate::Cloudflare)]
 pub struct Consumer {
-    /// The name of the queue. Changing it replaces the consumer.
+    /// Changing it replaces the consumer.
     #[prop(required, immutable)]
     pub queue: String,
     /// The Worker script the queue delivers to.
@@ -595,10 +591,11 @@ where
         self
     }
 
-    /// How often a message whose batch failed, or that the handler
-    /// retried, is delivered again, 0 through 100. [Cloudflare's default](https://developers.cloudflare.com/queues/configuration/configure-queues/#consumer-worker-configuration) is
-    /// 3. After that it goes to the [dead-letter queue](Self::dead_letter_queue),
-    /// or is dropped.
+    /// How often a message whose batch failed, or that the handler retried, is
+    /// delivered again, 0 through 100. [Cloudflare's
+    /// default](https://developers.cloudflare.com/queues/configuration/configure-queues/#consumer-worker-configuration)
+    /// is 3. After that it goes to the [dead-letter
+    /// queue](Self::dead_letter_queue) or is dropped.
     pub fn max_retries(mut self, retries: u32) -> Self {
         self.settings().max_retries = Some(retries);
         self
@@ -628,13 +625,14 @@ where
         self
     }
 
-    /// Take over this queue's consumer from the Worker that consumed the
-    /// queue before, by that Worker's ID, relative to this Worker's scope;
-    /// a leading slash starts at the root of the stack. Call it repeatedly
-    /// with the most recent Worker first.
+    /// Take over the consumer from the Worker that consumed this queue before,
+    /// by its ID relative to this Worker's scope, or from the stack root after
+    /// a leading slash. Call repeatedly, most recent first.
     ///
-    /// Spelter [updates the existing consumer](https://developers.cloudflare.com/api/queues/consumers/methods/replace/) to target this Worker.
-    /// Renaming the same Worker preserves its consumers without this method.
+    /// Spelter [updates the existing
+    /// consumer](https://developers.cloudflare.com/api/queues/consumers/methods/replace/)
+    /// to target this Worker. Renaming the same Worker keeps its consumers
+    /// without this.
     pub fn consumer_renamed_from(mut self, previous: impl Into<String>) -> Self {
         self.settings().former.push(previous.into());
         self
@@ -680,17 +678,17 @@ impl Delivered {
     }
 }
 
-/// A batch of messages from the queue `Q`, as Cloudflare delivers them.
+/// A batch of messages from the queue `Q`, as Cloudflare delivers it.
 ///
-/// A Worker whose handler takes one is `Q`'s consumer. The handler returns
-/// `spelter::Result<()>`. When it returns `Ok`, every message is
-/// acknowledged except those it retried. On failure, unacknowledged messages
-/// are [subject to the retry limit](https://developers.cloudflare.com/queues/configuration/batching-retries/#delivery-failure). Acknowledge or retry one
-/// message with [`Message::ack`] and [`Message::retry`]; the first of the
-/// two wins, as [Cloudflare documents](https://developers.cloudflare.com/queues/configuration/batching-retries/).
-/// [`Batch::process`] does this for each message.
-///
-/// A Lambda function's `sqs::Batch` reads the same way.
+/// A Worker whose handler takes one is `Q`'s consumer. When the handler returns
+/// `Ok`, every message is acknowledged except those it retried. On failure,
+/// unacknowledged messages are [subject to the retry
+/// limit](https://developers.cloudflare.com/queues/configuration/batching-retries/#delivery-failure).
+/// [`Message::ack`] or [`Message::retry`] decides one message, and the first
+/// call wins, as [Cloudflare
+/// documents](https://developers.cloudflare.com/queues/configuration/batching-retries/).
+/// [`Batch::process`] does this for each. A Lambda function's `sqs::Batch`
+/// reads the same way.
 pub struct Batch<Q> {
     delivered: Delivered,
     marks: Marks,
@@ -715,9 +713,8 @@ impl<Q, T> Batch<Q>
 where
     Q: Declare<Resource = Queue<T>>,
 {
-    /// A batch of these messages, to call a consumer in a test. The IDs
-    /// are their positions. A clone sees what the handler said of each
-    /// message: [`Batch::retried`].
+    /// For calling a consumer in a test. The IDs are their positions. A clone
+    /// sees what the handler said of each message: [`Batch::retried`].
     pub fn new(messages: impl IntoIterator<Item = T>) -> Self
     where
         T: Serialize,
@@ -742,22 +739,20 @@ where
         }
     }
 
-    /// The name of the queue the batch came from.
+    /// The queue the batch came from.
     pub fn queue_name(&self) -> &str {
         &self.delivered.queue
     }
 
-    /// The number of messages.
     pub fn len(&self) -> usize {
         self.delivered.items.len()
     }
 
-    /// True when there are no messages.
     pub fn is_empty(&self) -> bool {
         self.delivered.items.is_empty()
     }
 
-    /// The IDs of the messages the handler retried, in the order it did.
+    /// IDs of the messages the handler retried, in order.
     pub fn retried(&self) -> Vec<String> {
         self.marks
             .0
@@ -768,8 +763,7 @@ where
             .collect()
     }
 
-    /// Each message, its body decoded as `T`. A body that is not a `T` is
-    /// an error for that message alone.
+    /// A body that is not a `T` is an error for that message alone.
     pub fn messages(&self) -> impl Iterator<Item = spelter::Result<Message<'_, T>>>
     where
         T: DeserializeOwned,
@@ -873,11 +867,9 @@ fn retry(item: &Item, marks: &Marks) {
 
 /// One message of a [`Batch`], its body decoded.
 pub struct Message<'a, T> {
-    /// The ID Cloudflare gave the message.
     pub id: String,
     /// How many times it has been delivered, [this time included](https://developers.cloudflare.com/queues/configuration/javascript-apis/#message).
     pub attempts: u32,
-    /// The message.
     pub body: T,
     item: &'a Item,
     marks: &'a Marks,

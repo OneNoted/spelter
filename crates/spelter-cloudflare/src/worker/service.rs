@@ -72,7 +72,6 @@ fn absolute(mut request: Request) -> Request {
     request
 }
 
-/// Where a request through a service binding or a Durable Object stub goes.
 pub(crate) enum Target {
     Live(::worker::Fetcher),
     #[cfg(all(feature = "testing", not(spelter_function)))]
@@ -151,8 +150,7 @@ impl<W> Service<W> {
         }
     }
 
-    /// Send a request to the Worker and return its response. A request
-    /// that names a path alone goes to that path at [`SERVICE_ORIGIN`].
+    /// A request naming only a path goes to that path at [`SERVICE_ORIGIN`].
     pub async fn fetch(&self, request: Request) -> spelter::Result<Response> {
         self.target.fetch(request).await
     }

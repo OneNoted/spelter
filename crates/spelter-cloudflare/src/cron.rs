@@ -20,15 +20,14 @@ use crate::worker::{Answer, Respond, Trigger, Worker, slot};
 /// One run of a schedule.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Tick {
-    /// The schedule that fired, as declared.
+    /// As declared.
     pub cron: String,
     /// When it was due, in [milliseconds since the Unix epoch](https://developers.cloudflare.com/workers/runtime-apis/handlers/scheduled/#properties).
     pub scheduled_time: f64,
 }
 
 impl Tick {
-    /// A tick of `cron` due at `scheduled_time`, to call a handler in a
-    /// test.
+    /// For calling a handler in a test.
     pub fn new(cron: impl Into<String>, scheduled_time: f64) -> Self {
         Tick {
             cron: cron.into(),

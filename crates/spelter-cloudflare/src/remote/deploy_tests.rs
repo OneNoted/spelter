@@ -959,20 +959,14 @@ mod consumers {
         assert_eq!(change.action, Action::Forget, "{removal}");
     }
 
-    /// Where a consumer put in place by hand delivers.
     #[derive(Clone, Copy, Debug)]
     enum Elsewhere {
         AnotherStack,
         AnotherStage,
-        /// A Worker made by hand, with these tags.
         ByHand(&'static [&'static str]),
         NoWorker,
     }
 
-    /// Deploys `Api` with a handler for Jobs, then puts a new consumer in
-    /// place for Jobs that delivers to the Worker `elsewhere` names, and
-    /// gives that Worker's script. Without `recorded`, state forgets the
-    /// consumer it made.
     async fn delivered_elsewhere(
         server: &wiremock::MockServer,
         account: &std::sync::Mutex<simulator::Account>,
@@ -1813,8 +1807,6 @@ mod consumers {
         );
     }
 
-    /// Leaves only the owner tag on the Worker `script`, as a build before
-    /// the four marks wrote it.
     fn made_before_the_marks(account: &std::sync::Mutex<simulator::Account>, script: &str) {
         let mut held = account.lock().unwrap();
         let tags = &mut held.scripts.get_mut(script).unwrap().metadata["tags"];

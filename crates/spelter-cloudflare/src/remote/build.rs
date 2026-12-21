@@ -82,8 +82,8 @@ fn cached_modules_cannot_be_published_as_assets() {
     }
 }
 
-/// A second Rust crate compiled for the browser and published with static
-/// assets. The output is a path relative to the assets root without a suffix.
+/// A second Rust crate compiled for the browser and published with the static
+/// assets. The output is a path relative to the assets root, without a suffix.
 #[derive(Clone)]
 pub struct BrowserWasm {
     package: String,
@@ -206,7 +206,7 @@ pub(super) struct Package {
 
 impl WorkerBuild {
     /// Build the running program into the Worker's module when planning a
-    /// deploy, as every Worker of a stack is built.
+    /// deploy.
     pub fn rust() -> Self {
         Self {
             cwd: ".".into(),
@@ -228,20 +228,20 @@ impl WorkerBuild {
         self
     }
 
-    /// Cargo profile for both the Worker and any browser crates.
+    /// For the Worker and any browser crates.
     pub fn profile(mut self, profile: &str) -> Self {
         self.profile = profile.into();
         self
     }
 
-    /// Build a separate Wasm module for the browser.
+    /// A separate Wasm module for the browser.
     pub fn browser(mut self, browser: BrowserWasm) -> Self {
         self.browser.push(browser);
         self
     }
 
-    /// Escape hatch for a custom bundler.
-    /// The command must produce build/index.js and build/index_bg.wasm.
+    /// A custom bundler. It must produce `build/index.js` and
+    /// `build/index_bg.wasm`.
     pub fn command(
         mut self,
         program: &str,
@@ -260,7 +260,7 @@ impl WorkerBuild {
         self
     }
 
-    /// Declare a Worker. Both its modules and its assets come from one build.
+    /// Declare a Worker whose modules and assets come from one build.
     /// Inspecting the document, drift or state does not run the build.
     pub fn script(
         self,

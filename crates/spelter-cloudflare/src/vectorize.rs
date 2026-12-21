@@ -45,20 +45,18 @@ pub enum Metric {
     DotProduct,
 }
 
-/// What a deployed index reports.
 #[spelter::attrs]
 pub struct IndexAttrs {
-    /// The index's name, which a binding names.
+    /// The name a binding uses.
     pub name: String,
-    /// The account it is in. `None` in local Wrangler.
+    /// `None` in local Wrangler.
     #[serde(default)]
     pub account_id: Option<String>,
-    /// The metadata properties queries can filter on, and their types.
+    /// Metadata properties queries can filter on, with their types.
     #[serde(default)]
     pub metadata_indexes: BTreeMap<String, MetadataType>,
-    /// When Cloudflare created it, as Cloudflare reports it. An index of
-    /// the same name created at another time is another index. `None` in
-    /// local Wrangler.
+    /// As Cloudflare reports it. An index of the same name created at another
+    /// time is another index. `None` in local Wrangler.
     #[serde(default)]
     pub created: Option<String>,
 }
@@ -79,14 +77,14 @@ pub struct Index {
     /// replaces the index.
     #[prop(required, immutable)]
     pub dimensions: u32,
-    /// How vectors are compared. Changing it replaces the index.
+    /// Changing it replaces the index.
     #[prop(required, immutable)]
     pub metric: Metric,
-    /// The index's name. Generated from the stack, stage and ID if
-    /// omitted. Changing it replaces the index.
+    /// Generated from the stack, stage and ID if omitted. Changing it replaces
+    /// the index.
     #[prop(immutable)]
     pub name: Option<String>,
-    /// A description shown in the dashboard.
+    /// Shown in the dashboard.
     #[prop(immutable)]
     pub description: Option<String>,
     /// Metadata properties queries can filter on, [at most ten](https://developers.cloudflare.com/vectorize/platform/limits/). Adding or
@@ -94,14 +92,15 @@ pub struct Index {
     pub metadata_indexes: BTreeMap<String, MetadataType>,
 }
 
-/// The capability to query and change the vectors of the index `I`.
+/// Query and change the vectors of the index `I`.
 ///
-/// A [Vectorize binding](https://developers.cloudflare.com/vectorize/reference/client-api/#operations) gives the Worker the whole index, writes included,
-/// even when the handler only queries it.
+/// A [Vectorize
+/// binding](https://developers.cloudflare.com/vectorize/reference/client-api/#operations)
+/// reaches the whole index, writes included, even when the handler only queries
+/// it.
 ///
-/// With the `testing` feature, [`Vectors::memory`] gives an index in
-/// memory that ranks by the metric it is given, so a handler can be
-/// called in a native test.
+/// With the `testing` feature, [`Vectors::memory`] gives an in-memory index
+/// that ranks by the given metric, for native tests.
 pub struct Vectors<I> {
     backend: Backend,
     declared: PhantomData<fn() -> I>,
@@ -216,8 +215,7 @@ extern "C" {
     fn delete(this: &NativeIndex, ids: JsValue) -> std::result::Result<Promise, JsValue>;
 }
 
-/// Dimensions and current record count of a Vectorize v2 index, as the
-/// bound index reports them.
+/// Dimensions and current record count, as the bound index reports them.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IndexInfo {
@@ -225,7 +223,7 @@ pub struct IndexInfo {
     pub vector_count: u64,
 }
 
-/// A record returned by exact ID, without a similarity score.
+/// A record fetched by ID, without a similarity score.
 #[derive(Debug, Deserialize)]
 pub struct StoredVector<T> {
     pub id: String,
@@ -234,7 +232,7 @@ pub struct StoredVector<T> {
     pub namespace: Option<String>,
 }
 
-/// A vector to insert or replace, optionally carrying application metadata.
+/// A vector to insert or replace, with optional application metadata.
 #[derive(Serialize)]
 pub struct Vector<'a, T = ()> {
     id: &'a str,
@@ -261,7 +259,7 @@ impl<'a> Vector<'a> {
     }
 }
 
-/// A nearest neighbor. The score depends on the index's distance metric.
+/// A nearest neighbor. The score depends on the index's metric.
 #[derive(Debug, Deserialize)]
 pub struct VectorMatch<T = ()> {
     pub id: String,
@@ -321,8 +319,7 @@ async fn mutation(promise: Promise) -> spelter::Result<String> {
 }
 
 impl<I> Vectors<I> {
-    /// An index in memory, empty, that ranks by `metric`, for a native
-    /// test.
+    /// An empty in-memory index ranking by `metric`, for a native test.
     #[cfg(all(feature = "testing", not(spelter_function)))]
     pub fn memory(metric: Metric) -> Self {
         Vectors {
@@ -342,7 +339,7 @@ impl<I> Vectors<I> {
         }
     }
 
-    /// Read the dimensions and record count reported by the index.
+    /// The dimensions and record count the index reports.
     pub async fn describe(&self) -> spelter::Result<IndexInfo> {
         match &self.backend {
             Backend::Live(index) => decode(crate::js(index.describe())?).await,
@@ -361,7 +358,7 @@ impl<I> Vectors<I> {
         }
     }
 
-    /// Retrieve stored vectors by ID, decoding metadata as `T`.
+    /// Stored vectors by ID, with metadata decoded as `T`.
     pub async fn get<T: DeserializeOwned>(
         &self,
         ids: &[&str],
@@ -387,17 +384,17 @@ impl<I> Vectors<I> {
         }
     }
 
-    /// Use the stored vector as the query without fetching its values.
+    /// Query with a stored vector, without fetching its values.
     pub async fn query_by_id(&self, id: &str, top_k: u32) -> spelter::Result<Vec<VectorMatch>> {
         self.nearest(Query::Id(id), top_k, false).await
     }
 
-    /// Retrieve IDs and scores without requesting vector values or metadata.
+    /// IDs and scores only, without vector values or metadata.
     pub async fn query(&self, values: &[f32], top_k: u32) -> spelter::Result<Vec<VectorMatch>> {
         self.nearest(Query::Values(values), top_k, false).await
     }
 
-    /// Retrieve full metadata and decode it into an application type.
+    /// With full metadata decoded as `T`.
     pub async fn query_with_metadata<T: DeserializeOwned>(
         &self,
         values: &[f32],

@@ -43,11 +43,11 @@ pub enum Binding {
     },
 }
 
-/// What a capability asks a Worker to be given: a binding under a name.
+/// A binding under a name, as a capability asks a Worker to be given it.
 ///
-/// The name is the key the running code finds it under. Capabilities name
-/// a binding after the declaration it reaches, so `kv::Store<Notes>` is
-/// `NOTES`, and two fields that reach the same thing share one binding.
+/// The name is the key the running code finds it under. Capabilities name a
+/// binding after the declaration it reaches, so `kv::Store<Notes>` is `NOTES`,
+/// and two fields reaching the same thing share one binding.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Allowed {
     pub name: String,
@@ -55,12 +55,11 @@ pub struct Allowed {
     pub binding: Binding,
 }
 
-/// What a Worker's trigger asks for beside its bindings. A queue consumer
-/// is not something the code reads from its environment: Cloudflare
-/// delivers the queue's batches to the Worker, and tells it which queue a
-/// batch is from by the [queue's name](https://developers.cloudflare.com/queues/configuration/javascript-apis/#messagebatch). How the queue is delivered belongs
-/// to the consumer, a resource of its own, so that changing it changes
-/// only the consumer.
+/// What a Worker's trigger asks for beside its bindings. Cloudflare delivers a
+/// queue's batches to the Worker and names the queue in each batch by its
+/// [name](https://developers.cloudflare.com/queues/configuration/javascript-apis/#messagebatch).
+/// Delivery belongs to the consumer, a resource of its own, so changing it
+/// changes only the consumer.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Delivery {

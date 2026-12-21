@@ -89,17 +89,15 @@ mod remote;
 pub use remote::*;
 
 /// The rule a [`Website`]'s Worker keeps: a release of the site carries
-/// everything it is given. A release holds plain variables and the
-/// Workers AI binding, so a `Var` and an `ai::Run` keep it, and so does a
-/// struct of bindings whose fields all do; a secret or anything a provider
-/// creates does not, and a site given one does not compile. Declare a
-/// Worker in a stack for those.
+/// everything it is given. A release holds plain variables and the Workers AI
+/// binding, so `Var`, `ai::Run` and structs made only of them keep it. A secret
+/// or anything a provider creates does not, and a site given one does not
+/// compile; declare a Worker in a stack for those.
 pub struct CarriedByARelease;
 
 impl<V: spelter::Variable> spelter::Keeps<CarriedByARelease> for spelter::Var<V> {}
 
-/// Cloudflare: the provider of every resource here. A Worker module has
-/// no use for it and carries only its name.
+/// The provider of every resource here. A Worker module carries only its name.
 #[cfg(spelter_function)]
 #[derive(Clone, Default)]
 pub struct Cloudflare;
@@ -133,7 +131,6 @@ pub fn __log(line: &str) {
     eprintln!("{line}");
 }
 
-/// A result from a JavaScript call, as a handler's result.
 pub(crate) fn js<T>(result: Result<T, wasm_bindgen::JsValue>) -> spelter::Result<T> {
     result.map_err(|error| ::worker::Error::from(error).into())
 }

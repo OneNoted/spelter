@@ -71,9 +71,6 @@ pub(crate) trait Remote: Resource {
         true
     }
 
-    /// What the object found says about the Worker it routes to: that
-    /// Worker as its parent, or whom it is held by when it is never to be
-    /// taken, in words that finish "it is held by ...".
     fn held(
         _: &Api,
         _: &str,
@@ -1124,11 +1121,6 @@ impl Remote for Domain {
         found.id == recorded.id
     }
 
-    /// A domain that routes to its declared Worker belongs to it. One that
-    /// routes to a Worker Spelter made for another stack or stage is that
-    /// Worker's owner's. One that routes to another Worker of this stack
-    /// and stage, or to one Spelter did not make, is judged as any other
-    /// object found.
     async fn held(
         api: &Api,
         account: &str,

@@ -4,8 +4,8 @@ use spelter::{Error, Handle, Output, Result};
 
 use super::{Cloudflare, CustomDomain, WorkerScript, validate_id};
 
-/// An existing DNS zone. The account and zone are resolved together at plan
-/// time. Merely printing the document never needs a login.
+/// An existing DNS zone. Account and zone are resolved together at plan time;
+/// printing the document needs no login.
 #[derive(Clone)]
 pub struct Zone {
     pub name: String,
@@ -40,8 +40,8 @@ struct Record {
 }
 
 impl Cloudflare {
-    /// Look up one active zone, optionally pinned by CLOUDFLARE_ACCOUNT_ID
-    /// and CLOUDFLARE_ZONE_ID. Supply both to skip zone enumeration.
+    /// One active zone, optionally pinned by `CLOUDFLARE_ACCOUNT_ID` and
+    /// `CLOUDFLARE_ZONE_ID`. With both, zones are not listed.
     pub fn zone(&self, name: &str) -> Zone {
         let cloud = self.clone();
         let hostname = name.to_owned();

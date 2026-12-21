@@ -127,8 +127,8 @@ impl Access {
 
 type Key = (String, String);
 
-/// A database selected by name in a Cloudflare zone's account. It is
-/// independent of the application Worker and never bound to that Worker.
+/// A database chosen by name in a Cloudflare zone's account, apart from the
+/// application Worker and never bound to it.
 #[derive(Clone)]
 pub struct D1State {
     access: Arc<Access>,
@@ -151,8 +151,8 @@ impl D1State {
         })
     }
 
-    /// Access one stage through the Spelter state Worker. `token` gives a
-    /// GitHub OIDC token for the Worker's origin and is asked for every request.
+    /// One stage through the Spelter state Worker. `token` gives a GitHub OIDC
+    /// token for the Worker's origin and is asked for on every request.
     pub fn github(
         origin: &str,
         token: impl Fn() -> BoxFuture<'static, Result<String>> + Send + Sync + 'static,

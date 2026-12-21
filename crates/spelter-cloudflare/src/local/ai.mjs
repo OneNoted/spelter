@@ -57,7 +57,6 @@ class Ai {
   }
 }
 
-// Remote Vectorize indexing is asynchronous.
 class LocalIndex {
   constructor(seed) {
     this.dimensions = seed?.dimensions;
@@ -128,7 +127,8 @@ class LocalIndex {
   }
 }
 
-// workers-rs checks the constructor name before handing out a client.
+// workers-rs hands out an AI client only for an object whose constructor is named `Ai`.
+// https://docs.rs/worker/0.9.0/src/worker/ai.rs.html
 Object.defineProperty(Ai, "name", { value: "Ai" });
 const local = Object.create(null);
 for (const name of bindings.indexes) {

@@ -18,9 +18,9 @@ struct Manifest {
     assets: Option<String>,
 }
 
-/// A closed release produced by `cargo spelter build --stage prod --out DIR`.
-/// The upload accepts only in-place code, assets, limits and public text.
-/// Resource bindings and domain changes must be reviewed separately.
+/// A closed release from `cargo spelter build --stage prod --out DIR`. The
+/// upload accepts only in-place code, assets, limits and public text. Resource
+/// bindings and domain changes need separate review.
 pub struct Release {
     site: Site,
     package: Package,
@@ -76,8 +76,8 @@ impl Release {
         Ok(())
     }
 
-    /// Verify the expected production target and every byte before connecting
-    /// to the provider. No paths or credentials are taken from the manifest.
+    /// Check the expected production target and every byte before connecting to
+    /// the provider. The manifest supplies no paths or credentials.
     pub fn load(dir: &Path, stack: &str, domain: &str) -> Result<Self> {
         let path = dir.join("release.json");
         if !path.symlink_metadata()?.is_file() || dir.is_symlink() {
@@ -141,9 +141,9 @@ impl Release {
         })
     }
 
-    /// Run the Lean binding policy offline. Publication independently checks
-    /// the same inputs together with the live plan under the state lock.
-    /// The receipt includes the exact replayable Lean input, with no values.
+    /// Run the Lean binding policy offline. Publication checks the same inputs
+    /// again with the live plan under the state lock. The receipt holds the
+    /// exact replayable Lean input, with no values.
     pub fn verify(&self) -> Result<serde_json::Value> {
         self.evidence.verify()?;
         Ok(serde_json::json!({
@@ -155,8 +155,8 @@ impl Release {
         }))
     }
 
-    /// Update an existing Worker using a separate state session. An unknown
-    /// Worker, domain change, replacement or expanded plan fails closed.
+    /// Update an existing Worker through a separate state session. An unknown
+    /// Worker, a domain change, a replacement or a larger plan fails.
     pub async fn publish(
         self,
         mut cloud: Cloudflare,
