@@ -842,6 +842,60 @@ mod consumers {
     }
 
     #[tokio::test]
+    async fn a_consumer_put_in_place_for_another_worker_of_the_stack_is_never_taken() {
+        let (server, account) = simulator::account().await;
+        let state = MemoryState::new();
+        let mut options = Options::stage("prod");
+        let deploy = |retries: u32| {
+            app(&server, &state, move |cx| {
+                cx.add(Worker::new("Api").handler(jobs).max_retries(retries));
+                cx.add(Worker::new("Other").handler(serve));
+            })
+        };
+        prebuilt(deploy(3).deploy(&options)).await.unwrap();
+        let before = {
+            let mut account = account.lock().unwrap();
+            let other = account
+                .scripts
+                .keys()
+                .find(|script| script.contains("-other-"))
+                .unwrap()
+                .clone();
+            let consumer = account.consumers.values_mut().next().unwrap();
+            consumer.id = "replacement".into();
+            consumer.script = other;
+            account.writes.len()
+        };
+        for adopt in [false, true] {
+            options.adopt = adopt;
+            let error = prebuilt(deploy(5).plan(&options))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.starts_with("ApiJobsConsumer: its recorded object is gone and another is in its place: it already exists and is held by Other, a Worker of this stack.")
+                    && error.contains("`.renamed_from(\"Other\")`")
+                    && error.contains("`.consumer_renamed_from(\"Other\")`")
+                    && error.ends_with("even when asked to adopt"),
+                "{error}"
+            );
+            assert!(prebuilt(deploy(5).deploy(&options)).await.is_err());
+        }
+        assert_eq!(account.lock().unwrap().writes.len(), before);
+        options.adopt = false;
+        let removal = prebuilt(
+            app(&server, &state, |cx| {
+                cx.add(Worker::new("Other").handler(serve));
+            })
+            .plan(&options),
+        )
+        .await
+        .unwrap();
+        let change = removal.change("ApiJobsConsumer").unwrap();
+        assert_eq!(change.action, Action::Forget, "{removal}");
+    }
+
+    #[tokio::test]
     async fn a_queue_moves_to_a_renamed_or_another_worker_without_a_gap() {
         let (server, account) = simulator::account().await;
         let state = MemoryState::new();

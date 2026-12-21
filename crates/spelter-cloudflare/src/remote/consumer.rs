@@ -119,15 +119,31 @@ fn evidence(recorded: Option<&ConsumerAttrs>, consumer: &ConsumerRecord) -> Evid
     }
 }
 
-fn held_by(queue: &str, worker: &str) -> Error {
+fn moves(worker: &str) -> String {
     let named = if worker.contains('/') {
         format!("/{worker}")
     } else {
         worker.to_owned()
     };
+    format!(
+        "If this consumer's Worker is {worker} renamed, write `.renamed_from(\"{named}\")` on it; if it takes the queue over from {worker}, give its handler for the queue `.consumer_renamed_from(\"{named}\")`"
+    )
+}
+
+fn held_by(queue: &str, worker: &str) -> Error {
     Error::conflict(format!(
-        "the queue {queue} delivers to {worker}, a Worker of this stack, and a queue delivers to one Worker. If this consumer's Worker is {worker} renamed, write `.renamed_from(\"{named}\")` on it; if it takes the queue over from {worker}, give its handler for the queue `.consumer_renamed_from(\"{named}\")`"
+        "the queue {queue} delivers to {worker}, a Worker of this stack, and a queue delivers to one Worker. {}",
+        moves(worker)
     ))
+}
+
+/// Who holds a consumer that another Worker of this stack receives through,
+/// in words that finish "it is held by ...".
+fn worker_of_this_stack(worker: &str) -> String {
+    format!(
+        "{worker}, a Worker of this stack. {}. A queue delivers to one Worker",
+        moves(worker)
+    )
 }
 
 fn attrs(account: &str, queue: &QueueRecord, consumer: &ConsumerRecord) -> ConsumerAttrs {
@@ -279,13 +295,16 @@ impl Cloudflare {
         let Some(consumer) = worker_consumer(api, &account, &queue).await? else {
             return Ok(None);
         };
-        let evidence = evidence(recorded, &consumer);
-        if recorded.is_none()
+        let mut evidence = evidence(recorded, &consumer);
+        if evidence.recorded != AsRecorded::Same
             && consumer.script_name.as_deref() != Some(props.script.as_str())
             && let Some(script) = &consumer.script_name
             && let Some(worker) = stack_worker(api, &account, script, identity).await?
         {
-            return Err(held_by(&props.queue, &worker));
+            if recorded.is_none() {
+                return Err(held_by(&props.queue, &worker));
+            }
+            evidence.never_taken = Some(worker_of_this_stack(&worker));
         }
         Ok(Some((attrs(&account, &queue, &consumer), evidence)))
     }
