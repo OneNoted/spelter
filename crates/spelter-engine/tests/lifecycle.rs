@@ -1957,6 +1957,51 @@ fn a_copy_with_this_resources_marks_needs_adopt_and_never_loops() {
 }
 
 #[test]
+fn a_missing_object_that_comes_back_before_the_write_is_planned_again() {
+    let world = World::new();
+    let resized = document(json!([widget(
+        "Data",
+        json!({ "name": "target", "size": 2 })
+    )]));
+    world.deploy(&named("target")).unwrap();
+    let rows = world.rows("unit");
+    let ours = world.cloud.state().widgets.remove("target").unwrap();
+    let plan = world.plan(&resized).unwrap();
+    assert_eq!(
+        plan.change("Data").unwrap().action,
+        Action::Create,
+        "{plan}"
+    );
+    world.cloud.clear_log();
+
+    let back = Meanwhile(
+        |_: &Plan| {
+            world
+                .cloud
+                .state()
+                .widgets
+                .insert("target".to_owned(), ours.clone());
+        },
+        true,
+    );
+    let error = world.deploy_with(&resized, &back).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Conflict, "{error}");
+    assert_eq!(
+        error.to_string(),
+        "Data: the missing object reappeared. Plan again"
+    );
+    assert!(world.cloud.log().is_empty(), "{:?}", world.cloud.log());
+    assert_eq!(world.cloud.get("target").unwrap(), ours);
+    assert_eq!(world.rows("unit"), rows);
+    let plan = world.plan(&resized).unwrap();
+    assert_eq!(
+        plan.change("Data").unwrap().action,
+        Action::Update,
+        "{plan}"
+    );
+}
+
+#[test]
 fn an_object_that_cannot_be_made_again_says_whether_another_stands_in_its_place() {
     for replaced in [false, true] {
         let world = World::new();
