@@ -58,6 +58,7 @@ pub mod ai;
 mod binding;
 pub mod cron;
 pub mod d1;
+pub mod durable;
 pub mod kv;
 pub mod queues;
 pub mod r2;

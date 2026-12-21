@@ -395,6 +395,20 @@ impl<B: Bindings<Worker>> Provider<Worker<B>> for Cloudflare {
                 .unknown(|w| &w.digest)
                 .unknown(|w| &w.version);
             if let Some(props) = request.props {
+                let prior = request.prior.map(|prior| prior.props);
+                if let Some(occupied) = crate::durable::occupied(props, prior) {
+                    return Err(Error::invalid(occupied));
+                }
+                for note in crate::durable::notes(props, prior) {
+                    forecast = forecast.note(note);
+                }
+                let removed = crate::durable::removed(props, prior);
+                if !removed.is_empty() {
+                    forecast = forecast.takes(spelter::Contents {
+                        unseen: crate::durable::storage(&name, removed),
+                        ..Default::default()
+                    });
+                }
                 forecast = forecast
                     .know(|w| &w.public, &props.public)
                     .know(|w| &w.service, &crate::remote::service_name(&name, props))
@@ -430,8 +444,10 @@ impl<B: Bindings<Worker>> Provider<Worker<B>> for Cloudflare {
         if self.is_local() {
             return Ok(Default::default());
         }
-        self.worker_contents(Some(&crate::remote::script_name(request.identity)))
-            .await
+        let script = crate::remote::script_name(request.identity);
+        let mut contents = self.worker_contents(Some(&script)).await?;
+        (contents.unseen).extend(crate::durable::storage(&script, &request.props.classes));
+        Ok(contents)
     }
 
     async fn observe(&self, request: Observe<'_, Worker<B>>) -> Result<Option<Found<WorkerAttrs>>> {
@@ -468,7 +484,7 @@ impl<B: Bindings<Worker>> Provider<Worker<B>> for Cloudflare {
             return self
                 .worker_apply(
                     request.identity,
-                    request.props,
+                    (request.props, request.prior.map(|prior| prior.props)),
                     allow,
                     &secrets,
                     request.changes.given(),

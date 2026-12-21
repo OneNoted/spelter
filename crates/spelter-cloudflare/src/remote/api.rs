@@ -322,37 +322,60 @@ impl Api {
             .retain(|url, _| !url.contains(prefix));
     }
 
+    /// Send a request, and give back Cloudflare's errors instead of an
+    /// error when it refuses the request with `code`, so they can be read.
+    pub(super) async fn send_or_refused(
+        &self,
+        request: RequestBuilder,
+        code: u64,
+    ) -> Result<std::result::Result<Value, Vec<Value>>> {
+        let request = request.build()?;
+        let path = request.url().path().to_owned();
+        let (status, mut envelope) = self.answer(request).await?;
+        if !status.is_success() && envelope["errors"][0]["code"] == code {
+            return Ok(Err(serde_json::from_value(envelope["errors"].take())?));
+        }
+        Ok(Ok(interpret(&path, status, envelope)?.0))
+    }
+
+    async fn answer(&self, request: reqwest::Request) -> Result<(StatusCode, Value)> {
+        let response = self.http.execute(request).await?;
+        Ok((response.status(), response.json().await.unwrap_or_default()))
+    }
+
     async fn send_raw(&self, request: reqwest::Request) -> Result<(Value, Value)> {
         let path = request.url().path().to_owned();
-        let response = self.http.execute(request).await?;
-        let status = response.status();
-        if status == StatusCode::NO_CONTENT {
-            return Ok((Value::Null, Value::Null));
-        }
-        let mut envelope: Value = response.json().await.unwrap_or_default();
-        if status.is_success() && envelope["success"] == true {
-            let result = envelope
-                .get_mut("result")
-                .map(Value::take)
-                .unwrap_or(Value::Null);
-            let info = envelope
-                .get_mut("result_info")
-                .map(Value::take)
-                .unwrap_or(Value::Null);
-            return Ok((result, info));
-        }
-        let code = envelope["errors"][0]["code"].as_u64().unwrap_or_default();
-        let message = match code {
-            10042 => "R2 is not enabled for this Cloudflare account. Enable R2 in the Cloudflare dashboard, then run this again".to_owned(),
-            _ => format!("Cloudflare {path} returned {status} (code {code})"),
-        };
-        Err(match (status, code) {
-            (StatusCode::NOT_FOUND, 10007) => Error::not_found(message),
-            (StatusCode::TOO_MANY_REQUESTS, _) => Error::not_ready(message),
-            (StatusCode::CONFLICT | StatusCode::PRECONDITION_FAILED, _) => Error::conflict(message),
-            _ => Error::msg(message),
-        })
+        let (status, envelope) = self.answer(request).await?;
+        interpret(&path, status, envelope)
     }
+}
+
+fn interpret(path: &str, status: StatusCode, mut envelope: Value) -> Result<(Value, Value)> {
+    if status == StatusCode::NO_CONTENT {
+        return Ok((Value::Null, Value::Null));
+    }
+    if status.is_success() && envelope["success"] == true {
+        let result = envelope
+            .get_mut("result")
+            .map(Value::take)
+            .unwrap_or(Value::Null);
+        let info = envelope
+            .get_mut("result_info")
+            .map(Value::take)
+            .unwrap_or(Value::Null);
+        return Ok((result, info));
+    }
+    let code = envelope["errors"][0]["code"].as_u64().unwrap_or_default();
+    let message = match code {
+        10042 => "R2 is not enabled for this Cloudflare account. Enable R2 in the Cloudflare dashboard, then run this again".to_owned(),
+        _ => format!("Cloudflare {path} returned {status} (code {code})"),
+    };
+    Err(match (status, code) {
+        (StatusCode::NOT_FOUND, 10007) => Error::not_found(message),
+        (StatusCode::TOO_MANY_REQUESTS, _) => Error::not_ready(message),
+        (StatusCode::CONFLICT | StatusCode::PRECONDITION_FAILED, _) => Error::conflict(message),
+        _ => Error::msg(message),
+    })
 }
 
 fn cache_prefix(path: &str) -> Option<(&str, bool)> {

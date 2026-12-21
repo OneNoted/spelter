@@ -337,8 +337,8 @@ impl LocalWorker {
         if let Some(queues) = queue_handlers(&deliveries) {
             vars.insert(QUEUES_VAR.to_owned(), queues);
         }
-        let (mut kv, mut d1, mut r2, mut producers, mut services) =
-            (vec![], vec![], vec![], vec![], vec![]);
+        let (mut kv, mut d1, mut r2, mut producers, mut services, mut objects) =
+            (vec![], vec![], vec![], vec![], vec![], vec![]);
         let mut stand_ins = StandIns::default();
         for (name, binding) in &bindings {
             match binding {
@@ -360,6 +360,16 @@ impl LocalWorker {
                 Binding::Service { service } => {
                     services.push(json!({"binding": name, "service": service}));
                 }
+                Binding::DurableObjectNamespace {
+                    class_name,
+                    script_name,
+                } => {
+                    let mut binding = json!({"name": name, "class_name": class_name});
+                    if let Some(script) = script_name {
+                        binding["script_name"] = json!(script);
+                    }
+                    objects.push(binding);
+                }
                 Binding::Ai {} => stand_ins.ai = Some(name.clone()),
                 Binding::AiSearch { .. } => stand_ins.searches.push(name.clone()),
                 Binding::Vectorize { .. } => stand_ins.indexes.push(name.clone()),
@@ -378,8 +388,14 @@ impl LocalWorker {
             })
             .collect::<Result<_>>()?;
         let module = std::path::absolute(props.module.path.join("index.js"))?;
-        let main = if stand_ins.is_empty() {
+        let imported = module.to_string_lossy().replace('\\', "/");
+        let main = if stand_ins.is_empty() && props.classes.is_empty() {
             Main::SelfContained(module)
+        } else if stand_ins.is_empty() {
+            Main::ImportsModule {
+                path: config.with_file_name("entry.js"),
+                source: crate::durable::main_module(&imported, &props.classes),
+            }
         } else {
             let path = fixtures_path()?;
             let fixtures = path
@@ -398,8 +414,10 @@ impl LocalWorker {
                         .unwrap_or("ai.fixtures.json".as_ref())
                         .to_string_lossy()
                 )?,
-                include_str!("local/ai.mjs")
-                    .replace("./handler.js", &module.to_string_lossy().replace('\\', "/"))
+                include_str!("local/ai.mjs").replace("./handler.js", &imported)
+            ) + &crate::durable::class_exports(
+                &serde_json::to_string(&imported)?,
+                &props.classes,
             );
             Main::ImportsModule {
                 path: config.with_file_name("entry.js"),
@@ -416,6 +434,12 @@ impl LocalWorker {
             "queues": {"producers": producers, "consumers": consumers},
             "services": services,
         });
+        if !objects.is_empty() {
+            document["durable_objects"] = json!({"bindings": objects});
+        }
+        if let Some(exports) = crate::durable::exports(props, None) {
+            document["exports"] = exports;
+        }
         main.configure(&mut document);
         if !props.crons.is_empty() {
             document["triggers"] = json!({"crons": props.crons});
@@ -660,6 +684,128 @@ mod tests {
         std::fs::remove_file(config(&changed)).unwrap();
         let repaired = deploy(5).await;
         assert_eq!(retries(&repaired), 5);
+    }
+
+    mod objects {
+        use crate::durable::{Object, Objects, On, State};
+        use crate::worker::{Request, Response, Worker};
+
+        pub struct Room;
+
+        impl Object for Room {
+            const CLASS: &'static str = "Room";
+            type Given = ChatDeps;
+            async fn start(_: State, _: &ChatDeps) -> spelter::Result<Self> {
+                Ok(Room)
+            }
+            async fn fetch(&self, _: &ChatDeps, _: Request) -> spelter::Result<Response> {
+                Ok(Response::ok(""))
+            }
+        }
+
+        #[allow(dead_code)]
+        #[derive(spelter::Bindings)]
+        pub struct ChatDeps {
+            rooms: Objects<Room>,
+        }
+
+        #[allow(dead_code)]
+        #[derive(spelter::Bindings)]
+        pub struct FrontDeps {
+            rooms: Objects<Room, On<Chat>>,
+        }
+
+        pub async fn chat(_: &ChatDeps, _: Request) -> spelter::Result<Response> {
+            Ok(Response::ok(""))
+        }
+
+        pub async fn front(_: &FrontDeps, _: Request) -> spelter::Result<Response> {
+            Ok(Response::ok(""))
+        }
+
+        #[allow(dead_code)]
+        #[derive(spelter::Bindings)]
+        pub struct AskDeps {
+            ai: crate::ai::Run,
+        }
+
+        pub async fn ask(_: &AskDeps, _: Request) -> spelter::Result<Response> {
+            Ok(Response::ok(""))
+        }
+
+        spelter::declare! {
+            pub Chat: Worker<ChatDeps> = Worker::new("Chat").handler(chat).hosts::<Room>();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_local_worker_exports_its_classes_and_binds_another_workers() {
+        use spelter::Bindings;
+        let dir = tempfile::tempdir().unwrap();
+        let module = dir.path().join("module");
+        std::fs::create_dir(&module).unwrap();
+        std::fs::write(module.join("index.js"), "export default {}").unwrap();
+        let mut wasm = b"\0asm\x01\0\0\0".to_vec();
+        for contract in [
+            &<objects::ChatDeps as Bindings<Worker>>::CONTRACT,
+            &<objects::FrontDeps as Bindings<Worker>>::CONTRACT,
+            &<objects::AskDeps as Bindings<Worker>>::CONTRACT,
+        ] {
+            wasm.extend_from_slice(&crate::build::evidence(contract)[8..]);
+        }
+        std::fs::write(module.join("index_bg.wasm"), wasm).unwrap();
+        let imported = std::path::absolute(module.join("index.js")).unwrap();
+        let module = Artifact::from_path(&module).unwrap();
+        let store = LocalState::new(dir.path().join("state"));
+        let app = Stack::new("inbox").program(move |cx| async move {
+            cx.add(Worker::new("Front").handler(objects::front));
+            cx.add(Worker::new("Ask").handler(objects::ask));
+            Ok(())
+        });
+        let deployment = super::ROOT
+            .scope(
+                dir.path().to_path_buf(),
+                crate::build::PREBUILT.scope(
+                    module,
+                    app.deploy_dev("dev", crate::Cloudflare::local(), &store),
+                ),
+            )
+            .await
+            .unwrap();
+        let workers = deployment.resources_of::<Worker<()>>().unwrap();
+        let config = |id: &str| -> serde_json::Value {
+            let path = workers[id].config.clone().unwrap();
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+        };
+        let chat = config("Chat");
+        assert_eq!(
+            chat["durable_objects"],
+            serde_json::json!({"bindings": [{"name": "ROOM", "class_name": "Room"}]})
+        );
+        assert_eq!(
+            chat["exports"],
+            serde_json::json!({"Room": {"type": "durable-object", "storage": "sqlite"}})
+        );
+        let main = std::fs::read_to_string(chat["main"].as_str().unwrap()).unwrap();
+        assert!(
+            main.contains("export const Room = durable(\"Room\");"),
+            "{main}"
+        );
+        let front = config("Front");
+        assert_eq!(
+            front["durable_objects"],
+            serde_json::json!({"bindings": [
+                {"name": "CHAT_ROOM", "class_name": "Room", "script_name": workers["Chat"].name}
+            ]})
+        );
+        assert!(front.get("exports").is_none() && front["no_bundle"] == true);
+        assert_eq!(front["main"], serde_json::json!(imported));
+        let ask = config("Ask");
+        assert!(ask.get("exports").is_none() && ask.get("durable_objects").is_none());
+        let main = std::fs::read_to_string(ask["main"].as_str().unwrap()).unwrap();
+        let imported = imported.to_string_lossy().replace('\\', "/");
+        let stand_in = include_str!("local/ai.mjs").replace("./handler.js", &imported);
+        assert!(main.ends_with(&stand_in), "{main}");
     }
 
     #[test]

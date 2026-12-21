@@ -106,6 +106,37 @@ impl Whose {
     }
 }
 
+/// The code of Cloudflare's refusal of a Worker's [exports](https://developers.cloudflare.com/durable-objects/reference/durable-objects-migrations/).
+const UNRECONCILED: u64 = 100402;
+
+/// Cloudflare's refusal of a Worker's exports in Spelter's words, with
+/// each script that still binds a class named by its ID when it is a
+/// Worker of this stack and stage.
+async fn unreconciled(
+    api: &super::api::Api,
+    account: &str,
+    identity: Identity<'_>,
+    errors: &[Value],
+) -> Result<Error> {
+    let mut said = Vec::new();
+    for (scenario, class, scripts) in crate::durable::reasons(errors) {
+        let (mut ours, mut theirs) = (Vec::new(), Vec::new());
+        for script in scripts {
+            match Whose::of(api, account, &script, identity).await? {
+                Whose::ThisStage(id) => ours.push(id),
+                _ => theirs.push(script),
+            }
+        }
+        said.push(crate::durable::unreconciled(
+            &scenario, &class, &ours, &theirs,
+        ));
+    }
+    if said.is_empty() {
+        said.push(format!("Cloudflare refused the Durable Object classes of this Worker and gave no reason (code {UNRECONCILED})"));
+    }
+    Ok(Error::conflict(said.join("; ")))
+}
+
 fn service(identity: Identity<'_>, account: &str) -> Service {
     Service {
         account_id: account.to_owned(),
@@ -124,7 +155,7 @@ pub(crate) fn service_name(name: &str, props: &WorkerProps) -> Option<String> {
 
 pub(crate) fn metadata(
     identity: Identity<'_>,
-    props: &WorkerProps,
+    (props, prior): (&WorkerProps, Option<&WorkerProps>),
     allow: Vec<Allow>,
     secrets: &Secrets,
 ) -> Result<Value> {
@@ -164,10 +195,16 @@ pub(crate) fn metadata(
         "bindings": all.into_values().collect::<Vec<_>>(),
     });
     super::limits_and_logs(&mut metadata, props.cpu_ms, props.subrequests, props.logs);
+    if let Some(exports) = crate::durable::exports(props, prior) {
+        metadata["exports"] = exports;
+    }
+    if !props.classes.is_empty() {
+        metadata["main_module"] = json!(crate::durable::MAIN);
+    }
     Ok(metadata)
 }
 
-fn modules(module: &Artifact) -> Result<Form> {
+fn modules(module: &Artifact, classes: &[String]) -> Result<Form> {
     let mut form = Form::new();
     for (path, bytes) in module.read_dir()? {
         let name = path
@@ -186,6 +223,14 @@ fn modules(module: &Artifact) -> Result<Form> {
         form = form.part(
             name.clone(),
             Part::bytes(bytes).file_name(name).mime_str(mime)?,
+        );
+    }
+    if !classes.is_empty() {
+        let main = crate::durable::main_module("./index.js", classes);
+        let part = Part::text(main).file_name(crate::durable::MAIN);
+        form = form.part(
+            crate::durable::MAIN,
+            part.mime_str("application/javascript+module")?,
         );
     }
     Ok(form)
@@ -252,7 +297,7 @@ impl Cloudflare {
     pub(crate) async fn worker_apply(
         &self,
         identity: Identity<'_>,
-        props: &WorkerProps,
+        (props, prior): (&WorkerProps, Option<&WorkerProps>),
         allow: Vec<Allow>,
         secrets: &Secrets,
         given_changed: bool,
@@ -262,20 +307,23 @@ impl Cloudflare {
         let account = self.account_id()?;
         let api = self.api().await?;
         let service = service(identity, &account);
-        let mut metadata = metadata(identity, props, allow, secrets)?;
+        let mut metadata = metadata(identity, (props, prior), allow, secrets)?;
         let digest = digest(&metadata, props);
         let (current, carried) = service.current(api, &may_write).await?;
         let (marked, retag) = service.tags(carried, tags(identity)?)?;
         metadata["tags"] = json!(marked);
         metadata["annotations"] = json!({"workers/message": format!("spelter:{digest}")});
         let upload = async || {
-            let form = modules(&props.module)?.part(
+            let form = modules(&props.module, &props.classes)?.part(
                 "metadata",
                 Part::text(with_secrets(metadata.clone(), secrets).to_string())
                     .mime_str("application/json")?,
             );
-            api.send::<Value>(api.request(Method::PUT, &service.path()).multipart(form))
-                .await
+            let request = api.request(Method::PUT, &service.path()).multipart(form);
+            match api.send_or_refused(request, UNRECONCILED).await? {
+                Ok(_) => Ok(()),
+                Err(errors) => Err(unreconciled(api, &account, identity, &errors).await?),
+            }
         };
         let stale = current
             .as_ref()

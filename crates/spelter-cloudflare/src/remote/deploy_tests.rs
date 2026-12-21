@@ -3294,3 +3294,438 @@ async fn a_bucket_exchanged_after_approval_is_neither_deleted_nor_adopted() {
         assert_eq!(state.buckets["files"].storage_class, "Standard");
     }
 }
+
+mod durable_objects {
+    use super::*;
+    use crate::durable::{Object, Objects, On, State};
+    use std::future::Future;
+
+    pub struct Room;
+    pub struct Hall;
+    pub struct Lobby;
+
+    impl Object for Lobby {
+        const CLASS: &'static str = "Lobby";
+        type Given = ChatDeps;
+        async fn start(_: State, _: &ChatDeps) -> spelter::Result<Self> {
+            Ok(Lobby)
+        }
+        async fn fetch(&self, _: &ChatDeps, _: Request) -> spelter::Result<Response> {
+            Ok(Response::ok("lobby"))
+        }
+    }
+
+    impl Object for Room {
+        const CLASS: &'static str = "Room";
+        type Given = ChatDeps;
+        async fn start(_: State, _: &ChatDeps) -> spelter::Result<Self> {
+            Ok(Room)
+        }
+        async fn fetch(&self, _: &ChatDeps, _: Request) -> spelter::Result<Response> {
+            Ok(Response::ok("room"))
+        }
+    }
+
+    impl Object for Hall {
+        const CLASS: &'static str = "Hall";
+        type Given = HallDeps;
+        async fn start(_: State, _: &HallDeps) -> spelter::Result<Self> {
+            Ok(Hall)
+        }
+        async fn fetch(&self, _: &HallDeps, _: Request) -> spelter::Result<Response> {
+            Ok(Response::ok("hall"))
+        }
+    }
+
+    #[allow(dead_code)]
+    #[derive(spelter::Bindings)]
+    pub struct ChatDeps {
+        rooms: Objects<Room>,
+    }
+
+    #[allow(dead_code)]
+    #[derive(spelter::Bindings)]
+    pub struct HallDeps {
+        halls: Objects<Hall>,
+    }
+
+    #[allow(dead_code)]
+    #[derive(spelter::Bindings)]
+    pub struct FrontDeps {
+        rooms: Objects<Room, On<Chat>>,
+    }
+
+    async fn chat(_: &ChatDeps, _: Request) -> spelter::Result<Response> {
+        Ok(Response::ok(""))
+    }
+
+    async fn hall(_: &HallDeps, _: Request) -> spelter::Result<Response> {
+        Ok(Response::ok(""))
+    }
+
+    async fn front(_: &FrontDeps, _: Request) -> spelter::Result<Response> {
+        Ok(Response::ok(""))
+    }
+
+    spelter::declare! {
+        pub Chat: Worker<ChatDeps> = Worker::new("Chat").handler(chat).hosts::<Room>();
+        pub Hub: Worker<ChatDeps> = Worker::new("Hub").handler(chat).hosts::<Room>().destroy();
+    }
+
+    #[allow(dead_code)]
+    #[derive(spelter::Bindings)]
+    pub struct LobbyDeps {
+        rooms: Objects<Room, On<Hub>>,
+    }
+
+    async fn lobby(_: &LobbyDeps, _: Request) -> spelter::Result<Response> {
+        Ok(Response::ok(""))
+    }
+
+    fn app(
+        server: &wiremock::MockServer,
+        state: &MemoryState,
+        program: impl Fn(Scope) + Send + Sync + 'static,
+    ) -> spelter::App {
+        let program = std::sync::Arc::new(program);
+        Stack::new("web")
+            .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+            .state(state.clone())
+            .program(move |cx| {
+                program(cx);
+                async { Ok(()) }
+            })
+    }
+
+    async fn built<T>(future: impl Future<Output = T>) -> T {
+        use spelter::Bindings;
+        static MODULE: std::sync::OnceLock<(tempfile::TempDir, Artifact)> =
+            std::sync::OnceLock::new();
+        let (_, module) = MODULE.get_or_init(|| {
+            let dir = module();
+            let mut wasm = b"\0asm\x01\0\0\0".to_vec();
+            for contract in [
+                &<ChatDeps as Bindings<Worker>>::CONTRACT,
+                &<HallDeps as Bindings<Worker>>::CONTRACT,
+                &<FrontDeps as Bindings<Worker>>::CONTRACT,
+                &<LobbyDeps as Bindings<Worker>>::CONTRACT,
+            ] {
+                wasm.extend_from_slice(&crate::build::evidence(contract)[8..]);
+            }
+            fs::write(dir.path().join("index_bg.wasm"), wasm).unwrap();
+            let artifact = Artifact::from_path(dir.path()).unwrap();
+            (dir, artifact)
+        });
+        crate::build::PREBUILT.scope(module.clone(), future).await
+    }
+
+    fn uploaded(account: &std::sync::Mutex<simulator::Account>, prefix: &str) -> serde_json::Value {
+        let account = account.lock().unwrap();
+        let (_, script) = (account.scripts.iter())
+            .find(|(name, _)| name.starts_with(prefix))
+            .unwrap();
+        script.metadata.clone()
+    }
+
+    fn namespaces(account: &std::sync::Mutex<simulator::Account>) -> Vec<(String, bool)> {
+        let account = account.lock().unwrap();
+        let namespaces = account.namespaces.values();
+        namespaces
+            .map(|n| (n.class.clone(), n.use_sqlite))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_class_is_hosted_by_its_worker_and_bound_from_another() {
+        let (server, account) = simulator::account().await;
+        let state = MemoryState::new();
+        let program = || {
+            app(&server, &state, |cx| {
+                cx.add(Worker::new("Front").handler(front));
+            })
+        };
+        let options = Options::stage("prod");
+        let plan = built(program().plan(&options)).await.unwrap();
+        assert!(
+            plan.to_string()
+                .contains("\n    makes the Durable Object class Room, stored in SQLite\n"),
+            "{plan}"
+        );
+        built(program().deploy(&options)).await.unwrap();
+
+        let chat = uploaded(&account, "web-chat-prod-");
+        assert_eq!(chat["main_module"], "spelter.mjs");
+        assert_eq!(
+            chat["exports"],
+            serde_json::json!({"Room": {"type": "durable-object", "storage": "sqlite"}})
+        );
+        let own = (chat["bindings"].as_array().unwrap().iter())
+            .find(|binding| binding["name"] == "ROOM")
+            .unwrap();
+        assert_eq!(
+            own,
+            &serde_json::json!({"name": "ROOM", "type": "durable_object_namespace", "class_name": "Room"})
+        );
+        let script = {
+            let account = account.lock().unwrap();
+            let mut names = account.scripts.keys();
+            names
+                .find(|name| name.starts_with("web-chat-prod-"))
+                .unwrap()
+                .clone()
+        };
+        let front = uploaded(&account, "web-front-prod-");
+        assert!(front.get("exports").is_none() && front["main_module"] == "index.js");
+        let bound = (front["bindings"].as_array().unwrap().iter())
+            .find(|binding| binding["name"] == "CHAT_ROOM")
+            .unwrap();
+        assert_eq!(
+            bound,
+            &serde_json::json!({"name": "CHAT_ROOM", "type": "durable_object_namespace", "class_name": "Room", "script_name": script})
+        );
+        assert_eq!(namespaces(&account), [("Room".to_owned(), true)]);
+        let modules = account.lock().unwrap().scripts[&script].modules.clone();
+        assert!(modules.contains(&"spelter.mjs".to_owned()), "{modules:?}");
+        assert!(built(program().plan(&options)).await.unwrap().is_noop());
+    }
+
+    #[tokio::test]
+    async fn a_renamed_class_keeps_its_namespace() {
+        let (server, account) = simulator::account().await;
+        let state = MemoryState::new();
+        let options = Options::stage("prod");
+        built(
+            app(&server, &state, |cx| {
+                cx.resolve::<Chat>();
+            })
+            .deploy(&options),
+        )
+        .await
+        .unwrap();
+        let before = account.lock().unwrap().namespaces.clone();
+        let renamed = || {
+            app(&server, &state, |cx| {
+                let chat = Worker::new("Chat").handler(hall).hosts::<Hall>();
+                cx.add(chat.class_renamed_from("Room"));
+            })
+        };
+        let plan = built(renamed().plan(&options)).await.unwrap();
+        let text = plan.to_string();
+        assert!(
+            text.contains(
+                "\n    renames the Durable Object class Room to Hall; its objects and their storage stay\n"
+            ) && !text.contains("deletes"),
+            "{plan}"
+        );
+        built(renamed().deploy(&options)).await.unwrap();
+        assert_eq!(
+            uploaded(&account, "web-chat-prod-")["exports"],
+            serde_json::json!({
+                "Hall": {"type": "durable-object", "storage": "sqlite"},
+                "Room": {"type": "durable-object", "state": "renamed", "renamed_to": "Hall"}
+            })
+        );
+        let after = account.lock().unwrap().namespaces.clone();
+        assert_eq!(
+            after.keys().collect::<Vec<_>>(),
+            before.keys().collect::<Vec<_>>()
+        );
+        assert_eq!(namespaces(&account), [("Hall".to_owned(), true)]);
+        assert!(built(renamed().plan(&options)).await.unwrap().is_noop());
+    }
+
+    #[tokio::test]
+    async fn a_class_renamed_into_one_the_worker_has_is_refused_and_one_from_nothing_is_made() {
+        let (server, account) = simulator::account().await;
+        let state = MemoryState::new();
+        let options = Options::stage("prod");
+        let fresh = || {
+            app(&server, &state, |cx| {
+                let chat = Worker::new("Chat").handler(chat).hosts::<Room>();
+                cx.add(chat.hosts::<Lobby>().class_renamed_from("Gone"));
+            })
+        };
+        let plan = built(fresh().plan(&options)).await.unwrap();
+        let made = "\n    makes the Durable Object class Lobby, stored in SQLite\n";
+        assert!(plan.to_string().contains(made), "{plan}");
+        built(fresh().deploy(&options)).await.unwrap();
+        assert_eq!(
+            uploaded(&account, "web-chat-prod-")["exports"],
+            serde_json::json!({
+                "Lobby": {"type": "durable-object", "storage": "sqlite"},
+                "Room": {"type": "durable-object", "storage": "sqlite"}
+            })
+        );
+        let before = account.lock().unwrap().writes.len();
+        let occupied = app(&server, &state, |cx| {
+            let chat = Worker::new("Chat").handler(chat).hosts::<Room>();
+            cx.add(chat.class_renamed_from("Lobby").destroy());
+        });
+        let refused = built(occupied.plan(&options))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains("the Durable Object class Room cannot take the objects of Lobby, since this Worker already has a class Room with objects of its own: rename Lobby to a class the Worker does not have, or drop .class_renamed_from(\"Lobby\") to delete Lobby"),
+            "{refused}"
+        );
+        assert_eq!(account.lock().unwrap().writes.len(), before);
+    }
+
+    #[tokio::test]
+    async fn a_class_or_its_worker_goes_with_its_storage_only_on_the_programs_word() {
+        let storage = "the storage of every object of the Durable Object class Room";
+        for whole in [false, true] {
+            let (server, account) = simulator::account().await;
+            let state = MemoryState::new();
+            let options = Options::stage("prod");
+            let program = move |hosted: bool, destroy: bool| {
+                app(&server, &state, move |cx| {
+                    if hosted {
+                        let worker = Worker::new("Chat").handler(chat).hosts::<Room>();
+                        cx.add(if destroy { worker.destroy() } else { worker });
+                    } else if !whole {
+                        let worker = Worker::new("Chat").handler(super::serve);
+                        cx.add(if destroy { worker.destroy() } else { worker });
+                    }
+                })
+            };
+            built(program(true, false).deploy(&options)).await.unwrap();
+            let before = account.lock().unwrap().writes.len();
+            let refused = built(program(false, false).deploy(&options))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                refused.contains(storage) && refused.contains(".destroy()"),
+                "{refused}"
+            );
+            assert_eq!(account.lock().unwrap().writes.len(), before);
+            assert_eq!(namespaces(&account).len(), 1);
+            if whole {
+                built(program(true, true).deploy(&options)).await.unwrap();
+            }
+            let plan = built(program(false, true).plan(&options)).await.unwrap();
+            let text = plan.to_string();
+            let removed =
+                "deletes the Durable Object class Room and the storage of all its objects";
+            assert!(
+                text.contains(&format!(
+                    "also deletes what could not be looked into: {storage}"
+                )) && (whole || text.contains(removed)),
+                "{plan}"
+            );
+            built(program(false, true).deploy(&options)).await.unwrap();
+            assert!(namespaces(&account).is_empty());
+            let account = account.lock().unwrap();
+            assert!(
+                (account.reads.iter()).all(|read| !read.contains("durable_objects")),
+                "{:?}",
+                account.reads
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_class_another_worker_still_binds_is_refused_in_words_that_say_what_to_do() {
+        let (server, account) = simulator::account().await;
+        let state = MemoryState::new();
+        let options = Options::stage("prod");
+        let program = move |binder: bool, room: bool| {
+            app(&server, &state, move |cx| {
+                if room {
+                    cx.resolve::<Hub>();
+                } else {
+                    cx.add(Worker::new("Hub").handler(super::serve).destroy());
+                }
+                if binder {
+                    cx.add(Worker::new("Front").handler(lobby));
+                }
+            })
+        };
+        built(program(true, true).deploy(&options)).await.unwrap();
+        let ours = "Cloudflare keeps the Durable Object class Room, which the Worker Front of this stack and stage still binds. When this deploy drops that binding, deploy again once it has landed, which finishes the removal; when it deletes Front, keep hosting Room until a deploy has deleted Front, since a deploy that fails deletes nothing";
+        for _ in 0..2 {
+            let refused = built(program(false, false).deploy(&options)).await;
+            let refused = refused.unwrap_err().to_string();
+            assert!(refused.contains(ours), "{refused}");
+        }
+        built(program(false, true).deploy(&options)).await.unwrap();
+        let outsider = simulator::Script {
+            metadata: serde_json::json!({"bindings": [{
+                "name": "ROOM", "type": "durable_object_namespace", "class_name": "Room",
+                "script_name": uploaded_name(&account, "web-hub-prod-"),
+            }]}),
+            ..Default::default()
+        };
+        (account.lock().unwrap().scripts).insert("outsider".into(), outsider);
+        let refused = built(program(false, false).deploy(&options)).await;
+        let theirs = "Cloudflare keeps the Durable Object class Room, which the Worker outsider, outside this stack and stage, still binds: remove that binding, then deploy again";
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains(theirs), "{refused}");
+        account.lock().unwrap().scripts.remove("outsider");
+        built(program(false, false).deploy(&options)).await.unwrap();
+        assert!(namespaces(&account).is_empty());
+    }
+
+    fn uploaded_name(account: &std::sync::Mutex<simulator::Account>, prefix: &str) -> String {
+        let account = account.lock().unwrap();
+        let mut names = account.scripts.keys();
+        names.find(|name| name.starts_with(prefix)).unwrap().clone()
+    }
+
+    #[tokio::test]
+    async fn a_worker_reaches_only_classes_that_are_hosted_where_it_says() {
+        let (server, _account) = simulator::account().await;
+        let options = Options::stage("prod");
+        let refusals = [
+            (
+                app(&server, &MemoryState::new(), |cx| {
+                    cx.add(Worker::new("Chat").handler(chat));
+                }),
+                "the binding ROOM reaches the Durable Object class Room, which this Worker does not host",
+            ),
+            (
+                app(&server, &MemoryState::new(), |cx| {
+                    cx.add(Worker::new("Lobby").handler(chat).hosts::<Room>());
+                    cx.add(Worker::new("Front").handler(front));
+                    cx.add(Worker::new("Chat").handler(super::serve));
+                }),
+                "the binding CHAT_ROOM reaches the Durable Object class Room of the Worker Chat, which does not host it",
+            ),
+            (
+                app(&server, &MemoryState::new(), |cx| {
+                    let chat = Worker::new("Chat").handler(chat).hosts::<Room>();
+                    cx.add(chat.class_renamed_from("Front/Room"));
+                }),
+                "moving a Durable Object class between Workers is not supported yet",
+            ),
+            (
+                app(&server, &MemoryState::new(), |cx| {
+                    let chat = Worker::new("Chat").handler(super::serve);
+                    cx.add(chat.class_renamed_from("Room"));
+                }),
+                "class_renamed_from(\"Room\") follows the .hosts() of the class that was Room",
+            ),
+            (
+                app(&server, &MemoryState::new(), |cx| {
+                    let chat = Worker::new("Chat").handler(chat).hosts::<Room>();
+                    let chat = chat.class_renamed_from("Old").hosts::<Lobby>();
+                    cx.add(chat.class_renamed_from("Old"));
+                }),
+                "the Durable Object classes Room and Lobby are both renamed from Old, and only one can keep its objects: keep .class_renamed_from(\"Old\") on one of them",
+            ),
+            (
+                app(&server, &MemoryState::new(), |cx| {
+                    let chat = Worker::new("Chat").handler(chat).hosts::<Room>();
+                    cx.add(chat.class_renamed_from("Old").class_renamed_from("Older"));
+                }),
+                "the Durable Object class Room is renamed from both Old and Older, and a class keeps the objects of one: keep one .class_renamed_from() after its .hosts()",
+            ),
+        ];
+        for (app, says) in refusals {
+            let refused = built(app.plan(&options)).await.unwrap_err().to_string();
+            assert!(refused.contains(says), "{refused}");
+        }
+    }
+}

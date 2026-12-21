@@ -262,19 +262,22 @@ private def binding (name kind : String) (values : List String) : Statement :=
 
 private def remote (name : String) (j : Json) : Read Statement := do
   let kind ← string j "type"
-  let keys ← match kind with
-    | "ai" => pure []
-    | "ai_search" => pure ["instance_name"]
-    | "vectorize" => pure ["index_name"]
-    | "d1" => pure ["id"]
-    | "kv_namespace" => pure ["namespace_id"]
-    | "r2_bucket" => pure ["bucket_name"]
-    | "queue" => pure ["queue_name"]
-    | "service" => pure ["service"]
-    | "secrets_store_secret" => pure ["store_id", "secret_name"]
-    | _ => throw s!"unsupported Worker binding {repr kind}"
-  fields j ("type" :: keys)
-  return binding name kind (← keys.mapM (string j))
+  let keys := match kind with
+    | "ai" => some []
+    | "ai_search" => some ["instance_name"]
+    | "vectorize" => some ["index_name"]
+    | "d1" => some ["id"]
+    | "kv_namespace" => some ["namespace_id"]
+    | "r2_bucket" => some ["bucket_name"]
+    | "queue" => some ["queue_name"]
+    | "service" => some ["service"]
+    | "secrets_store_secret" => some ["store_id", "secret_name"]
+    | _ => none
+  if let some keys := keys then
+    fields j ("type" :: keys)
+    return binding name kind (← keys.mapM (string j))
+  let named := (← j.getObj?).toList.filter (·.1 != "type")
+  return binding name kind (← named.mapM fun (key, value) => do return [key, ← value.getStr?]).flatten
 
 def additional (kind : String) (j : Json) : Read (List Statement) := do
   let mut result := []

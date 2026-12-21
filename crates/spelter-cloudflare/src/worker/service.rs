@@ -72,7 +72,8 @@ fn absolute(mut request: Request) -> Request {
     request
 }
 
-enum Target {
+/// Where a request through a service binding or a Durable Object stub goes.
+pub(crate) enum Target {
     Live(::worker::Fetcher),
     #[cfg(all(feature = "testing", not(spelter_function)))]
     Answering(
@@ -131,9 +132,20 @@ impl<W> Service<W> {
         F: Fn(Request) -> Fut + 'static,
         Fut: std::future::Future<Output = spelter::Result<Response>> + 'static,
     {
+        // workers-rs hides the handler error behind a generic 500 with no content type.
+        // https://github.com/cloudflare/workers-rs/blob/fcc2fae203cf6d3f9f1e074713772cfafc9793e5/worker-macros/src/event.rs#L109-L113
+        // https://github.com/cloudflare/workers-rs/blob/fcc2fae203cf6d3f9f1e074713772cfafc9793e5/worker/src/response.rs#L119-L129
         Service {
             target: Target::Answering(std::sync::Arc::new(move |request| {
-                Box::pin(answer(request))
+                let answered = answer(request);
+                Box::pin(async move {
+                    Ok(answered.await.unwrap_or_else(|_| {
+                        Response::new(
+                            http::StatusCode::INTERNAL_SERVER_ERROR,
+                            "INTERNAL SERVER ERROR",
+                        )
+                    }))
+                })
             })),
             worker: PhantomData,
         }
@@ -142,8 +154,14 @@ impl<W> Service<W> {
     /// Send a request to the Worker and return its response. A request
     /// that names a path alone goes to that path at [`SERVICE_ORIGIN`].
     pub async fn fetch(&self, request: Request) -> spelter::Result<Response> {
+        self.target.fetch(request).await
+    }
+}
+
+impl Target {
+    pub(crate) async fn fetch(&self, request: Request) -> spelter::Result<Response> {
         let request = absolute(request);
-        match &self.target {
+        match self {
             Target::Live(fetcher) => {
                 let response = fetcher
                     .fetch_request(request.into_inner())
@@ -151,9 +169,6 @@ impl<W> Service<W> {
                     .map_err(crate::refusal::worker)?;
                 Ok(Response::from(response.map(Body::stream)))
             }
-            // workers-rs hides the handler error behind a generic 500 with no content type.
-            // https://github.com/cloudflare/workers-rs/blob/fcc2fae203cf6d3f9f1e074713772cfafc9793e5/worker-macros/src/event.rs#L109-L113
-            // https://github.com/cloudflare/workers-rs/blob/fcc2fae203cf6d3f9f1e074713772cfafc9793e5/worker/src/response.rs#L119-L129
             #[cfg(all(feature = "testing", not(spelter_function)))]
             Target::Answering(answer) => {
                 use http_body::Body as _;
@@ -165,12 +180,7 @@ impl<W> Service<W> {
                         "Request with a GET or HEAD method cannot have a body.",
                     ));
                 }
-                let mut response = answer(request).await.unwrap_or_else(|_| {
-                    Response::new(
-                        http::StatusCode::INTERNAL_SERVER_ERROR,
-                        "INTERNAL SERVER ERROR",
-                    )
-                });
+                let mut response = answer(request).await?;
                 if head {
                     *response.body_mut() = Body::empty();
                 }

@@ -58,6 +58,7 @@ pub use ::worker::Env;
 #[cfg(target_arch = "wasm32")]
 #[doc(hidden)]
 pub use ::worker::js_sys;
+pub(crate) use service::Target;
 pub use service::{SERVICE_ORIGIN, Service};
 
 use crate::binding::Allow;
@@ -82,6 +83,7 @@ pub struct Handlers<B> {
     pub(crate) fetch: Option<Respond<B, Request, Response>>,
     pub(crate) queues: Vec<(String, Respond<B, Delivered, ()>)>,
     pub(crate) scheduled: Option<Respond<B, Tick, ()>>,
+    pub(crate) classes: Vec<(String, crate::durable::Start<B>)>,
 }
 
 impl<B> Default for Handlers<B> {
@@ -90,6 +92,7 @@ impl<B> Default for Handlers<B> {
             fetch: None,
             queues: Vec::new(),
             scheduled: None,
+            classes: Vec::new(),
         }
     }
 }
@@ -100,6 +103,7 @@ impl<B> Clone for Handlers<B> {
             fetch: self.fetch.clone(),
             queues: self.queues.clone(),
             scheduled: self.scheduled.clone(),
+            classes: self.classes.clone(),
         }
     }
 }
@@ -119,6 +123,7 @@ pub struct Worker<B = NoHandler> {
     crons: Vec<String>,
     domains: Vec<String>,
     pub(crate) consumes: Vec<Consumption>,
+    renamed: Vec<(Option<String>, String)>,
     #[cfg_attr(not(all(target_arch = "wasm32", spelter_function)), allow(dead_code))]
     wiring: Arc<std::sync::OnceLock<spelter::Result<spelter::Wired>>>,
 }
@@ -173,6 +178,7 @@ impl Worker {
                 crons: Vec::new(),
                 domains: Vec::new(),
                 consumes: Vec::new(),
+                renamed: Vec::new(),
                 wiring: Arc::default(),
             },
             slots: PhantomData,
@@ -384,6 +390,36 @@ impl<B: 'static, F, Q, S> Draft<B, F, Q, S> {
         self.worker.declaration.set::<bool>("logs", enabled);
         self
     }
+
+    /// Host the Durable Object class `C`: Cloudflare runs its objects in
+    /// this Worker, given what the Worker is given. The plan shows the
+    /// class; see [`durable`](crate::durable).
+    pub fn hosts<C: crate::durable::Object<Given = B>>(mut self) -> Self {
+        let start = crate::durable::start::<C>();
+        self.worker
+            .handlers
+            .classes
+            .push((C::CLASS.to_owned(), start));
+        let classes = self.worker.classes();
+        self.worker
+            .declaration
+            .set::<Vec<String>>("classes", classes);
+        self
+    }
+
+    /// The class hosted last was this Worker's class `previous` until now.
+    /// Cloudflare renames it, and its objects keep their storage.
+    pub fn class_renamed_from(mut self, previous: &str) -> Self {
+        let class = self.worker.handlers.classes.last().map(|(class, _)| class);
+        let renamed = (class.cloned(), previous.to_owned());
+        self.worker.renamed.push(renamed);
+        let renamed: std::collections::BTreeMap<String, String> = (self.worker.renamed.iter())
+            .filter_map(|(class, previous)| Some((class.clone()?, previous.clone())))
+            .collect();
+        (self.worker.declaration)
+            .set::<std::collections::BTreeMap<String, String>>("renamed_classes", renamed);
+        self
+    }
 }
 
 /// What every resource declaration accepts, on a Worker whose handlers
@@ -558,6 +594,11 @@ where
 }
 
 impl<B> Worker<B> {
+    fn classes(&self) -> Vec<String> {
+        let classes = self.handlers.classes.iter();
+        classes.map(|(class, _)| class.clone()).collect()
+    }
+
     fn events(&self) -> Vec<String> {
         [
             ("fetch", self.handlers.fetch.is_some()),
@@ -620,6 +661,13 @@ pub struct WorkerProps {
     pub logs: Option<bool>,
     pub cpu_ms: Option<u32>,
     pub subrequests: Option<u32>,
+    /// The Durable Object classes the Worker hosts.
+    #[serde(default)]
+    pub classes: Vec<String>,
+    /// A hosted class that this Worker hosted under another name before:
+    /// its name, to that one.
+    #[serde(default)]
+    pub renamed_classes: std::collections::BTreeMap<String, String>,
 }
 
 pub(crate) const TYPE: &str = "Cloudflare.Worker";
@@ -652,7 +700,26 @@ where
     fn given(&self, cx: &Scope) -> spelter::Result<Given> {
         let handler = Given::of::<Worker, B>(cx)?;
         #[cfg(not(spelter_function))]
-        crate::binding::check_known(&handler.known_allow())?;
+        {
+            let known = handler.known_allow();
+            crate::binding::check_known(&known)?;
+            let classes = self.classes();
+            if let Some(refusal) = crate::durable::invalid(&classes, &self.renamed) {
+                return Err(spelter::Error::invalid(refusal));
+            }
+            for statement in known.values().flatten() {
+                let class = statement["class_name"].as_str();
+                if statement["type"] == "durable_object_namespace"
+                    && statement.get("script_name").is_none()
+                    && let Some(class) = class.filter(|class| !classes.iter().any(|c| c == class))
+                {
+                    return Err(spelter::Error::invalid(format!(
+                        "the binding {} reaches the Durable Object class {class}, which this Worker does not host; host it with .hosts(), or bind it with durable::On<W> from the Worker that does",
+                        statement["name"].as_str().unwrap_or_default()
+                    )));
+                }
+            }
+        }
         let mut deliveries = Given::default();
         for (index, consumption) in self.consumes.iter().enumerate() {
             if let Some(other) = self.consumes[..index]
@@ -732,6 +799,7 @@ impl<B> Clone for Worker<B> {
             crons: self.crons.clone(),
             domains: self.domains.clone(),
             consumes: self.consumes.clone(),
+            renamed: self.renamed.clone(),
             wiring: self.wiring.clone(),
         }
     }

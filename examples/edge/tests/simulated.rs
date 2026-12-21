@@ -104,6 +104,7 @@ async fn the_edge_stack_deploys_both_workers_and_what_they_are_given() {
                 ("SPELTER_FUNCTION", "plain_text"),
                 ("SPELTER_QUEUES", "plain_text"),
                 ("SPELTER_STAGE", "plain_text"),
+                ("VISITS", "durable_object_namespace"),
                 ("WRITE_TOKEN", "secret_text"),
             ]
         );

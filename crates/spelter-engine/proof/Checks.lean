@@ -236,5 +236,19 @@ def worker := provider "Cloudflare.WorkerScript" r#"{"resources":{"DB":{"type":"
 #guard worker.mayDo "App" .bind (.worker "AI" "ai" [])
 #guard !(worker.mayDo "App" .bind (.worker "DB" "d1" ["def"]))
 #guard !(worker.mayDo "App" .bind (.worker "DB" "service" ["abc"]))
+def secret := provider "Cloudflare.WorkerScript" r#"{"resources":{"PW":{"type":"secrets_store_secret","secret_name":"pw","store_id":"store1"}}}"#
+#guard secret.mayDo "App" .bind (.worker "PW" "secrets_store_secret" ["store1", "pw"])
+#guard !(secret.mayDo "App" .bind (.worker "PW" "secrets_store_secret" ["pw", "store1"]))
+#guard !(known (provider "Cloudflare.WorkerScript" r#"{"resources":{"DB":{"type":"d1"}}}"#))
+#guard !(known (provider "Cloudflare.WorkerScript" r#"{"resources":{"DB":{"type":"d1","id":"abc","name":"db"}}}"#))
+def classes := provider "Cloudflare.WorkerScript" r#"{"resources":{"ROOM":{"type":"durable_object_namespace","script_name":"chat","class_name":"Room"}}}"#
+#guard classes.mayDo "App" .bind (.worker "ROOM" "durable_object_namespace" ["class_name", "Room", "script_name", "chat"])
+#guard !(classes.mayDo "App" .bind (.worker "ROOM" "durable_object_namespace" ["class_name", "Room"]))
+def ownClass := provider "Cloudflare.WorkerScript" r#"{"resources":{"ROOM":{"type":"durable_object_namespace","class_name":"Room"}}}"#
+#guard ownClass.mayDo "App" .bind (.worker "ROOM" "durable_object_namespace" ["class_name", "Room"])
+#guard !(ownClass.mayDo "App" .bind (.worker "ROOM" "durable_object_namespace" ["class_name", "Room", "script_name", "chat"]))
+def environment := provider "Cloudflare.WorkerScript" r#"{"resources":{"ROOM":{"type":"durable_object_namespace","class_name":"Room","environment":"chat"}}}"#
+#guard !(environment.mayDo "App" .bind (.worker "ROOM" "durable_object_namespace" ["class_name", "Room", "script_name", "chat"]))
+#guard !(known (provider "Cloudflare.WorkerScript" r#"{"resources":{"ROOM":{"type":"durable_object_namespace","class_name":"Room","sqlite":true}}}"#))
 
 end Statements

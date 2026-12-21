@@ -77,7 +77,9 @@ false. `stack.confined p a none` is the same with no log group allowed.
   are unknown. Service discovery by itself gives no API or key permission.
 * Use `.bind` and `.worker "DB" "d1" ["database-id"]` for Worker bindings.
   Remote targets are the reported identifiers, including a store ID and
-  secret name for Secrets Store, or an empty list for AI. Local resources
+  secret name for Secrets Store, or an empty list for AI. Any other kind
+  lists each field's name followed by its value, in field-name order:
+  `["class_name", "Room", "script_name", "chat"]`. Local resources
   use binding names because the report omits generated IDs. Local service
   links retain their target names. Worker reports omit permissions internal
   to bound services and the account's effective policy. The binding check

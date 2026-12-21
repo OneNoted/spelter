@@ -17,6 +17,14 @@ use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::any};
 
 pub const ACCOUNT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
+/// A Durable Object namespace: the objects of one class of one script.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ObjectNamespace {
+    pub script: String,
+    pub class: String,
+    pub use_sqlite: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Kv {
     pub title: String,
@@ -128,6 +136,8 @@ pub struct Account {
     pub writes: Vec<String>,
     /// Every read, as its path.
     pub reads: Vec<String>,
+    /// Durable Object namespaces, by ID.
+    pub namespaces: BTreeMap<String, ObjectNamespace>,
     next: u64,
 }
 
@@ -188,7 +198,90 @@ pub fn created_at(n: u64) -> String {
     )
 }
 
+/// A refusal of an upload's exports, with the details Cloudflare gives
+/// for the class, among them the [scripts that still bind it](https://developers.cloudflare.com/durable-objects/reference/durable-objects-migrations/).
+fn unreconciled(scenario: &str, class: &str, scripts: Vec<String>) -> ResponseTemplate {
+    let detail = json!({"scenario": scenario, "class": class, "message": "simulated", "referencing_scripts": scripts});
+    ResponseTemplate::new(400).set_body_json(json!({
+        "success": false, "messages": [], "result": null,
+        "errors": [{"code": 100402, "message": "simulated", "meta": {"details": [detail]}}],
+    }))
+}
+
 impl Account {
+    /// Applies an upload's [exports](https://developers.cloudflare.com/durable-objects/reference/durable-objects-migrations/#the-declarative-exports-field)
+    /// to the script's namespaces as Cloudflare did when checked live:
+    /// a tombstone without its type is refused with 100404; a provisioned
+    /// class the upload leaves out, a live class not in its code, or a
+    /// deleted class another script binds, with 100402.
+    fn reconcile(&mut self, script: &str, exports: &Value, code: &str) -> Option<ResponseTemplate> {
+        let entries = exports.as_object().cloned().unwrap_or_default();
+        if entries.values().any(|entry| entry.get("type").is_none()) {
+            return Some(fail(400, 100404));
+        }
+        let in_code: Vec<&str> = (code.split("export const ").skip(1))
+            .filter_map(|rest| Some(rest.split_once(" = durable(")?.0))
+            .collect();
+        let mut namespaces = self.namespaces.clone();
+        let mine: Vec<(String, String)> = (namespaces.iter())
+            .filter(|(_, namespace)| namespace.script == script)
+            .map(|(id, namespace)| (id.clone(), namespace.class.clone()))
+            .collect();
+        for (id, class) in mine {
+            let Some(entry) = entries.get(&class) else {
+                let missing = match in_code.contains(&class.as_str()) {
+                    true => "provisioned_class_missing_from_config",
+                    false => "orphaned_provisioned_namespace",
+                };
+                return Some(unreconciled(missing, &class, vec![]));
+            };
+            match entry["state"].as_str() {
+                Some("deleted") => {
+                    let binds = |b: &Value| b["class_name"] == class && b["script_name"] == script;
+                    let binders: Vec<String> = (self.scripts.iter())
+                        .filter(|(_, other)| {
+                            let bindings = other.metadata["bindings"].as_array();
+                            bindings.into_iter().flatten().any(binds)
+                        })
+                        .map(|(name, _)| name.clone())
+                        .collect();
+                    if !binders.is_empty() {
+                        let blocked = "tombstone_delete_blocked_by_external_bindings";
+                        return Some(unreconciled(blocked, &class, binders));
+                    }
+                    namespaces.remove(&id);
+                }
+                Some("renamed") => {
+                    let to = entry["renamed_to"].as_str().unwrap_or_default();
+                    namespaces.get_mut(&id).unwrap().class = to.to_owned();
+                }
+                _ if !in_code.contains(&class.as_str()) => {
+                    return Some(unreconciled("config_export_not_in_code", &class, vec![]));
+                }
+                _ => {}
+            }
+        }
+        for (class, entry) in &entries {
+            let live = entry["state"]
+                .as_str()
+                .is_none_or(|state| state == "created");
+            let made = |n: &ObjectNamespace| n.script == script && n.class == *class;
+            if live && !namespaces.values().any(made) {
+                if !in_code.contains(&class.as_str()) {
+                    return Some(unreconciled("config_export_not_in_code", class, vec![]));
+                }
+                let namespace = ObjectNamespace {
+                    script: script.to_owned(),
+                    class: class.clone(),
+                    use_sqlite: entry["storage"] == "sqlite",
+                };
+                namespaces.insert(self.id(32), namespace);
+            }
+        }
+        self.namespaces = namespaces;
+        None
+    }
+
     fn id(&mut self, width: usize) -> String {
         self.next += 1;
         format!("{:0width$x}", self.next)
@@ -642,6 +735,9 @@ impl Account {
                     .filter(|name| *name != "metadata")
                     .map(str::to_owned)
                     .collect();
+                if let Some(refused) = self.reconcile(name, &metadata["exports"], &text) {
+                    return refused;
+                }
                 let script = self.scripts.entry(name.to_string()).or_default();
                 let kept: Vec<Value> = script.metadata["bindings"]
                     .as_array()
@@ -756,6 +852,7 @@ impl Account {
                 if called && !force {
                     return fail(400, 10064);
                 }
+                self.namespaces.retain(|_, namespace| namespace.script != *name);
                 match self.scripts.remove(*name) {
                     Some(_) => ok(Value::Null),
                     None => fail(404, 10007),

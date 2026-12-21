@@ -116,6 +116,7 @@ fn kind(binding: &Binding, label: &str) -> String {
         Binding::Queue { .. } => "Queue",
         Binding::Service { .. } => "Service",
         Binding::SecretsStoreSecret { .. } => "Secret",
+        Binding::DurableObjectNamespace { .. } => "Objects",
     }
     .to_owned()
 }
