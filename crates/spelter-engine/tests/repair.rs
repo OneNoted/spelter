@@ -629,7 +629,7 @@ fn a_computed_input_whose_source_comes_back_different_is_left_to_a_deploy() {
 }
 
 #[test]
-fn a_repair_sends_null_for_a_secret_sealed_under_the_first_scheme() {
+fn a_secret_sealed_under_the_first_scheme_is_refused_before_any_write() {
     let world = World::keyed();
     world.secret("TOKEN", "never-print");
     let app = document(json!([widget(
@@ -661,13 +661,19 @@ fn a_repair_sends_null_for_a_secret_sealed_under_the_first_scheme() {
     resize(&world, "main", 8);
     world.cloud.clear_log();
 
-    let report = repair(&world).unwrap();
-    assert_eq!(report.resources["Main"], Drift::Repaired);
-    assert_eq!(world.cloud.log(), ["rotate Main", "update Main"]);
-    assert_eq!(world.cloud.get("main").unwrap().token, None);
+    let before = snapshot(&world);
+
+    let error = repair(&world).unwrap_err().to_string();
+    assert!(
+        error.contains("Main requires a secret that state only fingerprints"),
+        "{error}"
+    );
+    assert!(!error.contains("never-print"));
+    assert_eq!(snapshot(&world), before);
+    assert!(world.cloud.log().is_empty(), "{:?}", world.cloud.log());
     assert_eq!(
-        world.row("Main").unwrap().current().secret_inputs(),
-        row.current().secret_inputs()
+        world.cloud.get("main").unwrap().token.as_deref(),
+        Some("never-print")
     );
 }
 

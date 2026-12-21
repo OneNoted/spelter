@@ -7,7 +7,7 @@ use serde_json::Value;
 use spelter_core::{
     ACTION, BoxFuture, Call, Data, Document, Error, ErrorKind, Exemption, Expr, Hidden, Hole,
     Identity, InputLink, Inputs, Observe, Partial, Program, Ref, Resource, Result, ResultExt, Row,
-    Seal, SecretRef, Status, Tree, Verdict,
+    SecretRef, Status, Tree, Verdict,
 };
 
 use crate::Engine;
@@ -98,17 +98,25 @@ fn classify(row: &Row, standing: &Standing) -> Drift {
     }
 }
 
-pub(crate) fn recover<L>(
-    inputs: &Inputs<Seal>,
+/// The inputs `current` recorded, where state holds every value. A secret
+/// is held only as a fingerprint, and one sealed under the first scheme
+/// reads back as null, so a generation that records a secret use is
+/// refused even where its inputs show none.
+fn recover(
+    current: &spelter_core::Generation,
     id: &str,
     advise: fn(&crate::Advice) -> String,
-) -> Result<Inputs<L>> {
-    inputs.try_map(&mut |_| {
-        Err(Error::invalid(format!(
+) -> Result<Inputs<Hole>> {
+    let refused = || {
+        Error::invalid(format!(
             "{id} requires a secret that state only fingerprints. {}",
             advise(&crate::Advice::Force { supply: true })
-        )))
-    })
+        ))
+    };
+    if !current.secret_inputs().is_empty() {
+        return Err(refused());
+    }
+    current.inputs().try_map(&mut |_| Err(refused()))
 }
 
 /// The attribute `path` selects from `attrs`, or null.
@@ -337,7 +345,7 @@ impl Engine<'_> {
         computed: &mut Vec<Computed>,
     ) -> Result<Resource> {
         let id = row.id();
-        let mut written = recover::<Hole>(row.current().inputs(), id, self.options.advise)?.write();
+        let mut written = recover(row.current(), id, self.options.advise)?.write();
         let mut at = BTreeMap::<&str, Vec<&InputLink>>::new();
         for link in row.links() {
             at.entry(&link.pointer).or_default().push(link);
