@@ -7,7 +7,7 @@ mod domain;
 mod logs;
 mod resources;
 mod website;
-mod worker;
+pub(crate) mod worker;
 mod zone;
 
 use std::collections::BTreeMap;

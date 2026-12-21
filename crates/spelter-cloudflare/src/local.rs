@@ -822,6 +822,86 @@ mod tests {
         assert!(main.ends_with(&stand_in), "{main}");
     }
 
+    #[tokio::test]
+    async fn a_worker_without_the_newer_bindings_writes_and_uploads_what_it_did() {
+        use crate::binding::{Allow, Allowed, Binding, Delivery};
+        let dir = tempfile::tempdir().unwrap();
+        let module = dir.path().join("module");
+        std::fs::create_dir(&module).unwrap();
+        std::fs::write(module.join("index.js"), "export default {}").unwrap();
+        std::fs::write(module.join("index_bg.wasm"), b"\0asm\x01\0\0\0").unwrap();
+        let props = crate::worker::WorkerProps {
+            module: Artifact::from_path(&module).unwrap(),
+            compatibility_date: "2026-10-01".into(),
+            events: vec!["fetch".into(), "queue".into(), "scheduled".into()],
+            crons: vec!["0 * * * *".into()],
+            public: true,
+            logs: Some(true),
+            cpu_ms: Some(50),
+            subrequests: Some(20),
+            classes: Vec::new(),
+            renamed_classes: Default::default(),
+        };
+        let binding = |name: &str, binding| {
+            Allow::Binding(Allowed {
+                name: name.into(),
+                binding,
+            })
+        };
+        let allow = vec![
+            binding(
+                "NOTES",
+                Binding::KvNamespace {
+                    namespace_id: "abc".into(),
+                },
+            ),
+            binding("AI", Binding::Ai {}),
+            binding("MODE", Binding::PlainText { text: "on".into() }),
+            Allow::Delivery(Delivery::QueueConsumer {
+                queue_name: "jobs".into(),
+                handler: "JOBS".into(),
+            }),
+        ];
+        let secrets = super::Secrets::from([(
+            "TOKEN".to_owned(),
+            spelter::Secret::new("t".to_owned()),
+        )]);
+        let identity = spelter::Identity {
+            stack: "web",
+            stage: "prod",
+            id: "Api",
+            instance: "i1",
+            naming_id: None,
+        };
+        let mut props_json = serde_json::to_value(&props).unwrap();
+        props_json["module"] = serde_json::json!(null);
+        assert_eq!(
+            props_json.to_string(),
+            r#"{"classes":[],"compatibility_date":"2026-10-01","cpu_ms":50,"crons":["0 * * * *"],"events":["fetch","queue","scheduled"],"logs":true,"module":null,"public":true,"renamed_classes":{},"subrequests":20}"#
+        );
+        let metadata =
+            crate::remote::worker::metadata(identity, (&props, None), allow.clone(), &secrets)
+                .unwrap();
+        assert_eq!(
+            metadata.to_string(),
+            r#"{"bindings":[{"name":"AI","type":"ai"},{"name":"MODE","text":"on","type":"plain_text"},{"name":"NOTES","namespace_id":"abc","type":"kv_namespace"},{"name":"SPELTER_FUNCTION","text":"Api","type":"plain_text"},{"name":"SPELTER_QUEUES","text":"{\"jobs\":\"JOBS\"}","type":"plain_text"},{"name":"SPELTER_STAGE","text":"prod","type":"plain_text"},{"name":"TOKEN","type":"secret_text"}],"compatibility_date":"2026-10-01","limits":{"cpu_ms":50,"subrequests":20},"main_module":"index.js","observability":{"enabled":true,"logs":{"enabled":true,"invocation_logs":false,"persist":true}}}"#
+        );
+        assert_eq!(
+            crate::remote::worker::digest(&metadata, &props),
+            "eba5f01e078e74a6fcbdec871487c8d92f05a4970ef6f4c8427a33d2c7f041e4"
+        );
+        let local = super::ROOT.scope(dir.path().to_path_buf(), async {
+            super::LocalWorker::new(identity, &props, allow, &secrets).unwrap()
+        });
+        let local = local.await;
+        let mut document: serde_json::Value = serde_json::from_slice(&local.bytes).unwrap();
+        document["main"] = serde_json::json!(null);
+        assert_eq!(
+            document.to_string(),
+            r#"{"compatibility_date":"2026-10-01","d1_databases":[],"kv_namespaces":[{"binding":"NOTES","id":"abc"}],"limits":{"cpu_ms":50,"subrequests":20},"main":null,"name":"web-api-prod-","queues":{"consumers":[{"max_batch_timeout":1,"queue":"jobs"}],"producers":[]},"r2_buckets":[],"services":[],"triggers":{"crons":["0 * * * *"]},"vars":{"MODE":"on","SPELTER_FUNCTION":"Api","SPELTER_QUEUES":"{\"jobs\":\"JOBS\"}","SPELTER_STAGE":"prod"}}"#
+        );
+    }
+
     #[test]
     fn secrets_are_quoted_as_wrangler_reads_them_back() {
         let secrets = |value: &str| {
