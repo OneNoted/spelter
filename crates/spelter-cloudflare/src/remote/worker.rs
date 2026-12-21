@@ -124,7 +124,7 @@ pub(crate) fn service_name(name: &str, props: &WorkerProps) -> Option<String> {
 
 pub(crate) fn metadata(
     identity: Identity<'_>,
-    props: &WorkerProps,
+    (props, prior): (&WorkerProps, Option<&WorkerProps>),
     allow: Vec<Allow>,
     secrets: &Secrets,
 ) -> Result<Value> {
@@ -164,10 +164,16 @@ pub(crate) fn metadata(
         "bindings": all.into_values().collect::<Vec<_>>(),
     });
     super::limits_and_logs(&mut metadata, props.cpu_ms, props.subrequests, props.logs);
+    if let Some(exports) = crate::durable::exports(props, prior) {
+        metadata["exports"] = exports;
+    }
+    if !props.classes.is_empty() {
+        metadata["main_module"] = json!(crate::durable::MAIN);
+    }
     Ok(metadata)
 }
 
-fn modules(module: &Artifact) -> Result<Form> {
+fn modules(module: &Artifact, classes: &[String]) -> Result<Form> {
     let mut form = Form::new();
     for (path, bytes) in module.read_dir()? {
         let name = path
@@ -186,6 +192,14 @@ fn modules(module: &Artifact) -> Result<Form> {
         form = form.part(
             name.clone(),
             Part::bytes(bytes).file_name(name).mime_str(mime)?,
+        );
+    }
+    if !classes.is_empty() {
+        let main = crate::durable::main_module("./index.js", classes);
+        let part = Part::text(main).file_name(crate::durable::MAIN);
+        form = form.part(
+            crate::durable::MAIN,
+            part.mime_str("application/javascript+module")?,
         );
     }
     Ok(form)
@@ -252,7 +266,7 @@ impl Cloudflare {
     pub(crate) async fn worker_apply(
         &self,
         identity: Identity<'_>,
-        props: &WorkerProps,
+        (props, prior): (&WorkerProps, Option<&WorkerProps>),
         allow: Vec<Allow>,
         secrets: &Secrets,
         given_changed: bool,
@@ -262,14 +276,14 @@ impl Cloudflare {
         let account = self.account_id()?;
         let api = self.api().await?;
         let service = service(identity, &account);
-        let mut metadata = metadata(identity, props, allow, secrets)?;
+        let mut metadata = metadata(identity, (props, prior), allow, secrets)?;
         let digest = digest(&metadata, props);
         let (current, carried) = service.current(api, &may_write).await?;
         let (marked, retag) = service.tags(carried, tags(identity)?)?;
         metadata["tags"] = json!(marked);
         metadata["annotations"] = json!({"workers/message": format!("spelter:{digest}")});
         let upload = async || {
-            let form = modules(&props.module)?.part(
+            let form = modules(&props.module, &props.classes)?.part(
                 "metadata",
                 Part::text(with_secrets(metadata.clone(), secrets).to_string())
                     .mime_str("application/json")?,
@@ -356,5 +370,60 @@ impl Cloudflare {
             return Ok(());
         }
         service.delete(api).await
+    }
+
+    /// Those of `classes` whose namespace on the Worker `script` [lists an object](https://developers.cloudflare.com/api/resources/durable_objects/subresources/namespaces/subresources/objects/methods/list/)
+    /// that may hold data: one counts unless it says it has stored none.
+    pub(crate) async fn stored<'a>(
+        &self,
+        script: &str,
+        classes: impl IntoIterator<Item = &'a String>,
+    ) -> Result<Vec<&'a String>> {
+        #[derive(Deserialize)]
+        struct Record {
+            id: String,
+            class: Option<String>,
+            script: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct Object {
+            #[serde(rename = "hasStoredData")]
+            stored: Option<bool>,
+        }
+        let api = self.api().await?;
+        let path = format!(
+            "/accounts/{}/workers/durable_objects/namespaces",
+            self.account_id()?
+        );
+        let namespaces: Vec<Record> = super::resources::pages(api, &path, &[]).await?;
+        let mut stored = Vec::new();
+        for class in classes {
+            let Some(namespace) = namespaces.iter().find(|namespace| {
+                namespace.script.as_deref() == Some(script)
+                    && namespace.class.as_ref() == Some(class)
+            }) else {
+                continue;
+            };
+            let objects = format!("{path}/{}/objects", namespace.id);
+            let mut cursor: Option<String> = None;
+            loop {
+                let mut request = api
+                    .request(Method::GET, &objects)
+                    .query(&[("limit", "1000")]);
+                if let Some(cursor) = &cursor {
+                    request = request.query(&[("cursor", cursor)]);
+                }
+                let (page, info): (Vec<Object>, Value) = api.send_listing(request).await?;
+                if page.iter().any(|object| object.stored != Some(false)) {
+                    stored.push(class);
+                    break;
+                }
+                match info["cursor"].as_str().filter(|next| !next.is_empty()) {
+                    Some(next) if cursor.as_deref() != Some(next) => cursor = Some(next.to_owned()),
+                    _ => break,
+                }
+            }
+        }
+        Ok(stored)
     }
 }

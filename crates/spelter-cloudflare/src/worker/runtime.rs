@@ -10,6 +10,7 @@ use spelter::{App, Bindings, Error, Wired};
 
 use super::{Body, Env, Handlers, Request, Response, Worker};
 use crate::cron::Tick;
+use crate::durable::{Running, State};
 use crate::queues::Delivered;
 
 const FUNCTION: &str = "SPELTER_FUNCTION";
@@ -19,6 +20,11 @@ trait Dispatch {
     fn fetch(&self, request: Request) -> LocalBoxFuture<'static, spelter::Result<Response>>;
     fn queue(&self, key: &str, batch: Delivered) -> LocalBoxFuture<'static, spelter::Result<()>>;
     fn scheduled(&self, tick: Tick) -> LocalBoxFuture<'static, spelter::Result<()>>;
+    fn start(
+        &self,
+        class: &str,
+        state: State,
+    ) -> LocalBoxFuture<'static, spelter::Result<Rc<dyn Running>>>;
 }
 
 struct Ready<B> {
@@ -55,6 +61,17 @@ impl<B: 'static> Dispatch for Ready<B> {
         };
         let given = self.given.clone();
         Box::pin(async move { respond(&given, tick).await })
+    }
+
+    fn start(
+        &self,
+        class: &str,
+        state: State,
+    ) -> LocalBoxFuture<'static, spelter::Result<Rc<dyn Running>>> {
+        let Some((_, start)) = self.handlers.classes.iter().find(|(c, _)| c == class) else {
+            return missing(&format!("{class} Durable Object"));
+        };
+        start(self.given.clone(), state)
     }
 }
 
@@ -193,5 +210,104 @@ mod scheduled_export {
         }));
         ctx.wait_until(run.clone())?;
         JsFuture::from(run).await
+    }
+}
+
+mod durable_export {
+    use std::rc::Rc;
+
+    use ::worker::js_sys::{Error as JsError, Promise, Uint8Array};
+    use ::worker::wasm_bindgen::JsValue;
+    use ::worker::wasm_bindgen::prelude::wasm_bindgen;
+    use ::worker::wasm_bindgen_futures::future_to_promise;
+    use ::worker::worker_sys::{DurableObjectState, web_sys};
+    use ::worker::{FromRequest, HttpRequest, IntoResponse};
+
+    use super::{Body, Env, Request, Running, State, ready};
+    use crate::durable::Message;
+
+    /// One object of a class the Worker hosts, as JavaScript holds it.
+    #[wasm_bindgen(wasm_bindgen = ::worker::wasm_bindgen)]
+    pub struct SpelterObject(Rc<dyn Running>);
+
+    fn thrown(error: impl std::fmt::Display) -> JsValue {
+        JsError::new(&error.to_string()).into()
+    }
+
+    fn promise(run: impl Future<Output = spelter::Result<JsValue>> + 'static) -> Promise {
+        future_to_promise(async move { run.await.map_err(thrown) })
+    }
+
+    #[wasm_bindgen(
+        wasm_bindgen = ::worker::wasm_bindgen,
+        wasm_bindgen_futures = ::worker::wasm_bindgen_futures,
+        js_sys = ::worker::js_sys
+    )]
+    pub async fn spelter_durable_start(
+        class: String,
+        state: DurableObjectState,
+        env: Env,
+    ) -> Result<SpelterObject, JsValue> {
+        let ready = ready(&env).await.map_err(thrown)?;
+        let running = ready.start(&class, State::from(state)).await;
+        Ok(SpelterObject(running.map_err(thrown)?))
+    }
+
+    #[wasm_bindgen(wasm_bindgen = ::worker::wasm_bindgen)]
+    impl SpelterObject {
+        pub fn fetch(&self, request: web_sys::Request) -> Promise {
+            let running = self.0.clone();
+            promise(async move {
+                let failed =
+                    |error: Box<dyn std::error::Error>| spelter::Error::msg(error.to_string());
+                let request = HttpRequest::from_raw(request).map_err(|e| failed(e.into()))?;
+                let response = running.fetch(Request::from(request.map(Body::stream)));
+                let response = response.await?.into_inner().into_raw();
+                Ok(response.map_err(|e| failed(e.into()))?.into())
+            })
+        }
+
+        pub fn alarm(&self) -> Promise {
+            let running = self.0.clone();
+            promise(async move { running.alarm().await.map(|()| JsValue::UNDEFINED) })
+        }
+
+        #[wasm_bindgen(js_name = webSocketMessage)]
+        pub fn web_socket_message(&self, socket: web_sys::WebSocket, message: JsValue) -> Promise {
+            let message = match message.as_string() {
+                Some(text) => Message::String(text),
+                None => Message::Binary(Uint8Array::new(&message).to_vec()),
+            };
+            let running = self.0.clone();
+            promise(async move {
+                let done = running.message(socket.into(), message).await;
+                done.map(|()| JsValue::UNDEFINED)
+            })
+        }
+
+        #[wasm_bindgen(js_name = webSocketClose)]
+        pub fn web_socket_close(
+            &self,
+            socket: web_sys::WebSocket,
+            code: usize,
+            reason: String,
+            clean: bool,
+        ) -> Promise {
+            let running = self.0.clone();
+            promise(async move {
+                let done = running.close(socket.into(), code, reason, clean).await;
+                done.map(|()| JsValue::UNDEFINED)
+            })
+        }
+
+        #[wasm_bindgen(js_name = webSocketError)]
+        pub fn web_socket_error(&self, socket: web_sys::WebSocket, error: JsValue) -> Promise {
+            let running = self.0.clone();
+            let error = spelter::Error::from(::worker::Error::from(error));
+            promise(async move {
+                let done = running.error(socket.into(), error).await;
+                done.map(|()| JsValue::UNDEFINED)
+            })
+        }
     }
 }

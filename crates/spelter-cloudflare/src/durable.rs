@@ -1,0 +1,594 @@
+//! Durable Objects: classes whose objects Cloudflare runs one at a time,
+//! each with [storage of its own](https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/).
+//!
+//! A class is a Rust type that implements [`Object`], hosted by the Worker
+//! that runs it with [`Draft::hosts`](crate::worker::Draft::hosts). It is
+//! given what that Worker is given, since Cloudflare gives a class its
+//! Worker's bindings. A Worker reaches a class only through an [`Objects`]
+//! field: `Objects<C>` for a class it hosts, `Objects<C, On<W>>` for one
+//! the Worker `W` hosts.
+//!
+//! ```no_run
+//! use spelter::prelude::*;
+//! use spelter_cloudflare::durable::{self, Objects, State};
+//! use spelter_cloudflare::worker::{Request, Response, Worker};
+//!
+//! declare! {
+//!     pub Chat: Worker<ChatDeps> = Worker::new("Chat").handler(route).hosts::<Room>();
+//! }
+//!
+//! #[derive(Bindings)]
+//! pub struct ChatDeps {
+//!     rooms: Objects<Room>,
+//! }
+//!
+//! pub struct Room {
+//!     state: State,
+//! }
+//!
+//! impl durable::Object for Room {
+//!     const CLASS: &'static str = "Room";
+//!     type Given = ChatDeps;
+//!
+//!     async fn start(state: State, _: &ChatDeps) -> Result<Self> {
+//!         state.storage().sql().exec("CREATE TABLE IF NOT EXISTS said (line TEXT)", None)?;
+//!         Ok(Room { state })
+//!     }
+//!
+//!     async fn fetch(&self, _: &ChatDeps, request: Request) -> Result<Response> {
+//!         let count = self.state.storage().sql().exec("SELECT COUNT(*) AS n FROM said", None)?;
+//!         Ok(Response::ok(format!("{:?}", count.column_names())))
+//!     }
+//! }
+//!
+//! async fn route(deps: &ChatDeps, request: Request) -> Result<Response> {
+//!     let room = deps.rooms.named(request.path())?;
+//!     room.fetch(request).await
+//! }
+//! ```
+//!
+//! Every class is [SQLite-backed](https://developers.cloudflare.com/durable-objects/reference/durable-objects-migrations/#limits-and-constraints).
+//! Removing a class deletes the storage of all its objects, so the plan
+//! that does it says so and needs `.destroy()` on the Worker. A class
+//! renamed with [`Draft::class_renamed_from`](crate::worker::Draft::class_renamed_from)
+//! keeps its objects and their storage.
+
+use std::future::Future;
+use std::marker::PhantomData;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use spelter::futures::future::LocalBoxFuture;
+use spelter::prelude::*;
+use spelter::{Bindings, Grant, Input};
+
+pub use ::worker::durable::{State, Storage};
+pub use ::worker::{SqlStorage, WebSocket, WebSocketIncomingMessage as Message};
+
+use crate::binding::{Allow, binding_name, binding_name_of};
+use crate::worker::{Env, Request, Response, Target, Worker};
+
+/// A Durable Object class written in Rust: what one object keeps and how
+/// it answers. Cloudflare makes an object on its first use and runs one
+/// call of it at a time.
+pub trait Object: Sized + 'static {
+    /// The name Cloudflare knows the class by: a JavaScript identifier,
+    /// unique in its Worker. Changing it is a rename; see
+    /// [`Draft::class_renamed_from`](crate::worker::Draft::class_renamed_from).
+    const CLASS: &'static str;
+    /// What the class is given: its Worker's capabilities.
+    type Given: Bindings<Worker>;
+
+    /// Make one object. Nothing reaches it until this returns.
+    fn start(state: State, given: &Self::Given) -> impl Future<Output = spelter::Result<Self>>;
+
+    /// Answer a request sent through a [`Stub`].
+    fn fetch(
+        &self,
+        given: &Self::Given,
+        request: Request,
+    ) -> impl Future<Output = spelter::Result<Response>>;
+
+    /// Run when the alarm set with [`Storage::set_alarm`] goes off.
+    fn alarm(&self, _given: &Self::Given) -> impl Future<Output = spelter::Result<()>> {
+        async { Err(missing::<Self>("alarm")) }
+    }
+
+    /// A message on a WebSocket the object accepted with
+    /// [`State::accept_web_socket`], which Cloudflare may [hibernate](https://developers.cloudflare.com/durable-objects/best-practices/websockets/#websocket-hibernation-api) in between.
+    fn websocket_message(
+        &self,
+        _given: &Self::Given,
+        _socket: WebSocket,
+        _message: Message,
+    ) -> impl Future<Output = spelter::Result<()>> {
+        async { Err(missing::<Self>("WebSocket message")) }
+    }
+
+    /// The peer closed an accepted WebSocket.
+    fn websocket_close(
+        &self,
+        _given: &Self::Given,
+        _socket: WebSocket,
+        _code: usize,
+        _reason: String,
+        _clean: bool,
+    ) -> impl Future<Output = spelter::Result<()>> {
+        async { Ok(()) }
+    }
+
+    /// An accepted WebSocket failed. Cloudflare closes it after this.
+    fn websocket_error(
+        &self,
+        _given: &Self::Given,
+        _socket: WebSocket,
+        _error: spelter::Error,
+    ) -> impl Future<Output = spelter::Result<()>> {
+        async { Ok(()) }
+    }
+}
+
+fn missing<C: Object>(handler: &str) -> spelter::Error {
+    spelter::Error::msg(format!("the class {} has no {handler} handler", C::CLASS))
+}
+
+/// The Worker that binds a class hosts it.
+pub struct Here;
+
+/// The Worker `W` hosts the class.
+pub struct On<W>(PhantomData<fn() -> W>);
+
+/// The capability to reach the objects of the class `C`, and no other.
+///
+/// `Objects<C>` binds a class this Worker hosts, under the class's name:
+/// `Objects<Room>` is `ROOM`. `Objects<C, On<W>>` binds one the Worker `W`
+/// hosts, under both names: `CHAT_ROOM`.
+///
+/// With the `testing` feature, [`Objects::answering`] gives one whose
+/// objects hand each request to a function, so a handler that reaches
+/// them can be called in a native test.
+pub struct Objects<C, H = Here> {
+    namespace: Lookup,
+    class: PhantomData<fn() -> (C, H)>,
+}
+
+enum Lookup {
+    Live(::worker::ObjectNamespace),
+    #[cfg(all(feature = "testing", not(spelter_function)))]
+    Answering(
+        Arc<dyn Fn(String, Request) -> LocalBoxFuture<'static, spelter::Result<Response>>>,
+        std::cell::Cell<u64>,
+    ),
+}
+
+fn reach(name: &str, class: &str) -> Grant<Worker, String> {
+    Grant::new("Cloudflare.DurableObject.Objects", name.to_owned()).allow(Allow::binding(
+        name,
+        "durable_object_namespace",
+        [("class_name", Input::from(class.to_owned()).erase())],
+    ))
+}
+
+async fn namespace<C, H>(name: String, env: &Env) -> spelter::Result<Objects<C, H>> {
+    Ok(Objects {
+        namespace: Lookup::Live(env.durable_object(&name).map_err(|error| {
+            spelter::Error::invalid(format!("the binding {name} is missing: {error}"))
+        })?),
+        class: PhantomData,
+    })
+}
+
+impl<C: Object> Bindings<Worker> for Objects<C> {
+    type Wiring = String;
+
+    fn grant(_: &Scope) -> spelter::Result<Grant<Worker, String>> {
+        Ok(reach(&binding_name(C::CLASS), C::CLASS))
+    }
+
+    async fn connect(name: String, env: &Env) -> spelter::Result<Self> {
+        namespace(name, env).await
+    }
+}
+
+impl<C, W, B> Bindings<Worker> for Objects<C, On<W>>
+where
+    C: Object,
+    W: Declare<Resource = Worker<B>> + Default + 'static,
+    B: Bindings<Worker>,
+{
+    type Wiring = String;
+
+    fn grant(cx: &Scope) -> spelter::Result<Grant<Worker, String>> {
+        let name = format!("{}_{}", binding_name_of::<W>(), binding_name(C::CLASS));
+        let target = cx.resolve::<W>();
+        let binding = name.clone();
+        cx.require(&target, "classes", move |id, classes| {
+            let hosted = classes
+                .and_then(|classes| classes.as_array())
+                .is_some_and(|classes| classes.iter().any(|class| class == C::CLASS));
+            (!hosted).then(|| {
+                format!(
+                    "the binding {binding} reaches the Durable Object class {} of the Worker {id}, which does not host it; host it there with .hosts(), or bind the Worker that does",
+                    C::CLASS
+                )
+            })
+        });
+        let grant = Grant::new("Cloudflare.DurableObject.Objects", name.clone());
+        Ok(grant
+            .may("reach the objects of", &target)
+            .allow(Allow::binding(
+                &name,
+                "durable_object_namespace",
+                [
+                    ("class_name", Input::from(C::CLASS.to_owned()).erase()),
+                    ("script_name", Input::from(&target.name).erase()),
+                ],
+            )))
+    }
+
+    async fn connect(name: String, env: &Env) -> spelter::Result<Self> {
+        namespace(name, env).await
+    }
+}
+
+impl<C, H> Objects<C, H> {
+    /// Objects that answer each request with `answer`, given the object's
+    /// ID, for a native test. A named object's ID is its name, and a
+    /// unique one's is new. An error `answer` returns reaches the caller,
+    /// as an [exception a class throws](https://developers.cloudflare.com/durable-objects/best-practices/error-handling/) does.
+    #[cfg(all(feature = "testing", not(spelter_function)))]
+    pub fn answering<F, Fut>(answer: F) -> Self
+    where
+        F: Fn(String, Request) -> Fut + 'static,
+        Fut: Future<Output = spelter::Result<Response>> + 'static,
+    {
+        Objects {
+            namespace: Lookup::Answering(
+                Arc::new(move |id, request| Box::pin(answer(id, request))),
+                std::cell::Cell::new(0),
+            ),
+            class: PhantomData,
+        }
+    }
+
+    /// The object called `name`: the same one wherever it is asked for,
+    /// made on its first use.
+    pub fn named(&self, name: &str) -> spelter::Result<Stub<C>> {
+        self.stub(Some(name), |namespace| namespace.id_from_name(name))
+    }
+
+    /// A new object with an ID no other has.
+    pub fn unique(&self) -> spelter::Result<Stub<C>> {
+        self.stub(None, |namespace| namespace.unique_id())
+    }
+
+    /// The object with this ID, as [`Stub::id`] gave it.
+    pub fn with_id(&self, id: &str) -> spelter::Result<Stub<C>> {
+        self.stub(Some(id), |namespace| namespace.id_from_string(id))
+    }
+
+    fn stub<'a>(
+        &'a self,
+        _given: Option<&str>,
+        id: impl FnOnce(&'a ::worker::ObjectNamespace) -> ::worker::Result<::worker::ObjectId<'a>>,
+    ) -> spelter::Result<Stub<C>> {
+        match &self.namespace {
+            Lookup::Live(namespace) => {
+                let id = id(namespace).map_err(crate::refusal::worker)?;
+                let fetcher = id.get_stub().map_err(crate::refusal::worker)?;
+                let fetcher = fetcher.into_rpc::<::worker::worker_sys::Fetcher>();
+                Ok(Stub {
+                    id: id.to_string(),
+                    target: Target::Live(::worker::Fetcher::from(fetcher)),
+                    class: PhantomData,
+                })
+            }
+            #[cfg(all(feature = "testing", not(spelter_function)))]
+            Lookup::Answering(answer, made) => {
+                let id = _given.map_or_else(
+                    || {
+                        made.set(made.get() + 1);
+                        format!("{:064x}", made.get())
+                    },
+                    str::to_owned,
+                );
+                let (answer, object) = (answer.clone(), id.clone());
+                Ok(Stub {
+                    id,
+                    target: Target::Answering(Arc::new(move |request| {
+                        answer(object.clone(), request)
+                    })),
+                    class: PhantomData,
+                })
+            }
+        }
+    }
+}
+
+/// One object of the class `C`, to call.
+pub struct Stub<C> {
+    id: String,
+    target: Target,
+    class: PhantomData<fn() -> C>,
+}
+
+impl<C> Stub<C> {
+    /// The object's ID, for [`Objects::with_id`].
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// Send a request to the object. One that names a path alone goes to
+    /// that path at [`SERVICE_ORIGIN`](crate::worker::SERVICE_ORIGIN).
+    pub async fn fetch(&self, request: Request) -> spelter::Result<Response> {
+        self.target.fetch(request).await
+    }
+}
+
+/// One running object, whichever class it is.
+#[cfg_attr(not(all(target_arch = "wasm32", spelter_function)), allow(dead_code))]
+pub(crate) trait Running {
+    fn fetch(&self, request: Request) -> LocalBoxFuture<'_, spelter::Result<Response>>;
+    fn alarm(&self) -> LocalBoxFuture<'_, spelter::Result<()>>;
+    fn message(
+        &self,
+        socket: WebSocket,
+        message: Message,
+    ) -> LocalBoxFuture<'_, spelter::Result<()>>;
+    fn close(
+        &self,
+        socket: WebSocket,
+        code: usize,
+        reason: String,
+        clean: bool,
+    ) -> LocalBoxFuture<'_, spelter::Result<()>>;
+    fn error(
+        &self,
+        socket: WebSocket,
+        error: spelter::Error,
+    ) -> LocalBoxFuture<'_, spelter::Result<()>>;
+}
+
+#[cfg_attr(not(all(target_arch = "wasm32", spelter_function)), allow(dead_code))]
+struct Live<C: Object> {
+    given: Rc<C::Given>,
+    object: C,
+}
+
+impl<C: Object> Running for Live<C> {
+    fn fetch(&self, request: Request) -> LocalBoxFuture<'_, spelter::Result<Response>> {
+        Box::pin(self.object.fetch(&self.given, request))
+    }
+    fn alarm(&self) -> LocalBoxFuture<'_, spelter::Result<()>> {
+        Box::pin(self.object.alarm(&self.given))
+    }
+    fn message(
+        &self,
+        socket: WebSocket,
+        message: Message,
+    ) -> LocalBoxFuture<'_, spelter::Result<()>> {
+        Box::pin(self.object.websocket_message(&self.given, socket, message))
+    }
+    fn close(
+        &self,
+        socket: WebSocket,
+        code: usize,
+        reason: String,
+        clean: bool,
+    ) -> LocalBoxFuture<'_, spelter::Result<()>> {
+        let closed = self
+            .object
+            .websocket_close(&self.given, socket, code, reason, clean);
+        Box::pin(closed)
+    }
+    fn error(
+        &self,
+        socket: WebSocket,
+        error: spelter::Error,
+    ) -> LocalBoxFuture<'_, spelter::Result<()>> {
+        Box::pin(self.object.websocket_error(&self.given, socket, error))
+    }
+}
+
+/// How a Worker starts one object of a class it hosts, given what the
+/// Worker is given.
+pub(crate) type Start<B> = Arc<
+    dyn Fn(Rc<B>, State) -> LocalBoxFuture<'static, spelter::Result<Rc<dyn Running>>> + Send + Sync,
+>;
+
+pub(crate) fn start<C: Object>() -> Start<C::Given> {
+    Arc::new(|given: Rc<C::Given>, state: State| {
+        Box::pin(async move {
+            let object = C::start(state, &given).await?;
+            Ok(Rc::new(Live::<C> { given, object }) as Rc<dyn Running>)
+        })
+    })
+}
+
+#[cfg(not(spelter_function))]
+pub(crate) use deploy::*;
+
+#[cfg(not(spelter_function))]
+mod deploy {
+    use std::collections::BTreeMap;
+
+    use serde_json::{Map, Value, json};
+    use spelter::Inside;
+
+    use crate::worker::WorkerProps;
+
+    /// The module a Worker that hosts classes is uploaded with: the built
+    /// module, and each class as a [named export](https://developers.cloudflare.com/durable-objects/reference/durable-objects-migrations/#omitting-a-class-from-exports).
+    pub(crate) const MAIN: &str = "spelter.mjs";
+
+    /// A module that exports everything `module` does, and each class.
+    pub(crate) fn main_module(module: &str, classes: &[String]) -> String {
+        let module = serde_json::to_string(module).unwrap_or_default();
+        let all = format!("export * from {module};\nexport {{ default }} from {module};\n");
+        all + &class_exports(&module, classes)
+    }
+
+    /// Each class as a named export of `module`, which is quoted.
+    pub(crate) fn class_exports(module: &str, classes: &[String]) -> String {
+        let mut source = format!("import {{ durable }} from {module};\n");
+        for class in classes {
+            source.push_str(&format!("export const {class} = durable({class:?});\n"));
+        }
+        source
+    }
+
+    fn is_identifier(name: &str) -> bool {
+        name.chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '$')
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+    }
+
+    /// Why the classes a Worker hosts, and their renames, cannot be
+    /// deployed, if they cannot.
+    pub(crate) fn invalid(
+        classes: &[String],
+        renamed: &[(Option<String>, String)],
+    ) -> Option<String> {
+        for (index, class) in classes.iter().enumerate() {
+            if !is_identifier(class) || class == "default" {
+                return Some(format!(
+                    "the Durable Object class {class:?} needs a JavaScript identifier for a name: letters, digits, '_' or '$', not starting with a digit"
+                ));
+            }
+            if classes[..index].contains(class) {
+                return Some(format!(
+                    "the Worker hosts two Durable Object classes named {class}"
+                ));
+            }
+        }
+        for (class, previous) in renamed {
+            let Some(class) = class else {
+                return Some(format!(
+                    "class_renamed_from({previous:?}) follows the .hosts() of the class that was {previous}"
+                ));
+            };
+            if previous.contains('/') {
+                return Some(format!(
+                    "moving a Durable Object class between Workers is not supported yet: {class} cannot take the objects of {previous}; keep the class on the Worker that hosts it"
+                ));
+            }
+            if !is_identifier(previous) || previous == class || classes.contains(previous) {
+                return Some(format!(
+                    "the Durable Object class {class} cannot be renamed from {previous:?}: name a class this Worker hosted before, under another name"
+                ));
+            }
+        }
+        None
+    }
+
+    /// The [declarative exports](https://developers.cloudflare.com/durable-objects/reference/durable-objects-migrations/#the-declarative-exports-field)
+    /// of a Worker that hosts `props`'s classes and hosted `prior`'s: a
+    /// live entry for each class, and for a class it hosted before and no
+    /// longer does, a rename or a deletion.
+    pub(crate) fn exports(props: &WorkerProps, prior: Option<&WorkerProps>) -> Option<Value> {
+        let had: &[String] = prior.map_or(&[], |prior| &prior.classes);
+        let mut exports = Map::new();
+        for class in &props.classes {
+            exports.insert(
+                class.clone(),
+                json!({"type": "durable-object", "storage": "sqlite"}),
+            );
+        }
+        for (class, previous) in &props.renamed_classes {
+            if had.contains(previous) {
+                exports.insert(
+                    previous.clone(),
+                    json!({"type": "durable-object", "state": "renamed", "renamed_to": class}),
+                );
+            }
+        }
+        for class in had {
+            if !exports.contains_key(class) {
+                exports.insert(
+                    class.clone(),
+                    json!({"type": "durable-object", "state": "deleted"}),
+                );
+            }
+        }
+        (!exports.is_empty()).then_some(Value::Object(exports))
+    }
+
+    /// What the plan says of a Worker's classes as `props` changes them
+    /// from `prior`.
+    pub(crate) fn notes(props: &WorkerProps, prior: Option<&WorkerProps>) -> Vec<String> {
+        let had: &[String] = prior.map_or(&[], |prior| &prior.classes);
+        let renamed: BTreeMap<&String, &String> = (props.renamed_classes.iter())
+            .filter(|(_, previous)| had.contains(previous))
+            .collect();
+        let mut notes = Vec::new();
+        for class in props.classes.iter().filter(|class| !had.contains(class)) {
+            notes.push(match renamed.get(class) {
+                Some(previous) => format!(
+                    "renames the Durable Object class {previous} to {class}; its objects and their storage stay"
+                ),
+                None => format!("makes the Durable Object class {class}, stored in SQLite"),
+            });
+        }
+        for class in removed(props, prior) {
+            notes.push(format!(
+                "deletes the Durable Object class {class} and the storage of all its objects"
+            ));
+        }
+        notes
+    }
+
+    /// The classes `prior` hosted that `props` neither hosts nor renames.
+    pub(crate) fn removed<'a>(
+        props: &'a WorkerProps,
+        prior: Option<&'a WorkerProps>,
+    ) -> Vec<&'a String> {
+        let had: &[String] = prior.map_or(&[], |prior| &prior.classes);
+        let renamed = |class: &String| props.renamed_classes.values().any(|old| old == class);
+        (had.iter())
+            .filter(|class| !props.classes.contains(class) && !renamed(class))
+            .collect()
+    }
+
+    /// The storage of each of the Worker `script`'s `classes`, as what a
+    /// deletion takes with it.
+    pub(crate) fn storage(account: &str, script: &str, classes: Vec<&String>) -> Vec<Inside> {
+        (classes.into_iter())
+            .map(|class| Inside {
+                loses: Some("the storage of every object of the class".to_owned()),
+                kind: Some("Durable Object class".to_owned()),
+                ..Inside::at(format!("{account}/workers/{script}/classes/{class}"))
+            })
+            .collect()
+    }
+}
+
+#[cfg(all(test, feature = "testing"))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn answering_objects_tell_their_objects_apart_and_pass_errors_on() {
+        let objects = Objects::<()>::answering(|id, _: Request| async move {
+            if id == "broken" {
+                return Err(spelter::Error::msg("the object broke"));
+            }
+            Ok(Response::ok(id))
+        });
+        let named = objects.named("room").unwrap();
+        assert_eq!(named.id(), "room");
+        let (one, two) = (objects.unique().unwrap(), objects.unique().unwrap());
+        assert_ne!(one.id(), two.id());
+        let again = objects.with_id(one.id()).unwrap();
+        let answer = again.fetch(Request::get("/")).await.unwrap();
+        assert_eq!(answer.text_body().await.unwrap(), one.id());
+        let broken = objects
+            .named("broken")
+            .unwrap()
+            .fetch(Request::get("/"))
+            .await;
+        assert_eq!(broken.unwrap_err().to_string(), "the object broke");
+    }
+}

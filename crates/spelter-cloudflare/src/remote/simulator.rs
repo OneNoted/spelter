@@ -17,6 +17,16 @@ use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::any};
 
 pub const ACCOUNT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
+/// A Durable Object namespace: the objects of one class of one script.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ObjectNamespace {
+    pub script: String,
+    pub class: String,
+    pub use_sqlite: bool,
+    /// Its objects, by ID, and whether each has stored data.
+    pub objects: BTreeMap<String, bool>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Kv {
     pub title: String,
@@ -128,6 +138,8 @@ pub struct Account {
     pub writes: Vec<String>,
     /// Every read, as its path.
     pub reads: Vec<String>,
+    /// Durable Object namespaces, by ID.
+    pub namespaces: BTreeMap<String, ObjectNamespace>,
     next: u64,
 }
 
@@ -189,6 +201,60 @@ pub fn created_at(n: u64) -> String {
 }
 
 impl Account {
+    /// Applies an upload's [exports](https://developers.cloudflare.com/durable-objects/reference/durable-objects-migrations/#the-declarative-exports-field)
+    /// to the script's namespaces as Cloudflare did when checked live:
+    /// a tombstone without its type is refused with 100404, and a
+    /// provisioned class the upload leaves out, or a live class not in
+    /// its code, with 100402.
+    fn reconcile(&mut self, script: &str, exports: &Value, code: &str) -> Option<ResponseTemplate> {
+        let entries = exports.as_object().cloned().unwrap_or_default();
+        if entries.values().any(|entry| entry.get("type").is_none()) {
+            return Some(fail(400, 100404));
+        }
+        let in_code: Vec<&str> = (code.split("export const ").skip(1))
+            .filter_map(|rest| Some(rest.split_once(" = durable(")?.0))
+            .collect();
+        let mut namespaces = self.namespaces.clone();
+        let mine: Vec<(String, String)> = (namespaces.iter())
+            .filter(|(_, namespace)| namespace.script == script)
+            .map(|(id, namespace)| (id.clone(), namespace.class.clone()))
+            .collect();
+        for (id, class) in mine {
+            let Some(entry) = entries.get(&class) else {
+                return Some(fail(400, 100402));
+            };
+            match entry["state"].as_str() {
+                Some("deleted") => drop(namespaces.remove(&id)),
+                Some("renamed") => {
+                    let to = entry["renamed_to"].as_str().unwrap_or_default();
+                    namespaces.get_mut(&id).unwrap().class = to.to_owned();
+                }
+                _ if !in_code.contains(&class.as_str()) => return Some(fail(400, 100402)),
+                _ => {}
+            }
+        }
+        for (class, entry) in &entries {
+            let live = entry["state"]
+                .as_str()
+                .is_none_or(|state| state == "created");
+            let made = |n: &ObjectNamespace| n.script == script && n.class == *class;
+            if live && !namespaces.values().any(made) {
+                if !in_code.contains(&class.as_str()) {
+                    return Some(fail(400, 100402));
+                }
+                let namespace = ObjectNamespace {
+                    script: script.to_owned(),
+                    class: class.clone(),
+                    use_sqlite: entry["storage"] == "sqlite",
+                    objects: BTreeMap::new(),
+                };
+                namespaces.insert(self.id(32), namespace);
+            }
+        }
+        self.namespaces = namespaces;
+        None
+    }
+
     fn id(&mut self, width: usize) -> String {
         self.next += 1;
         format!("{:0width$x}", self.next)
@@ -603,6 +669,32 @@ impl Account {
                 Some(_) => ok(Value::Null),
                 None => fail(404, 3000),
             },
+            ("GET", ["workers", "durable_objects", "namespaces"]) => {
+                let items = (self.namespaces.iter())
+                    .map(|(id, n)| json!({"id": id, "class": n.class, "name": format!("{}_{}", n.script, n.class), "script": n.script, "use_sqlite": n.use_sqlite}))
+                    .collect();
+                page(req, items, 20, (1, 1000)).unwrap_or_else(refused)
+            }
+            ("GET", ["workers", "durable_objects", "namespaces", id, "objects"]) => {
+                let Some(namespace) = self.namespaces.get(*id) else {
+                    return fail(404, 10066);
+                };
+                let limit: usize = query(req, "limit").map_or(1000, |n| n.parse().unwrap());
+                if !(10..=10000).contains(&limit) {
+                    return refused();
+                }
+                let after = query(req, "cursor").unwrap_or_default();
+                let page: Vec<(&String, &bool)> = (namespace.objects.iter())
+                    .filter(|(id, _)| after.is_empty() || id.as_str() > after.as_str())
+                    .take(limit)
+                    .collect();
+                let last = page.last().map(|(id, _)| id.as_str()).filter(|_| page.len() == limit);
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "success": true, "errors": [], "messages": [],
+                    "result": page.iter().map(|(id, stored)| json!({"id": id, "hasStoredData": stored})).collect::<Vec<_>>(),
+                    "result_info": {"count": page.len(), "cursor": last.unwrap_or_default()},
+                }))
+            }
             ("GET", ["workers", "subdomain"]) => match &self.subdomain {
                 Some(subdomain) => ok(json!({"subdomain": subdomain})),
                 None => fail(404, 10007),
@@ -642,6 +734,9 @@ impl Account {
                     .filter(|name| *name != "metadata")
                     .map(str::to_owned)
                     .collect();
+                if let Some(refused) = self.reconcile(name, &metadata["exports"], &text) {
+                    return refused;
+                }
                 let script = self.scripts.entry(name.to_string()).or_default();
                 let kept: Vec<Value> = script.metadata["bindings"]
                     .as_array()
@@ -756,6 +851,7 @@ impl Account {
                 if called && !force {
                     return fail(400, 10064);
                 }
+                self.namespaces.retain(|_, namespace| namespace.script != *name);
                 match self.scripts.remove(*name) {
                     Some(_) => ok(Value::Null),
                     None => fail(404, 10007),

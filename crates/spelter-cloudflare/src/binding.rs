@@ -36,6 +36,11 @@ pub enum Binding {
         store_id: String,
         secret_name: String,
     },
+    DurableObjectNamespace {
+        class_name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        script_name: Option<String>,
+    },
 }
 
 /// What a capability asks a Worker to be given: a binding under a name.
