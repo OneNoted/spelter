@@ -64,6 +64,7 @@ pub struct CloudState {
     /// credential cannot.
     pub irreplaceable: bool,
     pub planned_adopting: Vec<String>,
+    pub planned_with_prior: Vec<String>,
     pub held: BTreeMap<String, String>,
     pub acts: BTreeMap<String, Vec<String>>,
     pub takes_unseen: BTreeMap<String, Vec<String>>,
@@ -365,6 +366,11 @@ impl Provider for Cloud {
             if request.adopting {
                 self.state()
                     .planned_adopting
+                    .push(request.identity.id.to_owned());
+            }
+            if request.prior.is_some() {
+                self.state()
+                    .planned_with_prior
                     .push(request.identity.id.to_owned());
             }
             let cosmetic = !request.differences.is_empty()

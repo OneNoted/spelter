@@ -11,8 +11,8 @@ use futures::executor::block_on;
 use serde_json::{Value, json};
 use spelter_core::{Document, ErrorKind};
 use spelter_engine::{
-    Action, ApproveAll, ApprovePlanned, Drift, Gone, Line, LocalState, MemoryState, Plan,
-    SavedPlan, StateStore, Status, Step,
+    Action, ApproveAll, ApprovePlanned, Disposition, Drift, Gone, Line, LocalState, MemoryState,
+    Plan, SavedPlan, StateStore, Status, Step,
 };
 
 #[track_caller]
@@ -1978,6 +1978,108 @@ fn an_object_that_cannot_be_made_again_says_whether_another_stands_in_its_place(
             )
         );
     }
+}
+
+#[test]
+fn nothing_is_planned_against_a_recorded_object_that_is_gone() {
+    let mut world = World::new();
+    world.deploy(&named("target")).unwrap();
+    world.cloud.replace_by_hand("target");
+    world.options.adopt = true;
+    let resized = document(json!([widget(
+        "Data",
+        json!({ "name": "target", "size": 2 })
+    )]));
+    let plan = world.plan(&resized).unwrap();
+    assert!(plan.change("Data").unwrap().adopting, "{plan}");
+    let cloud = world.cloud.state();
+    assert!(
+        cloud.planned_with_prior.is_empty(),
+        "{:?}",
+        cloud.planned_with_prior
+    );
+}
+
+#[test]
+fn a_declaration_that_moves_away_from_a_replaced_object_is_made_at_its_new_address() {
+    for adopt in [false, true] {
+        let mut world = World::new();
+        world.deploy(&named("target")).unwrap();
+        world.cloud.replace_by_hand("target");
+        {
+            let mut cloud = world.cloud.state();
+            let held = cloud.widgets.get_mut("target").unwrap();
+            held.owner = Some("shop".into());
+            held.writer = Some("theirs".into());
+        }
+        let occupant = world.cloud.get("target").unwrap();
+        world.options.adopt = adopt;
+        let plan = world.plan(&named("elsewhere")).unwrap();
+        let change = plan.change("Data").unwrap();
+        assert_eq!(change.action, Action::Replace, "{plan}");
+        assert_eq!(
+            change.removals[0].disposition,
+            Disposition::Forget,
+            "{plan}"
+        );
+        world.deploy(&named("elsewhere")).unwrap();
+        assert!(world.cloud.get("elsewhere").is_some());
+        assert_eq!(world.cloud.get("target"), Some(occupant));
+        assert!(world.plan(&named("elsewhere")).unwrap().is_noop());
+    }
+}
+
+#[test]
+fn a_resource_that_cannot_be_made_again_rotates_to_a_new_name_when_its_object_is_gone() {
+    for replaced in [false, true] {
+        let world = World::new();
+        world.cloud.state().irreplaceable = true;
+        world.deploy(&named("target")).unwrap();
+        if replaced {
+            world.cloud.replace_by_hand("target");
+        } else {
+            world.cloud.state().widgets.clear();
+        }
+        assert!(world.plan(&named("target")).is_err());
+        let plan = world.plan(&named("rotated")).unwrap();
+        assert_eq!(
+            plan.change("Data").unwrap().action,
+            Action::Replace,
+            "{plan}"
+        );
+        world.deploy(&named("rotated")).unwrap();
+        assert!(world.cloud.get("rotated").is_some());
+        assert!(world.plan(&named("rotated")).unwrap().is_noop());
+    }
+}
+
+#[test]
+fn a_delete_first_replacement_over_a_replaced_object_is_made_in_place() {
+    let mut world = World::new();
+    world.cloud.state().delete_first = true;
+    let declared = |region: &str| {
+        document(json!([widget(
+            "Data",
+            json!({ "name": "target", "region": region })
+        )]))
+    };
+    world.deploy(&declared("eu")).unwrap();
+    world.cloud.replace_by_hand("target");
+    let error = world.plan(&declared("west")).unwrap_err().to_string();
+    assert!(
+        error.contains("its recorded object is gone and another is in its place")
+            && error.contains("adoption to take it over"),
+        "{error}"
+    );
+    world.options.adopt = true;
+    let plan = world.plan(&declared("west")).unwrap();
+    let change = plan.change("Data").unwrap();
+    assert_eq!(change.action, Action::Create, "{plan}");
+    assert!(change.adopting, "{plan}");
+    world.deploy(&declared("west")).unwrap();
+    assert_eq!(world.cloud.get("target").unwrap().region, "west");
+    world.options.adopt = false;
+    assert!(world.plan(&declared("west")).unwrap().is_noop());
 }
 
 #[test]

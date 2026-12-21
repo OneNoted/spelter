@@ -921,7 +921,6 @@ impl<'e> Engine<'e> {
             )));
         }
         let before = known(&self.runtime.restore(identity, row.current())?);
-        let mut absent = false;
         let observation = provider.observation();
         if observation != spelter_core::Observation::StateOnly
             && (checked.is_some()
@@ -939,18 +938,11 @@ impl<'e> Engine<'e> {
                 }
             };
             match checked.drift {
-                Drift::Missing | Drift::Replaced if !provider.recreate_missing() => {
-                    return Err(missing(identity.id, checked.drift));
-                }
                 Drift::Missing | Drift::Replaced => {
-                    if checked.drift == Drift::Replaced
-                        && let Some(occupant) = &checked.verdict
-                    {
-                        self.may_take(resource, occupant, generations)
-                            .map_err(|error| error.context(OCCUPIED))?;
-                    }
-                    absent = true;
-                    interrupted = true;
+                    let gone = (identity, provider);
+                    return self
+                        .remake(gone, row, (veiled, resource), &checked, generations, diff)
+                        .await;
                 }
                 Drift::Unowned => {
                     return Err(Error::conflict(format!(
@@ -991,18 +983,6 @@ impl<'e> Engine<'e> {
         let mut diff = diff;
         diff.notes = planned.notes;
         diff.takes = planned.takes;
-        if absent && !matches!(planned.effect, Effect::Replace { .. }) {
-            let forecast = self.foresee(identity, provider, veiled, false).await?;
-            diff.notes = forecast.notes;
-            diff.takes = forecast.takes;
-            return Ok(Settled {
-                action: Action::Create,
-                conditional: false,
-                delete_first: false,
-                attrs: forecast.attrs,
-                diff,
-            });
-        }
         Ok(if !diff.certain() && !interrupted {
             match planned.effect {
                 Effect::None => Settled {
@@ -1051,6 +1031,65 @@ impl<'e> Engine<'e> {
                     diff,
                 },
             }
+        })
+    }
+
+    /// Plan a resource whose recorded object is gone, missing or replaced,
+    /// from its declaration alone: nothing is planned against what is gone.
+    /// A declaration at another address is made there, and the removal
+    /// check decides what becomes of the old generation. At the same
+    /// address the object is made again, over an occupant only as
+    /// [`Engine::may_take`] allows; the caller's probe of the address then
+    /// forecasts it as an adoption. While the declaration's address is not
+    /// known, it is taken to be the recorded one.
+    async fn remake(
+        &self,
+        (identity, provider): (Identity<'_>, &dyn Provider),
+        row: &Row,
+        (veiled, resource): (&Inputs<Veil>, &Resource),
+        checked: &crate::drift::Checked,
+        generations: &Generations,
+        mut diff: Diff,
+    ) -> Result<Settled> {
+        let recorded = provider.physical_key(identity, &row.current().inputs().props)?;
+        let declared = crate::seal::settled_inputs(veiled)
+            .map(|inputs| provider.physical_key(identity, &inputs.props))
+            .transpose()?;
+        if declared.is_some_and(|key| key != recorded) {
+            return Ok(Settled {
+                action: Action::Replace,
+                conditional: false,
+                delete_first: false,
+                attrs: Tree::Leaf(Opaque::Unknown),
+                diff,
+            });
+        }
+        if !provider.recreate_missing() {
+            return Err(missing(identity.id, checked.drift));
+        }
+        let occupant = checked
+            .verdict
+            .as_ref()
+            .filter(|_| checked.drift == Drift::Replaced);
+        let attrs = match occupant {
+            Some(occupant) => {
+                self.may_take(resource, occupant, generations)
+                    .map_err(|error| error.context(OCCUPIED))?;
+                Tree::Leaf(Opaque::Unknown)
+            }
+            None => {
+                let forecast = self.foresee(identity, provider, veiled, false).await?;
+                diff.notes = forecast.notes;
+                diff.takes = forecast.takes;
+                forecast.attrs
+            }
+        };
+        Ok(Settled {
+            action: Action::Create,
+            conditional: false,
+            delete_first: false,
+            attrs,
+            diff,
         })
     }
 
