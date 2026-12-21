@@ -123,41 +123,40 @@ pub(super) fn owner_tag_only(cloud: &Mutex<Cloud>) -> Value {
 }
 
 #[tokio::test]
-async fn an_update_that_writes_a_worker_scripts_tags_says_so() {
+async fn planning_a_worker_script_reads_no_tags() {
     let (_server, cloud, app) = fixture().await;
     let opts = Options::stage("test");
     assert!(app.deploy(&opts).await.is_err());
     app.deploy(&opts).await.unwrap();
-    let marks = owner_tag_only(&cloud);
-    let writes = cloud.lock().unwrap().writes.len();
+    owner_tag_only(&cloud);
+    cloud.lock().unwrap().reads.clear();
     assert!(app.plan(&opts).await.unwrap().is_noop());
+    assert!(cloud.lock().unwrap().reads.is_empty());
     cloud.lock().unwrap().public_dev_url = true;
     let mut forced = opts.clone();
     forced.force = true;
-    let note = "\n    writes its stack, stage and ID tags\n";
     let plan = app.plan(&forced).await.unwrap();
     assert_eq!(
         plan.change("Worker").unwrap().action,
         spelter::Action::Update
     );
-    assert!(plan.to_string().contains(note), "{plan}");
-    cloud.lock().unwrap().metadata.as_mut().unwrap()["tags"] = marks;
-    let plan = app.plan(&forced).await.unwrap();
+    assert!(!plan.to_string().contains("tags"), "{plan}");
+    let reads = cloud.lock().unwrap().reads.clone();
+    let workers = reads.iter().filter(|read| *read == "workers/demo").count();
     assert_eq!(
-        plan.change("Worker").unwrap().action,
-        spelter::Action::Update
+        workers, 2,
+        "the Worker's observation and its domain's: {reads:?}"
     );
-    assert!(!plan.to_string().contains(note), "{plan}");
-    assert_eq!(cloud.lock().unwrap().writes.len(), writes);
 }
 
 #[tokio::test]
-async fn a_worker_script_with_only_its_owner_tag_gets_the_rest_when_nothing_is_uploaded() {
+async fn a_worker_script_with_only_its_owner_tag_keeps_it_when_nothing_is_uploaded() {
     let (_server, cloud, app) = fixture().await;
     let opts = Options::stage("test");
     assert!(app.deploy(&opts).await.is_err());
     app.deploy(&opts).await.unwrap();
-    let marks = owner_tag_only(&cloud);
+    owner_tag_only(&cloud);
+    let owner = cloud.lock().unwrap().metadata.as_ref().unwrap()["tags"].clone();
     {
         let mut cloud = cloud.lock().unwrap();
         cloud.writes.clear();
@@ -165,11 +164,8 @@ async fn a_worker_script_with_only_its_owner_tag_gets_the_rest_when_nothing_is_u
     }
     app.repair(&opts).await.unwrap();
     let cloud = cloud.lock().unwrap();
-    assert_eq!(
-        cloud.writes,
-        ["POST scripts/demo/subdomain", "PATCH workers/demo"]
-    );
-    assert_eq!(cloud.metadata.as_ref().unwrap()["tags"], marks);
+    assert_eq!(cloud.writes, ["POST scripts/demo/subdomain"]);
+    assert_eq!(cloud.metadata.as_ref().unwrap()["tags"], owner);
 }
 
 #[tokio::test]
@@ -264,6 +260,7 @@ pub(super) struct Cloud {
     pub(super) expected_bindings: Option<Value>,
     log_events: Vec<Value>,
     pub(super) writes: Vec<String>,
+    reads: Vec<String>,
     take_name_during_upload: bool,
     lose_reservation_reply: bool,
     pub(super) public_dev_url: bool,
@@ -315,6 +312,8 @@ impl Cloud {
         }
         if method != "GET" {
             self.writes.push(format!("{method} {path}"));
+        } else {
+            self.reads.push(path.to_owned());
         }
         let auth = req.headers["authorization"].to_str().unwrap();
         if path == "assets/upload" {

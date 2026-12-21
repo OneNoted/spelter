@@ -678,12 +678,7 @@ impl Provider<WorkerScript> for Cloudflare {
             }
             let public = props.workers_dev_subdomain.is_some();
             let digest = props.digest();
-            let marks = tags(req.identity)?;
-            let retag = req.prior.is_some() && (service.tags(self.api().await?, marks).await?).1;
-            let said = |forecast: Forecast<WorkerScript>| match retag {
-                true => forecast.note("writes its stack, stage and ID tags"),
-                false => forecast,
-            };
+            tags(req.identity)?;
             if let Some(prior) = req.prior
                 && prior.props.account_id == props.account_id
                 && prior.props.name == props.name
@@ -693,10 +688,10 @@ impl Provider<WorkerScript> for Cloudflare {
                 && prior.attrs.workers_dev == public
                 && !prior.attrs.preview_urls
             {
-                return Ok(said(Forecast::none()));
+                return Ok(Forecast::none());
             }
             props.upload_parts()?;
-            forecast = said(forecast)
+            forecast = forecast
                 .know(|w| &w.service, &service)
                 .know(|w| &w.digest, &Some(digest))
                 .know(|w| &w.workers_dev, &public)
@@ -816,9 +811,6 @@ impl Provider<WorkerScript> for Cloudflare {
                     "waiting for Cloudflare to report Worker URL settings",
                 ));
             }
-        }
-        if self.publication.is_none() {
-            service.tag(api, tags(req.identity)?).await?;
         }
         Ok(attrs)
     }
