@@ -22,10 +22,19 @@ pub(crate) fn owner_tag(identity: Identity<'_>) -> String {
 }
 
 /// The tags Spelter writes on `identity`'s Worker: the stack, stage,
-/// resource ID and instance it marks every object with.
-pub(crate) fn tags(of: Identity<'_>) -> [String; 4] {
+/// resource ID and instance it marks every object with. Cloudflare takes
+/// a tag of at most 1024 bytes.
+pub(crate) fn tags(of: Identity<'_>) -> Result<[String; 4]> {
     let marks = [of.instance, of.stack, of.stage, of.id];
-    std::array::from_fn(|i| format!("{}{}", super::MARKS[i], marks[i]))
+    let tags: [String; 4] = std::array::from_fn(|i| format!("{}{}", super::MARKS[i], marks[i]));
+    let names = ["instance", "stack name", "stage name", "ID"];
+    match tags.iter().zip(names).find(|(tag, _)| tag.len() > 1024) {
+        Some((tag, what)) => Err(Error::invalid(format!(
+            "the Worker's {what} tag would be {} bytes, and Cloudflare allows at most 1024. Choose a shorter {what}",
+            tag.len()
+        ))),
+        None => Ok(tags),
+    }
 }
 
 /// Whose a Worker is, by the marks its tags carry.
@@ -256,7 +265,7 @@ impl Cloudflare {
         let mut metadata = metadata(identity, props, allow, secrets)?;
         let digest = digest(&metadata, props);
         let current = service.managed(api, &may_write).await?;
-        metadata["tags"] = json!(service.tags(api, tags(identity)).await?.0);
+        metadata["tags"] = json!(service.tags(api, tags(identity)?).await?.0);
         metadata["annotations"] = json!({"workers/message": format!("spelter:{digest}")});
         let upload = async || {
             let form = modules(&props.module)?.part(
@@ -284,7 +293,7 @@ impl Cloudflare {
             .ok_or_else(|| {
                 Error::not_ready("waiting for Cloudflare to report the deployed Worker")
             })?;
-        service.tag(api, tags(identity)).await?;
+        service.tag(api, tags(identity)?).await?;
         if deployed.workers_dev != props.public || deployed.preview_urls {
             service.set_route(api, props.public).await?;
         }

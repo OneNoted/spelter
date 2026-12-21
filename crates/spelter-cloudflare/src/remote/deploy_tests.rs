@@ -1824,6 +1824,39 @@ mod consumers {
     }
 
     #[tokio::test]
+    async fn a_worker_whose_mark_would_not_fit_a_tag_is_refused_while_planning() {
+        let (server, account) = simulator::account().await;
+        let named = |id: String| {
+            app(&server, &MemoryState::new(), move |cx| {
+                cx.add(Worker::new(id.clone()).handler(serve));
+            })
+        };
+        let prod = Options::stage("prod");
+        prebuilt(named("a".repeat(1013)).plan(&prod)).await.unwrap();
+        let error = prebuilt(named("a".repeat(1014)).plan(&prod))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.ends_with(
+                ": the Worker's ID tag would be 1025 bytes, and Cloudflare allows at most 1024. Choose a shorter ID"
+            ),
+            "{error}"
+        );
+        let error = prebuilt(named("Api".into()).plan(&Options::stage("s".repeat(1011))))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.ends_with(
+                "Api: the Worker's stage name tag would be 1025 bytes, and Cloudflare allows at most 1024. Choose a shorter stage name"
+            ),
+            "{error}"
+        );
+        assert!(account.lock().unwrap().writes.is_empty());
+    }
+
+    #[tokio::test]
     async fn a_worker_whose_tags_read_as_null_is_one_made_by_hand() {
         let (server, account) = simulator::account().await;
         with_zone(&account);

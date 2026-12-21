@@ -219,7 +219,9 @@ carries: `spelter-stack-<stack>`, `spelter-stage-<stage>` and
 `spelter-id-<id>`. A program adds no tags of its own. Every write keeps
 the tags a Worker carries without those prefixes and writes the four
 beside them; Cloudflare allows ten, so a write refuses a Worker that
-carries more than six others and says how many to remove. A Worker
+carries more than six others and says how many to remove. A tag holds at
+most 1024 bytes, so a plan refuses a Worker whose stack name, stage name
+or ID would make a longer one. A Worker
 deployed before Workers carried all four has only its owner tag. Run
 `cargo spelter deploy` to give it the rest: the plan shows an update that
 writes its stack, stage and ID tags, and when its code did not change the

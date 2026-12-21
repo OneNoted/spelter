@@ -383,6 +383,7 @@ impl<B: Bindings<Worker>> Provider<Worker<B>> for Cloudflare {
     async fn plan(&self, request: Planning<'_, Worker<B>>) -> Result<Forecast<Worker<B>>> {
         let owner = crate::remote::owner_tag(request.identity);
         if !self.is_local() {
+            crate::remote::tags(request.identity)?;
             let name = crate::remote::script_name(request.identity);
             let mut forecast = request
                 .forecast()

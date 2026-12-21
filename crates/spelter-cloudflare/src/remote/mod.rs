@@ -678,8 +678,8 @@ impl Provider<WorkerScript> for Cloudflare {
             }
             let public = props.workers_dev_subdomain.is_some();
             let digest = props.digest();
-            let retag = req.prior.is_some()
-                && (service.tags(self.api().await?, tags(req.identity)).await?).1;
+            let marks = tags(req.identity)?;
+            let retag = req.prior.is_some() && (service.tags(self.api().await?, marks).await?).1;
             let said = |forecast: Forecast<WorkerScript>| match retag {
                 true => forecast.note("writes its stack, stage and ID tags"),
                 false => forecast,
@@ -723,7 +723,7 @@ impl Provider<WorkerScript> for Cloudflare {
         let public = p.workers_dev_subdomain.is_some();
         let may_write = |evidence: &Evidence| req.may_write(evidence);
         let mut current = service.managed(api, may_write).await?;
-        let (marked, _) = service.tags(api, tags(req.identity)).await?;
+        let (marked, _) = service.tags(api, tags(req.identity)?).await?;
         if let Some(slot) = &self.publication {
             let permit = slot
                 .get()
@@ -765,7 +765,7 @@ impl Provider<WorkerScript> for Cloudflare {
                 let _: Value = api
                     .send(api.request(Method::POST, &url).json(&json!({
                         "name": service.name,
-                        "tags": tags(req.identity),
+                        "tags": tags(req.identity)?,
                         "subdomain": {"enabled":false, "previews_enabled":false}
                     })))
                     .await?;
@@ -818,7 +818,7 @@ impl Provider<WorkerScript> for Cloudflare {
             }
         }
         if self.publication.is_none() {
-            service.tag(api, tags(req.identity)).await?;
+            service.tag(api, tags(req.identity)?).await?;
         }
         Ok(attrs)
     }
