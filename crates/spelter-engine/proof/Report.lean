@@ -262,8 +262,22 @@ private def binding (name kind : String) (values : List String) : Statement :=
 
 private def remote (name : String) (j : Json) : Read Statement := do
   let kind ← string j "type"
-  let targets := (← j.getObj?).toList.filter (·.1 != "type")
-  return binding name kind (← targets.mapM fun (_, value) => value.getStr?)
+  let keys := match kind with
+    | "ai" => some []
+    | "ai_search" => some ["instance_name"]
+    | "vectorize" => some ["index_name"]
+    | "d1" => some ["id"]
+    | "kv_namespace" => some ["namespace_id"]
+    | "r2_bucket" => some ["bucket_name"]
+    | "queue" => some ["queue_name"]
+    | "service" => some ["service"]
+    | "secrets_store_secret" => some ["store_id", "secret_name"]
+    | _ => none
+  if let some keys := keys then
+    fields j ("type" :: keys)
+    return binding name kind (← keys.mapM (string j))
+  let named := (← j.getObj?).toList.filter (·.1 != "type")
+  return binding name kind (← named.mapM fun (key, value) => do return [key, ← value.getStr?]).flatten
 
 def additional (kind : String) (j : Json) : Read (List Statement) := do
   let mut result := []
