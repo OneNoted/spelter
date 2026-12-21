@@ -345,14 +345,14 @@ impl Engine<'_> {
         computed: &mut Vec<Computed>,
     ) -> Result<Resource> {
         let id = row.id();
-        let mut written = recover(row.current(), id, self.options.advise)?.write();
+        let mut inputs = recover(row.current(), id, self.options.advise)?;
         let mut at = BTreeMap::<&str, Vec<&InputLink>>::new();
         for link in row.links() {
             at.entry(&link.pointer).or_default().push(link);
         }
         for (pointer, links) in at {
             let missing = || Error::invalid(format!("missing deployed input {id}{pointer}"));
-            let slot = written.pointer_mut(pointer).ok_or_else(missing)?;
+            let slot = slot(&mut inputs, pointer).ok_or_else(missing)?;
             let refs = links
                 .iter()
                 .map(|link| Tree::Leaf(Hole::Ref(link.source.clone())));
@@ -368,7 +368,7 @@ impl Engine<'_> {
                             )
                         })
                         .collect(),
-                    value: slot.take(),
+                    value: slot.as_plain().unwrap_or_default(),
                 });
                 Hole::Call(Call {
                     closure,
@@ -377,7 +377,7 @@ impl Engine<'_> {
             } else {
                 Hole::Ref(links[0].source.clone())
             };
-            *slot = Tree::Leaf(hole).write();
+            *slot = Tree::Leaf(hole);
         }
         Ok(Resource {
             id: id.to_owned(),
@@ -388,7 +388,7 @@ impl Engine<'_> {
             adopt: None,
             lookup: false,
             former: Vec::new(),
-            inputs: Inputs::read(&written)?,
+            inputs,
         })
     }
 
@@ -459,13 +459,42 @@ pub(crate) fn recorded(rows: &BTreeMap<String, Row>, source: &Ref) -> Value {
 /// gives something else in the repair.
 fn expected(row: &Row, rows: &BTreeMap<String, Row>, source: &Ref) -> Value {
     let direct = (row.links().iter()).find(|link| !link.computed && link.source == *source);
+    let input = |link: &InputLink| {
+        let inputs = &mut row.current().inputs().clone();
+        slot(inputs, &link.pointer).and_then(|input| input.as_plain())
+    };
     direct.map_or_else(
         || recorded(rows, source),
-        |link| {
-            let inputs = row.current().inputs().write();
-            inputs.pointer(&link.pointer).cloned().unwrap_or_default()
-        },
+        |link| input(link).unwrap_or_default(),
     )
+}
+
+/// The value at `pointer`, a pointer into [`Inputs::to_tree`]. The written
+/// form cannot be walked with it: a map with `$` keys is written one level
+/// deeper.
+fn slot<'a, L>(inputs: &'a mut Inputs<L>, pointer: &str) -> Option<&'a mut Tree<L>> {
+    let mut keys =
+        (pointer.split('/').skip(1)).map(|key| key.replace("~1", "/").replace("~0", "~"));
+    let mut tree = match keys.next()?.as_str() {
+        "props" => &mut inputs.props,
+        "given" => {
+            let given = inputs.given.get_mut(&keys.next()?)?;
+            match keys.next()?.as_str() {
+                "allow" => &mut given.allow,
+                "wiring" => &mut given.wiring,
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    for key in keys {
+        tree = match tree {
+            Tree::Map(map) => map.get_mut(&key)?,
+            Tree::List(items) => items.get_mut(key.parse::<usize>().ok()?)?,
+            _ => return None,
+        };
+    }
+    Some(tree)
 }
 
 fn place(tree: &mut Partial, path: &[String], value: Partial) {

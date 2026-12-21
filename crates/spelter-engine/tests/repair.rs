@@ -794,3 +794,61 @@ fn a_consumer_behind_its_source_through_a_direct_and_a_computed_link_keeps_both(
         );
     }
 }
+
+#[test]
+fn a_reference_under_a_dollar_key_is_repaired_with_its_recorded_value() {
+    let world = World::new();
+    let app = document(json!([
+        widget("Source", json!({ "name": "source", "size": 2 })),
+        widget(
+            "User",
+            json!({
+                "name": "user",
+                "size": 3,
+                "meta": { "$literal": { "$x": reference("Source", "arn") } },
+            })
+        ),
+    ]));
+    world.deploy(&app).unwrap();
+    let recorded = world.row("User").unwrap();
+    assert_eq!(recorded.links()[0].pointer, "/props/meta/$x");
+    resize(&world, "user", 9);
+
+    let report = repair(&world).unwrap();
+    assert_eq!(report.resources["User"], Drift::Repaired);
+    assert_eq!(world.cloud.get("user").unwrap().size, 3);
+    assert_eq!(
+        world.row("User").unwrap().current().inputs(),
+        recorded.current().inputs()
+    );
+}
+
+#[test]
+fn a_reference_under_a_dollar_key_takes_the_new_value_of_a_source_that_changed() {
+    let mut world = World::new();
+    let net = net(&mut world);
+    let app = document(json!([
+        of("Test.Net", "Net", json!({})),
+        widget(
+            "User",
+            json!({
+                "name": "user",
+                "meta": { "$literal": { "$x": reference("Net", "address") } },
+            })
+        ),
+    ]));
+    world.deploy(&app).unwrap();
+    net.lose();
+
+    let report = repair(&world).unwrap();
+    assert_eq!(report.resources["Net"], Drift::Repaired);
+    assert_eq!(report.resources["User"], Drift::Repaired);
+    let user = world.row("User").unwrap();
+    assert_eq!(user.status(), spelter_core::Status::Live);
+    let meta = user.current().inputs().props.get("meta");
+    assert_eq!(
+        meta.and_then(|meta| meta.get("$x")).and_then(Tree::as_str),
+        Some("net-2")
+    );
+    assert!(world.plan(&app).unwrap().is_noop());
+}
