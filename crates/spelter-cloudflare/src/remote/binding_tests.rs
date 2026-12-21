@@ -6,6 +6,7 @@ use spelter::{Artifact, Bindings, LocalState, MemoryState, Options};
 
 use super::Cloudflare;
 use super::simulator::{self, ACCOUNT};
+use crate::analytics::{self, Blob, Dataset, Point, Write};
 use crate::ratelimit::{self, Limit, Limiter, Period};
 use crate::version;
 use crate::worker::{Request, Response, Worker};
@@ -15,6 +16,31 @@ use crate::worker::{Request, Response, Worker};
 pub struct Deps {
     version: version::Metadata,
     logins: Limiter<Logins>,
+    hits: Write<Hits>,
+}
+
+pub struct Hits;
+
+impl Dataset for Hits {
+    type Point = Hit;
+}
+
+pub struct Hit {
+    country: String,
+    paths: Vec<String>,
+    doubles: Vec<f64>,
+}
+
+impl Point for Hit {
+    fn index(&self) -> Option<&str> {
+        Some(&self.country)
+    }
+    fn blobs(&self) -> Vec<Blob<'_>> {
+        self.paths.iter().map(|path| path.as_str().into()).collect()
+    }
+    fn doubles(&self) -> Vec<f64> {
+        self.doubles.clone()
+    }
 }
 
 pub struct Logins;
@@ -159,4 +185,114 @@ async fn a_rate_limiter_in_memory_lets_the_limit_pass_in_each_window() {
             return;
         }
     }
+}
+
+#[tokio::test]
+async fn an_analytics_dataset_is_named_for_its_stage_and_type() {
+    let dir = tempfile::tempdir().unwrap();
+    let (plan, metadata) = uploaded(dir.path()).await;
+    assert_eq!(
+        binding(&metadata, "HITS"),
+        &json!({"name": "HITS", "type": "analytics_engine", "dataset": "web_prod_Hits"})
+    );
+    assert!(plan.contains("web_prod_Hits"), "{plan}");
+    let config = written(dir.path()).await;
+    assert_eq!(
+        config["analytics_engine_datasets"],
+        json!([{"binding": "HITS", "dataset": "web_dev_Hits"}])
+    );
+}
+
+mod elsewhere {
+    pub struct Hits;
+
+    impl crate::analytics::Dataset for Hits {
+        type Point = super::Hit;
+    }
+
+    #[allow(dead_code)]
+    #[derive(spelter::Bindings)]
+    pub struct Deps {
+        hits: crate::analytics::Write<Hits>,
+    }
+
+    pub async fn serve(
+        _: &Deps,
+        _: crate::worker::Request,
+    ) -> spelter::Result<crate::worker::Response> {
+        Ok(crate::worker::Response::ok(""))
+    }
+}
+
+#[tokio::test]
+async fn two_datasets_of_one_name_in_a_stage_are_refused() {
+    let (server, _) = simulator::account().await;
+    let app = Stack::new("clash")
+        .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+        .state(MemoryState::new())
+        .program(|cx| async move {
+            cx.add(Worker::new("Api").handler(serve));
+            cx.add(Worker::new("Other").handler(elsewhere::serve));
+            Ok(())
+        });
+    let error = app
+        .plan(&Options::stage("prod"))
+        .await
+        .unwrap_err()
+        .to_string();
+    let ours = std::any::type_name::<Hits>();
+    let theirs = std::any::type_name::<elsewhere::Hits>();
+    assert!(
+        error.contains(&format!("the datasets {ours} and {theirs} both take the dataset clash_prod_Hits in the stage prod"))
+            || error.contains(&format!("the datasets {theirs} and {ours} both take the dataset clash_prod_Hits in the stage prod")),
+        "{error}"
+    );
+}
+
+#[cfg(feature = "testing")]
+#[test]
+fn a_recording_dataset_keeps_each_point_and_refuses_what_cloudflare_would() {
+    let hits = Write::<Hits>::recording();
+    let hit = |country: &str, path: &str| Hit {
+        country: country.into(),
+        paths: vec![path.into()],
+        doubles: vec![1.5],
+    };
+    hits.write(&hit("SE", "/")).unwrap();
+    assert_eq!(
+        hits.written(),
+        [analytics::Row {
+            index: Some("SE".into()),
+            blobs: vec![b"/".to_vec()],
+            doubles: vec![1.5],
+        }]
+    );
+    let refused = |point: Hit| hits.write(&point).unwrap_err().to_string();
+    assert_eq!(
+        refused(hit(&"x".repeat(97), "/")),
+        "Analytics Engine refuses this point: an index is at most 96 bytes"
+    );
+    assert_eq!(
+        refused(hit("SE", &"x".repeat(16_001))),
+        "Analytics Engine refuses this point: the blobs of a point are at most 16000 bytes in all"
+    );
+    assert_eq!(
+        refused(Hit {
+            doubles: vec![0.0; 21],
+            ..hit("SE", "/")
+        }),
+        "Analytics Engine refuses this point: a point has at most 20 doubles"
+    );
+    assert_eq!(
+        refused(Hit {
+            paths: vec![String::new(); 21],
+            ..hit("SE", "/")
+        }),
+        "Analytics Engine refuses this point: a point has at most 20 blobs"
+    );
+    assert!(
+        hits.write(&hit(&"x".repeat(96), &"x".repeat(16_000)))
+            .is_ok()
+    );
+    assert_eq!(hits.written().len(), 2);
 }

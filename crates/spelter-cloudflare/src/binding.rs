@@ -46,6 +46,9 @@ pub enum Binding {
         namespace_id: String,
         simple: RateLimit,
     },
+    AnalyticsEngine {
+        dataset: String,
+    },
 }
 
 /// A rate limiter's limit, as its binding gives it.

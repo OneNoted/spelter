@@ -206,6 +206,24 @@ call per ten seconds or per minute. A `Limiter<Logins>` field binds it as
 - `Limiter::memory()` counts in memory for a native test, in windows of the
   period aligned to the clock.
 
+## Analytics
+
+An [Analytics Engine](https://developers.cloudflare.com/analytics/analytics-engine/)
+dataset is a type that implements `analytics::Dataset`, naming the type of
+its points, which implements `analytics::Point`. A `Write<Hits>` field binds
+it as `HITS`, and `write(&point)` sends one point. The point's type fixes
+which value goes in which column, as Cloudflare needs.
+
+- The dataset of `Hits` in the stage `prod` of the stack `web` is
+  `web_prod_Hits`, which the plan shows. Cloudflare makes it on the first
+  write. Two types named `Hits` in one program are refused.
+- A point over [Cloudflare's limits](https://developers.cloudflare.com/analytics/analytics-engine/limits/)
+  is refused before it is sent: one index of at most 96 bytes, 20 blobs of
+  at most 16,000 bytes in all, and 20 doubles. Cloudflare also takes at
+  most 250 points per invocation, which is not checked.
+- Local Wrangler drops every write. `Write::recording()` keeps them for a
+  native test, and `written()` returns them in order.
+
 ## Variables and secrets
 
 Variables are public `plain_text`: anyone with settings access can read
@@ -481,6 +499,8 @@ still need checking on Cloudflare:
   response body and headers as well as the status.
 - The range of rate limit namespaces Cloudflare accepts. Spelter's are
   below 2^31.
+- Which dataset names Cloudflare accepts, and whether its 16 KB of blobs is
+  16,000 or 16,384 bytes. Spelter refuses more than 16,000.
 - Local Wrangler gives version metadata an empty tag. Check what Cloudflare
   gives a version uploaded without one.
 

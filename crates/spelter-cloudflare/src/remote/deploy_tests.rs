@@ -119,7 +119,17 @@ async fn several_workers_a_schedule_and_a_domain_below_the_apex() {
 
 mod every_binding {
     use super::*;
-    use crate::{ai, d1, kv, queues, r2, ratelimit, secrets_store, vectorize, version};
+    use crate::{ai, analytics, d1, kv, queues, r2, ratelimit, secrets_store, vectorize, version};
+
+    pub struct Visits;
+
+    impl analytics::Dataset for Visits {
+        type Point = Visit;
+    }
+
+    pub struct Visit;
+
+    impl analytics::Point for Visit {}
 
     pub struct Signups;
 
@@ -171,6 +181,7 @@ mod every_binding {
         docs: vectorize::Vectors<Docs>,
         version: version::Metadata,
         signups: ratelimit::Limiter<Signups>,
+        visits: analytics::Write<Visits>,
     }
 
     async fn front(_: &Everything, _: Request) -> spelter::Result<Response> {
@@ -259,6 +270,7 @@ mod every_binding {
             "ai_search": [{"binding": "HELP", "instance_name": "help-center"}],
             "vectorize": [{"binding": "DOCS", "index_name": values["docs"]}],
             "version_metadata": {"binding": "VERSION"},
+            "analytics_engine_datasets": [{"binding": "VISITS", "dataset": "web_prod_Visits"}],
             "ratelimits": [{
                 "name": "SIGNUPS",
                 "namespace_id": ratelimit::namespace("web", "prod", std::any::type_name::<Signups>()).to_string(),

@@ -392,6 +392,11 @@ impl LocalWorker {
                     "ratelimits",
                     json!({"name": name, "namespace_id": namespace_id, "simple": simple}),
                 ),
+                Binding::AnalyticsEngine { dataset } => listed(
+                    &mut optional,
+                    "analytics_engine_datasets",
+                    json!({"binding": name, "dataset": dataset}),
+                ),
                 Binding::VersionMetadata {} => {
                     optional.insert("version_metadata".into(), json!({"binding": name}));
                 }
