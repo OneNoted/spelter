@@ -320,7 +320,9 @@ impl Capture {
             {
                 json!({"abandon":{"name":x,"row":row}})
             }
-            _ => json!({"save":{"row":row}}),
+            _ => json!({"save":{"row":row,"permission":{
+                "global":self.permission.global, "resource": self.permission.overrides.get(id)
+            }}}),
         };
         stream.events.push(event);
         self.streams.insert(next.map_or(id, Row::id).into(), stream);

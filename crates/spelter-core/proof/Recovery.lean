@@ -92,7 +92,7 @@ def recover (w : World) (p : Program) : Option (List Event) := do
     if s.protect then none else return removeAll w s
   | none, some d =>
     let s ← prepare w ⟨d.id,d.revision,.create,d.target,[],d.removal,d.protect,false⟩ d
-    return .save (some s) :: finish w s d
+    return .save (some s) d.permission :: finish w s d
   | some s, some d =>
     let found := w.cloud.find? (·.name.address == d.target.address)
     if s.status == .live && s.id == d.id && s.revision == d.revision &&
@@ -104,7 +104,7 @@ def recover (w : World) (p : Program) : Option (List Event) := do
     let proposed ← intent moved d
     let next ← prepare w proposed d
     return (if moved == s then [] else [.save (some moved)]) ++
-      [.save (some next)] ++ finish w next d
+      [.save (some next) d.permission] ++ finish w next d
 
 inductive Action where
   | create | adopt | takeBack | recreate | recreateAdopt | recreateBack | update | rename | record
@@ -339,6 +339,14 @@ def standing (o : Object) (confirmed : Bool) : Holder × List Bool :=
 #guard standing ⟨⟨0,3⟩,.child ourParent⟩ false == (.made, [true,true,true,false])
 #guard standing ⟨⟨0,3⟩,.child theirParent⟩ true == (.foreign, [false,true,false,true])
 #guard standing ⟨⟨0,3⟩,.child theirParent⟩ false == (.foreign, [false,true,false,true])
+
+def copied : World := ⟨some ⟨0,0,.live,original,[],.delete,false,true⟩,[⟨original,.copy⟩],none,[]⟩
+def overwrite (p : Adoption) : List Event :=
+  [.save (some ⟨0,1,.create,original,[],.delete,false,false⟩) p, .apply original refused]
+#guard !admissible copied (overwrite refused)
+#guard admissible copied (overwrite adopting)
+#guard !admissible ⟨none,[⟨original,.copy⟩],none,[]⟩
+  [.save (some ⟨0,1,.create,original,[],.delete,false,false⟩) adopting]
 
 def planned (a : Action) (r : OnRemoval) : List Event := (recover (initial a r false) (program a r false)).getD []
 def deletes (es : List Event) : Bool := es.any fun | .delete _ => true | _ => false

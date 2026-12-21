@@ -33,7 +33,7 @@ structure Adoption where
 def Adoption.takeBack (p : Adoption) := p.global || p.resource == some true
 
 inductive Event where
-  | save (row : Option Saved)
+  | save (row : Option Saved) (permission : Adoption := ⟨false, none⟩)
   | apply (name : Target) (permission : Adoption)
   | delete (name : Target)
   | abandon (name : Target) (row : Option Saved)
@@ -131,7 +131,7 @@ def leave (c : Cloud) (x : Target) :=
   c.map fun o => if o.name = x ∧ o.kind = .managed then { o with kind := .released } else o
 
 def perform (w : World) : Event → World
-  | .save r | .abandon _ r => { w with row := r, deleted := none }
+  | .save r _ | .abandon _ r => { w with row := r, deleted := none }
   | .apply x _ => { w with cloud := ⟨x, .managed⟩ :: erase w.cloud x, deleted := none }
   | .delete x => { w with cloud := erase w.cloud x, deleted := some x }
   | .release x r => { w with row := r, cloud := leave w.cloud x, deleted := none }
@@ -201,12 +201,21 @@ private theorem carried {r s} (move : switching r s) (x : Target) (h : x ∈ nam
         · obtain ⟨a,m,rfl⟩ := List.mem_map.mp old
           exact .inl (List.mem_map.mpr ⟨a,List.mem_filter.mpr ⟨m,bne_iff_ne.mpr eq⟩,rfl⟩)
 
+def fresh (w : World) (next : Option Saved) : Prop :=
+  ∀ x ∈ names next, x ∉ names w.row → ∀ o ∈ w.cloud, o.name.owner ≠ x.owner
+
+def unconfirms (w : World) (next : Option Saved) (p : Adoption) : Prop :=
+  ∀ x ∈ names next, confirmedAt w.row x = true → confirmedAt next x = false →
+    ∀ o ∈ w.cloud, o.name.address = x.address → own w x o = false →
+      mayTake p (fun i => o.kind == .held || (names w.row).any (·.owner == i)) (holder w x o) = true
+
 def allows (w : World) : Event → Prop
-  | .save next =>
+  | .save next p =>
     ((∃ s, next = some s ∧ reserve w.cloud s ∧
         switching w.row s ∧
         (∀ prev ∈ w.row, prev.protect = true → s.current = prev.current ∧ s.status ≠ .delete ∧
-          (s.protect = true ∨ s.status = .live))) ∨
+          (s.protect = true ∨ s.status = .live)) ∧
+        fresh w next ∧ unconfirms w next p) ∨
      (∃ x, w.deleted = some x ∧ remove w.row x next))
   | .apply x p => writing w.row x ∧ authorized w x p
   | .abandon x r => cleanup w.row x false ∧ remove w.row x r ∧ replaced w x
@@ -267,7 +276,7 @@ private theorem afterRemove {r n x} (l : layout r) (rm : remove r x n) :
 
 private theorem preserved {w e} (h : Sound w) (a : allows w e) : Sound (perform w e) := by
   cases e with
-  | save n =>
+  | save n _ =>
     rcases a with ⟨s, rfl, ⟨clear, slots⟩, sub, _⟩ | ⟨x, d, rm⟩
     · exact ⟨fun y p => carried sub y (h.named y p), fun x hx y hy => clear x hx _ hy rfl,
         slots, by simp [perform]⟩
@@ -371,7 +380,7 @@ theorem releasedSurvives {w v es x} (ok : Path w es v) (k : kept w x)
   | crash _ ih => exact ih k no
 
 def liftsRetention : Event → Prop
-  | .save (some s) => s.removal.retains = false
+  | .save (some s) _ => s.removal.retains = false
   | _ => False
 
 private theorem survives {w e x} (a : allows w e) (h : Sound w)
@@ -409,7 +418,7 @@ private theorem stillRetained {w e x} (a : allows w e) (k : retaining w.row)
     retaining (perform w e).row := by
   cases e with
   | apply | delete => exact k
-  | save row =>
+  | save row _ =>
     cases row with
     | none => contradiction
     | some s =>
@@ -514,7 +523,7 @@ theorem retiredExit {w v es x} (ok : Path w es v) (old : x ∈ names w.row)
     · exact .inr h
 
 def liftsProtection : Event → Prop
-  | .save (some s) => s.status = .live ∧ s.protect = false
+  | .save (some s) _ => s.status = .live ∧ s.protect = false
   | _ => False
 
 private theorem protectedDrop {r x n y} (p : protects r x) (rm : remove r y n) :
@@ -539,7 +548,7 @@ private theorem protectedStep {w e x} (ok : allows w e) (p : protects w.row x)
     · simp [t] at f
   | save =>
     refine ⟨?_, by simp [discharge]⟩
-    rcases ok with ⟨s,rfl,_,_,guard⟩ | ⟨_,_,rm⟩
+    rcases ok with ⟨s,rfl,_,_,guard,_⟩ | ⟨_,_,rm⟩
     · obtain ⟨b,eq,t,rfl⟩ := p
       obtain ⟨m,_,keep⟩ := guard b eq t
       refine ⟨s,rfl,?_,m⟩
@@ -575,7 +584,9 @@ instance (w x) : Decidable (replaced w x) := by unfold replaced; infer_instance
 instance (r x) : Decidable (writing r x) := by unfold writing; infer_instance
 instance (r s) : Decidable (switching r s) := by
   cases r <;> unfold switching <;> first | infer_instance | split <;> infer_instance
-instance (w e) : Decidable (allows w e) := by cases e <;> unfold allows <;> infer_instance
+instance (w n) : Decidable (fresh w n) := by unfold fresh; infer_instance
+instance (w n p) : Decidable (unconfirms w n p) := by unfold unconfirms; infer_instance
+instance (w e) : Decidable (allows w e) := by cases e <;> simp only [allows] <;> infer_instance
 
 def accepted (w : World) : List Event → Bool
   | [] => true
@@ -595,7 +606,7 @@ def ordered (r : Option Saved) (applied : Option Target) : List Event → Bool
     r.any (fun s => s.status == .delete || s.status == .live ||
       s.old.any (fun a => a.name == x && a.first)) && ordered r none es
   | .release _ n :: es | .abandon _ n :: es => ordered n none es
-  | .save n :: es =>
+  | .save n _ :: es =>
     (!n.any (fun s => s.status == .live && !r.any (·.status == .live) &&
         applied != some s.current)) && ordered n none es
 
@@ -652,19 +663,30 @@ theorem noDestruction {w v es x} (p : Path w es v) (h : Sound w) (g : guarded w 
 private theorem untouched {o c x} (m : o ∈ c) (k : o.kind ≠ .managed) : o ∈ leave c x :=
   List.mem_map.mpr ⟨o, m, ite_eq_right (fun h => k h.2)⟩
 
+private theorem cleanupNamed {r y b} (h : cleanup r y b) : y ∈ names r := by
+  obtain ⟨s, rfl, _, h⟩ := h
+  rcases h with ⟨mem, _⟩ | ⟨rfl, _⟩
+  · exact List.mem_cons_of_mem _ mem
+  · exact List.mem_cons_self
+
+private theorem writingNamed {r y} (h : writing r y) : y ∈ names r := by
+  obtain ⟨s, rfl, rfl, _⟩ := h
+  exact List.mem_cons_self
+
 private theorem occupant {w e o} (ok : allows w e) (m : o ∈ w.cloud) (k : o.kind ≠ .managed)
-    (theirs : ∀ y, own w y o = false) :
-    o ∈ (perform w e).cloud ∨ ∃ y p, e = .apply y p ∧ y.address = o.name.address ∧
-      ∃ owned, mayTake p owned (holder w y o) = true := by
+    (theirs : ∀ y ∈ names w.row, y.address = o.name.address → own w y o = false) :
+    o ∈ (perform w e).cloud ∨ ∃ y p, e = .apply y p ∧ y ∈ names w.row ∧
+      y.address = o.name.address ∧ ∃ owned, mayTake p owned (holder w y o) = true := by
   cases e with
   | save | abandon => exact .inl m
   | release => exact .inl (untouched m k)
   | delete y =>
     refine .inl (List.mem_filter.mpr ⟨m, bne_iff_ne.mpr fun same => ?_⟩)
-    exact Bool.false_ne_true ((theirs y).symm.trans (ok.2 o m same))
+    have mine := theirs y (cleanupNamed ok.1) same.symm
+    exact Bool.false_ne_true (mine.symm.trans (ok.2 o m same))
   | apply y p =>
     by_cases same : o.name.address = y.address
-    · exact .inr ⟨y, p, rfl, same.symm, _, ok.2 o m same⟩
+    · exact .inr ⟨y, p, rfl, writingNamed ok.1, same.symm, _, ok.2 o m same⟩
     · exact .inl (List.mem_cons.mpr (.inr (List.mem_filter.mpr ⟨m, bne_iff_ne.mpr same⟩)))
 
 theorem claimedSurvives {w v es o} (ok : Path w es v) (k : o.kind = .claimed) (m : o ∈ w.cloud) :
@@ -673,30 +695,109 @@ theorem claimedSurvives {w v es o} (ok : Path w es v) (k : o.kind = .claimed) (m
   induction ok with
   | nil => exact m
   | more a _ ih =>
-    rcases occupant a m (by simp [k]) (fun y => by simp [own, theirs]) with here | ⟨y,_,_,_,_,take⟩
+    rcases occupant a m (by simp [k]) (fun y _ _ => by simp [own, theirs]) with
+      here | ⟨y,_,_,_,_,_,take⟩
     · exact ih here
     · rw [theirs] at take; exact absurd take Bool.false_ne_true
   | crash _ ih => exact ih m
 
 def outsider (w : World) (o : Object) : Prop :=
-  o.kind = .foreign ∨ ∃ p, o.kind = .child p ∧ p ∉ w.parents
+  o.kind = .foreign ∨ (∃ p, o.kind = .child p ∧ p ∉ w.parents) ∨
+    (o.kind = .copy ∧ (o.name ∈ names w.row → confirmedAt w.row o.name = true))
+
+def admits (a : Nat) : Event → Prop
+  | .apply y p => y.address = a ∧ p.resource.getD p.global = true
+  | .save _ p => p.resource.getD p.global = true
+  | _ => False
+
+instance (a e) : Decidable (admits a e) := by cases e <;> simp only [admits] <;> infer_instance
+
+private theorem foreignTo {w o y} (k : outsider w o) (named : y ∈ names w.row)
+    (near : y.address = o.name.address) : holder w y o = .foreign := by
+  rcases k with k | ⟨p,k,out⟩ | ⟨k,confirmed⟩
+  · simp [holder, k]
+  · simp [holder, k, out]
+  · have off : (o.name.owner == y.owner && !confirmedAt w.row y) = false := by
+      by_cases same : o.name.owner = y.owner
+      · have eq : y = o.name := sameTarget near same.symm
+        subst eq
+        rw [confirmed named, Bool.not_true, Bool.and_false]
+      · rw [beq_eq_false_iff_ne.mpr same, Bool.false_and]
+    simp only [holder, k, off, Bool.false_eq_true, ↓reduceIte]
+
+private theorem anyKept {x y : Target} (ne : y ≠ x) (l : List Old) :
+    (l.filter (·.name != x)).any (fun a => a.name == y && a.confirmed) =
+      l.any (fun a => a.name == y && a.confirmed) := by
+  induction l with
+  | nil => rfl
+  | cons a l ih =>
+    by_cases eq : a.name = x
+    · simp only [List.filter_cons, eq, bne_self_eq_false, Bool.false_eq_true, ite_false, ih,
+        List.any_cons]
+      have other : (x == y) = false := beq_eq_false_iff_ne.mpr (Ne.symm ne)
+      simp [other]
+    · simp [eq, ih]
+
+private theorem removeConfirmed {r x n y} (rm : remove r x n) (mem : y ∈ names n) :
+    confirmedAt n y = confirmedAt r y := by
+  have ne := ((removed rm y).mp mem).2
+  obtain ⟨s, rfl, h⟩ := rm
+  rcases h with ⟨_, _, rfl⟩ | ⟨_, _, _, rfl⟩
+  · simp only [confirmedAt, dropOld, Option.any_some, anyKept ne]
+  · simp [names] at mem
+
+private theorem outsiderStep {w e o} (ok : allows w e) (k : outsider w o) (m : o ∈ w.cloud)
+    (keep : ¬admits o.name.address e) : outsider (perform w e) o := by
+  have kept (v : World) (hp : v.parents = w.parents)
+      (h : o.kind = .copy → o.name ∈ names v.row → confirmedAt v.row o.name = true) :
+      outsider v o := by
+    rcases k with k | ⟨p, k, out⟩ | ⟨c, _⟩
+    · exact .inl k
+    · exact .inr (.inl ⟨p, k, by rw [hp]; exact out⟩)
+    · exact .inr (.inr ⟨c, h c⟩)
+  have copied (c : o.kind = .copy) (mem : o.name ∈ names w.row) :
+      confirmedAt w.row o.name = true := by
+    rcases k with k | ⟨_, k, _⟩ | ⟨_, confirmed⟩
+    · rw [k] at c; cases c
+    · rw [k] at c; cases c
+    · exact confirmed mem
+  have removes {x n} (rm : remove w.row x n) (c : o.kind = .copy) (mem : o.name ∈ names n) :
+      confirmedAt n o.name = true :=
+    (removeConfirmed rm mem).trans (copied c ((removed rm o.name).mp mem).1)
+  cases e with
+  | apply => exact kept _ rfl copied
+  | delete => exact kept _ rfl copied
+  | release x n => exact kept _ rfl (removes ok.2)
+  | abandon x n => exact kept _ rfl (removes ok.2.1)
+  | save n p =>
+    rcases ok with ⟨s, rfl, _, _, _, young, clear⟩ | ⟨x, _, rm⟩
+    · refine kept _ rfl fun c mem => ?_
+      by_cases before : o.name ∈ names w.row
+      · have was := copied c before
+        cases now : confirmedAt (some s) o.name
+        · have foreign := foreignTo k before rfl
+          have taken := clear o.name mem was now o m rfl (by simp [own, foreign])
+          rw [foreign] at taken
+          exact absurd taken keep
+        · exact now
+      · exact ((young o.name mem before o m) rfl).elim
+    · exact kept _ rfl (removes rm)
 
 theorem occupantNeedsAdoption {w v es o} (ok : Path w es v) (k : outsider w o) (m : o ∈ w.cloud)
-    (gone : o ∉ v.cloud) :
-    ∃ y p, .apply y p ∈ es ∧ y.address = o.name.address ∧ p.resource.getD p.global = true := by
+    (gone : o ∉ v.cloud) : ∃ e ∈ es, admits o.name.address e := by
   induction ok with
   | nil => exact absurd m gone
   | @more w u es e a _ ih =>
-    have theirs (y) : holder w y o = .foreign := by
-      rcases k with k | ⟨p,k,out⟩
-      · simp [holder, k]
-      · simp [holder, k, out]
-    have kind : o.kind ≠ .managed := by rcases k with k | ⟨_,k,_⟩ <;> simp [k]
-    rcases occupant a m kind (fun y => by simp [own, theirs]) with here | ⟨y,p,rfl,near,_,take⟩
-    · obtain ⟨y,p,mem,near,perm⟩ := ih (by cases e <;> exact k) here gone
-      exact ⟨y,p,.tail _ mem,near,perm⟩
-    · rw [theirs] at take
-      exact ⟨y,p,.head _,near,take⟩
+    by_cases now : admits o.name.address e
+    · exact ⟨e, .head _, now⟩
+    have kind : o.kind ≠ .managed := by
+      rcases k with k | ⟨_, k, _⟩ | ⟨k, _⟩ <;> simp [k]
+    rcases occupant a m kind (fun y named near => by simp [own, foreignTo k named near]) with
+      here | ⟨y, p, rfl, named, near, _, take⟩
+    · obtain ⟨f, mem, ad⟩ := ih (outsiderStep a k m now) here gone
+      exact ⟨f, .tail _ mem, ad⟩
+    · rw [foreignTo k named near] at take
+      exact absurd ⟨near, take⟩ now
   | crash _ ih => exact ih k m gone
 
 theorem replacedNeverDeleted {w x} (r : replaced w x) (n : Option Saved) :
