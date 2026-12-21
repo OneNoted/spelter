@@ -16,11 +16,13 @@ use crate::plan::{Action, Plan};
 use crate::resolve::Attrs;
 use crate::selection::Selection;
 
+/// How one recorded resource compares to the provider's observation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Drift {
     Unchanged,
     Missing,
+    /// The recorded object is gone and another stands in its place.
     Replaced,
     Changed,
     Unowned,
@@ -29,12 +31,14 @@ pub enum Drift {
     Repaired,
 }
 
+/// Holds no props or observed values.
 #[derive(Debug, Serialize)]
 pub struct DriftReport {
     pub resources: BTreeMap<String, Drift>,
 }
 
 impl DriftReport {
+    /// 1 is reserved for a failed check or repair.
     pub fn exit_code(&self) -> u8 {
         if self
             .resources

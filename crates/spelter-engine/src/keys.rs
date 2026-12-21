@@ -116,6 +116,7 @@ struct Envelope {
     ciphertext: String,
 }
 
+/// Local AES-256-GCM wrapping with a random key or a lazily read passphrase.
 pub struct LocalKey(Backing);
 enum Backing {
     Raw(DataKey),

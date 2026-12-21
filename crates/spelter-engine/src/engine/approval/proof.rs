@@ -95,10 +95,12 @@ fn run_checker(payload: Value, advise: fn(&Advice) -> String) -> Result<()> {
 }
 
 impl SavedPlan {
+    /// Run the Lean policy on the actual candidate operations.
     pub fn prove(&self, effects: &[AuthorizedEffect]) -> Result<()> {
         self.prove_with(effects, Advice::plain)
     }
 
+    /// [`SavedPlan::prove`], with what to do in the words of `advise`.
     pub fn prove_with(
         &self,
         effects: &[AuthorizedEffect],
@@ -115,10 +117,13 @@ impl SavedPlan {
         )
     }
 
+    /// Check both links with Lean: review to locked preflight, and preflight to
+    /// the provider calls in the receipt.
     pub fn prove_receipt(&self, receipt: &Receipt) -> Result<()> {
         self.prove_receipt_with(receipt, Advice::plain)
     }
 
+    /// [`SavedPlan::prove_receipt`], with what to do in the words of `advise`.
     pub fn prove_receipt_with(
         &self,
         receipt: &Receipt,
@@ -146,10 +151,13 @@ impl SavedPlan {
 }
 
 impl Permissions {
+    /// Check the permission allowlist with the bundled Lean checker, separately
+    /// from an approval's effects.
     pub fn prove(&self, permitted: &Self) -> Result<()> {
         self.prove_with(permitted, Advice::plain)
     }
 
+    /// [`Permissions::prove`], with what to do in the words of `advise`.
     pub fn prove_with(&self, permitted: &Self, advise: fn(&Advice) -> String) -> Result<()> {
         run_checker(
             serde_json::json!({

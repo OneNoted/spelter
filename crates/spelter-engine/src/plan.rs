@@ -26,21 +26,34 @@ fn countable(line: &Line) -> Option<(bool, &str)> {
 
 const RETAINED: &str = "retained";
 
+/// What a deploy does to one resource.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Action {
+    /// Declared and absent, including a confirmed target lost to drift.
     Create,
+    /// Declared, not in state, found in the cloud: taken over and brought to
+    /// its declared props.
     Adopt,
+    /// Its props or what it is given changed.
     Update,
+    /// Needs another generation. See [Change::removals] for what is retained or
+    /// deleted, and when.
     Replace,
+    /// Deployed and no longer declared.
     Delete,
+    /// No longer declared but marked `retain`: Spelter forgets it and the cloud
+    /// object stays.
     Forget,
+    /// Run a memoized action.
     Run,
+    /// Read without managing it.
     Read,
     Noop,
 }
 
 impl Action {
+    /// The one-character marker in a plan.
     pub fn symbol(self) -> &'static str {
         match self {
             Action::Create | Action::Adopt => "+",
@@ -53,6 +66,7 @@ impl Action {
         }
     }
 
+    /// The past participle, for progress lines.
     pub fn done(self) -> &'static str {
         match self {
             Action::Create => "created",
@@ -90,15 +104,20 @@ impl Action {
     }
 }
 
+/// One prop that differs from the last deploy.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PropChange {
+    /// For example `tags.team`.
     pub path: String,
+    /// A secret reads `<secret>`.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "present"
     )]
     pub before: Option<Value>,
+    /// A secret reads `<secret>`, and a value that depends on something not
+    /// yet deployed reads `<known after deploy>`.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -111,22 +130,30 @@ fn present<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<Value>, 
     serde::Deserialize::deserialize(value).map(Some)
 }
 
+/// How what a resource is given changes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GrantKind {
     Granted,
     Revoked,
+    /// Still given, with other permissions or wiring.
     Changed,
 }
 
+/// One capability a resource gains, loses or keeps in another form.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct GrantChange {
     pub field: String,
+    /// For example `AWS.S3.GetObject`.
     pub capability: String,
+    /// A verb for what it lets the code do.
     pub may: Option<String>,
     pub on: Vec<String>,
     pub kind: GrantKind,
+    /// Public permission statements requested or revoked. Wiring is never part
+    /// of a grant diff.
     pub allow: Value,
+    /// For an in-place change, the permissions it replaces.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub previous_allow: Option<Value>,
 }
@@ -156,12 +183,18 @@ impl fmt::Display for GrantChange {
     }
 }
 
+/// What happens to a generation leaving the stack.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Disposition {
+    /// The provider cannot create a successor beside this object.
     BeforeReplacement,
+    /// Cleanup starts once every desired resource has succeeded.
     AfterDeployment,
+    /// Forget the state entry without touching the object.
     Retain,
+    /// The object at its address is not shown to be this generation's. Forget
+    /// the entry and leave that object in place.
     Forget,
 }
 
@@ -171,6 +204,8 @@ impl Disposition {
     }
 }
 
+/// A physical generation the deployment deletes or stops managing. Its provider
+/// and destination may differ from the new generation's.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Removal {
     pub disposition: Disposition,
@@ -181,45 +216,73 @@ pub struct Removal {
     pub target: Option<String>,
 }
 
+/// What goes with a deleted generation, or would go with a later removal.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Gone {
+    /// What deleting the generation destroys of its own, as its provider says:
+    /// "the data in its volume".
     Loses(String),
+    /// An undeclared object the service deletes with it. `destination` is set
+    /// when it differs from the generation's.
     Object(spelter_core::Inside),
+    /// What its provider could not look into, and whatever is there.
     Unseen(spelter_core::Unseen),
+    /// What its provider could not look into and leaves in place.
     Spared(spelter_core::Unseen),
+    /// A controller that acts on the object as it goes, such as "finalizer
+    /// example.org/drop". What it does is not shown, and nothing is refused for
+    /// it.
     Acts(String),
 }
 
+/// Why a later removal will be refused, as things stand.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Stop {
+    /// It would delete an object the stack keeps, as `by`.
     Kept {
         #[serde(flatten)]
         object: spelter_core::Inside,
         by: String,
     },
+    /// It would delete data without the program's consent on a deletion that
+    /// takes it.
     Data(spelter_core::Inside),
+    /// It would delete what could not be looked into, without consent.
     Unseen(spelter_core::Unseen),
+    /// It would delete a protected resource `by`, possibly this one.
     Protected {
         by: String,
     },
     Waits(spelter_core::Inside),
+    /// It would delete an object another stack holds.
     Held(spelter_core::Inside),
 }
 
+/// One thing a plan says under a change besides props, grants and removals, in
+/// print order: what goes now, what a later removal will do, content that
+/// changes, and what the provider says.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Line {
     NewSecret,
+    /// Goes with a generation this deploy deletes.
     Goes {
+        /// By instance.
         generation: String,
         #[serde(flatten)]
         what: Gone,
     },
+    /// Will go when the resource is later removed or its stage destroyed, as
+    /// things stand.
     OnRemoval(Gone),
+    /// Will stop that later removal, as things stand.
     Stops(Stop),
+    /// Content the provider names by digest, such as a container image, that
+    /// this change replaces.
     Changed(String),
+    /// What the provider says a reviewer must know that the props do not show.
     Note(String),
 }
 
@@ -268,6 +331,7 @@ impl Line {
         }
     }
 
+    /// As printed under a change of `action`, without color.
     pub fn text(&self, action: Action) -> String {
         match self {
             Line::Goes { what, .. } | Line::OnRemoval(what) => {
@@ -332,34 +396,53 @@ impl Line {
     }
 }
 
+/// What a deploy does to one resource, and why.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Change {
     pub id: String,
+    /// For example `AWS.S3.Bucket`.
     pub kind: String,
+    /// Including its local or remote mode.
     #[serde(flatten)]
     pub provider: spelter_core::ProviderConfig,
+    /// Public account and region, or cluster identity, as the provider reports
+    /// it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub destination: Option<String>,
+    /// The public physical address, when known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
+    /// The previous logical ID when this deploy moves the object.
     pub renamed_from: Option<String>,
     pub action: Action,
+    /// Takes ownership of an existing object. A replacement can also adopt its
+    /// new target.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub adopting: bool,
+    /// The action happens only if a value not yet known turns out to differ.
     pub conditional: bool,
     pub props: Vec<PropChange>,
     pub grants: Vec<GrantChange>,
+    /// Requested permissions, provider-specific grants included.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access: Option<crate::AccessChange>,
+    /// New deletion protection, only when it changes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protect: Option<bool>,
+    /// What becomes of the object when it leaves the stack, only when this
+    /// deploy changes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_removal: Option<spelter_core::OnRemoval>,
+    /// Displaced generations still awaiting cleanup.
     pub leftovers: usize,
+    /// Displaced generations first, then the current one if removed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub removals: Vec<Removal>,
+    /// What else the plan says about the change, in print order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lines: Vec<Line>,
+    /// Resources whose deletions must come first: each lets go of an object
+    /// this change's deletion takes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub after: Vec<String>,
 }
@@ -501,10 +584,12 @@ impl Change {
         self.protect.is_some() || self.on_removal.is_some() || self.renamed_from.is_some()
     }
 
+    /// With ANSI colors if `color` is set.
     pub fn render(&self, color: bool) -> String {
         self.render_with(color, Advice::plain)
     }
 
+    /// [`Change::render`], with what to do in the words of `advise`.
     pub fn render_with(&self, color: bool, advise: fn(&Advice) -> String) -> String {
         self.render_in(color, None, advise)
     }
@@ -757,10 +842,14 @@ pub(crate) struct Work {
     pub(crate) secret_pins: BTreeMap<String, Sealed>,
 }
 
+/// What a deploy will do, resource by resource. A deploy from it does what it
+/// shows. If a value unknown at planning turns out to need more, the deploy
+/// stops before that resource and asks.
 #[derive(serde::Serialize)]
 pub struct Plan {
     pub stack: String,
     pub stage: String,
+    /// Declared resources first, in declaration order.
     pub changes: Vec<Change>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub first_key: bool,
@@ -804,14 +893,17 @@ const ORDER: [Action; 8] = [
 
 impl Plan {
     pub const FIRST_KEY: &str = "This deploy gives this stage its first key. If the stage had a key before, stop. Its key record was removed.";
+    /// Partial deployments leave other resources and the stack outputs alone.
     pub fn is_partial(&self) -> bool {
         self.selection.is_some()
     }
 
+    /// How many resources get this action for certain.
     pub fn count(&self, action: Action) -> usize {
         count(&self.changes, action)
     }
 
+    /// True if applying it changes nothing.
     pub fn is_noop(&self) -> bool {
         !self.first_key
             && self.changes.iter().all(|change| {
@@ -825,10 +917,12 @@ impl Plan {
         self.changes.iter().find(|change| change.id == id)
     }
 
+    /// With ANSI colors if `color` is set.
     pub fn render(&self, color: bool) -> String {
         self.render_with(color, Advice::plain)
     }
 
+    /// [`Plan::render`], with what to do in the words of `advise`.
     pub fn render_with(&self, color: bool, advise: fn(&Advice) -> String) -> String {
         render_changes(
             &self.changes,

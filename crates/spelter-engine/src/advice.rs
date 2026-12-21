@@ -1,25 +1,51 @@
+/// Which deletion of a resource a refusal is about. What may be written about
+/// it, and when it counts, differs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Deletion {
-    Replaced { keep: bool },
+    /// The program still declares the resource, so its current word counts.
+    Replaced {
+        /// The old object could be kept instead. Not when the replacement
+        /// takes its address.
+        keep: bool,
+    },
+    /// The program no longer declares the resource, so state's recorded choice
+    /// counts, and a new choice must be deployed first.
     Removed,
+    /// The stage is destroyed. State's recorded choice counts, declared or not.
     Destroyed,
+    /// An update deletes what goes with the resource, such as the claims a
+    /// scale-down deletes. The current word counts, and the object itself
+    /// stays.
     Updated,
 }
 
+/// What a person can write about a refusal.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Advice {
+    /// `old` still holds the object `id` addresses, so `id` may be `old` under
+    /// a new ID.
     Rename {
+        /// The resource being planned.
         id: String,
+        /// The resource of the stage that holds its object.
         old: String,
     },
+    /// Deleting `container` deletes `contained`, which the plan keeps: keep the
+    /// one or let both go.
     KeepOrLetGo {
         container: String,
         deletion: Deletion,
         contained: String,
+        /// The program declares `contained`. Otherwise state keeps it: it is
+        /// retained, or a partial deploy leaves it alone.
         declared: bool,
+        /// `contained` is kept on removal, so the program must say it may go
+        /// before it stops declaring it.
         retains: bool,
     },
+    /// Deleting `id` takes data or what could not be looked into, and the
+    /// program has not consented on `id`: consent, or keep it.
     TakeOrKeep {
         id: String,
         deletion: Deletion,
@@ -27,38 +53,64 @@ pub enum Advice {
     AllowReplacement {
         id: String,
     },
+    /// `id` no longer holds its object, and the stack can stop managing it
+    /// without touching the object.
     Forget {
         id: String,
     },
+    /// The object of `id` is gone and its kind cannot be made again, so the
+    /// stack can stop managing it.
     ForgetGone {
         id: String,
     },
+    /// Lift the resource's protection in a deploy before deleting or replacing
+    /// it.
     Unprotect,
+    /// An object is in the way that this stack did not create, or that an
+    /// earlier deploy or destroy of this stack and stage kept. A deploy that
+    /// allows adoption takes it.
     Adopt {
+        /// This stack and stage kept it earlier, so adopting takes it back.
         kept: bool,
     },
+    /// A plan counted many objects of one kind: where each is named.
     EveryOne,
+    /// A plan shortened a large value: where all of it is.
     Details,
+    /// A partial deploy's pattern, to include or exclude resources.
     Pattern {
         exclude: bool,
     },
+    /// A selection pattern was negated: exclude instead.
     Negated,
+    /// A resource needs a local provider the program has not registered.
     LocalProvider,
+    /// Several resources need unregistered local providers.
     LocalProviders,
+    /// Two configurations of one provider share a name.
     ProviderNames,
+    /// State holds a resource whose provider the program no longer has.
     ProviderGone {
+        /// The package the type came from, if state recorded it.
         origin: Option<String>,
     },
+    /// A permission check needs resolved policies.
     ResolvedPolicies,
+    /// A repair from state cannot do this; a deploy that reviews every object
+    /// can.
     Force {
+        /// It supplies a secret that state only fingerprints.
         supply: bool,
     },
+    /// A Lean check cannot find its toolchain.
     Lean {
+        /// As its pin names it.
         toolchain: String,
     },
 }
 
 impl Advice {
+    /// What to do, in words alone, for a program in any language.
     pub fn plain(&self) -> String {
         match self {
             Advice::Rename { id, old } => {

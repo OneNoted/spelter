@@ -4,6 +4,7 @@ use super::*;
 use spelter_core::OnRemoval;
 
 impl SavedPlan {
+    /// Rejects a changed, non-canonical or incomplete authorization.
     pub fn read(value: Value) -> Result<Self> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]

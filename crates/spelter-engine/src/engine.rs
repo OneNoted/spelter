@@ -27,58 +27,73 @@ use std::future::Future;
 use std::rc::Rc;
 use std::time::Duration;
 
+/// Something that happened to one resource during a deploy.
 #[derive(Clone, Debug)]
 pub enum Event<'a> {
+    /// A provider call is about to start.
     Started {
         id: &'a str,
         kind: &'a str,
         action: Action,
     },
+    /// The resource reached its desired state.
     Finished {
         id: &'a str,
         kind: &'a str,
         action: Action,
         elapsed: Duration,
     },
-    Waiting {
-        id: &'a str,
-        reason: &'a str,
-    },
+    /// The provider is not ready. The engine waits and tries again.
+    Waiting { id: &'a str, reason: &'a str },
+    /// The provider failed. State keeps the step in progress for the next
+    /// deploy.
     Failed {
         id: &'a str,
         kind: &'a str,
         error: &'a str,
     },
+    /// Nothing was attempted because a dependency failed.
     Skipped {
         id: &'a str,
         kind: &'a str,
+        /// The resource whose failure caused the skip.
         because: &'a str,
     },
 }
 
+/// Receives progress while a deploy runs.
 pub trait Reporter: Send + Sync {
+    /// Called once per event, in order.
     fn event(&self, event: Event<'_>);
 }
 
+/// A reporter that ignores everything.
 pub struct Silent;
 
 impl Reporter for Silent {
     fn event(&self, _: Event<'_>) {}
 }
 
+/// A resource that turned out to need more than the plan showed.
 #[derive(Clone, Copy, Debug)]
 pub struct Amendment<'a> {
     pub planned: &'a Change,
+    /// What it needs now that every value is known.
     pub now: &'a Change,
     pub more: More,
 }
 
+/// Decides whether a deploy may go ahead.
 pub trait Approver: Send + Sync {
+    /// Approve the plan before anything changes.
     fn plan<'a>(&'a self, plan: &'a Plan) -> BoxFuture<'a, bool>;
 
+    /// Approve a resource that needs more than the plan showed. The deploy has
+    /// stopped before it.
     fn amendment<'a>(&'a self, amendment: Amendment<'a>) -> BoxFuture<'a, bool>;
 }
 
+/// Approves everything without asking.
 pub struct ApproveAll;
 
 impl Approver for ApproveAll {
@@ -91,6 +106,7 @@ impl Approver for ApproveAll {
     }
 }
 
+/// Approves the plan as shown and nothing beyond it.
 pub struct ApprovePlanned;
 
 impl Approver for ApprovePlanned {
