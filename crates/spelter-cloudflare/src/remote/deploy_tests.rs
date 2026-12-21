@@ -1185,6 +1185,53 @@ mod consumers {
     }
 
     #[tokio::test]
+    async fn a_domain_routed_to_another_stacks_worker_is_never_taken() {
+        let (server, account) = simulator::account().await;
+        account
+            .lock()
+            .unwrap()
+            .zones
+            .insert("z".repeat(32), "example.com".into());
+        let options = Options::stage("prod");
+        prebuilt(
+            app(&server, &MemoryState::new(), |cx| {
+                cx.add(
+                    Worker::new("Site")
+                        .handler(super::serve)
+                        .domain("example.com"),
+                );
+            })
+            .deploy(&options),
+        )
+        .await
+        .unwrap();
+        let before = account.lock().unwrap().writes.len();
+        let other = Stack::new("other")
+            .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+            .state(MemoryState::new())
+            .program(|cx| async move {
+                cx.add(
+                    Worker::new("Mine")
+                        .handler(super::serve)
+                        .domain("example.com"),
+                );
+                Ok(())
+            });
+        let mut adopting = options.clone();
+        adopting.adopt = true;
+        for options in [&options, &adopting] {
+            let error = prebuilt(other.plan(options)).await.unwrap_err().to_string();
+            assert!(
+                error.contains(
+                    "MineDomain: it already exists and is held by the owner of Worker web-site-"
+                ) && error.contains("even when asked to adopt"),
+                "{error}"
+            );
+        }
+        assert_eq!(account.lock().unwrap().writes.len(), before);
+    }
+
+    #[tokio::test]
     async fn a_domain_is_renamed_and_retained_with_its_worker() {
         let (server, account) = simulator::account().await;
         account

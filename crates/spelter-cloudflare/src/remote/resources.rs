@@ -78,6 +78,17 @@ pub(crate) trait Remote: Resource {
         async { Ok(None) }
     }
 
+    /// Whom the object found is held by when it is never to be taken, in
+    /// words that finish "it is held by ...".
+    fn holder(
+        _: &Api,
+        _: &str,
+        _: &Self::Props,
+        _: &PublicAttrs<Self>,
+    ) -> impl Future<Output = Result<Option<String>>> + Send {
+        async { Ok(None) }
+    }
+
     fn declares(_: &Self::Props, _: &Parent) -> bool {
         false
     }
@@ -186,6 +197,10 @@ impl Cloudflare {
             parent: match recorded {
                 AsRecorded::Same => None,
                 _ => R::parent(api, account, props, found).await?,
+            },
+            never_taken: match recorded {
+                AsRecorded::Same => None,
+                _ => R::holder(api, account, props, found).await?,
             },
             ..Evidence::default()
         })
@@ -301,6 +316,17 @@ fn as_recorded<R: Remote>(found: &PublicAttrs<R>, recorded: Option<&PublicAttrs<
         Some(recorded) if R::identifies(recorded) && R::identifies(found) => AsRecorded::Different,
         _ => AsRecorded::Unknown,
     }
+}
+
+async fn worker_owner(api: &Api, account: &str, script: &str) -> Result<spelter::Mark> {
+    let path = format!("/accounts/{account}/workers/workers/{script}");
+    let worker: Value = match api.get(&path).await {
+        Ok(worker) => worker,
+        Err(error) if error.kind() == spelter::ErrorKind::NotFound => Value::Null,
+        Err(error) => return Err(error),
+    };
+    let tags = worker["tags"].as_array().into_iter().flatten();
+    Ok(super::owner_mark(tags.filter_map(Value::as_str)))
 }
 
 fn changed<R: Remote>(found: &PublicAttrs<R>, recorded: Option<&PublicAttrs<R>>) -> Option<Error> {
@@ -1125,18 +1151,28 @@ impl Remote for Domain {
         if found.worker != props.worker {
             return Ok(None);
         }
-        let path = format!("/accounts/{account}/workers/workers/{}", found.worker);
-        let worker: Value = match api.get(&path).await {
-            Ok(worker) => worker,
-            Err(error) if error.kind() == spelter::ErrorKind::NotFound => Value::Null,
-            Err(error) => return Err(error),
-        };
-        let tags = worker["tags"].as_array().into_iter().flatten();
         Ok(Some(Parent {
             kind: crate::worker::TYPE.to_owned(),
             address: format!("{account}/workers/{}", found.worker),
-            mark: super::owner_mark(tags.filter_map(Value::as_str)),
+            mark: worker_owner(api, account, &found.worker).await?,
         }))
+    }
+
+    /// A domain that routes to another Worker that Spelter made is that
+    /// Worker's owner's, whichever stack it is.
+    async fn holder(
+        api: &Api,
+        account: &str,
+        props: &Self::Props,
+        found: &DomainAttrs,
+    ) -> Result<Option<String>> {
+        if found.worker == props.worker {
+            return Ok(None);
+        }
+        let owner = worker_owner(api, account, &found.worker).await?;
+        Ok(owner
+            .instance
+            .map(|_| format!("the owner of Worker {}", found.worker)))
     }
 
     fn declares(props: &Self::Props, parent: &Parent) -> bool {
