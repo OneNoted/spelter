@@ -444,18 +444,26 @@ impl Service {
         api: &Api,
         may_write: impl Fn(&Evidence) -> bool,
     ) -> Result<Option<ScriptAttrs>> {
+        Ok(self.current(api, may_write).await?.0)
+    }
+
+    /// [`Service::managed`], with the tags the Worker carries.
+    async fn current(
+        &self,
+        api: &Api,
+        may_write: impl Fn(&Evidence) -> bool,
+    ) -> Result<(Option<ScriptAttrs>, Vec<String>)> {
         match self.read(api).await? {
-            Some((attrs, evidence)) if may_write(&evidence) => Ok(Some(attrs)),
+            Some((attrs, evidence, tags)) if may_write(&evidence) => Ok((Some(attrs), tags)),
             Some(_) => Err(self.conflict()),
-            None => Ok(None),
+            None => Ok((None, Vec::new())),
         }
     }
 
-    /// The tags a write gives the Worker: the four `marks`, beside those
-    /// it carries that are not Spelter's, within Cloudflare's ten; and
-    /// whether the Spelter tags it carries differ from the marks.
-    async fn tags(&self, api: &Api, marks: [String; 4]) -> Result<(Vec<String>, bool)> {
-        let carried = self.worker(api).await?.map(|w| w.tags).unwrap_or_default();
+    /// The tags a write gives a Worker that carries `carried`: the four
+    /// `marks`, beside those that are not Spelter's, within Cloudflare's
+    /// ten; and whether the Spelter tags it carries differ from the marks.
+    fn tags(&self, carried: Vec<String>, marks: [String; 4]) -> Result<(Vec<String>, bool)> {
         let (ours, mut tags): (Vec<_>, Vec<_>) =
             (carried.into_iter()).partition(|tag| MARKS.iter().any(|mark| tag.starts_with(mark)));
         let (name, theirs) = (&self.name, tags.len());
@@ -469,14 +477,11 @@ impl Service {
         Ok((tags, differ))
     }
 
-    /// Writes the four `marks` on the Worker when its Spelter tags differ,
-    /// as on one uploaded before Workers carried all four. The write keeps
-    /// its other tags and makes no new version.
-    async fn tag(&self, api: &Api, marks: [String; 4]) -> Result<()> {
-        if let (tags, true) = self.tags(api, marks).await? {
-            let request = api.request(Method::PATCH, &self.worker_path());
-            let _: Value = api.send(request.json(&json!({"tags": tags}))).await?;
-        }
+    /// Writes `tags` on the Worker, as on one uploaded before Workers
+    /// carried all four marks. The write makes no new version.
+    async fn tag(&self, api: &Api, tags: &[String]) -> Result<()> {
+        let request = api.request(Method::PATCH, &self.worker_path());
+        let _: Value = api.send(request.json(&json!({"tags": tags}))).await?;
         Ok(())
     }
 
@@ -489,7 +494,7 @@ impl Service {
         })
     }
 
-    async fn read(&self, api: &Api) -> Result<Option<(ScriptAttrs, Evidence)>> {
+    async fn read(&self, api: &Api) -> Result<Option<(ScriptAttrs, Evidence, Vec<String>)>> {
         let Some(worker) = self.worker(api).await? else {
             return Ok(None);
         };
@@ -550,7 +555,7 @@ impl Service {
             workers_dev: worker.subdomain.enabled,
             preview_urls: worker.subdomain.previews_enabled,
         };
-        Ok(Some((attrs, evidence)))
+        Ok(Some((attrs, evidence, worker.tags)))
     }
 }
 
@@ -703,7 +708,7 @@ impl Provider<WorkerScript> for Cloudflare {
     async fn observe(&self, req: Observe<'_, WorkerScript>) -> Result<Option<Found<ScriptAttrs>>> {
         let service = req.props.service(req.identity);
         let found = service.read(self.api().await?).await?;
-        Ok(found.map(|(attrs, evidence)| Found::new(attrs, evidence)))
+        Ok(found.map(|(attrs, evidence, _)| Found::new(attrs, evidence)))
     }
 
     async fn apply(&self, req: Apply<'_, WorkerScript>) -> Result<ScriptAttrs> {
@@ -717,8 +722,8 @@ impl Provider<WorkerScript> for Cloudflare {
         }
         let public = p.workers_dev_subdomain.is_some();
         let may_write = |evidence: &Evidence| req.may_write(evidence);
-        let mut current = service.managed(api, may_write).await?;
-        let (marked, _) = service.tags(api, tags(req.identity)?).await?;
+        let (mut current, carried) = service.current(api, may_write).await?;
+        let (marked, _) = service.tags(carried, tags(req.identity)?)?;
         if let Some(slot) = &self.publication {
             let permit = slot
                 .get()

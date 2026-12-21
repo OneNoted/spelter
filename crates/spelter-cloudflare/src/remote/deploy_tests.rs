@@ -1904,6 +1904,79 @@ mod consumers {
     }
 
     #[tokio::test]
+    async fn an_apply_reads_its_workers_tags_once() {
+        use spelter::futures::future::BoxFuture;
+        struct Applying(std::sync::Arc<std::sync::Mutex<simulator::Account>>);
+        impl spelter::Approver for Applying {
+            fn plan<'a>(&'a self, _: &'a spelter::Plan) -> BoxFuture<'a, bool> {
+                self.0.lock().unwrap().reads.clear();
+                Box::pin(async { true })
+            }
+            fn amendment<'a>(&'a self, _: spelter::Amendment<'a>) -> BoxFuture<'a, bool> {
+                Box::pin(async { false })
+            }
+        }
+        let (server, account) = simulator::account().await;
+        let state = MemoryState::new();
+        let options = Options::stage("prod");
+        let api = |cpu: u32| {
+            app(&server, &state, move |cx| {
+                cx.add(Worker::new("Api").handler(serve).cpu_ms(cpu));
+            })
+        };
+        prebuilt(api(10).deploy(&options)).await.unwrap();
+        let script = script(&account, "web-api-prod-");
+        let worker = format!("workers/workers/{script}");
+        let applying = Applying(account.clone());
+        let reads = || {
+            let held = account.lock().unwrap();
+            let count = held.reads.iter().filter(|read| **read == worker).count();
+            (count, held.reads.clone())
+        };
+
+        let before = written(&account);
+        let app = api(20);
+        prebuilt(app.deploy_with(&options, &spelter::Silent, &applying))
+            .await
+            .unwrap();
+        let writes = account.lock().unwrap().writes[before..].to_vec();
+        assert!(
+            writes.contains(&format!("PUT workers/scripts/{script}")),
+            "{writes:?}"
+        );
+        let (count, all) = reads();
+        assert_eq!(
+            count, 3,
+            "observed, read before the write, checked after: {all:#?}"
+        );
+
+        made_before_the_marks(&account, &script);
+        let rows = api(20).resources(&options).await.unwrap();
+        let mut row = serde_json::to_value(&rows[0]).unwrap();
+        row["current"].as_object_mut().unwrap().remove("version");
+        let row: spelter::Row = serde_json::from_value(row).unwrap();
+        let lock = spelter::StateStore::lock(&state, "web", "prod")
+            .await
+            .unwrap();
+        lock.put(&row).await.unwrap();
+        drop(lock);
+        let before = written(&account);
+        let app = api(20);
+        prebuilt(app.deploy_with(&options, &spelter::Silent, &applying))
+            .await
+            .unwrap();
+        assert_eq!(
+            account.lock().unwrap().writes[before..],
+            [format!("PATCH {worker}")]
+        );
+        let (count, all) = reads();
+        assert_eq!(
+            count, 3,
+            "observed, read before the write, checked after: {all:#?}"
+        );
+    }
+
+    #[tokio::test]
     async fn tags_that_are_not_spelters_stay_on_every_write() {
         let (server, account) = simulator::account().await;
         let state = MemoryState::new();

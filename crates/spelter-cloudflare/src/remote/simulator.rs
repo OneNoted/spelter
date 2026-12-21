@@ -126,6 +126,8 @@ pub struct Account {
     pub secrets: BTreeMap<String, Vec<String>>,
     /// Every write, as `METHOD path`.
     pub writes: Vec<String>,
+    /// Every read, as its path.
+    pub reads: Vec<String>,
     next: u64,
 }
 
@@ -300,6 +302,8 @@ impl Account {
         );
         if method != "GET" {
             self.writes.push(format!("{method} {path}"));
+        } else {
+            self.reads.push(path.clone());
         }
         let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
         let segments: Vec<&str> = path.split('/').collect();

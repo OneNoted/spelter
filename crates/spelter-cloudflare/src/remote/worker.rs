@@ -229,7 +229,7 @@ impl Cloudflare {
         let account = self.account_id()?;
         let service = service(identity, &account);
         let api = self.api().await?;
-        let Some((script, evidence)) = service.read(api).await? else {
+        let Some((script, evidence, _)) = service.read(api).await? else {
             return Ok(None);
         };
         let attrs = WorkerAttrs {
@@ -264,8 +264,9 @@ impl Cloudflare {
         let service = service(identity, &account);
         let mut metadata = metadata(identity, props, allow, secrets)?;
         let digest = digest(&metadata, props);
-        let current = service.managed(api, &may_write).await?;
-        metadata["tags"] = json!(service.tags(api, tags(identity)?).await?.0);
+        let (current, carried) = service.current(api, &may_write).await?;
+        let (marked, retag) = service.tags(carried, tags(identity)?)?;
+        metadata["tags"] = json!(marked);
         metadata["annotations"] = json!({"workers/message": format!("spelter:{digest}")});
         let upload = async || {
             let form = modules(&props.module)?.part(
@@ -276,14 +277,15 @@ impl Cloudflare {
             api.send::<Value>(api.request(Method::PUT, &service.path()).multipart(form))
                 .await
         };
-        if current
+        let stale = current
             .as_ref()
             .is_none_or(|a| a.digest.as_ref() != Some(&digest))
-            || (given_changed && !secrets.is_empty())
-        {
+            || (given_changed && !secrets.is_empty());
+        if stale {
             upload().await?;
         }
-        if service.forget_secrets(api, &metadata["bindings"]).await? {
+        let forgot = service.forget_secrets(api, &metadata["bindings"]).await?;
+        if forgot {
             upload().await?;
         }
         let deployed = service
@@ -293,7 +295,9 @@ impl Cloudflare {
             .ok_or_else(|| {
                 Error::not_ready("waiting for Cloudflare to report the deployed Worker")
             })?;
-        service.tag(api, tags(identity)?).await?;
+        if retag && !stale && !forgot {
+            service.tag(api, &marked).await?;
+        }
         if deployed.workers_dev != props.public || deployed.preview_urls {
             service.set_route(api, props.public).await?;
         }
