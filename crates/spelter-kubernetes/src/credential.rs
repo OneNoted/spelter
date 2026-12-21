@@ -57,12 +57,11 @@ fn validate<'a>(ns: &str, name: &str, keys: impl IntoIterator<Item = &'a str>) -
 }
 
 impl Namespace {
-    /// Replace a generated Secret with new random values without renaming it
-    /// in source. Start at 1 and raise the number for each later rotation.
-    /// Rotation N creates a new Secret `NAME.rN`, moves every workload that
-    /// reads it in the same deploy, then deletes the old one. Deployments
-    /// roll and Jobs run again. A consumer that stores the value, such as a
-    /// database password, must accept the new one.
+    /// Replace a generated Secret with new random values. Start at 1 and raise
+    /// the number for each rotation. Rotation N creates `NAME.rN`, moves every
+    /// reader in the same deploy, then deletes the old Secret. Deployments roll
+    /// and Jobs run again. A consumer that stores the value, such as a database
+    /// password, must accept the new one.
     pub fn rotate_secret(&self, name: &str, rotation: u32) -> Result<()> {
         validate(&self.name, name, ["key"])?;
         let mut catalog = self.catalog.lock().unwrap();
@@ -87,8 +86,8 @@ impl Namespace {
         Ok(())
     }
 
-    /// Generate immutable 256-bit credentials on first creation. Values
-    /// are never outputs. Rotate them with [`Namespace::rotate_secret`].
+    /// Immutable 256-bit credentials generated on first creation. Values are
+    /// never outputs. Rotate them with [`Namespace::rotate_secret`].
     #[track_caller]
     pub fn random_secret(&self, name: &str, keys: &[&str]) -> Result<Handle<RandomSecret>> {
         validate(&self.name, name, keys.iter().copied())?;

@@ -9,8 +9,7 @@ use zip::write::SimpleFileOptions;
 use super::build::{Build, CodeArtifact, Tool};
 use super::function::Architecture;
 
-/// The glibc of Amazon Linux 2023, which `provided.al2023` functions run on.
-const GLIBC: &str = "2.34";
+const AMAZON_LINUX_2023_GLIBC: &str = "2.34";
 
 fn spelter_dir() -> PathBuf {
     std::env::var_os("SPELTER_DIR")
@@ -49,7 +48,6 @@ impl CodeArtifact {
         Ok(zip)
     }
 
-    /// The hash the way Lambda reports it: base64 instead of hex.
     pub(crate) fn sha256_base64(&self) -> String {
         let bytes: Vec<u8> = (0..self.sha256.len() / 2)
             .filter_map(|i| u8::from_str_radix(&self.sha256[i * 2..i * 2 + 2], 16).ok())
@@ -63,7 +61,6 @@ fn base64(bytes: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
-/// `provided.al2023` runs the file named `bootstrap`.
 fn zip_bootstrap(executable: &[u8]) -> Result<Vec<u8>> {
     let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
     let options = SimpleFileOptions::default()
@@ -129,7 +126,7 @@ async fn compile(
         }
         Tool::Zigbuild => {
             command.args(["zigbuild", "--release", "--bin", bin, "--target"]);
-            command.arg(format!("{triple}.{GLIBC}"));
+            command.arg(format!("{triple}.{AMAZON_LINUX_2023_GLIBC}"));
             target.join(triple).join("release").join(bin)
         }
         Tool::Cargo | Tool::Auto => {

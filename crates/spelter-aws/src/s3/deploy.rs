@@ -81,8 +81,6 @@ fn xml_carries(key: &str) -> bool {
 
 async fn empty(aws: &Aws, name: &str) -> Result<()> {
     let client = client(aws).await;
-    // Deleting just the current keys would insert delete markers, leaving
-    // both the markers and all historical versions in the bucket.
     loop {
         let page = match client
             .list_object_versions()
@@ -118,8 +116,6 @@ async fn empty(aws: &Aws, name: &str) -> Result<()> {
         if objects.is_empty() && alone.is_empty() {
             return Ok(());
         }
-        // A key XML cannot carry cannot be named in a `DeleteObjects`
-        // request's body. `DeleteObject` names it in the URL.
         for (key, version) in alone {
             client
                 .delete_object()
@@ -226,7 +222,6 @@ impl Provider<Bucket> for Aws {
         Ok(bucket_name(props, &identity))
     }
 
-    /// AWS refuses to delete a bucket that holds objects.
     fn holds(&self, props: &BucketProps) -> Option<String> {
         props
             .force_destroy

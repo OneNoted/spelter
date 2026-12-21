@@ -6,8 +6,7 @@ use serde_json::Value;
 use crate::error::Result;
 use crate::tree::{Marked, Tree, from_tree};
 
-/// A value with nothing left to fill in: what a provider is handed and what
-/// a function is wired with. Parts of it may be secret.
+/// A fully resolved value. Parts of it may be secret.
 pub type Data = Tree<Hidden>;
 
 /// The newtype struct name a type deserializes under to be handed a secret.
@@ -18,17 +17,16 @@ pub const SECRET_MARKER: &str = "$spelter::Secret";
 pub struct Hidden(Value);
 
 impl Hidden {
-    /// Mark a value as secret.
     pub fn new(value: Value) -> Self {
         Hidden(value)
     }
 
-    /// The value. Do not print or store it.
+    /// Do not print or store the result.
     pub fn expose(&self) -> &Value {
         &self.0
     }
 
-    /// The value, by ownership. Do not print or store it.
+    /// Do not print or store the result.
     pub fn into_exposed(self) -> Value {
         self.0
     }
@@ -51,20 +49,19 @@ impl Marked for Hidden {
 }
 
 impl Data {
-    /// Build a `T` from the data. A field typed as a secret is handed the
-    /// secret; any other field that meets one fails.
+    /// A field typed as a secret is handed the secret. Any other field that
+    /// meets one fails.
     pub fn into_typed<T: DeserializeOwned>(self) -> Result<T> {
         from_tree(self)
     }
 
-    /// The data with every secret exposed. Do not print or store it.
+    /// Every secret exposed. Do not print or store the result.
     pub fn expose(&self) -> Value {
         self.json_with(&|hidden| Some(hidden.expose().clone()))
             .unwrap()
     }
 
-    /// The data as JSON that is safe to print: every secret reads
-    /// `<secret>`.
+    /// Every secret reads `<secret>`.
     pub fn redacted(&self) -> Value {
         self.json_with(&|_| Some(Value::from("<secret>"))).unwrap()
     }

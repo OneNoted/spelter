@@ -151,9 +151,8 @@ pub use stack::{Deployment, TestStack};
 pub use spelter_macros::__declaration_key;
 pub use spelter_macros::{Bindings, attrs, resource};
 
-/// Wait for Ctrl-C or, on Unix, the termination request sent by a container
-/// runtime. A local development session can propagate signal setup failures
-/// and still run its cleanup before returning. WebAssembly has no signals.
+/// Waits for Ctrl-C or, on Unix, a container runtime's termination request.
+/// Never resolves on WebAssembly.
 #[cfg(not(target_family = "wasm"))]
 pub async fn shutdown_signal() -> Result<()> {
     #[cfg(unix)]
@@ -177,7 +176,6 @@ pub use serde;
 #[doc(hidden)]
 pub use serde_json;
 
-/// What a spelter program usually needs in scope.
 pub mod prelude {
     pub use crate::{
         App, Bindings, Connected, Connector, Declare, Handle, Input, Output, Outputs,

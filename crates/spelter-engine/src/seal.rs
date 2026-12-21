@@ -147,9 +147,7 @@ pub(crate) fn shown<L>(tree: &Tree<L>, leaf: &mut impl FnMut(&L) -> Value) -> Va
     }
 }
 
-/// What a plan prints in place of a secret.
 pub const SECRET: &str = "<secret>";
-/// What a plan prints in place of a value that is not known yet.
 pub const UNKNOWN: &str = "<known after deploy>";
 
 #[cfg(test)]

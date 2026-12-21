@@ -1,8 +1,3 @@
-//! Lambda keeps a published version unchanged, and an invocation already
-//! running when an alias moves finishes on the version it started on.
-//! Lambda documents only that publishing `$LATEST` publishes nothing new
-//! when nothing changed, not which version it then returns.
-
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aws_sdk_lambda::types::FunctionConfiguration;
@@ -132,7 +127,8 @@ pub(super) async fn publish(
         .set_last_update_status(published.last_update_status().cloned())
         .set_last_update_status_reason(published.last_update_status_reason().map(str::to_owned))
         .build();
-    // Publishing again publishes nothing new.
+    // Lambda does not publish a version when nothing changed.
+    // https://docs.aws.amazon.com/lambda/latest/api/API_PublishVersion.html
     ready(&configuration)?;
     Ok(FunctionConfiguration::builder()
         .version(version)

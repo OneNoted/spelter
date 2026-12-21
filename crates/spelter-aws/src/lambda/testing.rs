@@ -40,14 +40,13 @@ pub(crate) mod url;
 pub(crate) use session::serve_stack;
 pub use session::{FunctionLog, LocalStack, Stream};
 
-/// Connect the bindings `B` from the environment Lambda hands one version
-/// of a function, exactly as a cold start of that version does: the plain
-/// wiring from the environment, the secret wiring from the parameter
-/// version it names, then each field's client. An error is the one that
-/// version would fail to start with.
+/// Connect `B` from one version's environment as a cold start does: plain
+/// wiring from the environment, secret wiring from the parameter version it
+/// names, then each client. The error is the one that version would fail to
+/// start with.
 ///
-/// The emulator does not run Rust functions. A test that must know whether
-/// a deployed version would start reads its environment and calls this.
+/// The emulator does not run Rust functions, so a test reads a deployed
+/// version's environment and calls this.
 pub async fn cold_start<B>(
     config: &aws_config::SdkConfig,
     environment: &std::collections::HashMap<String, String>,
@@ -64,8 +63,8 @@ where
     .await
 }
 
-/// Run deployment tests with the private emulator's placeholder instead of
-/// cross-compiling the app. Scoped to this future, including nested plans.
+/// Deploy with the emulator's placeholder instead of cross-compiling the app,
+/// for the duration of this future, nested plans included.
 pub async fn with_local_bootstrap<T>(test: impl Future<Output = T>) -> spelter::Result<T> {
     crate::emulator::config().await?;
     let bootstrap = std::env::var_os("SPELTER_DEV_BOOTSTRAP")
@@ -151,16 +150,14 @@ impl Drop for LocalLambda {
     }
 }
 
-/// What a function answered to an HTTP request.
 #[derive(Clone, Debug)]
 pub struct HttpResponse {
     pub status: u16,
-    /// The response headers, names in lowercase. A header the function
-    /// gave twice has its values joined by commas.
+    /// Lowercase names. Repeated headers are joined by commas.
     pub headers: BTreeMap<String, String>,
-    /// The cookies the function set: each is a `Set-Cookie` header.
+    /// Each a `Set-Cookie` header.
     pub cookies: Vec<String>,
-    /// The body. Binary bodies are decoded from the base64 Lambda uses.
+    /// Binary bodies are decoded from Lambda's base64.
     pub body: Vec<u8>,
 }
 
@@ -170,8 +167,8 @@ impl HttpResponse {
     }
 }
 
-/// A function served on a local port as its function URL would serve it.
-/// Dropping it stops the listener.
+/// A function served locally as its function URL would serve it. Dropping it
+/// stops the listener.
 pub struct LocalUrl {
     /// `http://127.0.0.1:PORT`.
     pub url: String,
@@ -185,12 +182,12 @@ impl Drop for LocalUrl {
 }
 
 impl LocalLambda {
-    /// Listen on a free local port.
+    /// On a free local port.
     pub async fn start() -> Result<LocalLambda> {
         Self::start_with_timeout(Duration::from_secs(30)).await
     }
 
-    /// Set the maximum time a local caller will wait for an invocation.
+    /// With the longest time a local caller waits for an invocation.
     pub async fn start_with_timeout(timeout: Duration) -> Result<Self> {
         Self::for_function(
             "arn:aws:lambda:us-east-1:000000000000:function:local".into(),
@@ -235,18 +232,15 @@ impl LocalLambda {
         })
     }
 
-    /// Requests for another execution environment: one arrives whenever an
-    /// invocation comes while every environment is busy, up to ten. Start
-    /// one more process, as the first was started, for each. Without them
-    /// such an invocation waits, so a handler that calls its own URL waits
-    /// for itself. Only the first call returns the receiver.
+    /// Requests for another execution environment, one whenever an invocation
+    /// arrives while all are busy, up to ten. Start one more process for each.
+    /// Without them such an invocation waits, so a handler calling its own URL
+    /// waits for itself. Only the first call returns the receiver.
     pub fn more_environments(&self) -> Option<mpsc::UnboundedReceiver<()>> {
         self.wanted.lock().ok()?.take()
     }
 
-    /// Serve the function on a local port the way its function URL does:
-    /// each request becomes the event Lambda would hand the function, and
-    /// its answer the response a caller would get. Pass 0 for a free port.
+    /// Serve the function as its function URL does. Pass 0 for a free port.
     pub async fn serve_url(self: &Arc<Self>, port: u16) -> Result<LocalUrl> {
         let listener = TcpListener::bind(("127.0.0.1", port)).await?;
         let url = format!("http://{}", listener.local_addr()?);
@@ -271,16 +265,14 @@ impl LocalLambda {
             .map_err(Error::msg)
     }
 
-    /// What a deploy wires to the function, by field: for
-    /// `struct ApiDeps { notes: s3::GetObject<Notes> }`, `{"notes": "<bucket>"}`.
-    /// A deploy works this out from the function's bindings; a test that
-    /// starts the function by hand says it here.
+    /// The wiring a deploy would pass, by field: for `struct ApiDeps { notes:
+    /// s3::GetObject<Notes> }`, `{"notes": "<bucket>"}`.
     pub fn wiring(&self, wiring: &Value) -> Vec<(String, String)> {
         vec![(super::function::WIRING_ENV.to_string(), wiring.to_string())]
     }
 
-    /// Where the function finds the part of its wiring that is secret: the
-    /// name and version of a Parameter Store SecureString holding it as JSON, by field.
+    /// Where the function finds its secret wiring: the name and version of a
+    /// Parameter Store SecureString holding it as JSON, by field.
     pub fn secret_wiring(&self, parameter: &str, version: i64) -> Vec<(String, String)> {
         vec![
             (
@@ -294,9 +286,9 @@ impl LocalLambda {
         ]
     }
 
-    /// The environment Lambda would start the program with, for the
-    /// function with this ID in this stage. Add its
-    /// [wiring](LocalLambda::wiring), and credentials.
+    /// The environment Lambda would start the program with, for function
+    /// `function` in `stage`. Add its [wiring](LocalLambda::wiring) and
+    /// credentials.
     pub fn env(&self, function: &str, stage: &str) -> Vec<(String, String)> {
         [
             ("AWS_LAMBDA_RUNTIME_API", self.address.as_str()),
@@ -313,7 +305,7 @@ impl LocalLambda {
         .collect()
     }
 
-    /// Invoke the function with a JSON payload and wait for its result.
+    /// Wait for the result.
     pub async fn invoke(&self, payload: &Value) -> Result<Value> {
         match self.dispatch(serde_json::to_vec(payload)?).await? {
             Ok(body) => Ok(serde_json::from_slice(&body)?),
@@ -375,7 +367,7 @@ impl LocalLambda {
         })?
     }
 
-    /// Send the function an HTTP request, the way its URL would.
+    /// The way the function URL would send it.
     pub async fn http(
         &self,
         method: &str,
@@ -385,9 +377,8 @@ impl LocalLambda {
         self.http_with_headers(method, path, &[], body).await
     }
 
-    /// [`LocalLambda::http`] with request headers. A header given twice
-    /// reaches the function once, its values joined by commas, as Lambda
-    /// joins them.
+    /// [`LocalLambda::http`] with headers. A repeated header arrives once with
+    /// values joined by commas, as Lambda does.
     pub async fn http_with_headers(
         &self,
         method: &str,

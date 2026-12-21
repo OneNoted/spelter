@@ -81,13 +81,12 @@ fn refused(code: &str, message: &str) -> Error {
 }
 
 impl Memory {
-    /// An empty bucket without versioning, as a new S3 bucket is.
+    /// Without versioning, as a new S3 bucket is.
     pub fn new() -> Self {
         Self::with_versioning(false)
     }
 
-    /// An empty bucket with versioning, as one declared with
-    /// `.versioning(true)` is.
+    /// With versioning, as one declared with `.versioning(true)` is.
     pub fn versioned() -> Self {
         Self::with_versioning(true)
     }
@@ -105,8 +104,8 @@ impl Memory {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Store `body` under `key`, as `PutObject` does, and return the new
-    /// version's ID: `null` without versioning.
+    /// As `PutObject` does. Returns the new version's ID, `null` without
+    /// versioning.
     pub fn put(&self, key: &str, body: impl Into<Vec<u8>>) -> Result<String> {
         super::check_key(key)?;
         if key.len() > LONGEST_KEY {
@@ -135,18 +134,17 @@ impl Memory {
         }
     }
 
-    /// The current bytes under `key`, if there are any.
     pub fn get(&self, key: &str) -> Option<Vec<u8>> {
         let objects = self.objects();
         objects.keys.get(key)?.last()?.body.clone()
     }
 
-    /// The ETag of the current object under `key`, for a conditional read.
+    /// For a conditional read.
     pub fn etag(&self, key: &str) -> Option<String> {
         self.get(key).map(|body| etag(&body))
     }
 
-    /// The IDs of `key`'s versions, oldest first, delete markers included.
+    /// Oldest first, delete markers included.
     pub fn versions(&self, key: &str) -> Vec<String> {
         self.objects()
             .keys
@@ -171,7 +169,6 @@ impl Memory {
         }
     }
 
-    /// `ListObjectsV2` gives keys in the order of their bytes.
     pub(super) fn keys(&self, prefix: &str) -> Vec<String> {
         self.objects()
             .keys
@@ -183,15 +180,11 @@ impl Memory {
             .collect()
     }
 
-    /// S3 decides a read in this order: the version, then `If-Match`, then
-    /// `If-None-Match`, then the range.
     pub(super) fn read(&self, key: &str, read: &Read) -> Result<Option<Vec<u8>>> {
         let objects = self.objects();
         let versions = objects.keys.get(key);
         let body = match &read.version {
             Some(version) => {
-                // S3 refuses a version ID it could not have given. Which
-                // IDs those are is not documented.
                 if version != "null" && !version.starts_with(VERSION_PREFIX) {
                     return Err(refused("InvalidArgument", "Invalid version id specified"));
                 }
@@ -239,8 +232,6 @@ impl Memory {
     }
 }
 
-/// The ETag S3 gives an object written in one request: the MD5 of its
-/// bytes, in hex, in quotes.
 fn etag(body: &[u8]) -> String {
     use md5::{Digest, Md5};
     let hex: String = Md5::digest(body)
@@ -250,7 +241,6 @@ fn etag(body: &[u8]) -> String {
     format!("\"{hex}\"")
 }
 
-/// The ETag without its quotes, which S3 does not require.
 fn bare(tag: &str) -> &str {
     let tag = tag.trim();
     tag.strip_prefix('"')
@@ -267,9 +257,6 @@ fn strong_match(wanted: &str, etag: &str) -> bool {
     bare(wanted) == bare(etag)
 }
 
-/// S3's `If-None-Match` on `GetObject`: true if `*`, or if any listed
-/// ETag, weak or not, quoted or not, is the object's. RFC 9110, section
-/// 13.1.2, uses the weak comparison here.
 fn weak_match(listed: &str, etag: &str) -> bool {
     listed.trim() == "*"
         || listed.split(',').any(|tag| {

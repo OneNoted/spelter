@@ -15,8 +15,8 @@ use spelter::{Handle, Output, ResourceExt, Result, bail};
 
 use crate::{Manifest, Namespace, Object};
 
-/// A collection of public objects, each with a separate lifecycle. Identity
-/// comes from the object, independent of file order or a chart's version.
+/// Public objects, each with its own lifecycle. Identity comes from the object,
+/// not file order or chart version.
 pub struct Bundle {
     id: String,
     objects: Vec<Value>,
@@ -91,7 +91,7 @@ impl Bundle {
     }
 }
 
-/// `helm template` renders charts locally. Spelter tracks each resulting object.
+/// Renders charts locally with `helm template` and tracks each object.
 /// <https://helm.sh/docs/helm/helm_template/#synopsis>
 pub struct Chart {
     release: String,
@@ -102,7 +102,7 @@ pub struct Chart {
 }
 
 impl Chart {
-    /// Use a local chart directory or a packaged chart.
+    /// A local chart directory or packaged chart.
     pub fn local(release: impl Into<String>, path: impl Into<PathBuf>) -> Self {
         Self {
             release: release.into(),
@@ -113,7 +113,7 @@ impl Chart {
         }
     }
 
-    /// Render a remote chart such as oci://… at an explicit version.
+    /// A remote chart such as `oci://…` at an explicit version.
     pub fn versioned(
         release: impl Into<String>,
         chart: impl Into<PathBuf>,
@@ -140,7 +140,6 @@ impl Chart {
         Bundle::yaml(self.release, "")
     }
 
-    /// The chart's objects, from `helm template`.
     #[cfg(not(spelter_function))]
     pub fn render(self, namespace: &str) -> Result<Bundle> {
         if self.release.is_empty()
@@ -225,8 +224,8 @@ impl Namespace {
         self.install(chart.render(&self.name)?)
     }
 
-    /// Install a bundle without imposing an ordering on unrelated objects
-    /// in the same tier. References reverse the order for teardown.
+    /// Unrelated objects in one tier are not ordered. References order
+    /// creation, and teardown runs in reverse.
     #[track_caller]
     pub fn install(&self, mut bundle: Bundle) -> Result<Vec<Handle<Object>>> {
         let scope = self.cx.scope(&bundle.id);

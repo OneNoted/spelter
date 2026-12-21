@@ -1,4 +1,4 @@
-//! Amazon S3: buckets, and the bindings that let a function use one.
+//! Amazon S3 buckets and the bindings that let a function use one.
 
 use std::collections::BTreeMap;
 use std::marker::PhantomData;
@@ -19,16 +19,15 @@ use crate::aws::{Aws, describe, is_missing};
 use crate::iam::Statement;
 use crate::lambda::{self, Function};
 
-/// What a deployed bucket reports.
 #[spelter::attrs]
 pub struct BucketAttrs {
     pub name: String,
     pub arn: String,
     pub region: String,
-    /// User tags, excluding the ownership tags.
+    /// Excluding the ownership tags.
     #[serde(default)]
     pub tags: BTreeMap<String, String>,
-    /// Whether versioning is enabled, when managed by this declaration.
+    /// When this declaration manages it.
     #[serde(default)]
     pub versioning: Option<bool>,
 }
@@ -44,17 +43,16 @@ pub struct BucketAttrs {
 /// ```
 #[spelter::resource("AWS.S3.Bucket", attrs = BucketAttrs, provider = Aws)]
 pub struct Bucket {
-    /// The bucket name. Generated from the stack, stage and ID if omitted,
-    /// which keeps stages apart and lets a replacement exist beside the
-    /// original. Changing it replaces the bucket.
+    /// Generated from the stack, stage and ID if omitted, so stages stay apart
+    /// and a replacement can exist beside the original. Changing it replaces
+    /// the bucket.
     #[prop(immutable)]
     pub name: Option<String>,
-    /// Delete the bucket's objects when the bucket is deleted. Without it,
-    /// deleting a bucket that still holds objects fails.
+    /// Delete the bucket's objects with it. Without it, deleting a bucket that
+    /// holds objects fails.
     pub force_destroy: bool,
-    /// Enable or suspend object versioning. Omit to leave it unmanaged.
+    /// Omit to leave it unmanaged.
     pub versioning: Option<bool>,
-    /// Tags to put on the bucket.
     pub tags: BTreeMap<String, String>,
 }
 
@@ -127,8 +125,8 @@ macro_rules! bucket_capability {
                 &self.bucket
             }
 
-            /// The capability on a bucket in memory, for a native test.
-            /// Every capability made from one bucket sees the same objects.
+            /// For a native test. Every capability made from one bucket sees
+            /// the same objects.
             #[cfg(all(feature = "testing", not(spelter_function)))]
             pub fn memory(bucket: &Memory) -> Self {
                 $name {
@@ -192,12 +190,12 @@ bucket_capability! {
 }
 
 impl<B> GetObject<B> {
-    /// The object's bytes, or `None` if there is no such key.
+    /// `None` if there is no such key.
     pub async fn get(&self, key: &str) -> Result<Option<Vec<u8>>> {
         self.request(key).send().await
     }
 
-    /// The object as UTF-8 text, or `None` if there is no such key.
+    /// As UTF-8 text. `None` if there is no such key.
     pub async fn get_string(&self, key: &str) -> Result<Option<String>> {
         match self.get(key).await? {
             Some(bytes) => Ok(Some(String::from_utf8(bytes).map_err(|_| {
@@ -207,16 +205,15 @@ impl<B> GetObject<B> {
         }
     }
 
-    /// A read of `key` with the options `get` does not cover: a range or
-    /// a condition. It reads from this capability's bucket and no other.
-    /// Reading a version needs [`GetObjectVersion`].
+    /// A read of `key` with a range or a condition, from this capability's
+    /// bucket only. Reading a version needs [`GetObjectVersion`].
     pub fn request(&self, key: &str) -> Get<'_> {
         Get::new(&self.backend, &self.bucket, key, None)
     }
 }
 
-/// A read of one object, from the bucket of the capability that made it.
-/// Unlike the SDK's request, it cannot be pointed at another bucket.
+/// A read of one object from the capability's bucket. It cannot be pointed at
+/// another bucket.
 #[must_use = "a read does nothing until it is sent"]
 pub struct Get<'a> {
     request: GetRequest,
@@ -256,10 +253,9 @@ impl<'a> Get<'a> {
         }
     }
 
-    /// Read only these bytes, as an HTTP range such as `bytes=0-99`. A range
-    /// S3 does not apply, such as two ranges or `bytes=5-2`, reads the
-    /// whole object; one that starts past the end fails with S3's
-    /// `InvalidRange`.
+    /// An HTTP range such as `bytes=0-99`. A range S3 does not apply, such as
+    /// two ranges or `bytes=5-2`, reads the whole object. One starting past the
+    /// end fails with `InvalidRange`.
     pub fn range(mut self, range: impl Into<String>) -> Self {
         match &mut self.request {
             GetRequest::Live(request) => **request = (**request).clone().range(range),
@@ -269,8 +265,8 @@ impl<'a> Get<'a> {
         self
     }
 
-    /// Read only if the object's ETag is this one, with or without its
-    /// quotes. Otherwise the read fails with S3's `PreconditionFailed`.
+    /// Read only if the object's ETag is this one, quoted or not. Otherwise the
+    /// read fails with `PreconditionFailed`.
     pub fn if_match(mut self, etag: impl Into<String>) -> Self {
         match &mut self.request {
             GetRequest::Live(request) => **request = (**request).clone().if_match(etag),
@@ -280,9 +276,8 @@ impl<'a> Get<'a> {
         self
     }
 
-    /// Read only if the object's ETag is none of these: one ETag, a list,
-    /// or `*` for any. Otherwise the read fails with `NotModified`, S3's
-    /// `304 Not Modified`.
+    /// Read only if the object's ETag is none of these: one ETag, a list, or
+    /// `*`. Otherwise the read fails with `NotModified`.
     pub fn if_none_match(mut self, etag: impl Into<String>) -> Self {
         match &mut self.request {
             GetRequest::Live(request) => **request = (**request).clone().if_none_match(etag),
@@ -292,10 +287,9 @@ impl<'a> Get<'a> {
         self
     }
 
-    /// The bytes, or `None` if there is no such key, or no such version of
-    /// it (S3's `NoSuchKey` and `NoSuchVersion`). A version that is a
-    /// delete marker is S3's `MethodNotAllowed` error, and a version ID S3
-    /// could not have given is its `InvalidArgument`.
+    /// `None` if there is no such key or version. A delete marker fails with
+    /// `MethodNotAllowed`, and a version ID S3 could not have given with
+    /// `InvalidArgument`.
     pub async fn send(self) -> Result<Option<Vec<u8>>> {
         let (bucket, key) = (self.bucket, self.key.as_str());
         check_key(key).map_err(|error| error.context(format!("getting s3://{bucket}/{key}")))?;
@@ -321,15 +315,13 @@ impl<'a> Get<'a> {
 }
 
 bucket_capability! {
-    /// Read specific versions of objects in `B`. Grants only
-    /// `s3:GetObjectVersion` on the bucket's objects. The caller must
-    /// supply the version ID, for example from a prior upload.
+    /// Read specific versions of objects in `B`, given the version ID. Grants
+    /// only `s3:GetObjectVersion` on its objects.
     GetObjectVersion, may = "read versions of", actions = ["s3:GetObjectVersion"], list_bucket = false
 }
 
 impl<B> GetObjectVersion<B> {
-    /// Read the requested version. A version S3 does not have, whose
-    /// request answers `None`, is an error here.
+    /// A missing version is an error here.
     pub async fn get(&self, key: &str, version: &str) -> Result<Vec<u8>> {
         self.request(key, version).send().await?.ok_or_else(|| {
             Error::msg(format!(
@@ -339,8 +331,8 @@ impl<B> GetObjectVersion<B> {
         })
     }
 
-    /// A read of one version of `key`, with the options `get` does not
-    /// cover. It reads from this capability's bucket and no other.
+    /// A read of one version of `key` with more options, from this capability's
+    /// bucket only.
     pub fn request(&self, key: &str, version: &str) -> Get<'_> {
         Get::new(&self.backend, &self.bucket, key, Some(version))
     }
@@ -356,7 +348,6 @@ fn check_key(key: &str) -> Result<()> {
     Ok(())
 }
 
-/// S3 answers `304 Not Modified` with no code of its own.
 fn not_modified() -> Error {
     Error::msg("NotModified: The object's ETag matches If-None-Match")
 }
@@ -376,14 +367,13 @@ bucket_capability! {
 }
 
 impl<B> PutObject<B> {
-    /// Store `body` under `key`, replacing any object already there.
+    /// Replaces any object already there.
     pub async fn put(&self, key: &str, body: impl Into<Vec<u8>>) -> Result<()> {
         self.request(key, body).send().await
     }
 
-    /// A write of `body` under `key` with the options `put` does not
-    /// cover: content type, caching, metadata. It writes to this
-    /// capability's bucket and no other.
+    /// A write with content type, caching or metadata, to this capability's
+    /// bucket only.
     pub fn request(&self, key: &str, body: impl Into<Vec<u8>>) -> Put<'_> {
         let body = body.into();
         let request = match &self.backend {
@@ -405,8 +395,8 @@ impl<B> PutObject<B> {
     }
 }
 
-/// A write of one object, to the bucket of the capability that made it.
-/// Unlike the SDK's request, it cannot be pointed at another bucket.
+/// A write of one object to the capability's bucket. It cannot be pointed at
+/// another bucket.
 #[must_use = "a write does nothing until it is sent"]
 pub struct Put<'a> {
     request: PutRequest,
@@ -433,22 +423,21 @@ impl Put<'_> {
         self
     }
 
-    /// The object's `Content-Type`, such as `text/plain; charset=utf-8`.
+    /// Such as `text/plain; charset=utf-8`.
     pub fn content_type(self, value: impl Into<String>) -> Self {
         self.with(|request| request.content_type(value))
     }
 
-    /// The object's `Cache-Control`.
     pub fn cache_control(self, value: impl Into<String>) -> Self {
         self.with(|request| request.cache_control(value))
     }
 
-    /// One piece of user metadata, stored as `x-amz-meta-{name}`.
+    /// Stored as `x-amz-meta-{name}`.
     pub fn metadata(self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.with(|request| request.metadata(name, value))
     }
 
-    /// Store the object, replacing any object already there.
+    /// Replaces any object already there.
     pub async fn send(self) -> Result<()> {
         let (bucket, key) = (self.bucket, self.key);
         check_key(&key).map_err(|error| error.context(format!("putting s3://{bucket}/{key}")))?;
@@ -476,9 +465,8 @@ bucket_capability! {
 }
 
 impl<B> DeleteObject<B> {
-    /// Delete the object under `key`. Deleting a missing key succeeds. In a
-    /// bucket with versioning, a delete marker becomes the key's current
-    /// version, whether or not it had an object.
+    /// Deleting a missing key succeeds. With versioning, a delete marker
+    /// becomes the key's current version.
     pub async fn delete(&self, key: &str) -> Result<()> {
         check_key(key)
             .map_err(|error| error.context(format!("deleting s3://{}/{key}", self.bucket)))?;
@@ -523,7 +511,7 @@ bucket_capability! {
 }
 
 impl<B> ListObjects<B> {
-    /// Every key that starts with `prefix`, in order. Pass `""` for all.
+    /// In order. Pass `""` for all.
     pub async fn keys(&self, prefix: &str) -> Result<Vec<String>> {
         let client = match &self.backend {
             Backend::Live(client) => client,

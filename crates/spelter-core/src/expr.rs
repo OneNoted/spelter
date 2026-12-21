@@ -5,41 +5,35 @@ use serde_json::{Value, json};
 use crate::error::{Error, Result};
 use crate::tree::{Tree, Written};
 
-/// A value in a stack document: JSON in which some places are filled in
-/// when the stack is planned or deployed.
+/// JSON in which some places are filled in at plan or deploy time.
 pub type Expr = Tree<Hole>;
 
-/// A place in an [`Expr`] that is filled in later.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Hole {
-    /// An attribute of another resource. Written `{"$ref": ["Notes", "name"]}`.
+    /// Written `{"$ref": ["Notes", "name"]}`.
     Ref(Ref),
     /// A read-only reference to another deployed stage.
     External(External),
-    /// The parts, each turned into text, joined. Written `{"$concat": [...]}`.
+    /// The parts as text, joined. Written `{"$concat": [...]}`.
     Concat(Vec<Expr>),
-    /// A function in the program applied to arguments. Written
-    /// `{"$call": {"closure": 0, "args": [...]}}`.
+    /// Written `{"$call": {"closure": 0, "args": [...]}}`.
     Call(Call),
-    /// A secret. The document names it and never holds it. Written
-    /// `{"$secret": "NAME"}` or `{"$secret": {"held": 0}}`.
+    /// The document names it and never holds it. Written `{"$secret": "NAME"}`
+    /// or `{"$secret": {"held": 0}}`.
     Secret(SecretRef),
 }
 
-/// A value exported by a different stack or stage.
+/// A value exported by another stack or stage.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub struct External {
     pub stack: String,
     pub stage: String,
-    /// Value to read from the owner.
     pub source: Source,
 }
 
-/// The value selected by an external reference.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Source {
-    /// A named stack output.
     Output(String),
     /// A managed resource's confirmed attributes.
     Resource {
@@ -58,29 +52,25 @@ pub struct Ref {
     pub path: Vec<String>,
 }
 
-/// A function the program keeps, and what to apply it to.
-///
-/// The engine asks the program for the result once every argument is
-/// known. The function must give the same result for the same arguments:
-/// state stores the result, never the function.
+/// A function the program keeps, and its arguments. It must give the same
+/// result for the same arguments: state stores the result, never the function.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Call {
-    /// Which function, by the number the program gave it.
+    /// The number the program gave the function.
     pub closure: u32,
     pub args: Vec<Expr>,
 }
 
-/// Where a secret's value comes from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SecretRef {
-    /// Read under this name from the environment of whoever deploys.
+    /// Read from the deployer's environment under this name.
     Named(String),
     /// Held by the program under this number.
     Held(u32),
 }
 
-/// One named secret requested at a JSON pointer in a public input tree.
-/// It contains an identifier, never the material or its fingerprint.
+/// A named secret at a JSON pointer in a public input tree. It holds the name,
+/// never the value or its fingerprint.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SecretUse {
@@ -89,9 +79,9 @@ pub struct SecretUse {
 }
 
 impl Expr {
-    /// Visit every source, including nested expressions, with the pointer
-    /// into which its value flows. A computed input cannot be reconstructed
-    /// by simply replacing the value at that pointer.
+    /// Calls `source` with every source, nested ones included, the pointer its
+    /// value flows into, and whether it is computed. A computed input cannot be
+    /// rebuilt by replacing the value at that pointer.
     pub fn visit_sources(&self, mut source: impl FnMut(&Hole, &str, bool)) {
         fn walk(
             expr: &Expr,
@@ -123,7 +113,6 @@ impl Expr {
         walk(self, "", false, &mut source);
     }
 
-    /// The public names and input paths of every named secret in this tree.
     pub fn named_secrets(&self) -> BTreeSet<SecretUse> {
         let mut uses = BTreeSet::new();
         self.visit_sources(|source, pointer, _| {
@@ -137,13 +126,11 @@ impl Expr {
         uses
     }
 
-    /// Where a secret is joined to other text, the text a reviewer may
-    /// see, by the JSON pointer it flows into: `Bearer <secret TOKEN>` for
-    /// `interpolate!("Bearer {}", ...)`. A named secret reads `<secret
-    /// NAME>`, a held one `<secret>`, an attribute `<Resource.path>`, and
-    /// what a function of the program computes `<computed>`. Never a value.
-    /// Plain text reads as [`crate::shown`] says, so none of it reads as
-    /// one of these.
+    /// Where a secret is joined to other text, what a reviewer sees, by the
+    /// JSON pointer it flows into: `Bearer <secret TOKEN>` for
+    /// `interpolate!("Bearer {}", ...)`. Named secrets read `<secret NAME>`,
+    /// held ones `<secret>`, attributes `<Resource.path>` and computed values
+    /// `<computed>`. Never a value.
     pub fn joined_secrets(&self) -> BTreeMap<String, String> {
         fn holds_secret(expr: &Expr) -> bool {
             let mut found = false;
@@ -197,7 +184,6 @@ impl Expr {
         joined
     }
 
-    /// A reference to an attribute of a resource.
     pub fn reference<S: Into<String>>(
         resource: impl Into<String>,
         path: impl IntoIterator<Item = S>,
@@ -208,7 +194,7 @@ impl Expr {
         }))
     }
 
-    /// The IDs of the resources this refers to.
+    /// Adds the IDs of the resources this refers to.
     pub fn references(&self, into: &mut BTreeSet<String>) {
         self.leaves(&mut |hole| match hole {
             Hole::Ref(reference) => {

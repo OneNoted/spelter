@@ -11,17 +11,16 @@ use spelter_core::{Data, Error, Hidden, Ref, Result, SECRET_MARKER, Tree};
 
 pub(crate) type Function = dyn Fn(Vec<Data>) -> BoxFuture<'static, Result<Data>> + Send + Sync;
 
-/// A build or other computation that independently declared resources share.
+/// A build or other computation that separately declared resources share.
 ///
-/// Include every input that selects the work in the equality comparison.
-/// Equal requests of the same type share a result within one stack evaluation.
-/// Later evaluations start fresh, even in the same process. For a closure
-/// that you can pass directly to each consumer, use [`Output::compute`].
+/// Include every input that selects the work in equality. Equal requests share
+/// a result within one evaluation of the stack. For a closure you can pass to
+/// each consumer, use [`Output::compute`].
 pub trait Computation: Eq + Send + Sync + 'static {
-    /// The public value to use in resource inputs.
+    /// The public value used in resource inputs.
     type Output: Serialize;
 
-    /// Run once on demand. Graph inspection alone never calls this.
+    /// Runs once on demand. Graph inspection never calls it.
     fn run(&self) -> impl Future<Output = Result<Self::Output>> + Send;
 }
 
@@ -142,7 +141,6 @@ impl<T> Output<T> {
         }))))
     }
 
-    /// An output whose value is already known.
     pub fn literal(value: T) -> Self
     where
         T: Serialize,
@@ -150,10 +148,8 @@ impl<T> Output<T> {
         Output::from_pending(Arc::new(plain(&value)))
     }
 
-    /// Transform the value once it is known.
-    ///
-    /// The function must give the same result for the same value: spelter
-    /// may call it more than once, and state stores what it returned.
+    /// The function must give the same result for the same value: it may run
+    /// more than once, and state stores what it returned.
     pub fn map<U, F>(&self, function: F) -> Output<U>
     where
         T: DeserializeOwned,
@@ -163,8 +159,7 @@ impl<T> Output<T> {
         self.try_map(move |value| Ok(function(value)))
     }
 
-    /// Transform the value with a function that can fail. A failure fails
-    /// the deploy of whatever consumes the result.
+    /// A failure fails the deploy of whatever consumes the result.
     pub fn try_map<U, F>(&self, function: F) -> Output<U>
     where
         T: DeserializeOwned,
@@ -188,9 +183,9 @@ impl<T> Output<T> {
         ))))
     }
 
-    /// A value the program works out while the stack is planned, such as
-    /// the hash of something it builds. The function runs at most once per
-    /// plan and once per deploy, and must give the same result each time.
+    /// A value worked out while planning, such as the hash of a build. Runs at
+    /// most once per plan and once per deploy, and must give the same result
+    /// each time.
     pub fn compute<F, Fut>(function: F) -> Output<T>
     where
         T: Serialize,
@@ -204,8 +199,8 @@ impl<T> Output<T> {
         Output::from_pending(Arc::new(Tree::Leaf(Later::Call(call, Vec::new()))))
     }
 
-    /// Share a typed request across resources, for example when several
-    /// functions need the same executable. See [`Computation`].
+    /// Share a typed request across resources, such as one executable for
+    /// several functions. See [`Computation`].
     pub fn shared(request: impl Computation<Output = T>) -> Self {
         Self::from_pending(Arc::new(Tree::Leaf(Later::Shared(Arc::new(request)))))
     }
@@ -217,7 +212,6 @@ impl<T> Output<T> {
         ])))
     }
 
-    /// Combine any number of outputs of the same type into one list.
     pub fn all(outputs: impl IntoIterator<Item = Output<T>>) -> Output<Vec<T>> {
         Output::from_pending(Arc::new(Tree::List(
             outputs
@@ -267,9 +261,8 @@ impl<T> Output<T> {
 /// A value for a prop: plain, or built from outputs and secrets.
 ///
 /// Props take `impl Into<Input<T>>`, so `"uploads"`, `bucket.name` and
-/// `interpolate!("{}-logs", bucket.name)` all work where a string is
-/// wanted. A provider never sees an `Input`: by the time it runs, every
-/// value has been filled in.
+/// `interpolate!("{}-logs", bucket.name)` all work where a string is wanted.
+/// Providers only see filled-in values.
 pub struct Input<T> {
     pub(crate) pending: Pending,
     marker: PhantomData<fn() -> T>,
@@ -298,11 +291,9 @@ impl<T> Input<T> {
         }
     }
 
-    /// A value shaped like the struct `T`, built field by field. The names
-    /// must be the fields `T` is read from.
-    ///
-    /// Provider crates use this where a prop or a grant is a struct with
-    /// outputs inside it. Each field goes through [`Input::erase`].
+    /// A value shaped like the struct `T`, built field by field, for props or
+    /// grants with outputs inside. The names must be `T`'s fields. Each field
+    /// goes through [`Input::erase`].
     pub fn fields<'a>(fields: impl IntoIterator<Item = (&'a str, Input<Json>)>) -> Self {
         Input::from_pending(Tree::Map(
             fields
@@ -312,12 +303,11 @@ impl<T> Input<T> {
         ))
     }
 
-    /// Insert an output into an existing field of a serialized input. The
-    /// path uses field names and decimal array indices. Missing paths fail
-    /// during declaration. The provider still sees a typed `T` after resolution.
+    /// Put an output into an existing field. `path` uses field names and
+    /// decimal array indices. A missing path fails at declaration.
     ///
-    /// Provider adapters can preserve a structured manifest for inspection
-    /// while leaving its few computed fields (such as an image digest) open.
+    /// Use it to keep a structured manifest inspectable with a few computed
+    /// fields, such as an image digest.
     pub fn with_output<U>(mut self, path: &[&str], value: &Output<U>) -> Result<Self> {
         if path.is_empty() {
             return Err(Error::invalid("expected a field path within the input"));
@@ -341,14 +331,14 @@ impl<T> Input<T> {
         Ok(self)
     }
 
-    /// Forget the type and treat the value as JSON.
+    /// Treat the value as JSON.
     pub fn erase(self) -> Input<Json> {
         Input::from_pending(self.pending)
     }
 }
 
 impl<T> Input<Vec<T>> {
-    /// A list, each item plain or an output.
+    /// Each item plain or an output.
     pub fn list<I: Into<Input<T>>>(items: impl IntoIterator<Item = I>) -> Self {
         Input::from_pending(Tree::List(
             items.into_iter().map(|item| item.into().pending).collect(),
@@ -357,7 +347,7 @@ impl<T> Input<Vec<T>> {
 }
 
 impl<T> Input<BTreeMap<String, T>> {
-    /// A map, each value plain or an output.
+    /// Each value plain or an output.
     pub fn map<K: Into<String>, V: Into<Input<T>>>(
         entries: impl IntoIterator<Item = (K, V)>,
     ) -> Self {
@@ -426,8 +416,7 @@ impl<S: crate::SecretSource> From<S> for Input<Secret<String>> {
 }
 
 impl Input<Secret<String>> {
-    /// The secret the type `S` names. Its value is read when the stack is
-    /// deployed, never when it is declared.
+    /// Read at deploy time, never at declaration.
     pub fn named<S: crate::SecretSource>() -> Self {
         Input::from_pending(Tree::Leaf(Later::Named(SecretReader::of::<S>())))
     }
@@ -450,22 +439,21 @@ impl Input<Secret<String>> {
 pub struct Secret<T = String>(T);
 
 impl<T> Secret<T> {
-    /// Wrap a sensitive value.
     pub fn new(value: T) -> Self {
         Secret(value)
     }
 
-    /// The wrapped value. Do not print it.
+    /// Do not print it.
     pub fn expose(&self) -> &T {
         &self.0
     }
 
-    /// The wrapped value, by ownership. Do not print it.
+    /// Do not print it.
     pub fn into_exposed(self) -> T {
         self.0
     }
 
-    /// Derive another secret from this one. The result is still a secret.
+    /// The result is still a secret.
     pub fn map<U>(self, function: impl FnOnce(T) -> U) -> Secret<U> {
         Secret(function(self.0))
     }
@@ -502,7 +490,7 @@ impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for Secret<T> {
     }
 }
 
-/// Something [`outputs!`](crate::outputs) and [`interpolate!`](crate::interpolate)
+/// What [`outputs!`](crate::outputs) and [`interpolate!`](crate::interpolate)
 /// accept: a plain value, an output, a resource handle or a secret.
 pub trait Value {
     #[doc(hidden)]
@@ -646,9 +634,8 @@ impl<T: Text> __Interpolate<T> {
     }
 }
 
-/// The named values a stack program returns, printed after a deploy.
-///
-/// Build one with [`outputs!`](crate::outputs).
+/// What a stack program returns, printed after a deploy. Build it with
+/// [`outputs!`](crate::outputs).
 #[derive(Default)]
 pub struct Outputs(pub(crate) Vec<(String, Pending)>);
 
@@ -657,8 +644,7 @@ impl Outputs {
         Outputs(Vec::new())
     }
 
-    /// Add a named value: an output, a resource handle, a secret, or
-    /// anything serializable.
+    /// An output, a resource handle, a secret, or anything serializable.
     pub fn with<V: Value + ?Sized>(mut self, name: &str, value: &V) -> Self {
         self.0.push((name.to_string(), value.to_input().pending));
         self

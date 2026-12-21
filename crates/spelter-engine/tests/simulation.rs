@@ -54,14 +54,10 @@ struct Shape {
 struct Object {
     #[serde(default)]
     uid: u64,
-    /// Made by hand rather than by Spelter, whatever marks it carries.
     #[serde(default)]
     by_hand: bool,
-    /// The stack its marks name, when it is not this one.
     #[serde(default)]
     stack: String,
-    /// For a `Sim.Child`, the key of the object it belongs to. It carries no
-    /// marks of its own: it is Spelter's when that object is.
     #[serde(default)]
     parent: String,
     owner: String,
@@ -566,8 +562,6 @@ impl Provider for Sim {
     }
 }
 
-/// A `Sim.Child`: an object that belongs to the `Sim.Thing` its `parent`
-/// prop names, under the resource's own ID.
 #[derive(Clone)]
 struct Child(Sim);
 

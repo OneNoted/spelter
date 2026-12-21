@@ -9,24 +9,21 @@ use crate::resource::StackInfo;
 use crate::secret::SecretSource;
 use crate::value::Secret;
 
-/// A declared variable: its name and its value for a stack. Declare one
-/// with [`vars!`](crate::vars!).
+/// A declared variable and its value for a stack. Declare one with
+/// [`vars!`](crate::vars!).
 #[diagnostic::on_unimplemented(
     message = "`{Self}` is not a declared variable",
     label = "not declared with `spelter::vars!`",
     note = "declare it once, as `spelter::vars! {{ pub {Self}: TYPE = VALUE; }}`, and read it through a `spelter::Var<{Self}>` field"
 )]
 pub trait Variable: 'static {
-    /// The name the program gave it, such as `ShowDates`. Every host names
-    /// it after this; see [`host_name`].
+    /// Such as `ShowDates`. Hosts name it with [`host_name`].
     const NAME: &'static str;
-    /// The Rust type of its value, as written, such as `bool`.
+    /// As written, such as `bool`.
     const KIND: &'static str;
-    /// The value's type. A host carries it as text, written with `Display`
-    /// and read back with `FromStr`.
+    /// Hosts carry it as text, written with `Display` and read with `FromStr`.
     type Value: fmt::Display + FromStr + 'static;
 
-    /// The value for this stack and stage.
     fn value(stack: &StackInfo) -> Self::Value;
 }
 
@@ -89,19 +86,17 @@ impl __VarValue<String> for &str {
     }
 }
 
-/// The value of the variable `V`, as the host delivered it. It
-/// dereferences to the value.
+/// The value of `V` as the host delivered it. It dereferences to the value.
 ///
-/// Every host that runs code implements `Bindings` for it in its own
-/// crate. In a native test, build one with [`Var::new`].
+/// Every host that runs code implements `Bindings` for it. In a native test,
+/// build one with [`Var::new`].
 pub struct Var<V: Variable> {
     value: V::Value,
     variable: PhantomData<fn() -> V>,
 }
 
 impl<V: Variable> Var<V> {
-    /// A variable with this value, to build what a handler is given in a
-    /// test.
+    /// For building what a handler is given in a test.
     pub fn new(value: V::Value) -> Self {
         Var {
             value,
@@ -109,20 +104,15 @@ impl<V: Variable> Var<V> {
         }
     }
 
-    /// The name every host gives the variable: its declared name in
-    /// capitals, words split by underscores. `ShowDates` is `SHOW_DATES`.
+    /// The declared name in capitals, split by underscores: `ShowDates` is
+    /// `SHOW_DATES`.
     pub fn name() -> String {
         host_name(V::NAME)
     }
 
-    /// The value for this stack, as the text a host carries.
-    ///
-    /// The running code reads that text back with `FromStr`, so a value
-    /// whose text its type cannot read back, or reads back as another
-    /// value, is refused here, when the program runs at the deployer,
-    /// rather than at the function's start. Whether the value read back is
-    /// the same is judged by its text: written again, it must be the text
-    /// the host carries.
+    /// The value as text. A value its type cannot read back unchanged is
+    /// refused here, when the program runs at the deployer, instead of when the
+    /// function starts.
     pub fn text(stack: &StackInfo) -> Result<String> {
         let text = V::value(stack).to_string();
         let refused = |why: &str| {
@@ -184,28 +174,24 @@ where
     }
 }
 
-/// The value of the secret `S`, as the host delivered it. It dereferences
-/// to a [`Secret`], which does not print.
+/// The value of the secret `S` as the host delivered it. It dereferences to a
+/// [`Secret`], which does not print.
 ///
-/// `S` is declared with [`secret!`](crate::secret!). Its value is read
-/// from the deployer when the stack is deployed, and a deploy fails before
-/// it changes anything if the value is missing. Every host that runs code
-/// implements `Bindings` for it in its own crate and keeps the value out of
-/// plans, state and the host's public settings. In a native test, build
-/// one with [`SecretValue::new`].
+/// Declare `S` with [`secret!`](crate::secret!). It is read from the deployer
+/// at deploy time, and a missing value fails the deploy before any change.
+/// Hosts keep it out of plans, state and public settings. In a native test,
+/// build one with [`SecretValue::new`].
 pub struct SecretValue<S: SecretSource> {
     value: Secret<String>,
     source: PhantomData<fn() -> S>,
 }
 
 impl<S: SecretSource> SecretValue<S> {
-    /// A secret with this value, to build what a handler is given in a
-    /// test.
+    /// For building what a handler is given in a test.
     pub fn new(value: impl Into<String>) -> Self {
         Self::from_secret(Secret::new(value.into()))
     }
 
-    /// The secret a host delivered.
     pub fn from_secret(value: Secret<String>) -> Self {
         SecretValue {
             value,
@@ -215,9 +201,8 @@ impl<S: SecretSource> SecretValue<S> {
 }
 
 impl<S: SecretSource> SecretValue<S> {
-    /// The name every host gives the secret: the name of its declared type
-    /// in capitals, words split by underscores. `WriteToken` is
-    /// `WRITE_TOKEN`, whatever the deployer's environment calls it.
+    /// The declared type's name in capitals, split by underscores: `WriteToken`
+    /// is `WRITE_TOKEN`, whatever the deployer's environment calls it.
     pub fn name() -> String {
         host_name(type_name::<S>())
     }
@@ -249,13 +234,10 @@ fn type_name<T>() -> &'static str {
     base.rsplit("::").next().unwrap_or(base)
 }
 
-/// The name a host gives something the program declared: a Worker binding,
-/// an environment variable, a key. The declared name in capitals, words
-/// split by underscores: `ReceiptsArchive` is `RECEIPTS_ARCHIVE` and
-/// `HTTPCache` is `HTTP_CACHE`.
-///
-/// The deployer and the running code both find a value by this rule, so
-/// they always agree on its name.
+/// The name a host gives something declared, such as a Worker binding or
+/// environment variable: capitals split by underscores. `ReceiptsArchive` is
+/// `RECEIPTS_ARCHIVE` and `HTTPCache` is `HTTP_CACHE`. The deployer and the
+/// running code both use it.
 pub fn host_name(name: &str) -> String {
     let mut out = String::with_capacity(name.len() + 4);
     let mut previous: Option<char> = None;

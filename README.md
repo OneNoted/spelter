@@ -2,13 +2,12 @@
 
 # Spelter
 
-Write infrastructure beside the Rust code that uses it. A binding is a
-typed dependency that Spelter can inspect at deployment time and connect at
-runtime. If you know [Alchemy](https://alchemy.run), think of that, but in
-Rust, with a plan you can check before it runs.
+Write infrastructure beside the Rust code that uses it. If you know
+[Alchemy](https://alchemy.run), think of that, but in Rust, with a plan you
+can check before it runs.
 
-Here is the redirect service from [Links](examples/links), a URL shortener
-running on Kubernetes.
+This is the redirect service from [Links](examples/links), a URL shortener
+on Kubernetes:
 
 ```rust
 spelter::declare! {
@@ -30,9 +29,9 @@ async fn serve(redirect: Redirect) -> Result<Router> {
 }
 ```
 
-Each field is a typed binding. Spelter grants it at deploy time and
+Each field is a typed binding: Spelter grants it at deploy time and
 connects it in the pod. The whole `main`, which deploys the stack and runs
-in every pod, is
+in every pod:
 
 ```rust
 use spelter::{App, Stack};
@@ -44,8 +43,8 @@ fn main() -> App {
 
 ## Try it
 
-From this checkout with Rust 1.100.1, put the local launcher first in
-your shell. To install it permanently, use `cargo install --locked --path crates/cargo-spelter`.
+From this checkout with Rust 1.100.1, put the local launcher on your
+`PATH`, or install it with `cargo install --locked --path crates/cargo-spelter`.
 
 ```sh
 cargo build --locked -p cargo-spelter
@@ -54,9 +53,9 @@ cargo spelter doctor
 cargo spelter plan --help
 ```
 
-[Files](examples/files/src/main.rs) needs no credentials. It writes a greeting
-and an index under `examples/files/target/files-example/demo`. Review the
-two creates and confirm each prompt.
+[Files](examples/files/src/main.rs) needs no credentials. It writes a
+greeting and an index under `examples/files/target/files-example/demo`.
+Review the two creates and confirm each prompt.
 
 ```sh
 cd examples/files
@@ -68,10 +67,9 @@ cargo spelter plan --stage demo
 cargo spelter destroy --stage demo
 ```
 
-The second plan should have no changes. For a dedicated review step, follow
-the [saved plan guide](docs/approvals.md). In scripts, `deploy` and
-`destroy` require `--yes`. Review a new plan if either command stops for
-work outside the plan it displayed.
+The second plan shows no changes. In scripts, `deploy` and `destroy` need
+`--yes`. If either stops for work outside the plan it showed, review a new
+plan. For a separate review step, see the [saved plan guide](docs/approvals.md).
 
 ## Choose a guide
 
@@ -89,9 +87,9 @@ work outside the plan it displayed.
 
 ## What a review covers
 
-Lean checks effect records. You trust the native program, providers,
+Lean checks effect records. You still trust the native program, providers,
 Rust projection, state and service responses. Keep [secrets](docs/stacks.md#secrets)
-out of public inputs and logs. Use a separate [stage key](docs/stacks.md#protecting-a-stage).
+out of public inputs and logs, and use a separate [stage key](docs/stacks.md#protecting-a-stage).
 
-`cargo test` skips service tests. [`scripts/check`](scripts/check) runs
-the local suites. They cannot establish live cloud behavior.
+`cargo test` skips service tests. [`scripts/check`](scripts/check) runs the
+local suites, which cannot prove live cloud behavior.

@@ -5,8 +5,6 @@ use spelter_core::{Document, Error, Result, Row};
 
 use crate::{Action, Advice, Change};
 
-/// The part of a declaration authorized for a partial deployment. Construct
-/// this together with its reduced document using [Selection::project].
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Selection {
@@ -15,8 +13,6 @@ pub struct Selection {
 }
 
 impl Selection {
-    /// Match resource IDs without expanding dependencies, for read-only
-    /// queries such as listing state or reading a resource's logs.
     pub fn matching_with<'a>(
         ids: impl IntoIterator<Item = &'a str>,
         include: &[String],
@@ -27,8 +23,6 @@ impl Selection {
         Ok(matched)
     }
 
-    /// Resolve exact paths, unique leaf names or slash-aware globs. A hard
-    /// exclusion cannot cut a required dependency, even in a cycle.
     pub fn project(
         doc: &mut Document,
         include: &[String],
@@ -37,8 +31,6 @@ impl Selection {
         Self::project_with(doc, include, exclude, Advice::plain)
     }
 
-    /// [`Selection::project`], naming the patterns in the words of
-    /// `advise`.
     pub fn project_with(
         doc: &mut Document,
         include: &[String],
@@ -110,8 +102,6 @@ impl Selection {
         Ok(())
     }
 
-    /// Every resource of `doc` and nothing outside it, as a plan rebuilt
-    /// from state holds.
     pub(crate) fn of(doc: &Document) -> Self {
         Self {
             selected: members(doc),

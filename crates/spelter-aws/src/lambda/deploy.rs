@@ -209,7 +209,7 @@ async fn granted(iam: &aws_sdk_iam::Client, role: &str) -> Result<Granted> {
             return Err(describe(&error).context(format!("reading the policy of role {role}")));
         }
     };
-    // IAM returns the document percent-encoded.
+    // https://docs.aws.amazon.com/IAM/latest/APIReference/API_GetRolePolicy.html
     let document = percent_encoding::percent_decode_str(&document).decode_utf8_lossy();
     let document: serde_json::Value = serde_json::from_str(&document)
         .map_err(|_| Error::invalid(format!("the policy of role {role} is not JSON")))?;
@@ -607,8 +607,6 @@ fn resized(differs: bool, new: u32, recorded: u32) -> bool {
     differs && new != recorded
 }
 
-/// AWS does not document what deleting a version does to an invocation
-/// still running on it.
 fn cut_short(moves: bool, timeout: u32, full: bool) -> Option<String> {
     if !moves {
         return None;
@@ -666,8 +664,6 @@ fn function_name_of(latest: &FunctionConfiguration) -> Result<&str> {
         .ok_or_else(|| Error::invalid("Lambda omitted the function name"))
 }
 
-/// What a function's latest configuration says of it, read no further: how
-/// a function someone else holds is reported.
 fn latest_attrs(latest: &FunctionConfiguration) -> Result<FunctionAttrs> {
     let name = function_name_of(latest)?;
     let arn = latest.function_arn().unwrap_or_default().to_owned();

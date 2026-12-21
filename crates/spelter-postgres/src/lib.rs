@@ -1,9 +1,9 @@
-//! Shared PostgreSQL state. Every active stage gets its own database session.
-//! An advisory lock held on that session protects its writes. Losing the
-//! connection releases the lock and prevents further writes from that run.
+//! Shared PostgreSQL state. Each active stage holds an advisory lock on its
+//! own database session. Losing the connection releases the lock and stops
+//! that run's writes.
 //!
-//! Use a database with direct connections or session pooling. Transaction
-//! pooling cannot keep a session lock across provider calls.
+//! Use direct connections or session pooling. Transaction pooling cannot keep
+//! a session lock across provider calls.
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -24,7 +24,8 @@ pub struct PostgresState {
     reader: Arc<Client>,
 }
 
-// Only this client holds the advisory lock. Never reconnect a writer.
+// A session advisory lock ends with its session, so a writer never reconnects.
+// https://www.postgresql.org/docs/current/explicit-locking.html#ADVISORY-LOCKS
 struct Guard {
     stack: String,
     stage: String,
@@ -46,8 +47,8 @@ const WRITE: &str = "INSERT INTO spelter_state (stack,stage,id,payload) VALUES (
     ON CONFLICT(stack,stage,id) DO UPDATE SET payload=EXCLUDED.payload";
 
 impl PostgresState {
-    /// Connect using the caller's TLS connector and create the table if
-    /// absent. Supply a fresh database connection per concurrent deploy.
+    /// Creates the table if absent. Give each concurrent deploy its own
+    /// connection.
     pub async fn connect<T>(config: Config, tls: T) -> Result<Self>
     where
         T: MakeTlsConnect<Socket> + Clone + Send + Sync + 'static,

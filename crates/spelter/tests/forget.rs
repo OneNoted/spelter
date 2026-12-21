@@ -74,7 +74,6 @@ struct KeyAttrs {
     value: Secret,
 }
 
-/// A key whose value only state holds, so it cannot be made again.
 #[spelter::resource("Test.Key", attrs = KeyAttrs, provider = Keys)]
 struct Key {
     #[prop(immutable)]
@@ -319,9 +318,6 @@ fn regional(cloud: &Cloud, state: &MemoryState, region: Option<&'static str>) ->
     })
 }
 
-/// Deploys Data, replaces it with a new generation whose predecessor
-/// cannot be deleted yet, and has someone replace the new generation's
-/// object. Gives the earlier generation's object and the current one.
 async fn unfinished_and_replaced(cloud: &Cloud, state: &MemoryState) -> (String, String) {
     let first = regional(cloud, state, Some("eu"));
     first.deploy(&options()).await.unwrap();

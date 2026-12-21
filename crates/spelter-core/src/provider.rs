@@ -10,44 +10,43 @@ use crate::expr::SecretRef;
 use crate::naming::{NameOptions, physical_name};
 use crate::seal::{Partial, Seal, Sealed, Veil};
 
-/// Public projection of one declaration. The graph contains symbolic expressions.
-/// At review and dispatch, the target and inputs have been resolved. A provider
-/// must never look up credentials or the environment to answer this query.
+/// Public view of one declaration. A provider must not look up credentials or
+/// the environment to answer it.
 pub struct Inspection<'a> {
-    /// Symbolic properties during declaration. Resolved inputs have private
-    /// values replaced by a redaction marker before inspection.
+    /// Symbolic at declaration. Once resolved, private values are replaced by a
+    /// redaction marker.
     pub props: &'a Value,
     /// Canonical physical key, when pinned.
     pub target: Option<&'a str>,
     /// Account, region or cluster, when pinned.
     pub destination: Option<&'a str>,
-    /// At least one client needs private wiring (e.g. a Lambda parameter).
+    /// Some client needs private wiring, such as a Lambda parameter.
     pub private_wiring: bool,
 }
 
-/// A provider's contribution to the graph and to the approved permission set.
-/// Leave access unspecified for unsupported resources. An explicit empty object
-/// means the provider requests no additional runtime access for this kind.
+/// What a provider adds to the graph and to the approved permissions. Leave
+/// `access` unset for unsupported resources. An empty object requests no access
+/// beyond the bindings.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Description {
     /// Human-readable name, such as the object kind and namespace.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
-    /// Provider-native statements, bindings or exposure, alongside the
-    /// framework's explicit grants. Null is treated as unreported.
+    /// Provider-native statements, bindings or exposure. Null counts as
+    /// unreported.
     pub access: Option<Value>,
-    /// Named content digests. Paths and credentials do not belong here.
+    /// Named content digests. No paths or credentials.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub artifacts: std::collections::BTreeMap<String, String>,
-    /// Artifact inputs that still select mutable content. Ordinary planning
-    /// permits these, but a saved approval requires a pinned artifact.
+    /// Artifact inputs that still select mutable content. A saved plan requires
+    /// them pinned.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unpinned: Vec<String>,
 }
 
 impl Description {
-    /// Explicitly report no provider-specific access beyond the bindings.
+    /// Reports no access beyond the bindings.
     pub fn bindings_only() -> Self {
         Self {
             access: Some(serde_json::json!({})),
@@ -56,26 +55,22 @@ impl Description {
     }
 }
 
-/// A future an object-safe trait can return.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// Which instance of which resource a request is about.
 #[derive(Clone, Copy, Debug)]
 pub struct Identity<'a> {
     pub stack: &'a str,
     pub stage: &'a str,
     pub id: &'a str,
-    /// Identifies the instance. It is the same on every call until the
-    /// resource is replaced, and the replacement gets a new one.
+    /// The same on every call until the resource is replaced.
     pub instance: &'a str,
-    /// ID that generated this object's physical name before any logical moves.
+    /// The ID that generated the physical name, before any renames.
     pub naming_id: Option<&'a str>,
 }
 
 impl Identity<'_> {
-    /// A name for the cloud object: `{stack}-{id}-{stage}-{suffix}`. It is
-    /// the same on every call for one instance, so a retried create finds
-    /// what an earlier attempt made.
+    /// `{stack}-{id}-{stage}-{suffix}`, the same on every call for one
+    /// instance, so a retried create finds what an earlier attempt made.
     pub fn physical_name(&self) -> String {
         self.physical_name_with(&NameOptions::default())
     }
@@ -95,36 +90,32 @@ impl Identity<'_> {
 /// The last confirmed deploy of a resource.
 #[derive(Clone, Copy, Debug)]
 pub struct Prior<'a> {
-    /// The inputs it was deployed with. Secrets are fingerprints.
+    /// Secrets are fingerprints.
     pub inputs: &'a Inputs<Seal>,
-    /// The attributes the provider reported.
+    /// As the provider reported them.
     pub attrs: &'a Value,
 }
 
-/// Find a resource in the cloud.
 #[derive(Clone, Copy, Debug)]
 pub struct Observe<'a> {
     pub identity: Identity<'a>,
-    /// Its props, with secrets as fingerprints.
+    /// Secrets are fingerprints.
     pub props: &'a Sealed,
-    /// The attributes last reported for it, if any were. They may be out
-    /// of date, and they are missing after a crash. Finding the resource
-    /// must not depend on them.
+    /// Last reported, if ever. They may be stale and are missing after a crash,
+    /// so finding the resource must not depend on them.
     pub attrs: Option<&'a Value>,
 }
 
-/// What [`Provider::observe`] found: the object, and what it says about
-/// who holds it. The engine decides from that with [`crate::judge`].
+/// What [`Provider::observe`] found. The engine judges it with
+/// [`crate::judge`].
 #[derive(Clone, Debug)]
 pub struct Observed {
-    /// The resource's attributes as they are now.
     pub attrs: Value,
     pub evidence: crate::Evidence,
 }
 
-/// A request for recent application logs or an ongoing stream. History
-/// defaults to 100 lines. A live tail without an explicit limit runs until
-/// the reader disconnects or all sources finish.
+/// History defaults to 100 lines. A live tail without a limit runs until the
+/// reader disconnects or every source ends.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LogQuery {
     pub since: Option<std::time::SystemTime>,
@@ -132,93 +123,80 @@ pub struct LogQuery {
     pub tail: bool,
 }
 
-/// One application message. The message is the provider's raw log output.
+/// The message is the provider's raw output.
 #[derive(Clone, Debug)]
 pub struct LogLine {
     pub timestamp: std::time::SystemTime,
-    /// Optional stream identity within the resource, such as a pod and container.
+    /// Stream within the resource, such as a pod and container.
     pub source: Option<String>,
     pub message: String,
 }
 
-/// A provider's lazy log source. Dropping it must stop the read.
+/// Dropping it must stop the read.
 pub type LogStream = std::pin::Pin<Box<dyn futures_core::Stream<Item = Result<LogLine>> + Send>>;
 
 /// One value that differs from the last deploy.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Difference {
-    /// Where the value is: `props.size`, `given.read.allow`.
+    /// Such as `props.size` or `given.read.allow`.
     pub path: String,
-    /// False if the new value is not known yet, so it may or may not differ.
+    /// False if the new value is not known yet.
     pub known: bool,
 }
 
-/// Ask what applying new inputs would do.
 #[derive(Clone, Copy, Debug)]
 pub struct PlanRequest<'a> {
-    /// Whether the declared policy guards destructive in-place updates.
+    /// The declared policy guards destructive in-place updates.
     pub protected: bool,
-    /// The plan takes over an existing object that the request's
-    /// generation does not hold. A provider checks now what taking it will
-    /// meet, so that a refusal comes before anything is written.
+    /// The plan takes over an object the generation does not hold. Check now
+    /// what taking it meets, so a refusal comes before any write.
     pub adopting: bool,
-    /// Which resource. For a create or a replacement, the new instance.
+    /// For a create or a replacement, the new instance.
     pub identity: Identity<'a>,
-    /// The last confirmed deploy. `None` when the resource is being
-    /// created or replaced.
+    /// `None` for a create or a replacement.
     pub prior: Option<Prior<'a>>,
-    /// Resolved public inputs, fingerprints for secrets and unknown markers.
+    /// Resolved public inputs, with fingerprints for secrets and markers for
+    /// unknowns.
     pub inputs: &'a Inputs<Veil>,
     /// What differs from `prior`.
     pub differences: &'a [Difference],
 }
 
-/// What new inputs do to a deployed resource.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Effect {
     /// The cloud does not need to be touched.
     None,
-    /// Update the resource in place.
     Update,
-    /// Create a new resource and delete the old one.
+    /// Create a new object and delete the old one.
     Replace {
-        /// Delete the old resource before creating the new one, for
-        /// resources that cannot exist twice.
+        /// Delete the old object first, for objects that cannot exist twice.
         delete_first: bool,
     },
 }
 
-/// What [`Provider::plan`] answers.
 #[derive(Clone, Debug)]
 pub struct Planned {
-    /// What the new inputs do. Ignored when there is no prior deploy.
+    /// Ignored when there is no prior deploy.
     pub effect: Effect,
-    /// What the attributes will be afterwards, as far as that is certain.
-    /// Whatever is left unknown is shown as known after the deploy, and
-    /// whatever depends on it is planned as "may change".
+    /// As far as certain. Unknown parts show as known after deploy, and what
+    /// depends on them plans as "may change".
     pub attrs: Partial,
-    /// What a reviewer must know about this change that the differing
-    /// props do not show, each a short sentence: "its public URL changes;
-    /// the old one stops working". The plan prints each under the change.
-    /// Ignored when the change turns out to do nothing.
+    /// Short sentences a reviewer must know that the props do not show, such as
+    /// "its public URL changes; the old one stops working". Ignored when the
+    /// change does nothing.
     pub notes: Vec<String>,
-    /// What the service deletes because of this write, as
-    /// [`Provider::contents`] reports it for a deletion: the claims a
-    /// StatefulSet's scale-down deletes, and their volumes, or the runs a
-    /// shorter history keeps no more. It counts for every write that lands
-    /// on an object already there: an update, an adoption, and a create
-    /// that resumes one an interrupted deploy made, and for a write that
-    /// makes the service act on another object, such as an autoscaler's
-    /// bound on what it scales. The engine decides from it as it does for
-    /// a deletion, with the program's current word on the resource. An
-    /// object at the resource's own address means the write makes the
-    /// service delete the object itself, which the plan keeps, and is
-    /// refused. Ignored for a replacement.
+    /// What the service deletes because of this write, reported as
+    /// [`Provider::contents`] reports a deletion, such as the claims a
+    /// StatefulSet scale-down deletes. It counts for every write to an object
+    /// already there (an update, an adoption, a resumed create) and for a write
+    /// that makes the service act on another object. An object at the
+    /// resource's own address means the write deletes the object itself, which
+    /// is refused. Ignored for a replacement.
     pub takes: Contents,
 }
 
 impl Planned {
-    /// A forecast with nothing to note and nothing taken.
+    /// With no notes and nothing taken.
     pub fn new(effect: Effect, attrs: Partial) -> Self {
         Planned {
             effect,
@@ -229,109 +207,94 @@ impl Planned {
     }
 }
 
-/// Make a resource match its inputs.
 #[derive(Clone, Copy, Debug)]
 pub struct Apply<'a> {
-    /// Fingerprints the engine compared, including keyed secret inputs.
+    /// The fingerprints the engine compared, including keyed secret inputs.
     pub sealed: &'a Inputs<Seal>,
-    /// The engine observed an unowned target and the user explicitly
-    /// allowed taking it over. Check that the observed object is unchanged.
+    /// The user allowed taking over an unowned target. Check that it is
+    /// unchanged.
     pub adopting: bool,
-    /// Allow the provider to guard destructive in-place changes.
+    /// Guard destructive in-place changes.
     pub protected: bool,
-    /// Previously generated attributes restored during an in-place update.
+    /// Generated attributes restored for an in-place update.
     pub previous: Option<&'a Data>,
     pub identity: Identity<'a>,
-    /// What it should have. Nothing is unknown here.
+    /// Nothing is unknown here.
     pub inputs: &'a Inputs<Hidden>,
-    /// The last confirmed deploy, when this is an update.
+    /// For an update.
     pub prior: Option<Prior<'a>>,
-    /// The attributes last reported or observed for this instance, if any.
+    /// Last reported or observed for this instance, if any.
     pub attrs: Option<&'a Value>,
-    /// What the engine found on the object when it decided to write, if it
-    /// found one: the write may go to it as it was. See [`crate::may_write`].
+    /// What the engine found on the object when it decided to write. See
+    /// [`crate::may_write`].
     pub expected: Option<&'a crate::Evidence>,
 }
 
-/// Why the engine deletes one generation of a resource.
+/// Why the engine deletes a generation.
 ///
-/// A provider needs this where taking the old object away and putting the
-/// new one in its place are not the same call, for example to keep the old
-/// one serving until its successor is ready. It must not guess it.
+/// Use it where removing the old object and putting its successor in place are
+/// separate calls, for example to keep the old one serving until the new one is
+/// ready.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeleteReason {
-    /// The resource is gone from the program, or its stage is destroyed.
-    /// Nothing takes its place.
+    /// Gone from the program, or its stage destroyed. Nothing takes its place.
     Removed,
-    /// A newer generation of the same resource already exists elsewhere.
+    /// A newer generation already exists elsewhere.
     Replaced,
-    /// A newer generation is about to be created in this one's place. It
-    /// could not exist beside this one, so this one goes first.
+    /// A newer generation will be created in this one's place, and the two
+    /// cannot coexist.
     MakingWay,
 }
 
-/// Delete a resource.
 #[derive(Clone, Copy, Debug)]
 pub struct Delete<'a> {
     pub reason: DeleteReason,
     pub identity: Identity<'a>,
-    /// The props it was deployed with, with secrets as fingerprints.
+    /// Secrets are fingerprints.
     pub props: &'a Sealed,
-    /// The attributes last reported for it. Missing if the create was
-    /// never confirmed, so deleting must not depend on them.
+    /// Missing if the create was never confirmed, so deleting must not depend
+    /// on them.
     pub attrs: Option<&'a Value>,
     /// What the engine found on the object when it decided to delete it.
     /// See [`crate::may_write`].
     pub expected: Option<&'a crate::Evidence>,
 }
 
-/// What the service deletes along with a generation, besides the object
-/// itself, as its provider found it: [`Provider::contents`] answers it.
-///
-/// A report, never a verdict: the engine decides from it, and from what
-/// the plan keeps, whether a plan may delete the generation and what the
-/// plan says under it.
+/// What the service deletes along with a generation besides the object itself,
+/// as [`Provider::contents`] reports it. A report, never a verdict: the engine
+/// decides what a plan may delete.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Contents {
     #[serde(skip)]
     pub recheck: bool,
-    /// Every other object that the service deletes along with it and that
-    /// someone could miss, such as what is in a namespace, each once.
-    /// Leave out what the service made for the object by itself and nobody
-    /// would miss, such as the pods of a deployment. The object itself may
-    /// be here too, with what it [`loses`](Inside::loses), so that its own
-    /// loss is decided like any other: a volume whose reclaim policy
-    /// deletes its storage.
+    /// Every other object the service deletes with it that someone could miss,
+    /// each once, such as the contents of a namespace. Leave out what the
+    /// service made for the object, such as a deployment's pods. List the
+    /// object itself with what it [`loses`](Inside::loses) to have its own loss
+    /// decided, such as a volume whose reclaim policy deletes its storage.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub objects: Vec<Inside>,
     /// What the provider could not look into. Whatever is there goes too.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unseen: Vec<Unseen>,
-    /// What the provider could not look into and leaves where it is: it
-    /// deletes the object, and each of `objects`, so that nothing it could
-    /// not see follows. The plan says so, and nothing here needs the
-    /// program's word.
+    /// What the provider could not look into and leaves in place: it deletes
+    /// the object and `objects` so that nothing unseen follows. Needs no
+    /// consent.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub spared: Vec<Unseen>,
-    /// Objects the deletion waits for: the service deletes the object only
-    /// once each of these is gone, such as a volume that a claim still
-    /// uses. A plan that does not delete one of them would wait for ever,
-    /// and is refused.
+    /// Objects the deletion waits for, such as a volume a claim still uses. A
+    /// plan that does not delete them is refused.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub waits: Vec<Inside>,
-    /// Controllers that act on the object itself as it goes, which the
-    /// provider can name and not look into, each as a noun: "finalizer
-    /// example.org/drop". The plan says each under the deletion, and that
-    /// what it does is not shown; it needs no word, since the program
-    /// declares the object and removes it. What acts on an object that
-    /// goes along with this one is in that object's [`Inside::acts`].
+    /// Controllers that act on the object as it goes, each as a noun:
+    /// "finalizer example.org/drop". The plan names each and says that what it
+    /// does is not shown. Controllers on an object that goes with this one
+    /// belong in its [`Inside::acts`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub acts: Vec<String>,
 }
 
 impl Contents {
-    /// Nothing goes, nothing could not be looked into, nothing is waited
-    /// for and nothing acts.
     pub fn is_empty(&self) -> bool {
         self.objects.is_empty()
             && self.unseen.is_empty()
@@ -344,53 +307,43 @@ impl Contents {
 /// An object deleted along with another.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Inside {
-    /// Its physical address, exactly as its own provider's `physical_key`
-    /// gives it. The engine matches it with what the stack declares and
-    /// keeps.
+    /// Exactly as its own provider's `physical_key` gives it.
     pub address: String,
-    /// The destination of that address, as its own provider's
-    /// `destination` gives it, when it is not the destination of the
-    /// object deleted. `None` for the same destination.
+    /// As its own provider's `destination` gives it. `None` for the destination
+    /// of the deleted object.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub destination: Option<String>,
-    /// The data that is lost when it goes, in a few words that finish
-    /// "and ...": "the data in it". This is where a loss is decided: an
-    /// object that says one is refused unless a deletion or an update that
-    /// takes it carries the program's word. Put the loss on the object
-    /// that holds the data, and only there: a volume whose reclaim policy
-    /// deletes it says it, and the claim bound to it, which holds nothing
-    /// of its own, does not. Keep it narrow, or the word is said by habit.
+    /// The data lost when it goes, in words that finish "and ...": "the data in
+    /// it". A loss is refused unless a deletion or update that takes the object
+    /// carries the program's consent. Put it only on the object that holds the
+    /// data: the volume, not the claim bound to it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loses: Option<String>,
-    /// It goes only if each of these goes too, by address at its own
-    /// destination: an object with several owners goes when the last one
-    /// goes. The engine decides from the plan whether they all go. Empty
-    /// for an object that goes whatever else stays, such as what is in a
-    /// namespace. One of these whose own deletion does not report this
-    /// object lets it go rather than take it, so the engine deletes that
-    /// one first.
+    /// It goes only when each of these goes too, by address at its own
+    /// destination, as with several owners. Empty for an object that goes
+    /// regardless, such as namespace contents. One of these whose own deletion
+    /// does not report this object lets it go, so the engine deletes that one
+    /// first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub with: Vec<String>,
-    /// What kind of object it is, as a person reads it: `core/Secret`. A
-    /// plan counts many of one kind rather than name each in its text.
+    /// As a person reads it, such as `core/Secret`. A plan counts many of one
+    /// kind instead of naming each.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
-    /// Who else holds it, as far as the object says, in words that finish
-    /// "it is held by ...": "stack shop, stage prod". A plan never deletes
-    /// what another stack holds, with the program's word or without.
+    /// Who else holds it, in words that finish "it is held by ...": "stack
+    /// shop, stage prod". A plan never deletes what another stack holds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held: Option<String>,
-    /// Controllers that act on it as it goes, as [`Contents::acts`] names
-    /// them. When the plan deletes the object itself, its own deletion
-    /// says them. Otherwise they could not be looked into, and need the
-    /// program's word on a deletion that takes the object.
+    /// Controllers that act on it as it goes, as in [`Contents::acts`]. Unless
+    /// the plan deletes this object itself, they need the program's consent on
+    /// a deletion that takes it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub acts: Vec<String>,
 }
 
 impl Inside {
-    /// An object at `address`, at the destination of what it goes with,
-    /// that holds nothing of its own and goes whatever else stays.
+    /// At the destination of what it goes with, holding nothing of its own and
+    /// going regardless.
     pub fn at(address: impl Into<String>) -> Self {
         Inside {
             address: address.into(),
@@ -404,26 +357,20 @@ impl Inside {
     }
 }
 
-/// Something a provider could not look into while finding what goes with
-/// a deletion.
-///
-/// `what` is its identity: the same words on every read for the same
-/// thing, never an error message, so that a saved plan and the check just
-/// before a deletion compare it. `why` may change from read to read.
+/// Something a provider could not look into. `what` must read the same on every
+/// read, so that a saved plan and the check before deletion compare it. `why`
+/// may change.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Unseen {
-    /// What could not be looked into, as a noun: "the Secrets in namespace
-    /// shop", "the API group metrics.example/v1".
+    /// A noun: "the Secrets in namespace shop".
     pub what: String,
-    /// Why, in a few words: "this identity may not list them", "its API
-    /// service is not available".
+    /// A few words: "this identity may not list them".
     pub why: String,
 }
 
 impl Unseen {
-    /// What the controller named `act` does when the object at `address`
-    /// goes, which could not be looked into: the words a plan says for an
-    /// [`Inside::acts`], and that a provider says for one it does not name.
+    /// What the controller `act` does when the object at `address` goes, in the
+    /// words a plan uses for an [`Inside::acts`].
     pub fn acting(act: &str, address: &str) -> Self {
         Unseen {
             what: format!("what the controller of {act} does when {address} goes"),
@@ -433,7 +380,7 @@ impl Unseen {
     }
 }
 
-/// When a provider checks for changes to a confirmed object.
+/// When a provider checks a confirmed object for changes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Observation {
     /// Observe before changes, on drift checks and during a forced review.
@@ -447,99 +394,87 @@ pub enum Observation {
 
 /// Manages one kind of resource.
 ///
-/// Every method must be safe to call again after it failed or its answer
-/// was lost. The engine retries a call that fails with
+/// Every method must be safe to call again after a failure or a lost answer.
+/// The engine retries a call that fails with
 /// [`ErrorKind::NotReady`](crate::ErrorKind::NotReady).
 pub trait Provider: Send + Sync + 'static {
-    /// Report the access this provider requests and any immutable artifacts.
-    /// Must be deterministic, side-effect free and handle symbolic references.
+    /// Deterministic and free of side effects. Must handle symbolic references.
     fn describe(&self, _request: &Inspection<'_>) -> Description {
         Description::default()
     }
 
-    /// Choose how to observe the public metadata of a confirmed object.
     fn observation(&self) -> Observation {
         Observation::OnChange
     }
 
-    /// May Spelter recreate a previously confirmed but now missing object?
-    /// Return false for generated credentials or data that requires restore
-    /// or rotation. This is separate from resuming an unconfirmed create.
+    /// Whether Spelter may recreate a confirmed object that went missing.
+    /// Return false for generated credentials or data that needs restore or
+    /// rotation.
     fn recreate_missing(&self) -> bool {
         !self.generates_secrets()
     }
 
-    /// Public identity of the actual provider destination, independent of aliases.
+    /// Public identity of the real destination, independent of aliases.
     fn destination(&self) -> BoxFuture<'_, Result<Option<String>>> {
         Box::pin(async { Ok(None) })
     }
 
-    /// Enumerate all visible objects in the provider's ambient scope.
-    /// Providers without a native listing API return an empty list.
+    /// Every visible object in the provider's scope. Empty without a native
+    /// listing API.
     fn list(&self) -> BoxFuture<'_, Result<Vec<Value>>> {
         Box::pin(async { Ok(Vec::new()) })
     }
 
-    /// Return a lazy stream for this target, or None for unsupported resources.
-    /// Opening a stream must have no effects until the first poll.
+    /// `None` for unsupported resources. Opening the stream must do nothing
+    /// until the first poll.
     fn logs(&self, _target: Observe<'_>, _query: LogQuery) -> Result<Option<LogStream>> {
         Ok(None)
     }
 
-    /// Whether this type returns private attributes requiring encrypted state.
-    /// Must be true even for optional secrets and those first known at apply.
-    /// The engine cannot infer private data from an unknown forecast.
+    /// Whether this type returns private attributes, which need encrypted
+    /// state. True even for optional secrets and those first known at apply.
     fn generates_secrets(&self) -> bool {
         false
     }
-    /// Increment to reapply a resource once after a provider change.
+    /// Increment to reapply each resource once after a provider change.
     fn version(&self) -> u32 {
         0
     }
 
-    /// What this version writes when it updates an object that version
-    /// `from` recorded, for the plan to say. Without it the plan says only
-    /// that the update brings the object up to this version.
+    /// What this version writes when it updates an object that version `from`
+    /// recorded, for the plan to say. Without it the plan says only that the
+    /// update brings the object to this version.
     fn upgrade(&self, _from: u32) -> Option<String> {
         None
     }
 
-    /// Attributes that can be reserved without any side effects. These
-    /// must remain equal when a binding cycle is reconciled.
+    /// Attributes that can be reserved without side effects. They must stay
+    /// equal while a binding cycle is reconciled.
     fn stable_identity(&self, _identity: Identity<'_>) -> Option<Value> {
         None
     }
 
-    /// Which physical object would these inputs address? Two generations
-    /// of the same logical resource with equal keys cannot coexist.
-    /// Override this for providers whose names can be chosen by the user.
-    /// This address is public in plans. Do not include credentials or secret fingerprints.
+    /// The physical object these inputs address. Two generations with equal
+    /// keys cannot coexist. Override it where users choose names. It is public
+    /// in plans, so include no credentials or fingerprints.
     fn physical_key(&self, identity: Identity<'_>, _props: &Sealed) -> Result<String> {
         Ok(identity.instance.to_owned())
     }
 
-    /// What deleting this generation destroys of its own, in a few words
-    /// that finish "this also deletes ...": "every message in it not yet
-    /// delivered". `None` for an object that holds nothing of its own.
-    /// Answer from the props alone.
+    /// What deleting this generation destroys of its own, in words that finish
+    /// "this also deletes ...": "every message in it not yet delivered". Answer
+    /// from the props alone.
     ///
-    /// This is said, never decided: the plan prints it under the deletion
-    /// and refuses nothing for it, since the program removes the object.
-    /// What protects an object's own data is its removal policy: retain a
-    /// kind that holds data by default. A loss the plan must refuse
-    /// without the program's word goes in [`Contents::objects`], as the
-    /// [`Inside::loses`] of the object that holds the data, the object
-    /// itself included.
+    /// The plan prints it and refuses nothing for it. A loss the plan must
+    /// refuse without consent goes in [`Contents::objects`] as the
+    /// [`Inside::loses`] of the object that holds the data.
     fn holds(&self, _identity: Identity<'_>, _props: &Sealed) -> Result<Option<String>> {
         Ok(None)
     }
 
-    /// Whether each object at `addresses`, at this provider's destination,
-    /// is still there, in order: objects this provider reported going
-    /// with one of its deletions. A plan showed them going, and a deletion
-    /// asked again no longer takes them; that may only mean they are gone
-    /// already. One being deleted already is gone. The default answers
-    /// that each is there, so that the deletion is refused.
+    /// Whether each object at `addresses`, at this destination, is still there,
+    /// in order. One being deleted counts as gone. The default answers present
+    /// for each, which refuses the deletion.
     fn exists<'a>(
         &'a self,
         _destination: Option<&'a str>,
@@ -548,51 +483,39 @@ pub trait Provider: Send + Sync + 'static {
         Box::pin(async move { Ok(vec![true; addresses.len()]) })
     }
 
-    /// What else the service deletes along with this generation, deleted
-    /// for the reason the request gives: the other objects that go with
-    /// it, what the provider could not look into, and what the deletion
-    /// waits for. The reason is information only: a provider that deletes
-    /// differently by it, such as one that hands a workload over to its
-    /// replacement, says what that deletion takes.
+    /// What else the service deletes with this generation: objects that go with
+    /// it, what could not be looked into, and what the deletion waits for.
     ///
-    /// The engine asks while planning, for a generation the plan deletes
-    /// and for one whose removal the plan changes, and again just before
-    /// it deletes one. It asks for every deletion of a plan at once, so a
-    /// provider can serve several from one read. Read the service; never
-    /// write. Report, never refuse: the engine decides what a plan may
-    /// delete. A read that failed for a while, rather than one the service
-    /// refuses, is an error, not something unseen.
+    /// Asked while planning and again just before deletion, for every deletion
+    /// of a plan at once. Read, never write, never refuse. A read that failed
+    /// for a while is an error, not something unseen.
     fn contents<'a>(&'a self, _request: Delete<'a>) -> BoxFuture<'a, Result<Contents>> {
         Box::pin(async { Ok(Contents::default()) })
     }
 
-    /// Look for the resource in the cloud, from its identity and props.
+    /// Find the object from its identity and props.
     fn observe<'a>(&'a self, request: Observe<'a>) -> BoxFuture<'a, Result<Option<Observed>>>;
 
-    /// Say what applying new inputs would do, without doing it.
     fn plan<'a>(&'a self, request: PlanRequest<'a>) -> BoxFuture<'a, Result<Planned>>;
 
-    /// Make the cloud match the inputs, whatever is there now, and report
-    /// the attributes.
+    /// Make the cloud match the inputs, whatever is there, and report the
+    /// attributes.
     fn apply<'a>(&'a self, request: Apply<'a>) -> BoxFuture<'a, Result<Data>>;
 
-    /// Delete the resource. One that is already gone is a success, and so
-    /// is failing with [`ErrorKind::NotFound`](crate::ErrorKind::NotFound).
+    /// An object already gone is a success, as is failing with
+    /// [`ErrorKind::NotFound`](crate::ErrorKind::NotFound).
     fn delete<'a>(&'a self, request: Delete<'a>) -> BoxFuture<'a, Result<()>>;
 }
 
 /// What the engine asks the program while it works.
-///
-/// A program in Rust answers with function calls. A program in another
-/// language answers over a wire.
 pub trait Program: Send + Sync {
-    /// Check whether an action's last output is still usable, for example
-    /// after a build directory was removed.
+    /// Whether an action's last output is still usable, for example after its
+    /// build directory was removed.
     fn action_valid(&self, _id: &str, _result: &Value) -> Result<bool> {
         Ok(true)
     }
 
-    /// Execute an action during apply. The input is fully resolved.
+    /// Runs an action during apply, with fully resolved input.
     fn action<'a>(&'a self, id: &'a str, _input: Data) -> BoxFuture<'a, Result<Data>> {
         Box::pin(async move {
             Err(crate::Error::invalid(format!(
@@ -601,17 +524,17 @@ pub trait Program: Send + Sync {
         })
     }
 
-    /// Apply one of the program's functions. The same arguments must give
-    /// the same result: state stores the result, never the function.
+    /// Must give the same result for the same arguments: state stores the
+    /// result, never the function.
     fn call<'a>(&'a self, closure: u32, args: Vec<Data>) -> BoxFuture<'a, Result<Data>>;
 
-    /// Public remediation for a named input. Never pass the error from
-    /// the secret reader through here. It can contain private material.
+    /// Public guidance for a named secret. Never include the reader's error,
+    /// which can contain private material.
     fn secret_help(&self, _name: &str) -> Option<String> {
         None
     }
 
-    /// The value of a secret the document names. The engine discards
-    /// reader errors and reports the name and public guidance instead.
+    /// The engine discards reader errors and reports the name and public
+    /// guidance instead.
     fn secret<'a>(&'a self, secret: &'a SecretRef) -> BoxFuture<'a, Result<Hidden>>;
 }

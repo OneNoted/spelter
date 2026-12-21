@@ -25,7 +25,7 @@ pub struct Kms {
 }
 
 impl Aws {
-    /// Use this client's credentials and region for stage encryption.
+    /// A stage key source with this client's credentials and region.
     pub fn kms(&self, key_arn: impl Into<String>) -> Kms {
         #[cfg(not(spelter_function))]
         {

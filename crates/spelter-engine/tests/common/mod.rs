@@ -21,8 +21,6 @@ use spelter_engine::{
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Stored {
-    /// Who made the object: 0 for what Spelter made here, another number
-    /// for each object made by hand in another's place.
     pub uid: u64,
     pub region: String,
     pub size: u64,
@@ -60,13 +58,9 @@ pub struct CloudState {
     pub waits: BTreeMap<String, Vec<String>>,
     pub destination: Option<String>,
     pub uids: u64,
-    /// The widget cannot be made again under its name, as a generated
-    /// credential cannot.
     pub irreplaceable: bool,
     pub planned_adopting: Vec<String>,
     pub planned_with_prior: Vec<String>,
-    /// While the resource named first is deleted, someone deletes the
-    /// widget named second and makes another in its place.
     pub replace_while_deleting: Option<(String, String)>,
     pub held: BTreeMap<String, String>,
     pub acts: BTreeMap<String, Vec<String>>,

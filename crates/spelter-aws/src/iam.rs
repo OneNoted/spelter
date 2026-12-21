@@ -1,35 +1,31 @@
 //! IAM policy statements.
 //!
-//! You rarely write these. A binding such as [`s3::GetObject`](crate::s3::GetObject)
-//! attaches the statement it needs to the function that binds it, and the
-//! function's role ends up with exactly what its code uses.
+//! Bindings such as [`s3::GetObject`](crate::s3::GetObject) attach the
+//! statements they need to the function's role, so you rarely write these.
 
 use serde::{Deserialize, Serialize};
 use spelter::Input;
 
-/// Whether a statement grants or denies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Effect {
-    /// Grant the actions.
     Allow,
     /// Deny the actions, whatever else allows them.
     Deny,
 }
 
-/// One statement of an IAM policy: these actions, on these resources.
+/// One IAM policy statement: these actions on these resources.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Statement {
     pub effect: Effect,
-    /// The actions, for example `s3:GetObject`.
+    /// For example `s3:GetObject`.
     pub actions: Vec<String>,
     /// The ARNs the actions apply to.
     pub resources: Vec<String>,
 }
 
 impl Statement {
-    /// Allow `actions` on `resources`, as what a capability asks a Lambda
-    /// function's role for. A resource is an ARN, or an output that will be
-    /// one, such as `bucket.arn`.
+    /// A resource is an ARN, or an output that will be one, such as
+    /// `bucket.arn`.
     pub fn allow<A, R>(
         actions: impl IntoIterator<Item = A>,
         resources: impl IntoIterator<Item = R>,

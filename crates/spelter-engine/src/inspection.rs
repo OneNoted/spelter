@@ -12,9 +12,9 @@ use crate::{Providers, drift};
 mod policy;
 pub use policy::{PolicyVerdict, PolicyViolation};
 
-/// Access requested by the last confirmed generation and its replacement.
-/// No report means that side has no resource. An absent `additional` value
-/// inside a report means that the provider did not disclose its permissions.
+/// Access requested by the last confirmed generation and its replacement. No
+/// report means that side has no resource. An absent `additional` means the
+/// provider did not disclose its permissions.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AccessChange {
@@ -22,7 +22,7 @@ pub struct AccessChange {
     pub after: Option<AccessReport>,
     /// The request cannot be shown to stay within the previous grants.
     pub requires_review: bool,
-    /// Some inputs are only known after the upstream resource is applied.
+    /// Some inputs are known only after the upstream resource is applied.
     pub unresolved: bool,
 }
 
@@ -60,12 +60,12 @@ impl AccessChange {
     }
 }
 
-/// One call to the declaring API. Multiple callers may request the same resource.
+/// One call to the declaring API. Several calls may request the same resource.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SourceLocation {
-    /// A binding field or group within the resource. Absent for the call
-    /// that declared the resource itself.
+    /// A binding field or group. Absent for the call that declared the
+    /// resource.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binding: Option<String>,
     pub file: String,
@@ -75,17 +75,17 @@ pub struct SourceLocation {
 
 pub type Sources = BTreeMap<String, BTreeSet<SourceLocation>>;
 
-/// The exact permissions supplied to the provider, separate from the
-/// application author's description of them.
+/// The exact permissions supplied to the provider, apart from the author's
+/// description of them.
 #[derive(Clone, Debug, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AccessReport {
-    /// Statements keyed by the Rust binding's field path.
+    /// Keyed by the Rust binding's field path.
     pub bindings: BTreeMap<String, Value>,
-    /// Which named credentials flow into which fields, never their material.
+    /// Which named credentials flow into which fields, never their values.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub secrets: BTreeSet<SecretUse>,
-    /// Additional requests made by the provider. None means unreported.
+    /// `None` means unreported.
     pub additional: Option<Value>,
 }
 
@@ -271,8 +271,7 @@ pub(crate) fn inspect(
     description
 }
 
-/// A value supplied by a different stack or stage and the JSON pointer
-/// where that public value is consumed.
+/// A value from another stack or stage, and the JSON pointer where it is used.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ImportUse {
@@ -316,8 +315,8 @@ pub struct GraphNode {
     pub unpinned: Vec<String>,
 }
 
-/// An edge points from a dependent to its dependency. Empty inputs indicate
-/// ordering or an explicit capability with no attribute reference.
+/// Points from a dependent to its dependency. Empty inputs mean ordering or a
+/// capability with no attribute reference.
 #[derive(Clone, Debug, Serialize)]
 pub struct GraphEdge {
     pub from: String,
@@ -334,7 +333,7 @@ pub struct Graph {
     pub resolved: bool,
     pub nodes: BTreeMap<String, GraphNode>,
     pub edges: Vec<GraphEdge>,
-    /// For each exported value, the resources that contribute to it.
+    /// The resources that contribute to each exported value.
     pub outputs: BTreeMap<String, Vec<InputLink>>,
     /// Cross-stage references in the stack outputs.
     pub imported_outputs: BTreeSet<ImportUse>,
@@ -366,8 +365,8 @@ fn private(expr: &spelter_core::Expr) -> bool {
 }
 
 impl Graph {
-    /// Inspect a declaration without planning or consulting state. Provider
-    /// inspection receives symbolic expressions and cannot resolve credentials.
+    /// Inspect a declaration without planning or reading state. Providers see
+    /// symbolic expressions and cannot resolve credentials.
     pub fn declared(doc: &Document, providers: &Providers, sources: &Sources) -> Result<Self> {
         Self::assemble(doc, sources, false, |r| {
             let provider = providers.select(&r.kind, &r.provider);
@@ -475,9 +474,9 @@ impl Graph {
         })
     }
 
-    /// Select a resource or a scope. An optional attribute path narrows the
-    /// first hop to consumers of that field. Later hops are conservative
-    /// because only the provider knows how inputs affect its outputs.
+    /// A resource or scope. `field` narrows the first hop to consumers of that
+    /// attribute. Later hops are conservative, since only the provider knows
+    /// how inputs affect outputs.
     pub fn explain(&self, id: &str, field: &[String]) -> Result<Explanation<'_>> {
         let prefix = format!("{id}/");
         let nodes = self
@@ -542,7 +541,7 @@ impl Graph {
     }
 
     /// Graphviz input with quoted identifiers and no application-controlled
-    /// HTML labels. A dependency arrow has the same direction as a JSON edge.
+    /// HTML labels. Arrows point the same way as JSON edges.
     pub fn dot(&self) -> String {
         use std::fmt::Write;
         let quote = |s: &str| Value::String(s.to_string()).to_string();
@@ -578,8 +577,8 @@ impl Graph {
         out
     }
 
-    /// Project only what runtime permissions can change. Instructions to
-    /// delete, build, or mutate objects are checked separately by the approval.
+    /// Only what runtime permissions can change. Deletes, builds and mutations
+    /// are checked by the approval.
     pub fn permissions(&self) -> Permissions {
         Permissions {
             format: policy::FORMAT.into(),
@@ -611,9 +610,9 @@ impl Graph {
     }
 }
 
-/// A conservative allowlist for a specific stage. New resources, changed
-/// targets and modified provider statements require review. Removing a
-/// resource or a whole binding is allowed.
+/// A conservative allowlist for one stage. New resources, changed targets and
+/// changed provider statements need review. Removing a resource or a whole
+/// binding is allowed.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Permissions {

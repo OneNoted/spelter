@@ -97,8 +97,7 @@ struct Removal {
 }
 
 impl Namespace {
-    /// Borrow an existing namespace. Spelter manages only the objects
-    /// that you add inside it.
+    /// Spelter manages only the objects you add inside it.
     pub fn existing(cx: &Scope, name: impl Into<String>) -> Self {
         Self::new(cx, name.into(), None)
     }
@@ -141,25 +140,21 @@ impl Namespace {
         Ok(ns)
     }
 
-    /// Delete a dedicated namespace, and everything in it, when its stage
-    /// is destroyed or it is removed, even what holds data and what the
-    /// stack never declared, such as a claim made by hand. For a stage
-    /// whose data may go with it, such as a demo. A plan names each such
-    /// object, read from the cluster.
+    /// Delete a dedicated namespace and everything in it when its stage is
+    /// destroyed or it is removed, even data and objects the stack never
+    /// declared. A plan names each such object.
     ///
-    /// The word is the namespace's own. What the program declares in it
-    /// keeps its own removal policy: a PersistentVolumeClaim or a
-    /// StatefulSet in it is still kept on removal, and a plan that would
-    /// delete the namespace with it is refused until the program says
-    /// `.destroy()` on that object too, or keeps the namespace. State
-    /// records the choice, so a destroy of the stage knows it once it is
-    /// deployed.
+    /// Objects declared in it keep their own removal policy: a
+    /// PersistentVolumeClaim or StatefulSet in it is still kept, and a plan
+    /// that would delete the namespace with it is refused until that object
+    /// also says `.destroy()`. State records the choice, so deploy it before
+    /// destroying the stage.
     pub fn destroy(self) -> Self {
         self.removal_policy(RemovalPolicy::Destroy)
     }
 
-    /// Keep a dedicated namespace, and everything in it, when its stage is
-    /// destroyed or it is removed, whatever it holds.
+    /// Keep a dedicated namespace and everything in it when its stage is
+    /// destroyed or it is removed.
     pub fn retain(self) -> Self {
         self.removal_policy(RemovalPolicy::Retain)
     }
@@ -185,8 +180,8 @@ impl Namespace {
         object
     }
 
-    /// Give each stage a dedicated namespace. Preserve case and separators
-    /// in a suffix when normalization might otherwise collapse two names.
+    /// A dedicated namespace per stage. Case and separators are kept in a
+    /// suffix where normalizing might collapse two names.
     #[track_caller]
     pub fn stage(cx: &Scope) -> Result<Self> {
         let (stack, stage) = (cx.stack(), cx.stage());
@@ -202,7 +197,7 @@ impl Namespace {
         &self.name
     }
 
-    /// Declare a borrowed Service. No operations are performed on it.
+    /// No operations are performed on it.
     pub fn existing_service(&self, name: &str, port: u16) -> Result<()> {
         if dns(name) != name || port == 0 {
             bail!("invalid Service {name}:{port}");
@@ -217,9 +212,8 @@ impl Namespace {
         Ok(())
     }
 
-    /// Borrow a ConfigMap that another owner manages. Bindings may then
-    /// refer to it by name. No operations are performed on it, and its
-    /// changes do not roll the workloads that read it.
+    /// Borrow a ConfigMap another owner manages so bindings can name it. No
+    /// operations are performed on it, and its changes do not roll its readers.
     pub fn existing_config_map(&self, name: &str) -> Result<()> {
         if name.len() > 253 || !name.split('.').all(crate::manifest::dns_label) {
             bail!("invalid ConfigMap name {name:?}");
@@ -232,13 +226,12 @@ impl Namespace {
         Ok(())
     }
 
-    /// Apply a typed API object, or raw JSON. The namespace is filled here.
-    /// Use Object::new directly for cluster-wide resources. An object whose
-    /// deletion loses data is retained when it is removed; see [`Object`].
+    /// Apply a typed API object or raw JSON in this namespace. Use
+    /// `Object::new` for cluster-wide resources. An object whose deletion loses
+    /// data is retained on removal; see [`Object`].
     ///
-    /// The object is added at once. To move one that a resource of the
-    /// stack already holds to this ID, name its former ID on what this
-    /// returns: `ns.apply("files", claim)?.renamed_from("data")`.
+    /// The object is added at once. To move one the stack already holds to this
+    /// ID, use `ns.apply("files", claim)?.renamed_from("data")`.
     #[track_caller]
     pub fn apply(&self, id: &str, object: impl Serialize) -> Result<Applied> {
         let handle = self.object(&self.cx, id, serde_json::to_value(object)?, vec![])?;
@@ -334,7 +327,7 @@ impl Namespace {
     }
 }
 
-/// An object that [`Namespace::apply`] added, and its handle.
+/// An object [`Namespace::apply`] added, and its handle.
 #[derive(Clone)]
 pub struct Applied {
     handle: Handle<Object>,
@@ -342,11 +335,11 @@ pub struct Applied {
 }
 
 impl Applied {
-    /// The object a resource of this stack had under a previous ID, as
-    /// [`ResourceExt::renamed_from`](spelter::ResourceExt::renamed_from)
-    /// names it: relative to the namespace's scope, or from the stack root
-    /// after a leading slash. The object moves to this ID and is not
-    /// replaced. Call it again for an older ID.
+    /// The object's previous ID, as
+    /// [`ResourceExt::renamed_from`](spelter::ResourceExt::renamed_from) takes
+    /// it: relative to the namespace's scope, or from the stack root after a
+    /// leading slash. The object moves instead of being replaced. Call again
+    /// for older IDs.
     #[track_caller]
     pub fn renamed_from(self, previous: impl Into<String>) -> Self {
         self.cx.renamed_from(&self.handle, previous);

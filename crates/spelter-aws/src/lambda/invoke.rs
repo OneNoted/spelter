@@ -7,17 +7,13 @@ use spelter::{Error, Grant, prelude::*};
 use super::{Env, Function, Trigger};
 use crate::iam::Statement;
 
-/// The capability to invoke the function `F` and wait for its reply:
-/// `lambda:InvokeFunction` on that function.
-///
-/// The types come from the declaration. For a function declared as
+/// `lambda:InvokeFunction` on `F`, typed by its declaration: for
 /// `lambda::Function<PublishDeps, Job, String>`, [`invoke`](Invoke::invoke)
 /// takes a `&Job` and returns a `String`. Enable the `invoke` feature on
-/// `spelter-aws` in the calling application.
+/// `spelter-aws` in the caller.
 ///
-/// With the `testing` feature, [`Invoke::answering`] gives one that hands
-/// each event to a function, such as the target's own handler with what
-/// it is given, so a handler can be called in a native test.
+/// With the `testing` feature, [`Invoke::answering`] calls a handler directly
+/// in a native test.
 pub struct Invoke<F> {
     target: Target,
     function: PhantomData<fn() -> F>,
@@ -41,8 +37,7 @@ enum Target {
     Answering(Answer),
 }
 
-/// Only a function invoked with JSON can be called: its event serializes,
-/// and its reply deserializes.
+/// Only a function invoked with JSON can be called.
 impl<F, B, E, R> Bindings<Function> for Invoke<F>
 where
     F: Declare<Resource = Function<B, E, R>> + Default + 'static,
@@ -90,13 +85,10 @@ where
     E: Trigger<R> + Serialize + DeserializeOwned,
     R: Serialize + DeserializeOwned,
 {
-    /// A caller that answers each event with `answer`, for a native test:
-    /// `Invoke::answering(move |job| publish(&deps, job))` calls the target
-    /// function's own handler. The event and the reply go through JSON as
-    /// they would through Lambda, and an error reaches the caller as the
-    /// [`InvokeError::Handler`] a deployed call gives, with the same type
-    /// and message. An event or a reply over Lambda's 6 MB fails as it
-    /// would deployed.
+    /// For a native test: `Invoke::answering(move |job| publish(&deps, job))`
+    /// calls the target's own handler. Events and replies go through JSON and
+    /// Lambda's 6 MB limit, and errors arrive as the deployed
+    /// [`InvokeError::Handler`] would.
     pub fn answering<A, Fut>(answer: A) -> Self
     where
         A: Fn(E) -> Fut + Send + Sync + 'static,
@@ -137,48 +129,38 @@ struct Failure {
     error_message: Option<String>,
 }
 
-/// Why a call through [`Invoke`] did not return the function's reply.
-/// Match on it to decide what to do: only a throttled call is worth
-/// repeating as it was.
+/// Why a call through [`Invoke`] did not return the reply. Only a throttled
+/// call is worth repeating as it was.
 ///
-/// It is a `std::error::Error`, so `?` takes it into `anyhow::Result`,
-/// `Box<dyn std::error::Error>` or a `thiserror` enum with `#[from]`. It
-/// also converts into a `spelter::Error` with `?`, or
-/// `spelter::Error::from(e)`, of the kind the handler's error had for
-/// [`InvokeError::Handler`], `NotReady` for a throttled call, the inner
-/// error's for [`InvokeError::Other`], and `Other` for the rest. The kind
-/// travels as its [`source`](std::error::Error::source), an
-/// [`ErrorKind`](spelter::ErrorKind), which the conversion reads.
+/// It converts into a `spelter::Error` with `?`, with the handler's kind for
+/// [`InvokeError::Handler`], `NotReady` for a throttled call, the inner kind
+/// for [`InvokeError::Other`], and `Other` otherwise. The kind travels as its
+/// [`source`](std::error::Error::source), an [`ErrorKind`](spelter::ErrorKind).
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum InvokeError {
-    /// The handler returned an error. `kind` is the error type Lambda
-    /// reported, which names the error's
-    /// [`ErrorKind`](spelter::ErrorKind): `NotFound`, `Conflict`,
-    /// `NotReady`, `Invalid`, or [`HANDLER_ERROR`](crate::lambda::HANDLER_ERROR)
-    /// for any other, so a caller can tell them apart. `message` names the
-    /// function and holds the handler's message.
+    /// The handler returned an error. `kind` names its
+    /// [`ErrorKind`](spelter::ErrorKind) (`NotFound`, `Conflict`, `NotReady`,
+    /// `Invalid`), or is [`HANDLER_ERROR`](crate::lambda::HANDLER_ERROR) for
+    /// any other. `message` names the function and holds the handler's message.
     Handler { kind: String, message: String },
     /// The function ran past its timeout (`Sandbox.Timedout`).
     TimedOut { message: String },
-    /// Lambda refused to start another invocation now: the function's or
-    /// the account's concurrency, or the request rate, is at its limit
+    /// Concurrency or the request rate is at its limit
     /// (`TooManyRequestsException`). The SDK has already retried.
     Throttled { message: String },
-    /// The event is larger than Lambda takes from a synchronous call,
-    /// 6 MB (`RequestTooLargeException`).
+    /// The event is over Lambda's 6 MB synchronous limit
+    /// (`RequestTooLargeException`).
     RequestTooLarge { message: String },
-    /// The reply is larger than Lambda returns from a synchronous call,
-    /// 6 MB (`Function.ResponseSizeTooLarge`).
+    /// The reply is over Lambda's 6 MB synchronous limit
+    /// (`Function.ResponseSizeTooLarge`).
     ResponseTooLarge { message: String },
-    /// Lambda could not run the function to an answer: its program did
-    /// not start or exited before it answered (`Runtime.ExitError` and the
-    /// other `Runtime.` errors), or Lambda could not start it at all, as for
-    /// a broken package or a function that is not active (`kind` is
-    /// Lambda's error code then).
+    /// The program did not start or exited before answering (`Runtime.`
+    /// errors), or Lambda could not start it, as for a broken package or an
+    /// inactive function. `kind` is Lambda's error code.
     CouldNotRun { kind: String, message: String },
-    /// Anything else: access was denied, the function does not exist, the
-    /// network failed, or the reply is not the declared type.
+    /// Access denied, a missing function, a network failure, or a reply that is
+    /// not the declared type.
     Other(Error),
 }
 
@@ -269,8 +251,6 @@ where
     E: Trigger<R> + Serialize,
     R: DeserializeOwned,
 {
-    /// Invoke the function with `event` and wait for its reply. A failure
-    /// says why, as an [`InvokeError`].
     pub async fn invoke(&self, event: &E) -> Result<R, InvokeError> {
         let (client, arn) = match &self.target {
             Target::Live { client, arn } => (client, arn),

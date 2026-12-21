@@ -11,10 +11,9 @@ use spelter::{Bindings, Given};
 
 use super::function::{Function, NoHandler, NoReply, serve_failed};
 
-/// How the runtime reaches a handler: borrow what the function is given,
-/// hand it one event, and get back what Lambda sends to the caller.
-///
-/// [`Trigger::serve`] is handed one and passes it to [`serve_events`].
+/// How the runtime reaches a handler: borrow what the function is given, hand
+/// it one event, and get what Lambda sends to the caller. [`Trigger::serve`]
+/// passes it to [`serve_events`].
 pub type Respond<B, E, O> = Arc<
     dyn for<'a> Fn(&'a B, E) -> BoxFuture<'a, std::result::Result<O, Diagnostic>> + Send + Sync,
 >;
@@ -100,28 +99,25 @@ pub type Respond<B, E, O> = Arc<
     note = "a function invoked with JSON takes a type that implements `Deserialize`, and its reply type, which implements `Serialize`, is the third parameter of `lambda::Function`"
 )]
 pub trait Trigger<R = NoReply>: Sized + Send + 'static {
-    /// What Lambda sends back for one event: what [`Answer::answer`]
-    /// gives [`serve`](Trigger::serve). `()` for an event nothing waits on.
+    /// What [`Answer::answer`] gives [`serve`](Trigger::serve) for Lambda to
+    /// send back. `()` for an event nothing waits on.
     type Out: Send + 'static;
 
-    /// What a program can say about how this event reaches the function,
-    /// beside the function's own props: for a queue, how messages are
-    /// batched and what its subscription was called before. Methods on
-    /// [`Function`] for this event set it. `()` for most events.
+    /// Settings for how this event reaches the function, set by methods on
+    /// [`Function`], such as a queue's batching. `()` for most events.
     type Options: Default + 'static;
 
-    /// What the function's role must allow for Lambda to deliver this
-    /// event. Most events need nothing.
+    /// What the function's role must allow for Lambda to deliver this event.
+    /// Most events need nothing.
     fn grant(cx: &Scope) -> Result<Given> {
         let _ = cx;
         Ok(Given::default())
     }
 
-    /// Declare what delivers the event, beside the function. What is
-    /// declared here follows the function: its policies, provider, local
-    /// mode and renames (see [`Resource::companions`](spelter::Resource::companions)).
-    /// Name it with the function's ID followed by what it is, as in
-    /// `ConsumeSubscription`. Most events need nothing.
+    /// Declare what delivers the event beside the function. It follows the
+    /// function's policies, provider, local mode and renames (see
+    /// [`Resource::companions`](spelter::Resource::companions)). Name it with
+    /// the function's ID followed by what it is, as in `ConsumeSubscription`.
     fn companions<B>(cx: &Scope, function: &Handle<Function<B, Self, R>>, options: &Self::Options)
     where
         B: Bindings<Function> + Send + Sync,
@@ -130,21 +126,21 @@ pub trait Trigger<R = NoReply>: Sized + Send + 'static {
         let _ = (cx, function, options);
     }
 
-    /// Run the Lambda runtime with this handler until the process ends.
-    /// Pass `given` and `respond` to [`serve_events`] with a function from
-    /// the event's JSON to the event.
+    /// Run the Lambda runtime until the process ends. Pass `given` and
+    /// `respond` to [`serve_events`] with a function from the event's JSON to
+    /// the event.
     fn serve<B: Send + Sync + 'static>(
         given: B,
         respond: Respond<B, Self, Self::Out>,
     ) -> LocalBoxFuture<'static, Result<()>>;
 }
 
-/// What a handler of the event `E` returns: [`spelter::Result`], as on
-/// every host. An error reaches a caller as [`diagnose`] names it.
+/// What a handler of event `E` returns. An error reaches a caller as
+/// [`diagnose`] names it.
 ///
-/// - HTTP: `spelter::Result<T>`, where `T` is a response, a string, or
-///   anything else `lambda_http` turns into one.
-/// - A batch from a queue: `spelter::Result<()>`. See
+/// - HTTP: `spelter::Result<T>`, where `T` is a response, a string, or anything
+///   else `lambda_http` turns into one.
+/// - A queue batch: `spelter::Result<()>`. See
 ///   [`sqs::Batch`](crate::sqs::Batch) for which messages are retried.
 /// - JSON: `spelter::Result<R>`, where `R` is the function's reply.
 #[diagnostic::on_unimplemented(
@@ -154,8 +150,7 @@ pub trait Trigger<R = NoReply>: Sized + Send + 'static {
     note = "a function invoked with JSON returns `spelter::Result<R>`, and `R` is the third parameter of `lambda::Function`"
 )]
 pub trait Answer<E: Trigger<R>, R = NoReply>: Send + Sized {
-    /// What Lambda sends back. Turn an error into what a caller is told
-    /// with [`diagnose`].
+    /// Turn an error into what a caller is told with [`diagnose`].
     fn answer(self) -> impl Future<Output = std::result::Result<E::Out, Diagnostic>> + Send;
 }
 
@@ -256,8 +251,8 @@ where
     }
 }
 
-/// The type a caller is told a handler's error has when its kind is
-/// [`ErrorKind::Other`](spelter::ErrorKind::Other), as for `bail!`.
+/// The error type a caller sees for an error of kind
+/// [`ErrorKind::Other`](spelter::ErrorKind::Other), as from `bail!`.
 pub const HANDLER_ERROR: &str = "HandlerError";
 
 pub(crate) fn error_type(kind: spelter::ErrorKind) -> &'static str {
@@ -283,11 +278,10 @@ pub(crate) fn error_kind(error_type: &str) -> spelter::ErrorKind {
     }
 }
 
-/// What Lambda tells a caller about a handler's error: its type names the
-/// error's [`kind`](spelter::Error::kind) (`NotFound`, `Conflict`,
-/// `NotReady`, `Invalid`, or [`HANDLER_ERROR`] for any other), and its
-/// message is the error's, with its context.
-/// [`lambda::InvokeError`](crate::lambda) reads both back.
+/// The error type names the error's [`kind`](spelter::Error::kind) (`NotFound`,
+/// `Conflict`, `NotReady`, `Invalid`, or [`HANDLER_ERROR`]) and the message is
+/// the error's with its context. [`lambda::InvokeError`](crate::lambda) reads
+/// both back.
 pub fn diagnose(error: spelter::Error) -> Diagnostic {
     Diagnostic {
         error_type: error_type(error.kind()).to_string(),
@@ -295,12 +289,9 @@ pub fn diagnose(error: spelter::Error) -> Diagnostic {
     }
 }
 
-/// Serve events that arrive as JSON of the type `A`, which `decode` turns
-/// into what the handler takes, until the process ends.
-///
-/// This is how every [`Trigger`] serves: each event runs `respond` with
-/// what the function is given, and inside it [`context`] is the
-/// invocation's.
+/// Serve events that arrive as JSON of type `A`, which `decode` turns into the
+/// handler's event, until the process ends. Each event runs `respond`, and
+/// [`context`] works inside it.
 pub fn serve_events<A, B, E, O>(
     given: B,
     decode: fn(A) -> E,

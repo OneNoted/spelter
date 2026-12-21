@@ -1,6 +1,6 @@
-//! A private AWS Emulator for local development and integration tests.
-//! Only child processes receive its SDK settings. Concurrent tests can
-//! run with separate accounts, trust roots, state and ports.
+//! A private AWS Emulator for local development and tests. Only child processes
+//! get its SDK settings, so concurrent tests can use separate accounts, trust
+//! roots, state and ports.
 
 use std::{env, net::Ipv4Addr, path::Path, process::Stdio, sync::Arc, time::Duration};
 
@@ -20,8 +20,8 @@ use tokio_rustls::{
     },
 };
 
-/// Load the private SDK configuration supplied by [`Emulator::command`].
-/// Refuse to run a local integration test against a regular AWS account.
+/// Load the SDK configuration [`Emulator::command`] supplies. Refuses to run
+/// against a regular AWS account.
 pub async fn config() -> Result<aws_config::SdkConfig> {
     let url = env::var("AWS_ENDPOINT_URL")
         .context("start a private emulator with dev or scripts/aws-local")?;
@@ -43,8 +43,8 @@ pub async fn config() -> Result<aws_config::SdkConfig> {
         .await)
 }
 
-/// A running emulator. Dropping the handle stops it and removes its state.
-/// Use [`Emulator::command`] to run the program under test.
+/// A running emulator. Dropping it stops it and removes its state. Run the
+/// program under test with [`Emulator::command`].
 pub struct Emulator {
     server: Child,
     home: TempDir,
@@ -117,8 +117,7 @@ async fn ready(home: &Path) -> Result<u16> {
 }
 
 impl Emulator {
-    /// Start the installed AWS Emulator on a free loopback port. Override
-    /// the executable with `AWS_EMULATOR_BIN`.
+    /// On a free loopback port. `AWS_EMULATOR_BIN` overrides the executable.
     pub async fn start() -> Result<Self> {
         let home = tempfile::Builder::new().prefix("spelter-aws-").tempdir()?;
         let bin = env::var_os("AWS_EMULATOR_BIN").unwrap_or_else(|| "aws-emulator".into());
@@ -138,8 +137,8 @@ impl Emulator {
         Ok(Self { server, home, port })
     }
 
-    /// Configure a child with the SDK profile, TLS certificate and state
-    /// directory of this emulator. The parent environment stays unchanged.
+    /// A child command with this emulator's SDK profile, TLS certificate and
+    /// state directory. The parent environment is unchanged.
     pub fn command(&self, program: impl AsRef<std::ffi::OsStr>) -> Command {
         let home = self.home.path();
         let config = home.join(".aws/emulator").join(self.port.to_string());

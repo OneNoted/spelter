@@ -10,7 +10,7 @@ use spelter_core::{Error, Identity, LogQuery, Observe, Result, Row, Status};
 
 use crate::Providers;
 
-/// A log line with the logical resource ID supplied by the stage.
+/// A log line with the logical resource ID from the stage.
 #[derive(Clone, Debug)]
 pub struct LogEntry {
     pub id: String,
@@ -20,8 +20,6 @@ pub struct LogEntry {
 }
 
 impl Providers {
-    /// Verify every selected source before polling any. Return the last N
-    /// entries across all providers, or merge live streams as lines arrive.
     pub async fn logs(
         &self,
         stack: &str,

@@ -11,11 +11,9 @@ use crate::resource::{Handle, Resource};
 use crate::scope::Scope;
 use crate::value::{Input, Pending};
 
-/// A kind of resource that runs code: a Lambda function, a Worker, a
-/// container.
+/// A kind of resource that runs code: a Lambda function, a Worker, a container.
 pub trait Host: 'static {
-    /// What a capability may ask this kind of host to allow. For a Lambda
-    /// function, an IAM statement.
+    /// For a Lambda function, an IAM statement.
     type Allow: Serialize + DeserializeOwned;
 
     /// What the platform hands the running code, such as its credentials.
@@ -40,18 +38,15 @@ enum Node {
 }
 
 /// What a binding asks for while the stack is planned: what the host must
-/// allow, and the wiring to pass to the running code.
-///
-/// `W` is the type of that wiring. [`Bindings::connect`] is handed the
-/// same type inside the deployed host.
+/// allow, and the wiring `W` that [`Bindings::connect`] receives in the
+/// deployed host.
 pub struct Grant<H: Host, W> {
     node: Node,
     marker: PhantomData<fn() -> (H, W)>,
 }
 
 impl<H: Host, W> Grant<H, W> {
-    /// A grant of the capability called `capability`, for example
-    /// `AWS.S3.GetObject`, that passes `wiring` to the running code.
+    /// `capability` is a name such as `AWS.S3.GetObject`.
     pub fn new(capability: &str, wiring: impl Into<Input<W>>) -> Self {
         Grant {
             node: Node::One(Granted {
@@ -66,9 +61,8 @@ impl<H: Host, W> Grant<H, W> {
         }
     }
 
-    /// Say in words what the capability lets the code do to a resource. A
-    /// plan then reads "Api may read Notes". The host is deployed after
-    /// the resource.
+    /// Say in words what the capability lets the code do, so a plan reads "Api
+    /// may read Notes". The host is deployed after the resource.
     pub fn may<R: Resource, S>(mut self, verb: &str, resource: &Handle<R, S>) -> Self {
         if let Node::One(granted) = &mut self.node {
             if granted
@@ -89,7 +83,6 @@ impl<H: Host, W> Grant<H, W> {
         self
     }
 
-    /// Something the host must allow its code to do.
     pub fn allow(mut self, allow: impl Into<Input<H::Allow>>) -> Self {
         if let Node::One(granted) = &mut self.node {
             granted.allow.push(allow.into().pending);
@@ -109,11 +102,8 @@ impl<H: Host> Grant<H, Group> {
         }
     }
 
-    /// Add the grant of one field.
-    ///
-    /// A name that starts with `@` is refused: those are kept for what a
-    /// host gives its code beside the handler's bindings, such as the grant
-    /// of what starts it, which the host places with [`Given::nest`].
+    /// Names starting with `@` are refused. They are reserved for what a host
+    /// adds beside the handler's bindings with [`Given::nest`].
     #[track_caller]
     pub fn field<W>(self, name: &str, grant: Grant<H, W>) -> Self {
         self.field_at(name, grant, std::panic::Location::caller())
@@ -148,8 +138,8 @@ impl<H: Host> Grant<H, Group> {
 
 const RESERVED: &str = "@";
 
-/// What a resource's code is given: every capability, by the path of the
-/// field that holds it.
+/// Every capability a resource's code is given, by the path of the field that
+/// holds it.
 #[derive(Clone, Default)]
 pub struct Given {
     owner: Option<Arc<()>>,
@@ -219,8 +209,8 @@ impl Given {
         Ok(())
     }
 
-    /// What the bindings `B` ask of a host of kind `H`. Declares whatever
-    /// they name on `cx`.
+    /// What the bindings `B` ask of a host of kind `H`. Declares whatever they
+    /// name on `cx`.
     pub fn of<H: Host, B: Bindings<H>>(cx: &Scope) -> Result<Given> {
         let mut given = Given {
             owner: Some(cx.owner().clone()),
@@ -230,11 +220,9 @@ impl Given {
         Ok(given)
     }
 
-    /// What one grant gives a host of kind `H`, as its only capability.
-    ///
-    /// A host uses this for a grant it builds from settings rather than
-    /// from a type, such as how a Worker's queue is delivered, and places
-    /// the result with [`Given::nest`]. Declares whatever it names on `cx`.
+    /// One grant as a host's only capability, for a grant built from settings
+    /// rather than a type. Place the result with [`Given::nest`]. Declares
+    /// whatever it names on `cx`.
     pub fn grant<H: Host, W>(cx: &Scope, grant: Grant<H, W>) -> Result<Given> {
         let mut given = Given {
             owner: Some(cx.owner().clone()),
@@ -248,17 +236,13 @@ impl Given {
         self.by_field.is_empty()
     }
 
-    /// True when what is given is one capability rather than fields.
     pub fn is_single(&self) -> bool {
         self.by_field.contains_key("")
     }
 
-    /// Everything given, moved under the field `name`.
-    ///
-    /// A host uses this to place what it adds beside a handler's bindings
-    /// under a name that starts with `@`, such as `@event` for the grant of
-    /// what starts its code. [`Grant::field`] refuses such names, so no
-    /// binding can take the place or be dropped with it at run time.
+    /// Everything given, moved under the field `name`. Hosts use names starting
+    /// with `@`, such as `@event` for what starts the code. [`Grant::field`]
+    /// refuses such names, so no binding can take that place.
     pub fn nest(self, name: &str) -> Result<Given> {
         if name.is_empty() || name.contains('.') {
             return Err(Error::invalid(format!("invalid binding field {name:?}")));
@@ -285,10 +269,9 @@ impl Given {
         })
     }
 
-    /// What both give. A host uses this for a capability that comes with
-    /// how its code is started rather than with what its handler holds.
-    /// Two capabilities at one path, or a single capability beside fields,
-    /// are refused.
+    /// Combine both, for a capability that comes with how the code is started.
+    /// Two capabilities at one path, or a single capability beside fields, are
+    /// refused.
     pub fn join(mut self, other: Given) -> Result<Given> {
         if let Some(owner) = &other.owner {
             self.check_owner(owner)?;
@@ -308,7 +291,8 @@ impl Given {
 }
 
 /// The public part of a capability that a host can render at declaration time.
-/// A provider that needs outputs or secret values must use [`allowed`] at apply.
+/// A provider that needs outputs or secret values must use [`allowed`] at
+/// apply.
 pub struct StaticGrant<A> {
     pub capability: String,
     pub allow: Vec<A>,
@@ -316,9 +300,8 @@ pub struct StaticGrant<A> {
 }
 
 impl Given {
-    /// Tie a static binding to the managed resource fulfilling it. Hosts
-    /// that resolve symbolic service names use this to retain field-level
-    /// edges in the graph and to schedule the resource before its consumer.
+    /// Tie a static binding to the resource fulfilling it, so the graph keeps
+    /// the field-level edge and the resource is deployed before its consumer.
     pub fn target<R: Resource, S>(&mut self, field: &str, handle: &Handle<R, S>) -> Result<()> {
         self.check_owner(&handle.owner)?;
         let grant = self
@@ -331,19 +314,14 @@ impl Given {
         Ok(())
     }
 
-    /// Each field's permission statements as far as the program knows them
-    /// before anything is deployed, with each value a deploy supplies
-    /// written as what it is declared from, never as a value: an attribute
-    /// as `{"$ref": [resource, path...]}`, a named secret as
-    /// `{"$secret": NAME}`, a secret the program holds as `{"$secret":
-    /// {"held": N}}`, where `N` tells one held value from another in this
-    /// run, and text joined from parts as `{"$concat": [...]}`. Two
-    /// statements alike here are alike whatever the deploy supplies, and
-    /// two that differ are declared from different things.
+    /// Each field's permission statements as known before any deploy. A
+    /// deployed value is written as what it is declared from: `{"$ref":
+    /// [resource, path...]}`, `{"$secret": NAME}`, `{"$secret": {"held": N}}`
+    /// or `{"$concat": [...]}`. Two statements alike here are alike whatever
+    /// the deploy supplies.
     ///
-    /// A host checks here, while the program runs and so before anything
-    /// is written, what it would otherwise refuse only while applying, such
-    /// as two variables, two secrets or two namespaces under one name.
+    /// Use it to refuse conflicts, such as two variables under one name, before
+    /// anything is written.
     pub fn known_allow(&self) -> BTreeMap<String, Vec<serde_json::Value>> {
         use crate::value::{Later, Pending};
         use serde_json::json;
@@ -403,12 +381,9 @@ impl Given {
             .collect()
     }
 
-    /// The wiring of every capability, by field, where the program knows
-    /// it without a deploy. A host whose wiring follows from types alone,
-    /// such as a Worker whose bindings are named after what they reach,
-    /// rebuilds it inside the running code from the same declarations
-    /// instead of carrying it in the deployment. A wiring that depends on
-    /// a deployed resource or a secret fails closed.
+    /// The wiring of every capability, by field, when it is known without a
+    /// deploy, for hosts that rebuild wiring in the running code. Wiring that
+    /// depends on a deployed resource or a secret fails.
     pub fn plain_wiring(&self) -> Result<Wired> {
         self.by_field
             .iter()
@@ -423,8 +398,7 @@ impl Given {
             .collect()
     }
 
-    /// The fields whose grant or wiring holds a secret, or anything made
-    /// from one, in order.
+    /// Fields whose grant or wiring holds or derives from a secret, in order.
     pub fn secret_fields(&self) -> Vec<&str> {
         self.by_field
             .iter()
@@ -436,8 +410,8 @@ impl Given {
             .collect()
     }
 
-    /// Lower bindings into a declarative API such as a Kubernetes pod spec.
-    /// No callbacks run. References, named secrets and held values fail closed.
+    /// Lower bindings into a declarative API such as a Kubernetes pod spec. No
+    /// callbacks run. References, named secrets and held values fail.
     pub fn static_grants<H: Host>(&self) -> Result<BTreeMap<String, StaticGrant<H::Allow>>> {
         self.by_field
             .iter()
@@ -469,7 +443,7 @@ impl Given {
     }
 }
 
-/// The wiring of a struct of bindings: the wiring of each field, by name.
+/// The wiring of a struct of bindings, by field name.
 pub struct Group {
     fields: BTreeMap<String, Part>,
     path: String,
@@ -481,7 +455,6 @@ enum Part {
 }
 
 impl Group {
-    /// The wiring of one field, taken out of the group.
     pub fn take<W: Wiring>(&mut self, name: &str) -> Result<W> {
         let path = if self.path.is_empty() {
             name.to_string()
@@ -496,8 +469,7 @@ mod sealed {
     pub trait Sealed {}
 }
 
-/// A type of wiring: any value that can be written and read back, or a
-/// [`Group`] of them.
+/// Any value that can be written and read back, or a [`Group`] of them.
 pub trait Wiring: Sized + sealed::Sealed {
     #[doc(hidden)]
     const DEFAULT_CONTRACT: BindingContract = BindingContract::Label("");
@@ -559,8 +531,8 @@ impl Wiring for Group {
     }
 }
 
-/// Build the bindings `B` inside a running host, from the wiring the
-/// deploy passed it: by field path, what each capability wired.
+/// Build the bindings `B` inside a running host from the wiring the deploy
+/// passed.
 pub async fn connect<H: Host, B: Bindings<H>>(wiring: Wired, env: &H::Env) -> Result<B> {
     spelter_core::check_binding_paths(&wiring)?;
     let mut root: BTreeMap<String, Part> = BTreeMap::new();
@@ -600,12 +572,9 @@ pub async fn connect<H: Host, B: Bindings<H>>(wiring: Wired, env: &H::Env) -> Re
 /// What each capability wired, by the path of the field that holds it.
 pub type Wired = BTreeMap<String, Data>;
 
-/// Split what a host's provider was handed into what to allow and what to
-/// wire.
-///
-/// The provider of a resource that runs code calls this on
-/// `request.given`. Turning the first into permissions and delivering the
-/// second to the running code is the provider's whole part in bindings.
+/// Split what a host's provider was handed in `request.given` into what to
+/// allow and what to wire. Turning the first into permissions and delivering
+/// the second to the running code is the provider's whole part in bindings.
 pub fn allowed<H: Host>(
     given: &BTreeMap<String, spelter_core::Given<Hidden>>,
 ) -> Result<(Vec<H::Allow>, Wired)> {
@@ -643,21 +612,19 @@ pub const fn __contract_bytes<const N: usize>(text: &str) -> [u8; N] {
     out
 }
 
-/// The public, static shape of a binding, available in both deploy and
-/// runtime builds. Hosts can compare the compiled artifact to the planner
-/// without starting the application or invoking `grant` in the runtime.
+/// The public, static shape of a binding, in both deploy and runtime builds.
+/// Hosts compare it with the compiled artifact without starting the
+/// application.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(untagged)]
 pub enum BindingContract {
-    /// A named group. Each entry identifies a field, its Rust spelling
-    /// and the compiled contract of its type.
+    /// A named group: each field, its Rust spelling and its type's contract.
     Fields(
         &'static str,
         &'static [(&'static str, &'static str, BindingContract)],
     ),
-    /// A custom group that performs its own shape checks.
+    /// A custom group that checks its own shape.
     Opaque,
-    /// Public metadata for a single capability.
     Label(&'static str),
     Number(u64),
     Group(&'static [BindingContract]),
@@ -757,32 +724,28 @@ impl BindingContract {
     note = "a function must be given a handler before it can be declared"
 )]
 pub trait Bindings<H: Host>: Sized + 'static {
-    /// Public description of the wiring expected by this compiled type.
-    /// Derive records each field and its nested contract. Custom clients
-    /// should identify any settings that affect the interpretation of their
-    /// wiring. Never include secret material.
+    /// Derive records each field and its nested contract. Custom clients should
+    /// name any setting that changes how their wiring is read. Never include
+    /// secret material.
     const CONTRACT: BindingContract = Self::Wiring::DEFAULT_CONTRACT;
 
-    /// What is passed from the deploy to the running code. For a struct of
-    /// bindings this is [`Group`].
+    /// For a struct of bindings this is [`Group`].
     type Wiring: Wiring;
 
-    /// While the stack is planned: declare what this needs on `cx`, and
-    /// say what the host must allow and what to pass to the running code.
+    /// While planning: declare what this needs on `cx`, and say what the host
+    /// must allow and what to pass to the running code.
     fn grant(cx: &Scope) -> Result<Grant<H, Self::Wiring>>;
 
-    /// Inside the deployed host: build the value from the wiring `grant`
-    /// passed and from what the platform handed the code.
+    /// Inside the deployed host: build the value from the wiring and what the
+    /// platform hands the code.
     fn connect(wiring: Self::Wiring, env: &H::Env) -> impl Future<Output = Result<Self>>;
 }
 
-/// A rule a host puts on what its code may be given, beyond being a
-/// binding: for a Cloudflare `Website`, that a release can carry it. The
-/// host names the rule with a type, `Rule`, and implements `Keeps<Rule>`
-/// for each binding that keeps it; `#[derive(Bindings)]` implements it for
-/// a struct whose every field does. A bound `B: Keeps<Rule>` then refuses,
-/// at compile time, a struct with a field that breaks the rule, and the
-/// compiler names that field.
+/// A rule a host puts on what its code may be given, such as a Cloudflare
+/// `Website` requiring that a release can carry it. The host implements
+/// `Keeps<Rule>` for each binding that keeps it, and `#[derive(Bindings)]`
+/// implements it for a struct whose every field does, so a bound `B:
+/// Keeps<Rule>` names the offending field at compile time.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` does not keep the rule `{Rule}`",
     label = "a field that breaks the rule `{Rule}`",
@@ -800,23 +763,20 @@ pub trait BindingFields<H: Host>: Sized + 'static {
     ) -> futures::future::LocalBoxFuture<'a, Result<Self>>;
 }
 
-/// Construct an application client from one or more typed bindings. The
-/// settings are consumed only when the process starts. The declaration and
-/// permission graph remain those of the original fields.
+/// Build an application client from typed bindings when the process starts. The
+/// declaration and permissions stay those of the fields.
 ///
-/// Use `type Database = Connected<Login>;` to expose only a live client to
-/// handlers. See the Postgres and Redis clients in the Links application.
+/// Use `type Database = Connected<Login>;` to give handlers only a live client.
 pub trait Connector: Sized + 'static {
     type Client: 'static;
     fn open(self) -> impl Future<Output = Result<Self::Client>>;
 }
 
-/// A client connected at runtime. Planning only inspects the fields of
-/// `B`. No client constructor runs in the deployer.
+/// Planning inspects only the fields of `B`. No client constructor runs in the
+/// deployer.
 pub struct Connected<B: Connector>(B::Client);
 
 impl<B: Connector> Connected<B> {
-    /// Take ownership, for example when the client needs a mutable connection.
     pub fn into_inner(self) -> B::Client {
         self.0
     }

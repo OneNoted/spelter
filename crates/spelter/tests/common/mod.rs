@@ -35,8 +35,6 @@ pub struct CloudState {
     pub fail: Vec<String>,
     pub unreachable: bool,
     pub parents: BTreeMap<String, spelter::Parent>,
-    /// Names whose widget was deleted and made again by hand, as a service
-    /// that gives each object its own ID tells.
     pub replaced: std::collections::BTreeSet<String>,
 }
 

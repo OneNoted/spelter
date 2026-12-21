@@ -35,12 +35,6 @@ impl crate::Removal {
 }
 
 impl Engine<'_> {
-    /// Read what each generation a plan deletes left at its address. One
-    /// whose confirmed object someone else holds now stops the plan. One
-    /// whose recorded object is gone with another in its place, or that
-    /// never confirmed an object and finds one at its address that nothing
-    /// shows to be this stack's, is forgotten instead, and the change says
-    /// that the other one stays.
     pub(super) async fn check_removals(
         &self,
         document: &Document,
@@ -510,7 +504,6 @@ impl Engine<'_> {
         ))
     }
 
-    /// Work out what a deploy of `document` will do, without doing it.
     pub async fn plan(&self, document: &Document) -> Result<Plan> {
         document.check()?;
         self.check_key(document)?;

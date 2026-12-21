@@ -1,20 +1,20 @@
 # Checking Spelter
 
 Run `python3 scripts/check core` with Git, Python 3.11+, Rust and the
-`wasm32-unknown-unknown` target. The checkout [pins Rust](../rust-toolchain.toml).
-On Unix use Bash for the Files walkthrough. Core checks local links, the
-launcher, generated provider, formatting, Clippy, rustdoc, workspace tests,
-[sign-in handoffs](../scripts/test_auth.py) using stand-ins and selected
-runtime dependencies. Service tests are normally ignored by Cargo.
+`wasm32-unknown-unknown` target; the checkout [pins Rust](../rust-toolchain.toml).
+On Unix, the Files walkthrough needs Bash. Core checks local links, the
+launcher, the generated provider, formatting, Clippy, rustdoc, workspace
+tests, [sign-in handoffs](../scripts/test_auth.py) with stand-ins and
+selected runtime dependencies. Cargo ignores service tests by default.
 
-Run [`scripts/check`](../scripts/check) for all local suites.
+[`scripts/check`](../scripts/check) with no argument runs every local suite.
 [CI](../.github/workflows/check.yml) installs tools and splits the runs.
 
 On Unix, Ctrl-C or SIGTERM gives the service checks time to remove their
-private resources. The [cancellation test](../scripts/test_cancellation.py)
+private resources; the [cancellation test](../scripts/test_cancellation.py)
 interrupts the Kubernetes suite with stand-in tools. A forced kill can
-still leave a cluster. Use `kind get clusters` with the same container
-runtime and check the exact name in the log before removing anything.
+still leave a cluster. List them with `kind get clusters` on the same
+container runtime and match the exact name in the log before removing one.
 
 | Command | Requirements and checks |
 | --- | --- |
@@ -25,11 +25,11 @@ runtime and check the exact name in the log before removing anything.
 | `scripts/check kubernetes` | Linux x86-64, Docker or rootless Podman, kind, kubectl, Helm, skopeo, OpenSSL, curl, Lean and the Rust musl target. Runs real clusters, an independent generated app, a private TLS registry, a restricted publisher, Links, recovery, cleanup and reload. |
 | `scripts/check edge` | Node.js 24, npm, Wrangler, `workerd`, and the Wasm target. CI installs `npm install --global wrangler@4.156.0 workerd@1.20261023.1`. The module build uses the wasm-bindgen library directly. Checks typed bindings, GitHub identity, conditional SQL, KV, queues, reload, drift, and a generated AI application. Compares Worker upload metadata for every binding kind and persisted logs with Wrangler's dry run. |
 
-The simulation prints a seed when it fails. Run one case again with
-`SIM_SEED=<seed> cargo test -p spelter-engine --test simulation`.
-The proof suite clears `SIM_SEED` to replay the full simulation.
+A failing simulation prints a seed; rerun that case with
+`SIM_SEED=<seed> cargo test -p spelter-engine --test simulation`. The proof
+suite clears `SIM_SEED` to replay the full simulation.
 
-The compile-fail tests compare compiler output word for word, so a compiler
+Compile-fail tests compare compiler output word for word, so a compiler
 upgrade can change them. Regenerate with `TRYBUILD=overwrite` and read the
 diff.
 

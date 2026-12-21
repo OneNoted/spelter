@@ -1,26 +1,22 @@
 //! Declare Kubernetes resources beside a Rust application.
 //!
-//! Create an Axum service with `cargo spelter new kubernetes hello-web`.
-//! Run `cargo spelter dev` in the generated directory to start it on a
-//! disposable kind cluster. The starter keeps the handler, dependencies
-//! and deployment in one Rust file.
+//! `cargo spelter new kubernetes hello-web` creates an Axum service, and `cargo
+//! spelter dev` in it starts the service on a disposable kind cluster.
 //!
-//! - A workload is a [`Deployment`], [`Job`] or [`CronJob`] given its code
-//!   with `.handler(f)`, a plain `async fn` of what it is given, or an
-//!   image with `.image(reference)`. A Deployment whose handler returns a
-//!   `Router` is served; one that returns `()` runs as a process. Add it
-//!   to a [`Namespace`] with `ns.add(...)`.
-//! - Derive `spelter::Bindings` on what a handler is given. Bind
+//! - A workload is a [`Deployment`], [`Job`] or [`CronJob`] given code with
+//!   `.handler(f)` or an image with `.image(reference)`. A Deployment whose
+//!   handler returns a `Router` is served; one that returns `()` runs as a
+//!   process. Add it to a [`Namespace`] with `ns.add(...)`.
+//! - Derive `spelter::Bindings` on what a handler is given:
 //!   [`Service<T>`](Service) for a declared Deployment's address,
-//!   [`config_key!`] for a ConfigMap field or [`secret_key!`] for an
-//!   existing Secret key.
+//!   [`config_key!`] for a ConfigMap field, [`secret_key!`] for an existing
+//!   Secret key.
 //! - Choose a context with `Kubernetes::context` or `SPELTER_KUBE_CONTEXT`.
-//!   The built-in declarations support offline graph inspection.
 //!
-//! The same `main` deploys the stack and runs in every pod. The image
-//! build sets `--cfg spelter_function`, which leaves the Kubernetes client,
-//! image tools and cluster credentials out of the pod's binary, and the
-//! provider tells each pod which workload it is through `SPELTER_FUNCTION`.
+//! The same `main` deploys the stack and runs in every pod. The image build
+//! sets `--cfg spelter_function`, which leaves the Kubernetes client, image
+//! tools and cluster credentials out of the pod's binary. `SPELTER_FUNCTION`
+//! tells each pod which workload it is.
 
 #![cfg_attr(spelter_function, allow(dead_code))]
 

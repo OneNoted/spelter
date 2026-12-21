@@ -95,7 +95,7 @@ fn run_checker(payload: Value, advise: fn(&Advice) -> String) -> Result<()> {
 }
 
 impl SavedPlan {
-    /// Run the executable Lean policy on the actual candidate operations.
+    /// Run the Lean policy on the actual candidate operations.
     pub fn prove(&self, effects: &[AuthorizedEffect]) -> Result<()> {
         self.prove_with(effects, Advice::plain)
     }
@@ -117,14 +117,13 @@ impl SavedPlan {
         )
     }
 
-    /// Independently check both links, from review to locked preflight and
-    /// from preflight to the provider calls recorded in the receipt.
+    /// Check both links with Lean: review to locked preflight, and preflight to
+    /// the provider calls in the receipt.
     pub fn prove_receipt(&self, receipt: &Receipt) -> Result<()> {
         self.prove_receipt_with(receipt, Advice::plain)
     }
 
-    /// [`SavedPlan::prove_receipt`], with what to do in the words of
-    /// `advise`.
+    /// [`SavedPlan::prove_receipt`], with what to do in the words of `advise`.
     pub fn prove_receipt_with(
         &self,
         receipt: &Receipt,
@@ -152,8 +151,8 @@ impl SavedPlan {
 }
 
 impl Permissions {
-    /// Independently check the permission allowlist with the bundled Lean
-    /// checker. This is separate from verifying the effects in an approval.
+    /// Check the permission allowlist with the bundled Lean checker, separately
+    /// from an approval's effects.
     pub fn prove(&self, permitted: &Self) -> Result<()> {
         self.prove_with(permitted, Advice::plain)
     }

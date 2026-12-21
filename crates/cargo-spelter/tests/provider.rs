@@ -31,8 +31,6 @@ fn project_commands_work_outside_a_stack_and_never_overwrite_an_app() {
             .status
             .success()
     );
-    // Cargo may reject a well-formed project name, including a binary
-    // called build or a crate with the SDK's own name and version.
     for (kind, name) in [
         ("kubernetes", "build"),
         ("kubernetes", "spelter"),

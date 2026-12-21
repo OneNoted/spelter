@@ -9,7 +9,7 @@ const GRANTS: &str = include_str!("../../../../proof/Grants.lean");
 const REPORT: &str = include_str!("../../../../proof/Report.lean");
 
 impl Permissions {
-    /// Export the same lossless projection used by the approval checker.
+    /// The projection the approval checker uses, as a Lean module.
     pub fn lean_module(&self) -> Result<String> {
         // Quoting the JSON again escapes its quotes and backslashes for a Lean string literal.
         // https://github.com/leanprover/lean4/blob/v4.35.0/src/Lean/Parser/Basic.lean#L674-L688
@@ -19,8 +19,8 @@ impl Permissions {
         ))
     }
 
-    /// The policy is executable Lean code. Only call this with a trusted file.
-    /// No other files (including local .olean files) travel with it.
+    /// The policy is executable Lean. Pass only a trusted file; no other files,
+    /// local `.olean` files included, travel with it.
     pub fn check_theorems_with(
         &self,
         file: &Path,

@@ -15,22 +15,19 @@ use crate::seal::{Seal, Sealed};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Step {
-    /// The current generation is being created.
     Create,
-    /// The current generation is being created to replace the retired ones.
+    /// Created to replace the retired generations.
     Replace,
-    /// The current generation is being updated. Its recorded inputs and
-    /// attributes are those of the last confirmed deploy.
+    /// Its recorded inputs and attributes are those of the last confirmed
+    /// deploy.
     Update,
-    /// The resource is being deleted.
     Delete,
 }
 
-/// Where a resource is in its lifecycle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Status {
-    /// It exists and matches its recorded inputs.
+    /// Exists and matches its recorded inputs.
     Live,
     /// A step started and was never confirmed.
     Pending(Step),
@@ -41,7 +38,7 @@ fn unversioned(version: &u32) -> bool {
 }
 
 /// The proposed identity and inputs of a create or replacement. Only
-/// confirmation can attach encrypted outputs and observed permissions.
+/// confirmation attaches encrypted outputs and observed permissions.
 #[derive(Clone, Debug)]
 pub struct Attempt {
     pub version: u32,
@@ -138,7 +135,7 @@ impl Generation {
         &self.upstream
     }
 
-    /// Preserve the original provider and physical identity for cleanup.
+    /// Keeps the original provider and physical identity for cleanup.
     pub fn retire(self, delete_first: bool) -> Retired {
         Retired {
             version: self.version,
@@ -154,7 +151,7 @@ impl Generation {
     }
 }
 
-/// A generation that has been replaced and still has to be deleted.
+/// A replaced generation that still has to be deleted.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Retired {
     #[serde(default, skip_serializing_if = "unversioned")]
@@ -205,9 +202,8 @@ impl Retired {
 }
 
 /// What the engine knows about one resource. Only [`step`] constructs or
-/// changes a row. Deserialization reads trusted snapshots (including old
-/// schemas). Check their identities and structure at import or indexing,
-/// since a snapshot cannot attest to the transitions that produced it.
+/// changes a row. Deserialization trusts the snapshot, so check identities and
+/// structure at import.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Row {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -232,8 +228,8 @@ pub struct Row {
 }
 
 impl Row {
-    /// Transform only the cryptographic representation. Preserve identities,
-    /// dependencies, lifecycle and the public attributes next to a ciphertext.
+    /// Changes only the cryptographic form. Identities, dependencies, lifecycle
+    /// and public attributes stay.
     pub fn reprotect(
         &mut self,
         mut inputs: impl FnMut(&str, &Inputs<Seal>) -> Result<Inputs<Seal>>,
@@ -277,11 +273,9 @@ impl Row {
     pub fn status(&self) -> Status {
         self.status
     }
-    /// Whether its object is kept in the cloud when it leaves the stack.
     pub fn retain(&self) -> bool {
         self.on_removal.retains()
     }
-    /// What becomes of its object when it leaves the stack.
     pub fn on_removal(&self) -> OnRemoval {
         self.on_removal
     }
@@ -336,15 +330,14 @@ mod removal {
     }
 }
 
-/// One resource attribute that supplied a deployed input. No closures or
-/// secret values are retained.
+/// One resource attribute that supplied a deployed input. Holds no closures or
+/// secret values.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InputLink {
     /// JSON pointer into the serialized inputs.
     pub pointer: String,
-    /// Where the value came from.
     pub source: crate::Ref,
-    /// Recomputing this input requires the program.
+    /// Recomputing this input needs the program.
     pub computed: bool,
 }
 
@@ -409,7 +402,7 @@ impl Row {
         false
     }
 
-    /// The provenance of the last confirmed inputs.
+    /// Provenance of the last confirmed inputs.
     pub fn recorded(&self) -> Recorded {
         Recorded {
             links: self.links.clone(),
@@ -420,7 +413,7 @@ impl Row {
         }
     }
 
-    /// Index a store's rows without silently discarding duplicate identities.
+    /// Fails on duplicate identities instead of dropping them.
     pub fn index(rows: Vec<Self>) -> Result<BTreeMap<String, Self>> {
         let mut indexed = BTreeMap::new();
         for row in rows {
@@ -455,7 +448,7 @@ impl Row {
     }
 }
 
-/// Provenance recorded together with a confirmed set of inputs.
+/// Provenance recorded with a confirmed set of inputs.
 #[derive(Clone, Debug, Default)]
 pub struct Recorded {
     pub links: Vec<InputLink>,
@@ -465,18 +458,26 @@ pub struct Recorded {
     pub default_provider: bool,
 }
 
-/// A change to a row. The engine saves the result before it does what the
-/// change stands for.
+/// A change to a row. The engine saves the result before doing what it stands
+/// for.
 #[derive(Clone, Debug)]
 pub enum Transition {
-    /// Move the logical address while preserving physical identities.
-    Rename { id: String },
+    /// Move the logical address, keeping physical identities.
+    Rename {
+        id: String,
+    },
     /// Record a newer provider version and reconcile the object once.
-    Upgrade { version: u32 },
-    /// Rewrite dependency edges simultaneously after a set of renames.
-    Redirect { ids: Arc<BTreeMap<String, String>> },
+    Upgrade {
+        version: u32,
+    },
+    /// Rewrite dependency edges after a set of renames, all at once.
+    Redirect {
+        ids: Arc<BTreeMap<String, String>>,
+    },
     /// Bind an approval to an exact checkpoint, or strip it for hashing.
-    Checkpoint { approval: Option<String> },
+    Checkpoint {
+        approval: Option<String>,
+    },
     /// Start creating a resource that has no row.
     Create {
         default_provider: bool,
@@ -488,7 +489,7 @@ pub enum Transition {
         protect: bool,
         generation: Attempt,
     },
-    /// Restart an interrupted attempt, possibly targeting a different object.
+    /// Restart an interrupted attempt, possibly at a different object.
     Resume {
         delete_first: bool,
         /// The attempt to make current, including its physical identity.
@@ -496,15 +497,14 @@ pub enum Transition {
         on_removal: OnRemoval,
         protect: bool,
     },
-    /// A refresh established absence. Recreate the same logical generation
-    /// without inheriting the lost object's UID, attributes or cleanup work.
+    /// Absence was established. Recreate the same logical generation without
+    /// the lost object's UID, attributes or cleanup work.
     Recreate {
-        /// The attempt at the same physical address.
+        /// At the same physical address.
         generation: Attempt,
         on_removal: OnRemoval,
         protect: bool,
     },
-    /// Start updating the current generation.
     Update {
         /// What the new inputs depend on.
         upstream: Vec<String>,
@@ -522,9 +522,9 @@ pub enum Transition {
         recorded: Recorded,
         access: Option<Value>,
         inputs: Inputs<Seal>,
-        /// Authenticated private attributes, if present.
+        /// Authenticated private attributes, if any.
         encrypted_attrs: Option<Vec<u8>>,
-        /// What the provider reported, with secrets redacted.
+        /// As reported, with secrets redacted.
         attrs: Value,
         /// What the inputs depend on.
         upstream: Vec<String>,
@@ -534,18 +534,18 @@ pub enum Transition {
     /// Nothing in the cloud changes; record what the program now says.
     Record {
         recorded: Recorded,
-        /// The inputs, equal to the recorded ones.
+        /// Equal to the recorded ones.
         inputs: Inputs<Seal>,
-        /// What they depend on.
         upstream: Vec<String>,
         on_removal: OnRemoval,
         protect: bool,
     },
-    /// A retired generation is gone from the cloud, or is being left there.
-    Drop { instance: String },
-    /// Start deleting the resource.
+    /// A retired generation is gone from the cloud, or left there.
+    Drop {
+        instance: String,
+    },
     Delete,
-    /// The resource is gone from the cloud, or is being left there.
+    /// The resource is gone from the cloud, or left there.
     Forget,
 }
 
@@ -577,8 +577,8 @@ fn illegal(row: Option<&Row>, transition: &Transition) -> Error {
     }
 }
 
-/// The row after `transition`, or `None` if the transition removes it.
-/// Fails for a transition the lifecycle does not allow.
+/// `None` if the transition removes the row. Fails for a transition the
+/// lifecycle does not allow.
 pub fn step(row: Option<&Row>, transition: Transition) -> Result<Option<Row>> {
     #[cfg(spelter_proof)]
     {
@@ -820,13 +820,12 @@ fn transition_row(row: Option<&Row>, transition: Transition) -> Result<Option<Ro
     Ok(Some(row))
 }
 
-/// One acquisition. Its store-specific guard owns the stage and fence,
-/// and dropping it releases ownership.
+/// One acquisition. Dropping it releases the stage.
 pub type Lock = Box<dyn StateWriter>;
 
 impl dyn StateWriter {
-    /// Finish releasing the stage on success or failure, while the command
-    /// still has a running executor to drive any remote request.
+    /// Releases the stage on success or failure while the command still has an
+    /// executor to drive a remote request.
     pub async fn run<T>(self: Box<Self>, work: impl AsyncFnOnce(&Self) -> Result<T>) -> Result<T> {
         let result = work(&*self).await;
         if let Err(error) = self.release().await {
@@ -853,34 +852,27 @@ pub enum ArchiveFormat {
     Plain(u32),
 }
 
-/// Why a row may be forgotten past the checks that keep a protected,
-/// unfinished or depended-on resource in state.
+/// Why a row may be forgotten despite protection, unfinished work or
+/// dependents.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Exemption {
-    /// Spelter cannot read the row, or it refers to a row state no longer
-    /// has: it may be forgotten even when protected, unfinished or depended
-    /// on.
+    /// The row cannot be read, or it refers to a missing row. It may be
+    /// forgotten even when protected, unfinished or depended on.
     Unreadable,
-    /// Its object is no longer this stack's: it may be forgotten while
-    /// other rows depend on it, which the next deploy updates.
+    /// Its object is no longer this stack's. It may be forgotten while depended
+    /// on, and the next deploy updates the dependents.
     NoLongerOurs,
-    /// Its recorded object is gone and another stands in its place. Nothing
-    /// can be given back to it, so it may be forgotten even when protected
-    /// or depended on. Protection keeps it at its address, so no deploy can
-    /// finish its unfinished work either; without protection, removing it
-    /// from the program finishes that work.
+    /// Its recorded object is gone and another stands in its place. It may be
+    /// forgotten when protected or depended on, and with unfinished work only
+    /// while protected. Without protection, removing it from the program
+    /// finishes that work.
     Replaced,
-    /// Its object is gone and its kind cannot be made again, so no deploy
-    /// can bring it back at its address. It may be forgotten when protected
-    /// or depended on, and with unfinished work only while protected, as
-    /// with [`Exemption::Replaced`].
+    /// Its object is gone and its kind cannot be made again. It may be
+    /// forgotten as [`Exemption::Replaced`] may.
     Gone,
 }
 
 impl Exemption {
-    /// It may be forgotten while protected or while a deploy of it is
-    /// unfinished, for a row that is `protected` or not. Every exemption
-    /// lets it go while other rows depend on it.
     fn passes(self, protected: bool) -> bool {
         match self {
             Self::Unreadable => true,
@@ -890,8 +882,8 @@ impl Exemption {
     }
 }
 
-/// A portable copy of a single stage. Only restore trusted snapshots, as
-/// the rows tell the next deploy which cloud resources it owns.
+/// A portable copy of one stage. Restore only trusted snapshots: the rows tell
+/// the next deploy which cloud objects it owns.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct StateArchive {
     pub format: ArchiveFormat,
@@ -909,7 +901,7 @@ impl StateArchive {
         self.format = ArchiveFormat::Protected;
     }
 
-    /// Take under the stage lock when a consistent copy is needed.
+    /// Take it under the stage lock for a consistent copy.
     pub async fn read(store: &dyn StateStore, stack: &str, stage: &str) -> Result<Self> {
         let mut archive = Self::empty(stack, stage);
         archive.rows = Row::index(store.list(stack, stage).await?)?;
@@ -1016,7 +1008,6 @@ impl StateArchive {
         problems
     }
 
-    /// The rows that depend on `id`.
     pub fn dependents<'a>(&'a self, id: &'a str) -> impl Iterator<Item = &'a str> {
         self.rows
             .values()
@@ -1024,15 +1015,13 @@ impl StateArchive {
             .map(Row::id)
     }
 
-    /// Whether what Spelter finds of `id`'s object can change the answer
-    /// to forgetting it: without an exemption it is refused, for its
-    /// protection, its unfinished work or the rows that depend on it.
+    /// Whether an exemption could change the answer to forgetting `id`. Without
+    /// one it is refused for its protection, unfinished work or dependents.
     pub fn exemptable(&self, id: &str) -> bool {
         self.forget_question(id, None, false).is_err()
     }
 
     /// What to ask before forgetting `id`, or why it may not be forgotten.
-    /// `exemption` says why it may be forgotten past the usual checks.
     pub fn forget_question(
         &self,
         id: &str,
@@ -1134,34 +1123,31 @@ impl StateArchive {
     }
 }
 
-/// A place to keep state. Implement it to store state somewhere shared, so
-/// a team and its CI deploy from the same record.
+/// A place to keep state. Implement it to share state between a team and its
+/// CI.
 ///
-/// Return a private [`StateWriter`] from [`lock`](Self::lock). Bind it to this
-/// store, stack and stage for its entire life. A remote lock request sends
-/// the stack and stage and receives an opaque fence. Each write sends those
-/// three values, the operation and its payload (row, ID, outputs, row map,
-/// archive or nothing for clear). Release sends the same three values.
+/// [`lock`](Self::lock) returns a private [`StateWriter`] bound to this store,
+/// stack and stage for its whole life. A remote store receives an opaque fence
+/// on lock and sends stack, stage and fence with every write and with release.
 /// The server must check ownership atomically with each mutation, including
-/// release, and reject superseded writers even after another acquisition.
-/// A write whose outcome the writer did not learn must not land after a
-/// later write. Retire the fence it carried before writing again.
-/// A dedicated locked database session can itself serve as the fence.
+/// release, and reject superseded writers even after another acquisition. A
+/// write whose outcome the writer did not learn must not land after a later
+/// write, so retire its fence before writing again. A dedicated locked database
+/// session can serve as the fence.
 pub trait StateStore: Send + Sync + 'static {
-    /// Public address of the exact state store for a saved deployment.
-    /// Never include credentials. Ordinary in-process deployments need no address.
+    /// Public address of this store for a saved plan. Never include
+    /// credentials.
     fn address(&self) -> Result<String> {
         Err(Error::invalid(
             "this state store does not support saved plans",
         ))
     }
 
-    /// Take the stage for one deploy. Fails at once if another deploy holds
-    /// it: two deploys of one stage must not run at the same time.
+    /// Fails at once if another deploy holds the stage.
     fn lock<'a>(&'a self, stack: &'a str, stage: &'a str) -> BoxFuture<'a, Result<Lock>>;
 
-    /// Release a lock abandoned by a dead process. Only stores with an
-    /// explicit, checkable ownership token can support this.
+    /// Releases a lock a dead process abandoned. Only stores with a checkable
+    /// ownership token can support this.
     fn unlock<'a>(
         &'a self,
         _stack: &'a str,
@@ -1175,45 +1161,41 @@ pub trait StateStore: Send + Sync + 'static {
         })
     }
 
-    /// Every row of a stage.
     fn list<'a>(&'a self, stack: &'a str, stage: &'a str) -> BoxFuture<'a, Result<Vec<Row>>>;
 
-    /// The stage's client-side key envelope, if any.
     fn wrapped_key<'a>(
         &'a self,
         stack: &'a str,
         stage: &'a str,
     ) -> BoxFuture<'a, Result<Option<WrappedKey>>>;
 
-    /// The outputs the program reported on the last deploy. Secrets are
-    /// fingerprints.
+    /// From the last deploy. Secrets are fingerprints.
     fn outputs<'a>(
         &'a self,
         stack: &'a str,
         stage: &'a str,
     ) -> BoxFuture<'a, Result<Option<Sealed>>>;
 
-    /// The stages of a stack that have state.
     fn stages<'a>(&'a self, stack: &'a str) -> BoxFuture<'a, Result<Vec<String>>>;
 }
 
-/// Exclusive access to the stage acquired by [`StateStore::lock`].
-/// Never take a destination or fence from the caller. In particular,
-/// validate an archive against the held stage before installing it.
+/// Exclusive access to a stage from [`StateStore::lock`]. Never take a
+/// destination or fence from the caller. Validate an archive against the held
+/// stage before installing it.
 pub trait StateWriter: Send + Sync + 'static {
     /// Remote guards can await release. Keep a drop fallback for cancellation.
     fn release(self: Box<Self>) -> BoxFuture<'static, Result<()>> {
         Box::pin(async { Ok(()) })
     }
 
-    /// Prepare a stage removal under the source lock. Reject unsupported
-    /// transfers now. Only remove the rows and outputs when the caller
-    /// awaits the future after verifying the destination.
+    /// Prepares removing the stage under the source lock and rejects
+    /// unsupported transfers now. Rows and outputs go only when the caller
+    /// awaits the future, after verifying the destination.
     fn prepare_clear(&self) -> Result<BoxFuture<'_, Result<()>>> {
         Err(Error::invalid("this store cannot clear a migrated stage"))
     }
 
-    /// Atomically publish one envelope, preserving rows and outputs.
+    /// Atomically publish one envelope, keeping rows and outputs.
     fn put_key<'a>(&'a self, _key: &'a WrappedKey) -> BoxFuture<'a, Result<()>> {
         Box::pin(async {
             Err(Error::invalid(
@@ -1222,7 +1204,7 @@ pub trait StateWriter: Send + Sync + 'static {
         })
     }
 
-    /// Atomically install a complete stage, including its envelope.
+    /// Atomically install a complete stage, envelope included.
     fn replace_stage<'a>(&'a self, _archive: &'a StateArchive) -> BoxFuture<'a, Result<()>> {
         Box::pin(async {
             Err(Error::invalid(
@@ -1231,7 +1213,7 @@ pub trait StateWriter: Send + Sync + 'static {
         })
     }
 
-    /// Atomically install an archive in an empty stage under its lock.
+    /// Atomically install an archive in an empty stage.
     fn restore<'a>(&'a self, _archive: &'a StateArchive) -> BoxFuture<'a, Result<()>> {
         Box::pin(async {
             Err(Error::invalid(
@@ -1240,8 +1222,7 @@ pub trait StateWriter: Send + Sync + 'static {
         })
     }
 
-    /// Atomically replace a stage's rows under its lock. Renames can move
-    /// several identities and their dependencies in one operation.
+    /// Atomically replace the stage's rows, as renames need.
     fn replace_rows<'a>(&'a self, _rows: &'a BTreeMap<String, Row>) -> BoxFuture<'a, Result<()>> {
         Box::pin(async {
             Err(Error::invalid(
@@ -1250,13 +1231,13 @@ pub trait StateWriter: Send + Sync + 'static {
         })
     }
 
-    /// Write one row, replacing any earlier one.
+    /// Replaces any earlier row.
     fn put<'a>(&'a self, row: &'a Row) -> BoxFuture<'a, Result<()>>;
 
-    /// Remove one row. Removing a missing row succeeds.
+    /// Removing a missing row succeeds.
     fn remove<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<()>>;
 
-    /// Record the outputs, or clear them with `None`.
+    /// `None` clears them.
     fn put_outputs<'a>(&'a self, outputs: Option<&'a Sealed>) -> BoxFuture<'a, Result<()>>;
 }
 
@@ -1270,9 +1251,8 @@ struct StageFileLock(std::fs::File);
 
 impl Drop for StageFileLock {
     fn drop(&mut self) {
-        // A fork on another thread can briefly keep a copy of the open file.
-        // Unlock on scope exit even while that child is waiting to exec.
-        // Closing the last descriptor still releases the lock after a crash.
+        // A forked child shares this lock until it execs, so unlock explicitly.
+        // https://man7.org/linux/man-pages/man2/flock.2.html
         let _ = self.0.unlock();
     }
 }
@@ -1290,8 +1270,8 @@ fn lock_file(file: std::fs::File, stack: &str, stage: &str) -> Result<StageFileL
 /// State on the local disk, one JSON file per resource:
 /// `.spelter/state/{stack}/{stage}/resources/{id}.json`.
 ///
-/// This is the default. It suits one person; a team needs a shared store.
-/// On Windows the directory entry is not flushed after a rename.
+/// The default. A team needs a shared store. On Windows the directory entry is
+/// not flushed after a rename.
 #[derive(Clone)]
 pub struct LocalState {
     root: PathBuf,
@@ -1421,7 +1401,6 @@ impl LocalState {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// State under `root`.
     pub fn new(root: impl Into<PathBuf>) -> Self {
         LocalState {
             root: root.into(),
@@ -1579,8 +1558,8 @@ fn row_filename(id: &str) -> String {
     format!("~{digest}.json")
 }
 
-// A synced file is insufficient if a crash can still lose its directory
-// entry. Rust exposes directory fsync on Unix.
+// Syncing a file does not make its directory entry durable.
+// https://man7.org/linux/man-pages/man2/fsync.2.html
 fn sync_parent(path: &Path) -> Result<()> {
     #[cfg(unix)]
     if let Some(parent) = path.parent() {
@@ -1830,7 +1809,7 @@ struct Memory {
     locked: BTreeMap<StageKey, String>,
 }
 
-/// State held in memory, for tests.
+/// State in memory, for tests.
 #[derive(Clone, Default)]
 pub struct MemoryState {
     address: Arc<std::sync::OnceLock<String>>,

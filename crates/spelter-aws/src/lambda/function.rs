@@ -18,45 +18,40 @@ use super::trigger::{Answer, Respond, Trigger};
 use crate::aws::Aws;
 use crate::iam::Statement;
 
-/// The processor architecture a function runs on.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Architecture {
-    /// 64-bit x86, Lambda's default.
+    /// Lambda's default.
     #[default]
     #[serde(rename = "x86_64")]
     X86_64,
-    /// 64-bit ARM (Graviton).
+    /// Graviton.
     #[serde(rename = "arm64")]
     Arm64,
 }
 
-/// What a deployed function reports.
 #[spelter::attrs]
 pub struct FunctionAttrs {
     pub name: String,
-    /// The ARN callers use: the function's `live` alias, which points at
-    /// the version the last deploy published. Granting or invoking it
-    /// reaches that version and nothing else.
+    /// The function's `live` alias, which points at the version the last deploy
+    /// published. Granting or invoking it reaches only that version.
     pub arn: String,
-    /// The name of the role the function runs as.
     pub role_name: String,
     pub role_arn: String,
-    /// The function's public URL, if it has one. It is the alias's.
+    /// The alias's public URL, if it has one.
     pub url: Option<String>,
-    /// The SHA-256 of the deployed code, in hex.
+    /// Of the deployed code, in hex.
     pub code_sha256: String,
-    /// Memory in MB, timeout in seconds and the selected CPU architecture.
+    /// In MB.
     #[serde(default)]
     pub memory: u32,
     #[serde(default)]
     pub timeout: u32,
     #[serde(default)]
     pub architecture: Architecture,
-    /// Detect environment changes without exposing variable values.
+    /// Shows environment changes without exposing values.
     #[serde(default)]
     pub environment_sha256: String,
-    /// The name of the parameter that holds the function's secrets, if it
-    /// has any.
+    /// The parameter that holds the function's secrets, if any.
     pub secrets_parameter: Option<String>,
     /// The CloudWatch Logs group its logs go to.
     #[serde(default)]
@@ -79,27 +74,27 @@ impl Env {
         Self { config, variables }
     }
 
-    /// The SDK configuration of the running function: its role's
-    /// credentials and its region. Build service clients from it.
+    /// The running function's role credentials and region. Build service
+    /// clients from it.
     pub fn config(&self) -> &SdkConfig {
         &self.config
     }
 
-    /// An environment variable the function was started with.
     pub fn var(&self, name: &str) -> Option<&str> {
         self.variables.get(name).map(String::as_str)
     }
 }
 
-/// What a capability asks a Lambda function to be given: a statement in
-/// its role, or an environment variable it starts with.
+/// A statement in the function's role, or an environment variable it starts
+/// with.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Allow {
-    /// An environment variable: what a [`spelter::Var`] field reads. It is
-    /// public, and lets the function do nothing.
-    Variable { variable: String, value: String },
-    /// A statement in the function's role.
+    /// What a [`spelter::Var`] field reads. Public, and permits nothing.
+    Variable {
+        variable: String,
+        value: String,
+    },
     Statement(Statement),
 }
 
@@ -143,38 +138,34 @@ pub(crate) async fn wiring(
 /// The props of a [`Function`] as its provider reads them.
 #[derive(Clone, Debug, Deserialize)]
 pub struct FunctionProps {
-    /// Memory in MB.
+    /// In MB.
     #[serde(default)]
     pub memory: Option<u32>,
     /// The longest one invocation may run, in seconds.
     #[serde(default)]
     pub timeout: Option<u32>,
-    /// The processor architecture.
     #[serde(default)]
     pub architecture: Architecture,
     /// Whether the function has a public HTTPS URL.
     #[serde(default)]
     pub url: bool,
-    /// Environment variables set by the program.
+    /// Set by the program.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
-    /// The function's built code.
     pub code: CodeArtifact,
-    /// Whether a deploy that removes something the old version needs
-    /// waits out the old version's whole timeout, not at most a minute.
+    /// A deploy that removes something the old version needs waits out its
+    /// whole timeout instead of at most a minute.
     #[serde(default)]
     pub finish_old_invocations: bool,
 }
 
-/// An async function from what a function is given and one event to an
-/// answer: the shape of every handler.
+/// The shape of every handler: an async function from what the function is
+/// given and one event to an answer.
 ///
-/// It is implemented for `async fn(&B, E) -> T` and for async closures of
-/// that shape. `B` is the function's [bindings](spelter::Bindings).
+/// Implemented for `async fn(&B, E) -> T` and async closures of that shape. `B`
+/// is the function's [bindings](spelter::Bindings).
 pub trait Handler<'a, B: 'a, E>: Fn(&'a B, E) -> <Self as Handler<'a, B, E>>::Future {
-    /// The future one call returns.
     type Future: Future<Output = Self::Reply> + Send + 'a;
-    /// What the handler answers with.
     type Reply;
 }
 
@@ -189,13 +180,12 @@ where
 
 type ServeFn<B> = Arc<dyn Fn(B) -> LocalBoxFuture<'static, Result<()>> + Send + Sync>;
 
-/// The bindings and the event of a function that has no handler yet.
-/// Neither is something a function can be given, which is why such a
-/// function cannot be declared.
+/// The bindings and event of a function with no handler yet. A function cannot
+/// be given either, so such a function cannot be declared.
 pub struct NoHandler(());
 
-/// The reply of a function that nothing invokes directly: one started by
-/// a URL or by a queue.
+/// The reply of a function nothing invokes directly, such as one started by a
+/// URL or a queue.
 pub struct NoReply(());
 
 const EVENT_FIELD: &str = "@event";
@@ -287,8 +277,7 @@ pub(super) fn serve_failed(error: lambda_runtime::Error) -> Error {
 }
 
 impl Function {
-    /// A function with this ID. Give it its code with
-    /// [`handler`](Function::handler).
+    /// Give it code with [`handler`](Function::handler).
     pub fn new(id: impl Into<String>) -> Self {
         Function {
             declaration: Declaration::new(id),
@@ -303,13 +292,11 @@ impl Function {
         .with_code()
     }
 
-    /// The function's code: a plain `async fn` whose first argument is
-    /// what the function is given and whose second is the event.
+    /// A plain `async fn` taking what the function is given and the event.
     ///
-    /// The event chooses the trigger; see [`Trigger`]. What the handler
-    /// may return depends on it; see [`Answer`]. For the invocation's
-    /// request ID and deadline, call [`lambda::context`](crate::lambda::context)
-    /// inside the handler.
+    /// The event chooses the trigger ([`Trigger`]) and what the handler may
+    /// return ([`Answer`]). Call [`lambda::context`](crate::lambda::context)
+    /// inside it for the request ID and deadline.
     pub fn handler<B, E, R, F, O>(self, handler: F) -> Function<B, E, R>
     where
         B: Send + Sync + 'static,
@@ -335,20 +322,17 @@ impl Function {
     }
 }
 
-/// A capability asks a Lambda function's role to allow an IAM statement,
-/// or the function to start with an environment variable.
+/// A capability asks for an IAM statement on the function's role or an
+/// environment variable.
 impl Host for Function {
     type Allow = Allow;
     type Env = Env;
 }
 
 impl<B, E: Trigger<R>, R> Function<B, E, R> {
-    /// What the program said about how the event reaches the function: the
-    /// trigger's [`Options`](Trigger::Options).
-    ///
-    /// The trigger's own methods change it, such as
-    /// `sqs::Batch`'s `batch_size`. A trigger defined in another crate
-    /// adds such methods with an extension trait for `Function<B, E>`.
+    /// The trigger's [`Options`](Trigger::Options) for how the event reaches
+    /// the function. Triggers in other crates add methods for it with an
+    /// extension trait on `Function<B, E>`.
     pub fn options_mut(&mut self) -> &mut E::Options {
         &mut self.options
     }
@@ -368,51 +352,44 @@ impl<B, E: Trigger<R>, R> Function<B, E, R> {
         self
     }
 
-    /// Memory in MB. Lambda scales CPU with it. Defaults to 256.
+    /// In MB. Lambda scales CPU with it. Defaults to 256.
     pub fn memory(mut self, megabytes: impl Into<Input<u32>>) -> Self {
         self.declaration.set("memory", megabytes);
         self
     }
 
-    /// The longest one invocation may run, in seconds, from 1 through
-    /// 1,800. Defaults to 10.
+    /// In seconds, from 1 through 1,800. Defaults to 10.
     pub fn timeout(mut self, seconds: impl Into<Input<u32>>) -> Self {
         self.declaration.set("timeout", seconds);
         self
     }
 
-    /// Have a deploy wait out the old version's whole timeout before it
-    /// removes anything that version needs.
+    /// Wait out the old version's whole timeout, up to 30 minutes, before
+    /// removing anything it needs.
     ///
-    /// When a deploy moves callers to a new version, invocations already
-    /// running finish on the old one. A permission, a secret or the version
-    /// itself that the new version no longer needs is removed only after
-    /// they have had time to: by default the old version's timeout, but at
-    /// most a minute. An invocation that runs longer than that on the old
-    /// version may lose a permission the new program dropped, or the
-    /// version itself: AWS does not document what deleting a version does
-    /// to an invocation still running on it. A plan says when this can
-    /// happen. With this, the deploy waits as long as the old version's
-    /// timeout, up to 30 minutes.
+    /// Invocations already running finish on the old version. Permissions,
+    /// secrets or the version itself that the new version drops are removed
+    /// after the old timeout, but by default after at most a minute. A longer
+    /// invocation may lose them: AWS does not document what deleting a version
+    /// does to a running invocation. A plan says when this can happen.
     pub fn let_old_invocations_finish(mut self) -> Self {
         self.declaration.set::<bool>("finish_old_invocations", true);
         self
     }
 
-    /// Keep the function's log events for this many days: one of 1, 3, 5,
-    /// 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1096, 1827,
-    /// 2192, 2557, 2922, 3288 or 3653, the values CloudWatch Logs accepts.
-    /// Without it they are kept for ever.
+    /// Keep log events this many days: one of 1, 3, 5, 7, 14, 30, 60, 90, 120,
+    /// 150, 180, 365, 400, 545, 731, 1096, 1827, 2192, 2557, 2922, 3288 or
+    /// 3653. Without it they are kept for ever.
     ///
-    /// The log group is a resource declared with the function, with the
-    /// function's ID followed by `Logs`; see [`logs::Group`](crate::logs::Group).
-    /// It goes, with its history, when the function goes.
+    /// The log group is declared with the function, with the function's ID
+    /// followed by `Logs` (see [`logs::Group`](crate::logs::Group)), and goes
+    /// with its history when the function goes.
     pub fn log_retention(mut self, days: impl Into<Input<u32>>) -> Self {
         self.log_retention = Some(days.into());
         self
     }
 
-    /// Run on 64-bit ARM (Graviton).
+    /// Run on Graviton.
     pub fn arm64(mut self) -> Self {
         self.architecture = Architecture::Arm64;
         self.declaration
@@ -420,14 +397,12 @@ impl<B, E: Trigger<R>, R> Function<B, E, R> {
         self.with_code()
     }
 
-    /// Start the function with these environment variables, for a library
-    /// that reads its own, such as `RUST_LOG`.
+    /// Environment variables for libraries that read their own, such as
+    /// `RUST_LOG`.
     ///
-    /// A value the program's own code reads is declared with
-    /// [`spelter::vars!`] and read through a [`spelter::Var`] field instead:
-    /// it then reaches the handler through its struct, on every host, and
-    /// the compiler says when nothing reads it. A secret cannot be an
-    /// environment variable; give the code a [`spelter::SecretValue`].
+    /// For values your code reads, declare [`spelter::vars!`] and read a
+    /// [`spelter::Var`] field instead. Secrets cannot be environment variables.
+    /// Use a [`spelter::SecretValue`].
     pub fn env<K: Into<String>, V: EnvValue>(
         mut self,
         variables: impl IntoIterator<Item = (K, V)>,
@@ -442,15 +417,14 @@ impl<B, E: Trigger<R>, R> Function<B, E, R> {
         self
     }
 
-    /// How to build the function's code, when the default does not fit.
+    /// When the default build does not fit.
     pub fn build(mut self, build: Build) -> Self {
         self.build = build;
         self.with_code()
     }
 }
 
-/// What an environment variable can hold: text, or an output that is not
-/// a secret.
+/// Text, or an output that is not a secret.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` cannot be an environment variable",
     label = "not text that an environment variable can hold",
@@ -482,8 +456,8 @@ variables!(
 );
 
 impl<B> Function<B, Request> {
-    /// Give the function a public HTTPS URL that anyone can call. Only a
-    /// function whose handler takes a [`Request`] has one.
+    /// A public HTTPS URL anyone can call. Only for a handler that takes a
+    /// [`Request`].
     pub fn url(mut self, public: bool) -> Self {
         self.declaration.set::<bool>("url", public);
         self
@@ -714,9 +688,6 @@ const RUNTIME: &[&str] = &[
     "HOME",
 ];
 
-/// Lambda takes as an environment variable's name only one that starts
-/// with a letter and holds letters, digits and underscores, at least two
-/// characters.
 fn not_for_a_function(name: &str) -> Option<String> {
     if name.starts_with("SPELTER_") {
         return Some("names that start with SPELTER_ are Spelter's".to_owned());
@@ -781,10 +752,9 @@ fn check_environment(
     Ok(())
 }
 
-/// A variable is an environment variable named after its declaration,
-/// which the plan shows with its text.
+/// An environment variable named after the declaration. The plan shows its
+/// text.
 impl<V: Variable> Bindings<Function> for Var<V> {
-    /// The name of the environment variable.
     type Wiring = String;
 
     fn grant(cx: &Scope) -> Result<Grant<Function, String>> {
@@ -812,16 +782,11 @@ impl<V: Variable> Bindings<Function> for Var<V> {
     }
 }
 
-/// A secret the function reads at start.
-///
-/// The value never goes into the function's environment variables, which
-/// anyone who can read the function's configuration can see, and never
-/// into spelter's state. It is stored in an encrypted Parameter Store
-/// parameter. The role grants read access to that parameter. At each cold
-/// start the function reads the version pinned in its configuration.
+/// The value is stored in an encrypted Parameter Store parameter, never in the
+/// function's environment variables or Spelter's state. The role may read that
+/// parameter, and each cold start reads the version pinned in the function's
+/// configuration.
 impl<S: SecretSource> Bindings<Function> for SecretValue<S> {
-    /// What is wired is the secret itself. The function's provider keeps
-    /// wiring that is secret out of the function's configuration.
     type Wiring = Secret<String>;
 
     fn grant(_: &Scope) -> Result<Grant<Function, Secret<String>>> {

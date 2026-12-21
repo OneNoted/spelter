@@ -102,7 +102,7 @@ async fn listen(tasks: &mut Tasks, port: u16, router: Router) -> Result<String, 
     Ok(url)
 }
 
-/// A line emitted by a local handler. The resource ID includes its scope.
+/// A line a local handler emitted. The resource ID includes its scope.
 #[derive(Clone, Debug)]
 pub struct FunctionLog {
     pub function: String,
@@ -233,8 +233,8 @@ async fn stopped(tasks: &mut Tasks) -> Result<(), Error> {
         .ok_or("no local services running")??
 }
 
-/// The deployed resources and the Rust handlers serving them in a private emulator.
-/// Dropping the session stops its listeners and handlers.
+/// Deployed resources and the Rust handlers serving them in a private emulator.
+/// Dropping it stops listeners and handlers.
 pub struct LocalStack {
     pub deployment: Deployment,
     handlers: Handlers,
@@ -286,7 +286,8 @@ impl Launch {
 }
 
 impl LocalStack {
-    /// Start all functions from the same application binary inside `dev -- COMMAND`.
+    /// Start every function from the same application binary inside `dev --
+    /// COMMAND`.
     pub async fn start(
         app: &App,
         stage: &str,
@@ -301,13 +302,13 @@ impl LocalStack {
         })
     }
 
-    /// Subscribe to handler output. Slow readers get a lag error. When no
-    /// reader is listening, each line goes directly to the terminal.
+    /// Handler output. Slow readers get a lag error. With no reader, each line
+    /// goes to the terminal.
     pub fn logs(&self) -> tokio::sync::broadcast::Receiver<FunctionLog> {
         self.handlers.logs.subscribe()
     }
 
-    /// Access one local runtime by its logical resource ID.
+    /// One local runtime, by logical resource ID.
     pub fn function(&self, id: &str) -> Result<&LocalLambda, Error> {
         self.handlers
             .functions
@@ -317,9 +318,9 @@ impl LocalStack {
             .ok_or_else(|| format!("no Lambda function named {id:?} in this stack").into())
     }
 
-    /// Where this session answers Lambda's Invoke API, for a caller outside
-    /// it: give it to an SDK configuration as the endpoint, and
-    /// `Aws::client::<lambda::Invoke<F>>` calls the function's handler.
+    /// This session's Lambda Invoke API endpoint for callers outside it. Give
+    /// it to an SDK configuration, and `Aws::client::<lambda::Invoke<F>>` calls
+    /// the function's handler.
     pub fn invoke_endpoint(&self) -> &str {
         &self.handlers.endpoint
     }

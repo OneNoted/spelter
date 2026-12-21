@@ -416,8 +416,6 @@ fn an_adoption_in_a_cycle_survives_the_reservation_before_its_write() {
     assert!(world.plan(&pair("eu")).unwrap().is_noop());
 }
 
-/// Takes away `id`'s object, and gives what puts a copy carrying its
-/// marks under a new identity at the address once the plan is approved.
 fn copied_after_approval(world: &World, id: &str) -> (String, common::Stored) {
     let row = world.row(id).unwrap();
     let name = row.current().attrs().unwrap()["name"]

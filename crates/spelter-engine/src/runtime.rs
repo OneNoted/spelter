@@ -10,7 +10,6 @@ type Source = LazyLock<Arc<dyn KeySource>, Factory>;
 type Sleep = dyn Fn(Duration) -> BoxFuture<'static, ()> + Send + Sync;
 type Entropy = dyn Fn(&mut [u8]) -> Result<()> + Send + Sync;
 
-/// How the engine waits and where it gets random bytes.
 #[derive(Clone)]
 pub struct Runtime {
     pub(crate) source: Option<Arc<Source>>,
@@ -32,7 +31,6 @@ impl Runtime {
         }
     }
 
-    /// Wait with `sleep`, and take random bytes from the operating system.
     pub fn new(sleep: impl Fn(Duration) -> BoxFuture<'static, ()> + Send + Sync + 'static) -> Self {
         Runtime {
             source: None,
@@ -48,13 +46,10 @@ impl Runtime {
         }
     }
 
-    /// Enable authenticated storage for generated secret attributes. Use
-    /// the same independent random key for every deploy of this state.
     pub fn state_key(self, bytes: [u8; 32]) -> Self {
         self.key_source(Arc::new(crate::LocalKey::raw(bytes)))
     }
 
-    /// Use a client-side stage key service.
     pub fn key_source(self, source: Arc<dyn KeySource>) -> Self {
         self.key_source_with(move || source)
     }
@@ -77,12 +72,10 @@ impl Runtime {
             .map(|source| LazyLock::force(source).as_ref())
     }
 
-    /// Never wait. For tests, where a retry should happen at once.
     pub fn instant() -> Self {
         Runtime::new(|_| Box::pin(async {}))
     }
 
-    /// Take random bytes from `entropy` instead of the operating system.
     pub fn entropy(
         mut self,
         entropy: impl Fn(&mut [u8]) -> Result<()> + Send + Sync + 'static,

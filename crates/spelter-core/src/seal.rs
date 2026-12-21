@@ -56,15 +56,15 @@ impl Marked for Seal {
     }
 }
 
-/// A value as state records it: secrets are fingerprints.
+/// Secrets are fingerprints.
 pub type Sealed = Tree<Seal>;
 
-/// The only non-public inputs a provider can see while forecasting. This
-/// type cannot carry credential material, even inside a low-level provider.
+/// The only non-public leaf a provider sees while forecasting. It cannot carry
+/// credential material.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Veil {
     Seal(Seal),
-    /// An output that is only known at apply time.
+    /// Known only at apply.
     Unknown,
 }
 
@@ -72,7 +72,7 @@ pub enum Veil {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Opaque {
     Secret(Hidden),
-    /// Not known until something else has been deployed.
+    /// Known only after something else is deployed.
     Unknown,
 }
 

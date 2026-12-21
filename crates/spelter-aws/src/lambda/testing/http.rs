@@ -14,8 +14,7 @@ use axum::{
 pub(super) fn router(runtime: Receiver<Arc<LocalLambda>>) -> Router {
     Router::new()
         .fallback(forward)
-        // Lambda's limit is on the whole event; axum's own default refuses
-        // bodies over 2 MB.
+        // https://docs.rs/axum/latest/axum/extract/struct.DefaultBodyLimit.html
         .layer(DefaultBodyLimit::disable())
         .with_state(runtime)
 }

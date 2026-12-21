@@ -10,23 +10,20 @@ use crate::{Error, Result};
 use notify::{Event, EventKind, RecursiveMode, Watcher};
 use serde::Deserialize;
 
-/// Compile the workload without the deployment engine, CLI or provider clients.
+/// Compiles the workload without the deployment engine, CLI or provider
+/// clients.
 pub const RUNTIME_FLAGS: [&str; 2] = ["--cfg", "spelter_function"];
 
-/// A build, run so that stopping it stops everything it started.
-///
-/// A build is a tree of processes: a launcher, cargo, and under cargo the
-/// compilers. Killing the first alone leaves the rest running, holding the
-/// build directory's lock and writing to a closed pipe. So a build runs in
-/// a process group of its own, and the whole group is killed if the
-/// future that waits for it is dropped.
+/// A build in its own process group, killed whole if the future waiting for it
+/// is dropped, so cargo and its compilers do not keep running and holding the
+/// build lock.
 pub struct Build {
     child: Option<tokio::process::Child>,
     unwaited_group: Option<u32>,
 }
 
 impl Build {
-    /// Start `command` as a build. Set its pipes first.
+    /// Set its pipes first.
     pub fn start(mut command: tokio::process::Command) -> std::io::Result<Self> {
         #[cfg(unix)]
         command.process_group(0);
@@ -38,7 +35,7 @@ impl Build {
         })
     }
 
-    /// Wait for the build to end and collect what it wrote to its pipes.
+    /// Wait for the build and collect its pipe output.
     pub async fn output(mut self) -> std::io::Result<std::process::Output> {
         let child = self.child.take().expect("a build is waited for once");
         let output = child.wait_with_output().await?;
@@ -59,7 +56,7 @@ impl Drop for Build {
     }
 }
 
-/// The packages and binary targets in one locked Cargo workspace.
+/// The packages and binary targets of one locked Cargo workspace.
 #[derive(Deserialize)]
 pub struct CargoWorkspace {
     packages: Vec<Package>,
@@ -83,7 +80,7 @@ struct Target {
 }
 
 impl CargoWorkspace {
-    /// Inspect packages without resolving or compiling their dependencies.
+    /// Without resolving or compiling dependencies.
     pub async fn discover(mut cargo: Command) -> Result<Self> {
         spelter_core::cargo_environment(&mut cargo);
         let output = tokio::process::Command::from(cargo)
@@ -100,14 +97,13 @@ impl CargoWorkspace {
         Ok(serde_json::from_slice(&output.stdout)?)
     }
 
-    /// The directory of the workspace's root manifest.
     pub fn workspace_root(&self) -> &Path {
         &self.workspace_root
     }
 
-    /// Output directory for a build of this workspace. Keep Cargo's default
-    /// location. Partition custom cache roots by the absolute workspace path
-    /// and keep that choice stable when a dev session re-enters Cargo.
+    /// Keep Cargo's default location. Partition custom cache roots by the
+    /// absolute workspace path, and keep that choice stable when a dev session
+    /// re-enters Cargo.
     pub fn target_directory(&self) -> PathBuf {
         if self.target_directory == self.workspace_root.join("target") {
             return self.target_directory.clone();
@@ -122,8 +118,8 @@ impl CargoWorkspace {
         }
     }
 
-    /// Build a deployable binary with the workspace's isolated Cargo outputs
-    /// and [RUNTIME_FLAGS]. Configure the tool, target and features separately.
+    /// Build a deployable binary with this workspace's isolated outputs and
+    /// [RUNTIME_FLAGS]. Set tool, target and features separately.
     pub fn runtime_build(&self, command: &mut Command) {
         spelter_core::cargo_environment(command);
         spelter_core::cargo_output_directory(command, &self.target_directory());
@@ -156,8 +152,8 @@ impl CargoWorkspace {
         })
     }
 
-    /// Scope a build to its owning package. Otherwise a command launched
-    /// at a virtual manifest can unify unrelated workspace members' features.
+    /// The package that owns binary `name`. Scope builds to it so a virtual
+    /// manifest does not unify unrelated members' features.
     pub fn package_for_binary(&self, name: &str) -> Result<String> {
         let mut matches = self.binaries(OsStr::new(name));
         match (matches.next(), matches.next()) {
@@ -169,7 +165,7 @@ impl CargoWorkspace {
         }
     }
 
-    /// Re-enter the running stack with its selected launcher or Cargo target.
+    /// Re-enter the running stack with its launcher or Cargo target.
     pub fn command(&self, tool: impl Fn(&OsStr) -> Command) -> Result<Command> {
         if let Some(launcher) = env::var_os("SPELTER_CARGO_LAUNCHER") {
             return Ok(tool(&launcher));
@@ -210,9 +206,8 @@ impl CargoWorkspace {
         Ok((cargo, target.name.clone()))
     }
 
-    /// Compile the running stack binary without executing it, returning the
-    /// path of the built executable. It runs as a [`Build`], so a target
-    /// build can run beside it, and dropping this future stops it whole.
+    /// Compile the stack binary without running it and return its path. Runs as
+    /// a [`Build`], and dropping the future stops it.
     pub async fn compile_stack(&self, tool: impl Fn(&OsStr) -> Command) -> Result<PathBuf> {
         if let Some(launcher) = env::var_os("SPELTER_CARGO_LAUNCHER") {
             let mut command = tokio::process::Command::from(tool(&launcher));
@@ -270,7 +265,7 @@ impl CargoWorkspace {
         built.ok_or_else(|| Error::invalid("Cargo did not produce the stack binary"))
     }
 
-    /// Directories containing the manifests of the workspace members.
+    /// Directories of the members' manifests.
     pub fn package_roots(&self) -> impl Iterator<Item = &Path> {
         self.packages
             .iter()
@@ -278,7 +273,7 @@ impl CargoWorkspace {
     }
 }
 
-/// Holds the native watcher alive. Multiple edits coalesce into one rebuild.
+/// Keeps the watcher alive. Edits coalesce into one rebuild.
 pub struct SourceChanges {
     _watcher: notify::RecommendedWatcher,
     edits: tokio::sync::mpsc::Receiver<()>,
@@ -289,8 +284,8 @@ impl CargoWorkspace {
         self.changes_with_files([])
     }
 
-    /// Watch the regular sources and these additional input files. The
-    /// parents must exist. Removing or atomically replacing a file is an edit.
+    /// Watch the sources and these extra files, whose parents must exist.
+    /// Removing or atomically replacing a file is an edit.
     pub fn changes_with_files(
         &self,
         files: impl IntoIterator<Item = PathBuf>,
@@ -368,7 +363,7 @@ impl SourceChanges {
         self.changed_paths().await.map(|_| ())
     }
 
-    /// Wait for the next coalesced batch of edits and return the changed paths.
+    /// The next coalesced batch of changed paths.
     pub async fn changed_paths(&mut self) -> Option<Vec<PathBuf>> {
         self.edits.recv().await?;
         tokio::time::sleep(Duration::from_millis(20)).await;

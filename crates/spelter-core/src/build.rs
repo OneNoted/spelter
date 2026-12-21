@@ -1,16 +1,16 @@
 use std::{env, path::Path, process::Command};
 
-/// Keep Cargo's outputs and freshness records in the same project-specific
-/// directory. Cargo can consider a different checkout with the same package
-/// name and older sources fresh if either of these is shared.
+/// Put Cargo's outputs and freshness records in `directory`. Sharing them with
+/// another checkout of the same package can make Cargo treat its older sources
+/// as fresh.
 pub fn cargo_output_directory(command: &mut Command, directory: &Path) {
     command
         .env("CARGO_TARGET_DIR", directory)
         .env("CARGO_BUILD_BUILD_DIR", directory);
 }
 
-/// Start a tool with only the platform and Rust toolchain settings needed
-/// by a basic build. Add any deliberate inputs after calling this function.
+/// Clear the environment except the platform and Rust toolchain settings a
+/// basic build needs. Add deliberate inputs after this call.
 pub fn tool_environment(command: &mut Command) {
     command.env_clear();
     for key in [
@@ -34,8 +34,9 @@ pub fn tool_environment(command: &mut Command) {
     }
 }
 
-/// Like [`tool_environment`], also preserve Cargo's compiler, target, linker
-/// and profile choices. Do not copy registry tokens or the caller's full env.
+/// Like [`tool_environment`], but also keep Cargo's compiler, target, linker
+/// and profile settings. Registry tokens and the rest of the caller's
+/// environment are not copied.
 pub fn cargo_environment(command: &mut Command) {
     tool_environment(command);
     command.envs(env::vars_os().filter(|(name, _)| {

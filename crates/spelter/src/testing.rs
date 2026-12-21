@@ -1,6 +1,6 @@
-//! A provider conformance test run by an ordinary Cargo integration test.
-//! Fixtures must use an isolated service. The suite deliberately edits and
-//! deletes objects and injects lost replies at the state boundary.
+//! Provider conformance tests for ordinary Cargo integration tests. Use an
+//! isolated service: the suite edits and deletes objects and injects lost
+//! replies.
 
 use crate::{
     Action, App, Drift, Error, MemoryState, Options, Resource, ResourceExt, Result, Row, Secret,
@@ -12,8 +12,8 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-/// Three declarations of the same logical resource. The update must preserve
-/// its physical address. The replacement must select another address.
+/// Three declarations of one resource. The update keeps its physical address.
+/// The replacement must choose another.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Revision {
     Initial,
@@ -21,12 +21,12 @@ pub enum Revision {
     Replaced,
 }
 
-/// Use this synthetic value in a secret property when the resource has one.
-/// The suite checks that neither a review nor a state snapshot contains it.
+/// Use it in a secret property if the resource has one. The suite checks that
+/// no review or state snapshot contains it.
 pub const SECRET_CANARY: &str = "spelter-conformance-synthetic-value";
 
-/// A named, deterministic credential for a provider's test resource.
-/// Use `.token(Canary)` and check for [SECRET_CANARY] at the service.
+/// A named credential for a test resource. Use `.token(Canary)` and check for
+/// [SECRET_CANARY] at the service.
 pub struct Canary;
 
 #[diagnostic::do_not_recommend]
@@ -38,15 +38,15 @@ impl SecretSource for Canary {
     }
 }
 
-/// All methods operate on the same disposable service. The implementation
-/// checks the live service independently of the attributes the provider returns.
+/// Every method works on the same disposable service and checks it
+/// independently of the provider's attributes.
 pub trait ProviderFixture: Clone + 'static {
     type Resource: Resource;
     fn provider(&self) -> <Self::Resource as Resource>::Provider;
     fn resource(&self, revision: Revision) -> Self::Resource;
-    /// Optionally declare downstream resources that consume predicted public
-    /// outputs. [check_approvals] verifies their inputs on create, update and
-    /// replacement, then destroys the whole graph. Use the same provider.
+    /// Optionally declare consumers of predicted public outputs.
+    /// [check_approvals] checks their inputs on create, update and replacement,
+    /// then destroys the graph. Use the same provider.
     fn consumer(
         &self,
         _cx: &crate::Scope,
@@ -54,31 +54,26 @@ pub trait ProviderFixture: Clone + 'static {
     ) -> Result<()> {
         Ok(())
     }
-    /// Assert the complete set of objects and their values, including old names.
+    /// Assert every object and its values, old names included.
     fn check(&self, expected: Option<Revision>) -> impl Future<Output = Result<()>>;
-    /// Make a change that should be visible in the observed attributes.
+    /// Make a change the observed attributes should show.
     fn drift(&self) -> impl Future<Output = Result<()>>;
-    /// Remove the managed object directly, without invoking provider code.
+    /// Remove the object directly, without provider code.
     fn remove(&self, revision: Revision) -> impl Future<Output = Result<()>>;
-    /// Whether the program fixes the name of this revision by hand, rather
-    /// than leaving it to the provider to generate. False by default.
+    /// Whether the program names this revision by hand instead of letting the
+    /// provider generate the name. False by default.
     ///
-    /// A provider whose objects carry no owner knows its own after a
-    /// create whose acknowledgement was lost only by a name it generated
-    /// for the instance; under a name fixed by hand it cannot tell its
-    /// object from someone else's. For a revision named by hand the suite
-    /// accepts a restarted deploy that is refused, when the refusal names
-    /// `--adopt` and adopting then recovers. Every other revision must
-    /// recover without adoption. The suite checks that a revision said to
-    /// be named by hand has an address that does not depend on the
-    /// instance the engine chooses.
+    /// Without an owner record, a provider recognises its own object after a
+    /// lost create acknowledgement only by a generated name. For a revision
+    /// named by hand the suite accepts a refused restart whose refusal names
+    /// `--adopt` when adopting then recovers. It also checks that such a
+    /// revision's address does not depend on the instance.
     fn named_by_hand(&self, _revision: Revision) -> bool {
         false
     }
-    /// Create an object the stack does not own at the address of the
-    /// initial revision. The suite does so, and checks that the plan
-    /// refuses it, unless that address depends on the instance the engine
-    /// chooses, which nothing outside the engine can know.
+    /// Create an object the stack does not own at the initial revision's
+    /// address. The suite checks the plan refuses it, unless that address
+    /// depends on the instance.
     fn create_foreign(&self) -> impl Future<Output = Result<()>> {
         async {
             Err(Error::invalid(
@@ -86,7 +81,7 @@ pub trait ProviderFixture: Clone + 'static {
             ))
         }
     }
-    /// Confirm the foreign object is unchanged and remove it.
+    /// Confirm the foreign object is unchanged, then remove it.
     fn check_foreign_and_remove(&self) -> impl Future<Output = Result<()>> {
         async {
             Err(Error::invalid(
@@ -94,16 +89,13 @@ pub trait ProviderFixture: Clone + 'static {
             ))
         }
     }
-    /// Another declaration of the resource, with a name fixed by hand, at
-    /// whose address [`create_foreign_target`](Self::create_foreign_target)
-    /// places an object the stack does not own. The suite checks that the
-    /// plan refuses it, as well as one at the initial address. `None` by
-    /// default.
+    /// A declaration with a name fixed by hand, where
+    /// [`create_foreign_target`](Self::create_foreign_target) places a foreign
+    /// object. The suite checks the plan refuses it. `None` by default.
     fn foreign_target(&self) -> Option<Self::Resource> {
         None
     }
-    /// Create an object the stack does not own at the address of
-    /// [`foreign_target`](Self::foreign_target).
+    /// At the address of [`foreign_target`](Self::foreign_target).
     fn create_foreign_target(&self) -> impl Future<Output = Result<()>> {
         async {
             Err(Error::invalid(
@@ -111,7 +103,7 @@ pub trait ProviderFixture: Clone + 'static {
             ))
         }
     }
-    /// Confirm the object at the foreign target is unchanged and remove it.
+    /// Confirm the object at the foreign target is unchanged, then remove it.
     fn check_foreign_target_and_remove(&self) -> impl Future<Output = Result<()>> {
         async {
             Err(Error::invalid(
@@ -135,7 +127,7 @@ fn public(value: impl serde::Serialize) -> Result<()> {
 }
 
 /// Exercise planning, ownership, lost acknowledgements, drift, replacement,
-/// protection and idempotent cleanup through the production engine.
+/// protection and idempotent cleanup through the real engine.
 pub async fn check_provider<F: ProviderFixture>(fixture: F) -> Result<()> {
     use Revision::*;
     let state = Interrupt::default();
@@ -302,11 +294,6 @@ pub async fn check_provider<F: ProviderFixture>(fixture: F) -> Result<()> {
     Ok(())
 }
 
-/// Deploy, then delete the object by hand and put one the stack does not
-/// own in its place. A provider that records the object's identity reports
-/// it replaced: the plan asks for adoption, and removing the resource
-/// forgets it and leaves the other object alone. One that records no
-/// identity cannot tell, and refuses as for any object that changed hands.
 async fn replaced<F: ProviderFixture>(
     fixture: &F,
     initial: &App,
@@ -397,9 +384,9 @@ async fn recover_by_adoption(app: &App, options: &Options, refused: Error) -> Re
     Ok(())
 }
 
-/// Test providers that support saved approvals. Run on an empty fixture,
-/// for example after [check_provider]. Supply [Canary] for any credentials.
-/// Every plan must pin a physical target and report its runtime permissions.
+/// For providers that support saved approvals. Run on an empty fixture, for
+/// example after [check_provider]. Supply [Canary] for credentials. Every plan
+/// must pin a physical target and report its runtime permissions.
 pub async fn check_approvals<F: ProviderFixture>(fixture: F) -> Result<()> {
     use Revision::*;
 

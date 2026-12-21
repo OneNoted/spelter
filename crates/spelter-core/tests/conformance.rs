@@ -192,8 +192,6 @@ fn replay(exe: &Path, lines: &[String]) {
             }
             input.flush().unwrap();
         });
-        // Drain stdout before reporting the first disagreement. Otherwise
-        // a writer blocked on a full pipe could keep the scope alive.
         let mut mismatch = None;
         for line in lines {
             let (request, expected) = line.split_once('\t').unwrap();

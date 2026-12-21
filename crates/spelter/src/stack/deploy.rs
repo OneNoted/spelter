@@ -110,18 +110,17 @@ fn dev_engine<'a>(
 #[derive(Clone, Debug)]
 pub struct Deployment {
     pub stage: String,
-    /// The outputs the program returned, resolved. Secrets do not print.
+    /// Resolved. Secrets do not print.
     pub outputs: Data,
-    /// The attributes of every declared resource, by ID.
+    /// By ID.
     pub resources: BTreeMap<String, Json>,
     resource_types: BTreeMap<String, String>,
-    /// What was done to each resource, in the order it finished.
+    /// In the order each finished.
     pub changes: Vec<(String, Action)>,
 }
 
 impl Deployment {
-    /// One stack output. Ask for a `Secret<T>` to read an output that is
-    /// one.
+    /// Ask for a `Secret<T>` to read a secret output.
     pub fn output<T: DeserializeOwned>(&self, name: &str) -> Result<T> {
         let value = self
             .outputs
@@ -133,7 +132,7 @@ impl Deployment {
             .with_context(|| format!("reading the stack output {name:?}"))
     }
 
-    /// Look up the attributes of one resource by ID, checking its declared type first.
+    /// Checks the declared type first.
     pub fn resource<R: crate::Resource>(&self, id: &str) -> Result<R::Attrs> {
         let kind = self.resource_types.get(id).ok_or_else(|| {
             Error::invalid(format!("no resource named {id:?} in this deployment"))
@@ -152,7 +151,7 @@ impl Deployment {
             .with_context(|| format!("reading deployed attributes for {id}"))
     }
 
-    /// Read all instances of a resource type from this deployment, by logical ID.
+    /// By logical ID.
     pub fn resources_of<R: crate::Resource>(&self) -> Result<BTreeMap<&str, R::Attrs>> {
         self.resource_types
             .iter()
@@ -161,7 +160,7 @@ impl Deployment {
             .collect()
     }
 
-    /// What was done to one resource. `None` if it was not touched.
+    /// `None` if it was not touched.
     pub fn action(&self, id: &str) -> Option<Action> {
         self.changes
             .iter()
@@ -193,7 +192,7 @@ impl App {
     }
 
     /// Run a dev session with private state and a provider connected to its
-    /// local service. Reject explicit remote resources before any provider writes.
+    /// local service. Explicit remote resources are refused before any write.
     pub async fn deploy_dev<P: crate::Manages>(
         &self,
         stage: &str,
@@ -253,9 +252,8 @@ impl App {
             .map(Into::into)
     }
 
-    /// Rebuild an isolated development declaration in a fresh process. The
-    /// resulting document can be handed to the running session without its
-    /// credentials, state or any executable callbacks crossing the boundary.
+    /// Rebuild an isolated dev declaration in a fresh process. The document
+    /// carries no credentials, state or callbacks.
     pub async fn dev_document(&self, stage: &str) -> Result<Document> {
         let stage = self.stage(&Options::stage(stage))?;
         let scope = Scope::new(&self.name, &stage, Phase::Dev, true);
@@ -267,8 +265,8 @@ impl App {
         Ok(document)
     }
 
-    /// Deploy a fresh, closed dev declaration against the parent's isolated
-    /// provider only. Never run the stack program or a callback from it.
+    /// Deploy a closed dev declaration against the parent's isolated provider
+    /// only. Never runs the program or its callbacks.
     pub async fn deploy_dev_document<P: crate::Manages>(
         &self,
         stage: &str,
@@ -292,8 +290,8 @@ impl App {
             .map(Into::into)
     }
 
-    /// Destroy resources recorded in a dev session's isolated state store,
-    /// used when a dev session reuses a long-lived local cluster.
+    /// Destroy what a dev session's isolated state records, for a session that
+    /// reuses a long-lived local cluster.
     pub async fn destroy_dev_document<P: crate::Manages>(
         &self,
         stage: &str,
@@ -309,13 +307,13 @@ impl App {
             .map(Into::into)
     }
 
-    /// List public attributes by linked resource type without evaluating
-    /// the program. Provider configuration on the stack takes precedence.
+    /// Without evaluating the program. Provider configuration on the stack
+    /// wins.
     pub async fn list_kind(&self, kind: &str, options: &Options) -> Result<Vec<Json>> {
         self.list_config(kind, None, options).await
     }
 
-    /// Enumerate a named configuration without selecting a default client.
+    /// Without selecting a default client.
     pub async fn list_config(
         &self,
         kind: &str,
@@ -392,15 +390,15 @@ impl App {
         Ok(collected)
     }
 
-    /// The stack document: what the program declares, as data.
+    /// What the program declares, as data.
     pub async fn document(&self, options: &Options) -> Result<Document> {
         options.require_full("exporting a declaration")?;
         Ok(self.declaration(options).await?.document)
     }
 
-    /// Finish author-side builds and emit a portable document. Consumers
-    /// must still validate allowed kinds, destinations and operations before
-    /// granting it access to a state backend or credentials.
+    /// Finish author-side builds and emit a portable document. Consumers must
+    /// still check kinds, destinations and operations before giving it state or
+    /// credentials.
     pub async fn closed_document(&self, options: &Options) -> Result<Document> {
         options.require_full("exporting a closed declaration")?;
         let mut declaration = self.declaration(options).await?;
@@ -409,8 +407,8 @@ impl App {
         Ok(declaration.document)
     }
 
-    /// Source locations, dependencies, artifacts and requested access. Does
-    /// not contact a state backend or run any provider lifecycle methods.
+    /// Source locations, dependencies, artifacts and requested access. Contacts
+    /// no state backend and runs no provider lifecycle method.
     pub async fn graph(&self, options: &Options) -> Result<crate::Graph> {
         let collected = self.declaration(options).await?;
         crate::Graph::declared(
@@ -420,7 +418,6 @@ impl App {
         )
     }
 
-    /// What a deploy would change.
     pub async fn plan(&self, options: &Options) -> Result<Plan> {
         let stage = self.stage(options)?;
         let collected = self.collect(&stage, options).await?;
@@ -449,8 +446,7 @@ impl App {
         Ok(collected)
     }
 
-    /// Build a closed approval with fully resolved effects. No action
-    /// callbacks or held secret values can cross this boundary.
+    /// No action callbacks or held secret values cross into the saved plan.
     pub async fn save_plan(&self, options: &Options) -> Result<(Plan, crate::SavedPlan)> {
         let mut declaration = self.declaration(options).await?;
         declaration.materialize().await?;
@@ -463,9 +459,10 @@ impl App {
             .await
     }
 
-    /// Review a closed declaration without evaluating the stack program.
-    /// Each named credential must be registered with [`Stack::provide_secret`](crate::Stack::provide_secret).
-    /// Restrict allowed resources and destinations before reviewing external input.
+    /// Review a closed declaration without evaluating the program. Register
+    /// each named secret with
+    /// [`Stack::provide_secret`](crate::Stack::provide_secret). Restrict
+    /// allowed resources and destinations before reviewing external input.
     pub async fn review_document(
         &self,
         document: Document,
@@ -478,8 +475,8 @@ impl App {
         engine.save(&collected.document).await
     }
 
-    /// Apply a saved approval under its stage lock. The authoring program is
-    /// not re-entered. The digest must come from the trusted review.
+    /// Apply under the stage lock without re-entering the program. The digest
+    /// must come from the trusted review.
     pub async fn apply_saved(
         &self,
         saved: &crate::SavedPlan,
@@ -495,13 +492,13 @@ impl App {
         Ok((deployment.into(), receipt))
     }
 
-    /// Make the cloud match the program, without asking.
+    /// Without asking.
     pub async fn deploy(&self, options: &Options) -> Result<Deployment> {
         self.deploy_with(options, &Silent, &ApproveAll).await
     }
 
-    /// [`App::deploy`], reporting progress as it goes and asking
-    /// `approver` before anything is changed.
+    /// [`App::deploy`], reporting progress and asking `approver` before any
+    /// change.
     pub async fn deploy_with(
         &self,
         options: &Options,
@@ -516,7 +513,6 @@ impl App {
             .map(Into::into)
     }
 
-    /// What a destroy would delete.
     pub async fn plan_destroy(&self, options: &Options) -> Result<Plan> {
         options.require_full("destroy")?;
         let stage = self.stage(options)?;
@@ -526,7 +522,7 @@ impl App {
         engine.plan(&Document::empty(&self.name, &stage)).await
     }
 
-    /// Review a destroy of the stage and save it for a later apply.
+    /// Save a reviewed destroy of the stage for a later apply.
     pub async fn review_destroy(&self, options: &Options) -> Result<(Plan, crate::SavedPlan)> {
         options.require_full("destroy")?;
         let stage = self.stage(options)?;
@@ -538,14 +534,14 @@ impl App {
         engine.save(&collected.document).await
     }
 
-    /// Delete every resource of the stage, dependents first. Resources
-    /// marked `retain` are forgotten and left in the cloud.
+    /// Dependents first. Resources marked `retain` are forgotten and left in
+    /// the cloud.
     pub async fn destroy(&self, options: &Options) -> Result<Deployment> {
         self.destroy_with(options, &Silent, &ApproveAll).await
     }
 
-    /// [`App::destroy`], reporting progress as it goes and asking
-    /// `approver` before anything is deleted.
+    /// [`App::destroy`], reporting progress and asking `approver` before any
+    /// deletion.
     pub async fn destroy_with(
         &self,
         options: &Options,
@@ -561,8 +557,8 @@ impl App {
             .map(Into::into)
     }
 
-    /// List the objects visible in this provider's account and region.
-    /// Includes objects outside this stack. Takes no ownership.
+    /// Objects visible in this provider's account and region, including ones
+    /// outside this stack. Takes no ownership.
     pub async fn list<R: crate::Resource>(
         &self,
         options: &Options,
@@ -579,7 +575,8 @@ impl App {
             .collect()
     }
 
-    /// Compare live objects to recorded attributes without running the stack program.
+    /// Compare live objects with recorded attributes without running the
+    /// program.
     pub async fn drift(&self, options: &Options) -> Result<crate::DriftReport> {
         options.require_full("drift")?;
         let stage = self.stage(options)?;
@@ -589,7 +586,7 @@ impl App {
             .await
     }
 
-    /// Restore the last deployed inputs, keeping the recorded stack outputs.
+    /// Restore the last deployed inputs. Recorded stack outputs stay.
     pub async fn repair(&self, options: &Options) -> Result<crate::DriftReport> {
         options.require_full("repair")?;
         let stage = self.stage(options)?;
@@ -652,7 +649,7 @@ impl App {
         .await
     }
 
-    /// Rewrap the existing stage key. The next deploy needs the new source.
+    /// The next deploy needs the new source.
     pub async fn rewrap_state(
         &self,
         options: &Options,
@@ -661,7 +658,7 @@ impl App {
         self.rotate(options, Some(destination)).await
     }
 
-    /// Replace the data key and re-encrypt the entire stage under the same source.
+    /// Replace the data key and re-encrypt the stage under the same source.
     pub async fn rotate_state_key(&self, options: &Options) -> Result<()> {
         self.rotate(options, None).await
     }
@@ -718,7 +715,7 @@ impl App {
         Ok(())
     }
 
-    /// Import a trusted snapshot into an empty stage. Never replace different state.
+    /// Into an empty stage only. Never replaces different state.
     pub async fn import_state(
         &self,
         options: &Options,
@@ -732,9 +729,9 @@ impl App {
             .await
     }
 
-    /// Transfer the selected stage to another store without running any providers.
-    /// Both stages are locked. If interrupted after copying, repeat the same
-    /// transfer before resuming deployments. A different destination is refused.
+    /// Copy the stage to another store without running providers, with both
+    /// stages locked. If interrupted after copying, repeat the same transfer
+    /// before deploying. A different destination stage is refused.
     pub async fn migrate_state(
         &self,
         options: &Options,
@@ -762,8 +759,8 @@ impl App {
         self.confirm_forget(options, id, |_| true).await.map(drop)
     }
 
-    /// Forget `id`, as `cargo spelter state delete` does, once `confirm`
-    /// agrees to the question that says what that leaves behind.
+    /// Forget `id`, as `cargo spelter state delete` does, once `confirm` agrees
+    /// to the question that says what that leaves behind.
     pub async fn confirm_forget(
         &self,
         options: &Options,
@@ -839,9 +836,8 @@ impl App {
         Ok(rows)
     }
 
-    /// Fetch or tail logs of deployed resources without evaluating the program.
-    /// Resource filters match recorded IDs directly. Application messages may
-    /// contain sensitive data. They are never persisted by Spelter.
+    /// Without evaluating the program. Filters match recorded IDs. Messages may
+    /// hold sensitive data and are never stored.
     pub async fn logs(
         &self,
         options: &Options,
@@ -855,8 +851,7 @@ impl App {
         providers.logs(&self.name, &stage, rows, query).await
     }
 
-    /// The outputs recorded by the last deploy of a stage. Secret outputs
-    /// are sealed: the record holds a fingerprint, not the value.
+    /// From the last deploy. Secret outputs hold a fingerprint, not the value.
     pub async fn outputs(&self, options: &Options) -> Result<Option<Sealed>> {
         let stage = self.stage(options)?;
         let archive = self.snapshot(self.deploy.state.as_ref(), &stage).await?;
@@ -864,7 +859,7 @@ impl App {
         Ok(archive.outputs)
     }
 
-    /// The stages of this stack that have state.
+    /// Stages of this stack that have state.
     pub async fn stages(&self) -> Result<Vec<String>> {
         self.deploy.state.stages(&self.name).await
     }

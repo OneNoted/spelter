@@ -221,10 +221,10 @@ fn pack(
     })
 }
 
-/// How this program is built into the image its workloads run in. Compiles
-/// for Linux musl, packages only the executable, and delivers it through
-/// kind or an OCI registry. Every handler runs in one by default; give a
-/// workload another with `.build(...)`.
+/// How this program is built into its workloads' image: compiled for Linux
+/// musl, packaged as the executable alone, and delivered through kind or an OCI
+/// registry. Every handler uses one by default; give a workload another with
+/// `.build(...)`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RustImage {
     binary: Option<String>,
@@ -410,13 +410,13 @@ fn inspect_binary(bytes: &[u8], architecture: &str) -> Result<()> {
 }
 
 impl RustImage {
-    /// This program: the running binary, in the package that has it.
+    /// The running binary, in the package that has it.
     pub fn new() -> Self {
         Self::default()
     }
 
     /// Another binary of this workspace. Its `main` must declare the same
-    /// workloads, under the same IDs, as the program that deploys them.
+    /// workloads under the same IDs.
     pub fn binary(mut self, name: impl Into<String>) -> Self {
         self.binary = Some(name.into());
         self
@@ -434,10 +434,9 @@ impl RustImage {
         self.release = true;
         self
     }
-    /// Build for amd64 or arm64. By default an image targets the machine
-    /// that plans it, since a build has no Kubernetes client. Planning
-    /// refuses an image that the cluster's nodes do not run and names the
-    /// architecture to choose. A cluster whose nodes differ needs a choice.
+    /// `amd64` or `arm64`. Defaults to the planning machine. Planning refuses
+    /// an architecture the cluster's nodes do not run and names the one to
+    /// choose. Mixed clusters need a choice.
     pub fn architecture(mut self, arch: impl Into<String>) -> Self {
         self.architecture = Some(arch.into());
         self
@@ -449,8 +448,8 @@ impl RustImage {
         self.linker = Some(linker.into());
         self
     }
-    /// Trust the PEM certificates in this file as system roots, in addition
-    /// to Mozilla's, for example a private CA inside the cluster.
+    /// Trust these PEM certificates as system roots beside Mozilla's, for
+    /// example a private CA in the cluster.
     pub fn ca_certificates(mut self, path: impl Into<PathBuf>) -> Self {
         self.ca_certificates = Some(path.into());
         self
@@ -470,8 +469,8 @@ impl RustImage {
         self
     }
 
-    /// Declare only this image's build and delivery, for a registry that
-    /// workloads elsewhere pull from. A workload declares its own.
+    /// Declare only this image's build and delivery, for a registry other
+    /// workloads pull from. A workload declares its own.
     #[track_caller]
     pub fn deliver(self, cx: &Scope) -> Result<Handle<Delivery>> {
         let id = self.id()?;
@@ -846,9 +845,9 @@ pub struct Delivery {
     #[prop(required)]
     pub architecture: String,
     pub kind: bool,
-    /// PEM roots added to the image's system roots.
+    /// Added to the image's system roots.
     pub certificates: Option<String>,
-    /// The architecture was chosen rather than taken from the build host.
+    /// Chosen rather than taken from the build host.
     pub chosen: Option<bool>,
 }
 
