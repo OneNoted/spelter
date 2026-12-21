@@ -2,12 +2,13 @@ use reqwest::Method;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use spelter::{
-    Apply, AsRecorded, Contents, Delete, Error, ErrorKind, Evidence, Forecast, Found, Identity,
-    Inside, Observe, Planning, Result,
+    Apply, AsRecorded, Contents, Delete, Error, Evidence, Forecast, Found, Identity, Inside,
+    Observe, Planning, Result,
 };
 
 use super::Cloudflare;
 use super::api::Api;
+use super::worker::{Whose, whose};
 use crate::queues::{Consumer, ConsumerAttrs, ConsumerProps};
 
 const CONSUMER_PROPS: [&str; 8] = [
@@ -59,75 +60,70 @@ async fn worker_consumer(
         .find(|consumer| consumer.kind.as_deref().is_none_or(|kind| kind == "worker")))
 }
 
-async fn stack_worker(
+fn as_recorded(recorded: Option<&ConsumerAttrs>, consumer: &ConsumerRecord) -> AsRecorded {
+    match recorded.and_then(|recorded| recorded.consumer_id.as_ref()) {
+        None => AsRecorded::Unknown,
+        Some(id) if *id == consumer.consumer_id => AsRecorded::Same,
+        Some(_) => AsRecorded::Different,
+    }
+}
+
+/// What a consumer found says about who holds it. One that is not the
+/// recorded one and delivers to another Worker that Spelter made is never
+/// taken; without a record, one that delivers to another Worker of this
+/// stack is refused with what to write instead.
+async fn evidence(
     api: &Api,
     account: &str,
-    script: &str,
-    identity: Identity<'_>,
-) -> Result<Option<String>> {
-    let stack: String = identity
-        .stack
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() {
-                c.to_ascii_lowercase()
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    if !script.starts_with(&format!("{stack}-")) {
-        return Ok(None);
-    }
-    let path = format!("/accounts/{account}/workers/workers/{script}");
-    let worker: Value = match api.get(&path).await {
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        other => other?,
-    };
-    let tagged = worker["tags"].as_array().is_some_and(|tags| {
-        tags.iter().any(|tag| {
-            tag.as_str()
-                .is_some_and(|tag| tag.starts_with(super::OWNER_TAG))
-        })
-    });
-    if !tagged {
-        return Ok(None);
-    }
-    let version: Value = api.get(&format!("{path}/versions/latest")).await?;
-    let text = |name: &str| {
-        version["bindings"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|binding| binding["name"] == name && binding["type"] == "plain_text")
-            .and_then(|binding| binding["text"].as_str())
-    };
-    if text("SPELTER_STAGE") != Some(identity.stage) {
-        return Ok(None);
-    }
-    Ok(text("SPELTER_FUNCTION").map(str::to_owned))
-}
-
-fn evidence(recorded: Option<&ConsumerAttrs>, consumer: &ConsumerRecord) -> Evidence {
-    Evidence {
-        recorded: match recorded.map(|recorded| recorded.consumer_id.as_ref()) {
-            None => AsRecorded::Unknown,
-            Some(id) if id == Some(&consumer.consumer_id) => AsRecorded::Same,
-            Some(_) => AsRecorded::Different,
-        },
+    (identity, props): (Identity<'_>, &ConsumerProps),
+    recorded: Option<&ConsumerAttrs>,
+    consumer: &ConsumerRecord,
+) -> Result<Evidence> {
+    let mut evidence = Evidence {
+        recorded: as_recorded(recorded, consumer),
         ..Evidence::default()
+    };
+    if evidence.recorded != AsRecorded::Same
+        && let Some(script) = &consumer.script_name
+        && *script != props.script
+    {
+        evidence.never_taken = match whose(api, account, script, identity).await? {
+            Whose::ThisStage(worker) if recorded.is_none() => {
+                return Err(held_by(&props.queue, &worker));
+            }
+            Whose::ThisStage(worker) => Some(worker_of_this_stack(&worker)),
+            Whose::Spelter => Some(format!("the owner of Worker {script}")),
+            Whose::NotSpelter => None,
+        };
     }
+    Ok(evidence)
 }
 
-fn held_by(queue: &str, worker: &str) -> Error {
+fn moves(worker: &str) -> String {
     let named = if worker.contains('/') {
         format!("/{worker}")
     } else {
         worker.to_owned()
     };
+    format!(
+        "If this consumer's Worker is {worker} renamed, write `.renamed_from(\"{named}\")` on it; if it takes the queue over from {worker}, give its handler for the queue `.consumer_renamed_from(\"{named}\")`"
+    )
+}
+
+fn held_by(queue: &str, worker: &str) -> Error {
     Error::conflict(format!(
-        "the queue {queue} delivers to {worker}, a Worker of this stack, and a queue delivers to one Worker. If this consumer's Worker is {worker} renamed, write `.renamed_from(\"{named}\")` on it; if it takes the queue over from {worker}, give its handler for the queue `.consumer_renamed_from(\"{named}\")`"
+        "the queue {queue} delivers to {worker}, a Worker of this stack, and a queue delivers to one Worker. {}",
+        moves(worker)
     ))
+}
+
+/// Who holds a consumer that another Worker of this stack receives through,
+/// in words that finish "it is held by ...".
+fn worker_of_this_stack(worker: &str) -> String {
+    format!(
+        "{worker}, a Worker of this stack. {}. A queue delivers to one Worker",
+        moves(worker)
+    )
 }
 
 fn attrs(account: &str, queue: &QueueRecord, consumer: &ConsumerRecord) -> ConsumerAttrs {
@@ -241,10 +237,9 @@ impl Cloudflare {
         if let (Some(prior), Some(props)) = (request.prior, request.props)
             && props.queue == prior.props.queue
         {
-            if let Some((current, evidence)) = self
+            if let Some((current, _)) = self
                 .consumer(request.identity, prior.props, Some(prior.attrs))
                 .await?
-                && evidence.recorded == AsRecorded::Same
                 && current.script != props.script
             {
                 forecast = forecast.takes(ends_delivery(&current));
@@ -280,17 +275,7 @@ impl Cloudflare {
         let Some(consumer) = worker_consumer(api, &account, &queue).await? else {
             return Ok(None);
         };
-        let evidence = evidence(recorded, &consumer);
-        if evidence.recorded == AsRecorded::Different {
-            return Ok(None);
-        }
-        if recorded.is_none()
-            && consumer.script_name.as_deref() != Some(props.script.as_str())
-            && let Some(script) = &consumer.script_name
-            && let Some(worker) = stack_worker(api, &account, script, identity).await?
-        {
-            return Err(held_by(&props.queue, &worker));
-        }
+        let evidence = evidence(api, &account, (identity, props), recorded, &consumer).await?;
         Ok(Some((attrs(&account, &queue, &consumer), evidence)))
     }
 
@@ -310,20 +295,37 @@ impl Cloudflare {
                 ))
             })?;
         let path = format!("/accounts/{account}/queues/{}/consumers", queue.queue_id);
-        let saved: ConsumerRecord = match worker_consumer(api, &account, &queue).await? {
+        let existing = worker_consumer(api, &account, &queue).await?;
+        if let Some(existing) = &existing {
+            let found = (request.identity, props);
+            let evidence = evidence(api, &account, found, request.attrs, existing).await?;
+            if !request.may_write(&evidence) {
+                return Err(Error::conflict(match evidence.never_taken {
+                    Some(by) => format!(
+                        "the consumer of the queue {} is held by {by}, and Spelter takes nothing from that holder, even when asked to adopt",
+                        props.queue
+                    ),
+                    None => format!(
+                        "the queue {} already delivers to the Worker {}, and a queue has one consumer. Remove that consumer, or adopt it with --adopt",
+                        props.queue,
+                        existing
+                            .script_name
+                            .as_deref()
+                            .unwrap_or("of another stack"),
+                    ),
+                }));
+            }
+        }
+        let saved: ConsumerRecord = match existing {
+            None if request.prior.is_some() => {
+                return Err(Error::not_found(format!(
+                    "the consumer of {} disappeared during an update. Plan again",
+                    props.queue
+                )));
+            }
             None => {
                 api.send(api.request(Method::POST, &path).json(&body(props)))
                     .await?
-            }
-            Some(existing) if !request.may_write(&evidence(request.attrs, &existing)) => {
-                return Err(Error::conflict(format!(
-                    "the queue {} already delivers to the Worker {}, and a queue has one consumer. Remove that consumer, or adopt it with --adopt",
-                    props.queue,
-                    existing
-                        .script_name
-                        .as_deref()
-                        .unwrap_or("of another stack"),
-                )));
             }
             Some(existing)
                 if existing.script_name.as_deref() == Some(props.script.as_str())
@@ -357,13 +359,43 @@ impl Cloudflare {
         let Some(consumer) = worker_consumer(api, &account, &queue).await? else {
             return Ok(());
         };
-        if !request.may_write(&evidence(request.attrs, &consumer)) {
-            return Ok(());
+        let found = (request.identity, request.props);
+        let evidence = evidence(api, &account, found, request.attrs, &consumer).await?;
+        if !request.may_write(&evidence) {
+            return Err(Error::conflict(format!(
+                "the queue {} delivers through another consumer than the one planned. Plan again",
+                request.props.queue
+            )));
         }
         let path = format!(
             "/accounts/{account}/queues/{}/consumers/{}",
             queue.queue_id, consumer.consumer_id
         );
         api.delete(&path).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_recorded_consumer_without_an_id_says_nothing_about_the_one_found() {
+        let found = ConsumerRecord {
+            consumer_id: "c2".into(),
+            kind: None,
+            script_name: None,
+        };
+        let recorded = |id: Option<&str>| -> ConsumerAttrs {
+            serde_json::from_value(serde_json::json!({
+                "queue": "jobs", "script": "api", "consumer_id": id
+            }))
+            .unwrap()
+        };
+        let compare = |id| as_recorded(Some(&recorded(id)), &found);
+        assert_eq!(compare(Some("c2")), AsRecorded::Same);
+        assert_eq!(compare(Some("c1")), AsRecorded::Different);
+        assert_eq!(compare(None), AsRecorded::Unknown);
+        assert_eq!(as_recorded(None, &found), AsRecorded::Unknown);
     }
 }

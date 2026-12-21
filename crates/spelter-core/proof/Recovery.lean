@@ -19,37 +19,38 @@ structure Request where
 
 abbrev Program := Option Request
 
-def dispose (c : Cloud) (s : Saved) (x : Target) (confirmed : Bool) (next : Option Saved) : List Event :=
+def dispose (w : World) (s : Saved) (x : Target) (next : Option Saved) : List Event :=
   if s.removal.retains then [.release x next]
-  else if !confirmed && c.any (fun o => o.name.address == x.address && o.name.owner != x.owner)
-    then [.abandon x next]
-    else [.delete x, .save next]
+  else if replaced w x then [.abandon x next]
+  else [.delete x, .save next]
 
-theorem deleteOrDestroy (c : Cloud) (s : Saved) (x : Target) (b : Bool) (n : Option Saved) :
-    dispose c {s with removal := .delete} x b n =
-    dispose c {s with removal := .destroy} x b n := by rfl
+theorem deleteOrDestroy (w : World) (s : Saved) (x : Target) (n : Option Saved) :
+    dispose w {s with removal := .delete} x n =
+    dispose w {s with removal := .destroy} x n := by rfl
 
-def drain (c : Cloud) (s : Saved) : List Old → Saved × Cloud × List Event
-  | [] => (s, c, [])
+def holding (w : World) (s : Saved) : World := { w with row := some s, deleted := none }
+
+def drain (w : World) (s : Saved) : List Old → Saved × World × List Event
+  | [] => (s, w, [])
   | a :: as =>
     let next := dropOld s a.name
-    let es := dispose c s a.name a.confirmed (some next)
-    let (last, cloud, tail) := drain (run ⟨some s,c,none⟩ es).cloud next as
-    (last, cloud, es ++ tail)
+    let es := dispose (holding w s) s a.name (some next)
+    let (last, after, tail) := drain (run (holding w s) es) next as
+    (last, after, es ++ tail)
 
-def finish (c : Cloud) (s : Saved) (d : Request) : List Event :=
-  let (ready, cloud, early) := drain c s (s.old.filter Old.first)
+def finish (w : World) (s : Saved) (d : Request) : List Event :=
+  let (ready, cleaned, early) := drain w s (s.old.filter Old.first)
   let live := { ready with status := .live, revision := d.revision,
                            removal := d.removal, protect := d.protect, confirmed := true }
   let write := Event.apply ready.current d.permission
-  let after := perform ⟨some ready,cloud,none⟩ write
-  early ++ [write, .save (some live)] ++ (drain after.cloud live live.old).2.2
+  let after := perform (holding cleaned ready) write
+  early ++ [write, .save (some live)] ++ (drain after live live.old).2.2
 
-def removeAll (c : Cloud) (s : Saved) : List Event :=
+def removeAll (w : World) (s : Saved) : List Event :=
   let row := if s.removal.retains then s else {s with status := .delete}
-  let (last, cloud, cleanup) := drain c row row.old
+  let (last, after, cleanup) := drain w row row.old
   (if s.removal.retains then [] else [.save (some row)]) ++ cleanup ++
-    dispose cloud last last.current last.confirmed none
+    dispose (holding after last) last last.current none
 
 def interrupted (s : Saved) := [.create, .replace, .delete].contains s.status
 
@@ -85,68 +86,76 @@ def prepare (w : World) (s : Saved) (d : Request) : Option Saved := do
   return {s with confirmed := found.any (fun o => o.name == s.current && o.kind == .managed)}
 
 def recover (w : World) (p : Program) : Option (List Event) := do
-  let c := w.cloud
   match w.row, p with
   | none, none => return []
   | some s, none =>
-    if s.protect then none else return removeAll c s
+    if s.protect then none else return removeAll w s
   | none, some d =>
     let s ← prepare w ⟨d.id,d.revision,.create,d.target,[],d.removal,d.protect,false⟩ d
-    return .save (some s) :: finish c s d
+    return .save (some s) d.permission :: finish w s d
   | some s, some d =>
-    let found := c.find? (·.name.address == d.target.address)
+    let found := w.cloud.find? (·.name.address == d.target.address)
     if s.status == .live && s.id == d.id && s.revision == d.revision &&
         s.current.address == d.target.address && found == some ⟨s.current,.managed⟩ then
       let live := {s with removal := d.removal, protect := d.protect}
-      return (if s == live then [] else [.save (some live)]) ++ (drain c live live.old).2.2
+      return (if s == live then [] else [.save (some live)]) ++ (drain w live live.old).2.2
     if d.mode == .recreate && !interrupted s && found == some ⟨s.current,.managed⟩ then failure
     let moved := if s.id == d.id then s else {s with id := d.id, status := reconcile s.status}
     let proposed ← intent moved d
     let next ← prepare w proposed d
     return (if moved == s then [] else [.save (some moved)]) ++
-      [.save (some next)] ++ finish c next d
+      [.save (some next) d.permission] ++ finish w next d
 
 inductive Action where
   | create | adopt | takeBack | recreate | recreateAdopt | recreateBack | update | rename | record
   | delete | forget | later | early | reuse | lostReply
+  | removeReplaced | retireReplaced | recreateCopy | removeCopy | childOfOurs | removeChild
   deriving DecidableEq
 
 def original : Target := ⟨0,0⟩
 def successor : Target := ⟨1,1⟩
 def shared : Target := ⟨0,1⟩
+def ourParent : Target := ⟨5,5⟩
 
 def initial (a : Action) (removal : OnRemoval) (protect : Bool) : World :=
   let live : Saved := ⟨0,0,.live,original,[],removal,protect,true⟩
   let old : Cloud := [⟨original,.managed⟩]
+  let child : Cloud := [⟨⟨0,3⟩,.child ourParent⟩]
   match a with
-  | .create => ⟨none,[],none⟩
-  | .lostReply => ⟨some {live with status := .create, confirmed := false, removal := .delete, protect := false},old,none⟩
-  | .adopt => ⟨none,[⟨⟨0,2⟩,.foreign⟩],none⟩
-  | .takeBack => ⟨none,[⟨⟨0,2⟩,.released⟩],none⟩
-  | .recreate => ⟨some live,[],none⟩
-  | .recreateAdopt => ⟨some live,[⟨⟨0,2⟩,.foreign⟩],none⟩
-  | .recreateBack => ⟨some live,[⟨⟨0,2⟩,.released⟩],none⟩
-  | .delete => ⟨some {live with removal := if removal.retains then .delete else removal, protect := false},old,none⟩
-  | .forget => ⟨some {live with removal := .retain, protect := false},old,none⟩
-  | .reuse => ⟨some {live with removal := if removal.retains then .delete else removal, protect := false},old,none⟩
-  | .later | .early => ⟨some {live with protect := false},old,none⟩
-  | _ => ⟨some live,old,none⟩
+  | .create => ⟨none,[],none,[]⟩
+  | .lostReply => ⟨some {live with status := .create, confirmed := false, removal := .delete, protect := false},old,none,[]⟩
+  | .adopt => ⟨none,[⟨⟨0,2⟩,.foreign⟩],none,[]⟩
+  | .takeBack => ⟨none,[⟨⟨0,2⟩,.released⟩],none,[]⟩
+  | .recreate => ⟨some live,[],none,[]⟩
+  | .recreateAdopt => ⟨some live,[⟨⟨0,2⟩,.foreign⟩],none,[]⟩
+  | .recreateBack => ⟨some live,[⟨⟨0,2⟩,.released⟩],none,[]⟩
+  | .delete => ⟨some {live with removal := if removal.retains then .delete else removal, protect := false},old,none,[]⟩
+  | .forget => ⟨some {live with removal := .retain, protect := false},old,none,[]⟩
+  | .reuse => ⟨some {live with removal := if removal.retains then .delete else removal, protect := false},old,none,[]⟩
+  | .later | .early => ⟨some {live with protect := false},old,none,[]⟩
+  | .removeReplaced => ⟨some {live with protect := false},[⟨⟨0,2⟩,.foreign⟩],none,[]⟩
+  | .retireReplaced => ⟨some {live with protect := false},[⟨⟨0,2⟩,.claimed⟩],none,[]⟩
+  | .recreateCopy => ⟨some live,[⟨original,.copy⟩],none,[]⟩
+  | .removeCopy => ⟨some {live with protect := false},[⟨original,.copy⟩],none,[]⟩
+  | .childOfOurs => ⟨none,child,none,[ourParent]⟩
+  | .removeChild => ⟨some {live with protect := false},child,none,[ourParent]⟩
+  | _ => ⟨some live,old,none,[]⟩
 
 def program (a : Action) (removal : OnRemoval) (protect : Bool) : Program :=
   let base : Request := ⟨.create,0,1,original,false,removal,protect,⟨false,none⟩⟩
   match a with
-  | .create => some base
+  | .create | .childOfOurs => some base
   | .lostReply => some {base with mode := .reissue, target := shared, first := true, removal := .delete, protect := false}
   | .adopt => some {base with permission := ⟨false,some true⟩}
   | .takeBack => some {base with permission := ⟨true,some false⟩}
   | .recreate => some {base with mode := .recreate}
-  | .recreateAdopt => some {base with mode := .recreate, permission := ⟨false,some true⟩}
+  | .recreateAdopt | .recreateCopy => some {base with mode := .recreate, permission := ⟨false,some true⟩}
   | .recreateBack => some {base with mode := .recreate, permission := ⟨true,some false⟩}
   | .update => some {base with mode := .update}
   | .rename => some {base with mode := .rename, id := 1}
   | .record => some {base with mode := .record, revision := 0, protect := !protect, removal := if removal.retains then .delete else .retain}
-  | .delete | .forget => none
-  | .later | .early => some {base with
+  | .delete | .forget | .removeReplaced | .removeCopy | .removeChild => none
+  | .later | .early | .retireReplaced => some {base with
                               mode := .replace, target := successor,
                               first := a == .early, protect := false}
   | .reuse => some {base with
@@ -294,12 +303,64 @@ theorem recreationNeedsPermission (r : OnRemoval) (b : Bool) :
     recover (initial .update r b) (program .recreateAdopt r b) = none := by
   cases r <;> cases b <;> decide +kernel
 
-def occupied (k : Kind) : World := ⟨none,[⟨original,k⟩],none⟩
+def occupied (k : Kind) : World := ⟨none,[⟨original,k⟩],none,[]⟩
 #guard (recover (occupied .held) (returning requested)).isNone
 #guard (recover (occupied .claimed) (returning ⟨true,some true⟩)).isNone
 #guard (recover (occupied .foreign) (returning requested)).isNone
 #guard (recover (occupied .foreign) (returning ⟨false,some true⟩)).isSome
 #guard (recover forgotten (returning ⟨false,some true⟩)).isSome
+
+def theirParent : Target := ⟨6,6⟩
+def adopting : Adoption := ⟨false,some true⟩
+
+def facing (o : Object) (confirmed : Bool) (status : Status) : World :=
+  ⟨some ⟨0,0,status,original,[],.delete,false,confirmed⟩,[o],none,[ourParent]⟩
+
+def standing (o : Object) (confirmed : Bool) : Holder × List Bool :=
+  let writing := facing o confirmed (if confirmed then .update else .create)
+  let removing := facing o confirmed .delete
+  (holder removing original o,
+    [decide (allows writing (.apply original refused)), decide (allows writing (.apply original adopting)),
+     decide (allows removing (.delete original)), decide (allows removing (.abandon original none))])
+
+#guard standing ⟨⟨0,2⟩,.foreign⟩ true == (.foreign, [false,true,false,true])
+#guard standing ⟨⟨0,2⟩,.foreign⟩ false == (.foreign, [false,true,false,true])
+#guard standing ⟨original,.copy⟩ true == (.foreign, [false,true,false,true])
+#guard standing ⟨original,.copy⟩ false == (.ours, [true,true,true,false])
+#guard standing ⟨⟨0,2⟩,.copy⟩ true == (.foreign, [false,true,false,true])
+#guard standing ⟨⟨0,2⟩,.copy⟩ false == (.foreign, [false,true,false,true])
+#guard standing ⟨⟨0,2⟩,.claimed⟩ true == (.claimed, [false,false,false,true])
+#guard standing ⟨⟨0,2⟩,.claimed⟩ false == (.claimed, [false,false,false,true])
+#guard standing ⟨⟨0,2⟩,.released⟩ true == (.generation 2, [false,true,false,true])
+#guard standing ⟨⟨0,2⟩,.released⟩ false == (.generation 2, [false,true,false,true])
+#guard standing ⟨⟨0,2⟩,.held⟩ true == (.generation 2, [false,false,false,true])
+#guard standing ⟨⟨0,2⟩,.held⟩ false == (.generation 2, [false,false,false,true])
+#guard standing ⟨⟨0,3⟩,.child ourParent⟩ true == (.ours, [true,true,true,false])
+#guard standing ⟨⟨0,3⟩,.child ourParent⟩ false == (.made, [true,true,true,false])
+#guard standing ⟨⟨0,3⟩,.child theirParent⟩ true == (.foreign, [false,true,false,true])
+#guard standing ⟨⟨0,3⟩,.child theirParent⟩ false == (.foreign, [false,true,false,true])
+
+def copied : World := ⟨some ⟨0,0,.live,original,[],.delete,false,true⟩,[⟨original,.copy⟩],none,[]⟩
+def overwrite (p : Adoption) : List Event :=
+  [.save (some ⟨0,1,.create,original,[],.delete,false,false⟩) p, .apply original refused]
+#guard !admissible copied (overwrite refused)
+#guard admissible copied (overwrite adopting)
+#guard !admissible ⟨none,[⟨original,.copy⟩],none,[]⟩
+  [.save (some ⟨0,1,.create,original,[],.delete,false,false⟩) adopting]
+
+def planned (a : Action) (r : OnRemoval) : List Event := (recover (initial a r false) (program a r false)).getD []
+def deletes (es : List Event) : Bool := es.any fun | .delete _ => true | _ => false
+def forgets (es : List Event) : Bool := es.any fun | .abandon x _ => x == original | _ => false
+def occupantStays (a : Action) (r : OnRemoval) : Bool :=
+  (initial a r false).cloud.all (· ∈ (run (initial a r false) (planned a r)).cloud)
+#guard [OnRemoval.delete, .destroy].all fun r => [Action.removeReplaced, .retireReplaced, .removeCopy].all fun a =>
+  forgets (planned a r) && !deletes (planned a r) && occupantStays a r
+#guard [OnRemoval.delete, .destroy].all fun r => deletes (planned .removeChild r) && !forgets (planned .removeChild r)
+#guard (planned .childOfOurs .delete).contains (.apply original refused)
+#guard [OnRemoval.delete, .retain, .destroy].all fun r => [true, false].all fun b =>
+  (recover (initial .recreateCopy r b) (program .recreate r b)).isNone
+#guard (recover ⟨none,[⟨original,.child theirParent⟩],none,[ourParent]⟩ (returning refused)).isNone
+#guard (recover ⟨none,[⟨original,.child theirParent⟩],none,[ourParent]⟩ (returning adopting)).isSome
 
 def crashed := run (initial .reuse .delete false) ((replacement .sameAddress .delete).2.take 1)
 def retryKeeping : Program := some ⟨.replace,0,1,shared,true,.retain,false,requested⟩

@@ -18,7 +18,7 @@ use futures_util::future::{BoxFuture, LocalBoxFuture};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use serde_json::Value;
 use spelter_core::{
-    Data, Document, Effect, Error, ErrorKind, Evidence, Hidden, Identity, Inputs, Observe,
+    Data, Document, Effect, Error, ErrorKind, Evidence, Hidden, Identity, Inputs, Judged, Observe,
     Observed, Opaque, Parent, Partial, PlanRequest, Prior, Program, Provider, Resource, Result,
     ResultExt, Row, Sealed, StateStore, Status, Step, Tree, Verdict, judge,
 };
@@ -328,7 +328,37 @@ pub(crate) struct Found {
     pub(crate) attrs: Value,
     pub(crate) evidence: Evidence,
     pub(crate) verdict: Verdict,
+    /// The object state recorded is gone, and this one stands in its place.
+    pub(crate) replaced: bool,
 }
+
+impl Found {
+    /// Someone other than the generation asked about holds it.
+    pub(crate) fn elsewhere(&self) -> bool {
+        !matches!(self.verdict, Verdict::Ours | Verdict::Made)
+    }
+}
+
+/// What a recorded generation's address holds: the one place that turns
+/// "replaced" into "gone".
+pub(crate) enum Standing {
+    /// The object state recorded, whoever holds it now.
+    Recorded(Found),
+    /// The object state recorded is gone. Nothing stands in its place, or
+    /// another object does.
+    Gone { occupant: Option<Found> },
+}
+
+/// Why the object found at a recorded generation's address is not taken.
+const OCCUPIED: &str = "its recorded object is gone and another is in its place";
+
+/// Said of a generation that never confirmed an object and finds one at its
+/// address that nothing shows to be this stack's, which a removal forgets.
+pub(crate) const NOT_CONFIRMED: &str = "No object was ever confirmed for it, and nothing shows that the one at its address is this stack's. That one stays.";
+
+/// Said of a generation whose object was replaced, which a removal forgets.
+pub(crate) const OCCUPANT_STAYS: &str =
+    "Its recorded object is gone and another stands in its place. That one stays.";
 
 fn naming_id<'a>(row: Option<&'a Row>, instance: &str) -> Option<&'a str> {
     let row = row?;
@@ -375,6 +405,15 @@ impl Engine<'_> {
         Error::conflict(format!("{}. {advice}", crate::plan::protected(action)))
     }
 
+    /// Why a repair stops at an object in place of the recorded one.
+    pub(crate) fn repair_takes_nothing(&self, occupant: Option<&Verdict>) -> Error {
+        let kept = matches!(occupant, Some(Verdict::Generation(_)));
+        let advice = (self.options.advise)(&Advice::Adopt { kept });
+        Error::conflict(format!(
+            "{OCCUPIED}, and a repair takes over nothing; {advice}"
+        ))
+    }
+
     fn already_exists(&self) -> Error {
         let advice = (self.options.advise)(&Advice::Adopt { kept: false });
         Error::conflict(format!(
@@ -387,6 +426,33 @@ impl Engine<'_> {
         Error::conflict(format!(
             "it already exists: it was kept by an earlier deploy or destroy of this stack and stage; {advice}"
         ))
+    }
+
+    /// The refusal for an object of a kind that cannot be made again,
+    /// which is gone, with another in its place or without. A protected
+    /// resource keeps its name, so only restoring it or forgetting it is
+    /// open to it.
+    pub(crate) fn missing(&self, id: &str, drift: Drift, protected: bool) -> Error {
+        let occupied = drift == Drift::Replaced;
+        let open = if protected {
+            let id = id.to_owned();
+            let forget = (self.options.advise)(&if occupied {
+                Advice::Forget { id: id.clone() }
+            } else {
+                Advice::ForgetGone { id: id.clone() }
+            });
+            format!(
+                "Restore the original object. While {id} is protected, a new name is not open to it. {forget}"
+            )
+        } else {
+            "Restore the original object or rotate to a new name before deploying".to_owned()
+        };
+        let occupied = if occupied {
+            ", and another object stands at its address"
+        } else {
+            ""
+        };
+        Error::conflict(format!("{id} disappeared{occupied}. {open}"))
     }
 
     pub(crate) fn lost(&self, row: &Row, removed: bool, verdict: Option<&Verdict>) -> Error {
@@ -428,12 +494,29 @@ impl crate::Providers {
             .map(|parent| self.holds(parent, request.identity, generations))
             .transpose()?;
         let confirmed = request.attrs.is_some();
-        let verdict = judge(&evidence, request.identity, confirmed, parent_ours);
+        let Judged { verdict, replaced } =
+            judge(&evidence, request.identity, confirmed, parent_ours);
         Ok(Some(Found {
             attrs,
             evidence,
             verdict,
+            replaced,
         }))
+    }
+
+    pub(crate) fn standing(
+        &self,
+        observed: Option<Observed>,
+        request: Observe<'_>,
+        generations: &Generations,
+    ) -> Result<Standing> {
+        Ok(match self.judged(observed, request, generations)? {
+            Some(found) if found.replaced => Standing::Gone {
+                occupant: Some(found),
+            },
+            Some(found) => Standing::Recorded(found),
+            None => Standing::Gone { occupant: None },
+        })
     }
 
     fn holds(&self, parent: &Parent, me: Identity<'_>, generations: &Generations) -> Result<bool> {
@@ -864,7 +947,6 @@ impl<'e> Engine<'e> {
             )));
         }
         let before = known(&self.runtime.restore(identity, row.current())?);
-        let mut absent = false;
         let observation = provider.observation();
         if observation != spelter_core::Observation::StateOnly
             && (checked.is_some()
@@ -882,12 +964,11 @@ impl<'e> Engine<'e> {
                 }
             };
             match checked.drift {
-                Drift::Missing if !provider.recreate_missing() => {
-                    return Err(missing(identity.id));
-                }
-                Drift::Missing => {
-                    absent = true;
-                    interrupted = true;
+                Drift::Missing | Drift::Replaced => {
+                    let gone = (identity, provider);
+                    return self
+                        .remake(gone, row, (veiled, resource), &checked, generations, diff)
+                        .await;
                 }
                 Drift::Unowned => {
                     return Err(Error::conflict(format!(
@@ -928,18 +1009,6 @@ impl<'e> Engine<'e> {
         let mut diff = diff;
         diff.notes = planned.notes;
         diff.takes = planned.takes;
-        if absent && !matches!(planned.effect, Effect::Replace { .. }) {
-            let forecast = self.foresee(identity, provider, veiled, false).await?;
-            diff.notes = forecast.notes;
-            diff.takes = forecast.takes;
-            return Ok(Settled {
-                action: Action::Create,
-                conditional: false,
-                delete_first: false,
-                attrs: forecast.attrs,
-                diff,
-            });
-        }
         Ok(if !diff.certain() && !interrupted {
             match planned.effect {
                 Effect::None => Settled {
@@ -988,6 +1057,66 @@ impl<'e> Engine<'e> {
                     diff,
                 },
             }
+        })
+    }
+
+    /// Plan a resource whose recorded object is gone, missing or replaced,
+    /// from its declaration alone: nothing is planned against what is gone.
+    /// A declaration at another address is made there, and the removal
+    /// check decides what becomes of the old generation. At the same
+    /// address the object is made again, over an occupant only as
+    /// [`Engine::may_take`] allows; the caller's probe of the address then
+    /// forecasts it as an adoption. While the declaration's address is not
+    /// known, it is taken to be the recorded one.
+    async fn remake(
+        &self,
+        (identity, provider): (Identity<'_>, &dyn Provider),
+        row: &Row,
+        (veiled, resource): (&Inputs<Veil>, &Resource),
+        checked: &crate::drift::Checked,
+        generations: &Generations,
+        mut diff: Diff,
+    ) -> Result<Settled> {
+        let recorded = provider.physical_key(identity, &row.current().inputs().props)?;
+        let declared = crate::seal::settled_inputs(veiled)
+            .map(|inputs| provider.physical_key(identity, &inputs.props))
+            .transpose()?;
+        if declared.is_some_and(|key| key != recorded) {
+            return Ok(Settled {
+                action: Action::Replace,
+                conditional: false,
+                delete_first: false,
+                attrs: Tree::Leaf(Opaque::Unknown),
+                diff,
+            });
+        }
+        if !provider.recreate_missing() {
+            let protected = row.protect() || resource.protect;
+            return Err(self.missing(identity.id, checked.drift, protected));
+        }
+        let occupant = checked
+            .verdict
+            .as_ref()
+            .filter(|_| checked.drift == Drift::Replaced);
+        let attrs = match occupant {
+            Some(occupant) => {
+                self.may_take(resource, occupant, generations)
+                    .map_err(|error| error.context(OCCUPIED))?;
+                Tree::Leaf(Opaque::Unknown)
+            }
+            None => {
+                let forecast = self.foresee(identity, provider, veiled, false).await?;
+                diff.notes = forecast.notes;
+                diff.takes = forecast.takes;
+                forecast.attrs
+            }
+        };
+        Ok(Settled {
+            action: Action::Create,
+            conditional: false,
+            delete_first: false,
+            attrs,
+            diff,
         })
     }
 
@@ -1101,6 +1230,7 @@ impl<'e> Engine<'e> {
                     ));
                 }
                 recreating = true;
+                attrs = row.current().attrs();
             } else if resume {
                 identity = current;
                 attrs = row.current().attrs();
@@ -1224,17 +1354,18 @@ impl<'e> Engine<'e> {
         if recreating && verdict == Some(&Verdict::Ours) {
             return Err(Error::conflict("the missing object reappeared. Plan again"));
         }
-        if let Some(verdict) = verdict.filter(|v| !matches!(v, Verdict::Ours | Verdict::Made)) {
+        if let Some(found) = observed
+            .as_ref()
+            .filter(|found| !matches!(found.verdict, Verdict::Ours | Verdict::Made))
+        {
             if retiring.is_some() {
                 return Err(Error::conflict(
                     "the generation to delete no longer owns its target",
                 ));
             }
-            let taken = self.may_take(resource, verdict, generations);
-            if recreating {
-                taken.map_err(|error| {
-                    error.context("its recorded object is gone and another is in its place")
-                })?;
+            let taken = self.may_take(resource, &found.verdict, generations);
+            if found.replaced {
+                taken.map_err(|error| error.context(OCCUPIED))?;
             } else {
                 taken?;
             }
@@ -1281,11 +1412,11 @@ impl<'e> Engine<'e> {
                 None if self.options.adopt || resource.adopt == Some(true) => Ok(()),
                 None => Err(self.kept_earlier()),
             },
-            Verdict::Foreign | Verdict::Replaced if adopt => Ok(()),
-            Verdict::Foreign | Verdict::Replaced if resource.adopt == Some(false) => Err(
-                Error::conflict("it already exists and adoption is disabled on this resource"),
-            ),
-            Verdict::Foreign | Verdict::Replaced => Err(self.already_exists()),
+            Verdict::Foreign if adopt => Ok(()),
+            Verdict::Foreign if resource.adopt == Some(false) => Err(Error::conflict(
+                "it already exists and adoption is disabled on this resource",
+            )),
+            Verdict::Foreign => Err(self.already_exists()),
             Verdict::Claimed(by) => Err(Error::conflict(format!(
                 "it already exists and is held by {by}, and Spelter takes nothing from that holder, even when asked to adopt"
             ))),
@@ -1337,9 +1468,13 @@ impl<'e> Engine<'e> {
             }
             let work = &plan.work;
             let rows = work.migration.as_ref().map_or(&work.rows, |m| &m.rows);
+            let mut now = plan.changes.clone();
             engine
-                .check_removals(&work.document, rows, &plan.changes)
+                .check_removals(&work.document, rows, &mut now)
                 .await?;
+            if let Some((change, _)) = plan.changes.iter().zip(&now).find(|(was, is)| was != is) {
+                return Err(replaced_since_planned(&change.id));
+            }
             engine
                 .execute(writer, plan, approver, &Default::default())
                 .await
@@ -1376,8 +1511,10 @@ fn configuration(config: &spelter_core::ProviderConfig) -> String {
     }
 }
 
-pub(crate) fn missing(id: &str) -> Error {
+/// Why a removal stops when what it would delete was replaced after the
+/// plan that shows the deletion was made.
+pub(crate) fn replaced_since_planned(id: &str) -> Error {
     Error::conflict(format!(
-        "{id} disappeared. Restore the original object or rotate to a new name before deploying"
+        "{id}: its recorded object was replaced after the plan was made. Plan again"
     ))
 }

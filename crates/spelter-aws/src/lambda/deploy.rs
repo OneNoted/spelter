@@ -818,7 +818,8 @@ where
         let parts = Components::read(self, request.identity).await?;
         let confirmed = request.attrs.is_some();
         let ours = |found: &spelter::Evidence| {
-            spelter::judge(found, request.identity, confirmed, None) == spelter::Verdict::Ours
+            spelter::judge(found, request.identity, confirmed, None).verdict
+                == spelter::Verdict::Ours
         };
         let Some(live) = &parts.function else {
             parts.check(ours)?;

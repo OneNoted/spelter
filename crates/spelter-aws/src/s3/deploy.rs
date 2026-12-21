@@ -301,7 +301,7 @@ impl Provider<Bucket> for Aws {
                 .await
                 .map_err(|error| describe(&error).context(format!("creating bucket {name}")))?;
             let made = evidence(&tags(self, &name).await?);
-            if judge(&made, request.identity, false, None) != Verdict::Ours {
+            if judge(&made, request.identity, false, None).verdict != Verdict::Ours {
                 return Err(Error::not_ready(format!(
                     "waiting for the ownership tags of bucket {name}"
                 )));

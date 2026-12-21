@@ -864,6 +864,30 @@ pub enum Exemption {
     /// Its object is no longer this stack's: it may be forgotten while
     /// other rows depend on it, which the next deploy updates.
     NoLongerOurs,
+    /// Its recorded object is gone and another stands in its place. Nothing
+    /// can be given back to it, so it may be forgotten even when protected
+    /// or depended on. Protection keeps it at its address, so no deploy can
+    /// finish its unfinished work either; without protection, removing it
+    /// from the program finishes that work.
+    Replaced,
+    /// Its object is gone and its kind cannot be made again, so no deploy
+    /// can bring it back at its address. It may be forgotten when protected
+    /// or depended on, and with unfinished work only while protected, as
+    /// with [`Exemption::Replaced`].
+    Gone,
+}
+
+impl Exemption {
+    /// It may be forgotten while protected or while a deploy of it is
+    /// unfinished, for a row that is `protected` or not. Every exemption
+    /// lets it go while other rows depend on it.
+    fn passes(self, protected: bool) -> bool {
+        match self {
+            Self::Unreadable => true,
+            Self::Replaced | Self::Gone => protected,
+            Self::NoLongerOurs => false,
+        }
+    }
 }
 
 /// A portable copy of a single stage. Only restore trusted snapshots, as
@@ -1000,13 +1024,11 @@ impl StateArchive {
             .map(Row::id)
     }
 
-    /// Whether only the rows that depend on `id` keep it from being
-    /// forgotten.
-    pub fn kept_by_dependents(&self, id: &str) -> bool {
+    /// Whether what Spelter finds of `id`'s object can change the answer
+    /// to forgetting it: without an exemption it is refused, for its
+    /// protection, its unfinished work or the rows that depend on it.
+    pub fn exemptable(&self, id: &str) -> bool {
         self.forget_question(id, None, false).is_err()
-            && self
-                .forget_question(id, Some(Exemption::NoLongerOurs), false)
-                .is_ok()
     }
 
     /// What to ask before forgetting `id`, or why it may not be forgotten.
@@ -1031,12 +1053,22 @@ impl StateArchive {
         } else {
             Some(Exemption::Unreadable)
         };
-        if exemption != Some(Exemption::Unreadable)
-            && (row.protect() || row.status() != Status::Live || !row.retired().is_empty())
-        {
-            return Err(Error::conflict(format!(
-                "cannot forget protected or unfinished resource {id}. Lift protection in the program and run cargo spelter deploy --stage {stage} to finish outstanding work"
-            )));
+        let unfinished = row.status() != Status::Live || !row.retired().is_empty();
+        if (row.protect() || unfinished) && !exemption.is_some_and(|e| e.passes(row.protect())) {
+            let remove = format!(
+                "Remove {id} from the program and run cargo spelter deploy --stage {stage}, which forgets it"
+            );
+            return Err(Error::conflict(match exemption {
+                Some(Exemption::Replaced) => format!(
+                    "cannot forget unfinished resource {id}: its recorded object is gone and another stands in its place. {remove}, leaves that other object where it is and deletes what its earlier generations left"
+                ),
+                Some(Exemption::Gone) => format!(
+                    "cannot forget unfinished resource {id}: its object is gone and cannot be made again. {remove} and deletes what its earlier generations left"
+                ),
+                _ => format!(
+                    "cannot forget protected or unfinished resource {id}. Lift protection in the program and run cargo spelter deploy --stage {stage} to finish outstanding work"
+                ),
+            }));
         }
         let mut question = format!(
             "Forget {id} ({}) in stage {stage}? Its current and retired objects, if any, stay in place and will no longer be managed.",
@@ -1047,6 +1079,18 @@ impl StateArchive {
         }
         if generator {
             question.push_str(" Its credential stays live until you revoke it.");
+        }
+        match exemption {
+            Some(Exemption::Replaced) => question.push_str(
+                " Its recorded object is gone and another stands in its place; that one stays.",
+            ),
+            Some(Exemption::Gone) if row.current().encrypted_attrs().is_some() => question.push_str(
+                " Its object is gone and cannot be made again, and the secret state holds for it is forgotten with it.",
+            ),
+            Some(Exemption::Gone) => {
+                question.push_str(" Its object is gone and cannot be made again.");
+            }
+            _ => (),
         }
         for name in self.dependents(id) {
             match exemption {
@@ -1059,7 +1103,7 @@ impl StateArchive {
                 Some(Exemption::Unreadable) => question.push_str(&format!(
                     " {name} refers to {id}. Check the next plan for changes to {name}."
                 )),
-                Some(Exemption::NoLongerOurs) => question.push_str(&format!(
+                Some(Exemption::NoLongerOurs | Exemption::Replaced | Exemption::Gone) => question.push_str(&format!(
                     " {name} depends on {id}: if {id} is still declared, the next deploy makes it again and updates {name} to it."
                 )),
             }

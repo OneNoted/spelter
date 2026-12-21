@@ -513,6 +513,7 @@ pub(crate) fn verdict(
         attrs.is_some(),
         None,
     )
+    .verdict
 }
 
 /// An update can supply managed fields. The writer takes ownership of added or
@@ -1457,7 +1458,7 @@ impl<R: ObjectKind> Provider<R> for Kubernetes {
                     manifest.key()
                 )));
             }
-            let verdict = judge(&evidence, req.identity, req.attrs.is_some(), None);
+            let verdict = judge(&evidence, req.identity, req.attrs.is_some(), None).verdict;
             if req.adopting
                 && let Verdict::Generation(earlier) = &verdict
             {

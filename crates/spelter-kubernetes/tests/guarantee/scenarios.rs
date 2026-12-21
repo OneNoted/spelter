@@ -1171,6 +1171,16 @@ pub fn all() -> Vec<Scenario> {
             Op::SavedDestroy(vec![kubectl(&format!("-n {a} delete secret early"))]),
             "go",
         );
+        let (t, a) = book.names();
+        book.add(
+            "saved destroy: a declared ConfigMap is made again from its export before apply",
+            vec![
+                Step::Create(namespace(&t, &a)),
+                Step::Deploy(vec![declared_map(&t, &a, "page")]),
+            ],
+            Op::SavedDestroy(vec![Step::Remake(a.clone(), "page".into())]),
+            "its recorded object was replaced after the plan was made",
+        );
     }
 
     {

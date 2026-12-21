@@ -311,7 +311,9 @@ show how to include file contents and verify the resulting artifact.
 
 Both plan and deploy accept `--adopt` and `--force`. Run `drift --json` to
 compare observed attributes with the deployed state. Exit 2 means drift,
-3 means an interrupted deploy and 1 means the check failed. `drift --repair`
+3 means an interrupted deploy and 1 means the check failed. An object
+deleted and made again by someone else is `replaced`: a deploy takes it
+over only with `--adopt`, and removing the resource forgets it. `drift --repair`
 changes live objects under the stage lock. It uses deployed inputs,
 checks ownership and leaves stack outputs
 alone. It skips actions and private generators. Use `deploy` to supply
@@ -353,7 +355,19 @@ program still declares ID, the next deploy makes it again and updates
 each dependent to it; the old object stays where it is. If the object
 cannot be read, nothing is forgotten and the refusal gives the provider's
 reason. A resource others depend on whose object is still this stack's
-stays.
+stays. A resource whose object was replaced, which drift reports as
+`replaced`, is forgotten the same way even when protected: nothing can be
+given back to it, and the object in its place stays. When it is also
+unfinished, it is forgotten only while protected, since protection keeps
+it at its address and no deploy can finish its work. An unprotected one
+is refused: remove it from the program and deploy, which forgets it,
+leaves the object in its place and deletes what its earlier generations
+left. A resource whose object is gone and whose kind cannot be made
+again, such as a generated credential, is forgotten under the same rules:
+protection keeps it at its address, where no deploy can bring it back,
+and the question says that the secrets state holds for it go with it. A
+protected resource whose own object someone else holds now stays until
+protection is lifted.
 
 A refused row or one that refers to a missing row can be forgotten even
 if protected, unfinished or in use. Those rows can block the deploy that

@@ -3,12 +3,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Serialize;
 use serde_json::Value;
 use spelter_core::{
-    ACTION, Document, Error, Expr, Hole, Identity, InputLink, Inputs, Observe, Resource, Result,
-    ResultExt, Row, Seal, Status, Verdict,
+    ACTION, Document, Error, Exemption, Expr, Hole, Identity, InputLink, Inputs, Observe, Resource,
+    Result, ResultExt, Row, Seal, Status, Verdict,
 };
 
 use crate::Engine;
-use crate::engine::{Claims, Found, Generations, generations};
+use crate::engine::{Claims, Generations, Standing, generations};
 use crate::graph::Graph;
 use crate::plan::{Action, Change, Decided, Plan, Work};
 
@@ -18,6 +18,8 @@ use crate::plan::{Action, Change, Decided, Plan, Work};
 pub enum Drift {
     Unchanged,
     Missing,
+    /// The recorded object is gone and another stands in its place.
+    Replaced,
     Changed,
     Unowned,
     Interrupted,
@@ -50,7 +52,7 @@ impl DriftReport {
 
 impl Drift {
     fn needs_repair(self) -> bool {
-        matches!(self, Self::Missing | Self::Changed)
+        matches!(self, Self::Missing | Self::Replaced | Self::Changed)
     }
 }
 
@@ -82,12 +84,13 @@ pub(crate) fn identity<'a>(stack: &'a str, stage: &'a str, row: &'a Row) -> Iden
     }
 }
 
-fn classify(row: &Row, found: Option<&Found>) -> Drift {
-    match found {
-        None => Drift::Missing,
-        Some(found) if found.verdict != Verdict::Ours => Drift::Unowned,
-        Some(found) if Some(&found.attrs) != row.current().attrs() => Drift::Changed,
-        _ => Drift::Unchanged,
+fn classify(row: &Row, standing: &Standing) -> Drift {
+    match standing {
+        Standing::Gone { occupant: None } => Drift::Missing,
+        Standing::Gone { occupant: Some(_) } => Drift::Replaced,
+        Standing::Recorded(found) if found.verdict != Verdict::Ours => Drift::Unowned,
+        Standing::Recorded(found) if Some(&found.attrs) != row.current().attrs() => Drift::Changed,
+        Standing::Recorded(_) => Drift::Unchanged,
     }
 }
 
@@ -174,52 +177,64 @@ impl Engine<'_> {
             .patiently(row.id(), || provider.observe(request))
             .await
             .with_context(|| format!("checking {}", row.id()))?;
-        let found = self.providers.judged(observed, request, generations)?;
-        Ok(Checked {
-            drift: classify(row, found.as_ref()),
-            verdict: found.map(|found| found.verdict),
-        })
+        let standing = self.providers.standing(observed, request, generations)?;
+        let drift = classify(row, &standing);
+        let verdict = match standing {
+            Standing::Recorded(found)
+            | Standing::Gone {
+                occupant: Some(found),
+            } => Some(found.verdict),
+            Standing::Gone { occupant: None } => None,
+        };
+        Ok(Checked { drift, verdict })
     }
 
-    /// Whether the object state records for `id` is no longer this
-    /// stack's: what drift reports as unowned. It reads that one object
-    /// through the row's recorded provider configuration and writes
-    /// nothing.
-    pub async fn no_longer_ours(
+    /// Why the object state records for `id` may be forgotten past the
+    /// checks that keep it: drift reports it unowned, or replaced, or
+    /// missing where its kind cannot be made again. It
+    /// reads that one object through the row's recorded provider
+    /// configuration and writes nothing.
+    pub async fn exemption(
         &self,
         (stack, stage): (&str, &str),
         rows: &BTreeMap<String, Row>,
         id: &str,
-    ) -> Result<bool> {
+    ) -> Result<Option<Exemption>> {
         let row = rows
             .get(id)
             .ok_or_else(|| Error::invalid("no such resource in state"))?;
         self.pinned(row).await?;
-        let observation = self
-            .provider_of(row, row.current().provider())?
-            .observation();
-        if row.kind() == ACTION || observation == spelter_core::Observation::StateOnly {
-            return Ok(false);
+        let provider = self.provider_of(row, row.current().provider())?;
+        if row.kind() == ACTION || provider.observation() == spelter_core::Observation::StateOnly {
+            return Ok(None);
         }
         let generations = generations(rows.values(), None);
         let checked = crate::in_pass(self.current_drift((stack, stage), row, &generations));
-        Ok(checked.await?.drift == Drift::Unowned)
+        Ok(match checked.await?.drift {
+            Drift::Unowned => Some(Exemption::NoLongerOurs),
+            Drift::Replaced => Some(Exemption::Replaced),
+            Drift::Missing if !provider.recreate_missing() => Some(Exemption::Gone),
+            _ => None,
+        })
     }
 
     /// Check only resources recorded in this stage. No provider writes.
     pub async fn drift(&self, stack: &str, stage: &str) -> Result<DriftReport> {
         let runtime = self.existing_runtime(stack, stage).await?;
         let (rows, _) = self.scoped(&runtime).read_stage(stack, stage).await?;
-        crate::in_pass(self.inspect_rows(stack, stage, &rows)).await
+        let (report, _) = crate::in_pass(self.inspect_rows(stack, stage, &rows)).await?;
+        Ok(report)
     }
 
+    /// The drift of every row, and the verdict on each object found.
     async fn inspect_rows(
         &self,
         stack: &str,
         stage: &str,
         rows: &BTreeMap<String, Row>,
-    ) -> Result<DriftReport> {
+    ) -> Result<(DriftReport, BTreeMap<String, Verdict>)> {
         let mut resources = BTreeMap::new();
+        let mut verdicts = BTreeMap::new();
         let generations = generations(rows.values(), None);
         for row in rows.values() {
             let status = if row.status() != Status::Live || !row.retired().is_empty() {
@@ -232,13 +247,17 @@ impl Engine<'_> {
             {
                 Drift::Skipped
             } else {
-                self.current_drift((stack, stage), row, &generations)
-                    .await?
-                    .drift
+                let checked = self
+                    .current_drift((stack, stage), row, &generations)
+                    .await?;
+                if let Some(verdict) = checked.verdict {
+                    verdicts.insert(row.id().to_owned(), verdict);
+                }
+                checked.drift
             };
             resources.insert(row.id().to_owned(), status);
         }
-        Ok(DriftReport { resources })
+        Ok((DriftReport { resources }, verdicts))
     }
 
     /// Reconcile missing or changed resources with the last *confirmed*
@@ -262,7 +281,7 @@ impl Engine<'_> {
         stage: &str,
     ) -> Result<DriftReport> {
         let (rows, _) = self.read_stage(stack, stage).await?;
-        let mut report = crate::in_pass(self.inspect_rows(stack, stage, &rows)).await?;
+        let (mut report, verdicts) = crate::in_pass(self.inspect_rows(stack, stage, &rows)).await?;
         if report.resources.values().any(|d| *d == Drift::Interrupted) {
             return Ok(report);
         }
@@ -276,8 +295,15 @@ impl Engine<'_> {
             if status.needs_repair() {
                 let row = &rows[id];
                 let provider = self.provider_of(row, row.current().provider())?;
-                if *status == Drift::Missing && !provider.recreate_missing() {
-                    return Err(crate::engine::missing(id));
+                if matches!(status, Drift::Missing | Drift::Replaced)
+                    && !provider.recreate_missing()
+                {
+                    return Err(self.missing(id, *status, row.protect()));
+                }
+                if *status == Drift::Replaced {
+                    return Err(self
+                        .repair_takes_nothing(verdicts.get(id))
+                        .context(id.clone()));
                 }
                 pending.insert(id);
             }

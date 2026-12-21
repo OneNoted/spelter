@@ -181,7 +181,7 @@ mod tests {
         for what in ["function api", "role api", "parameter /spelter/api/secrets"] {
             let held = Verdict::Claimed(format!("the owner of {what}"));
             for confirmed in [false, true] {
-                let verdict = |instance| judge(&seen(what, instance), ME, confirmed, None);
+                let verdict = |instance| judge(&seen(what, instance), ME, confirmed, None).verdict;
                 assert_eq!(verdict(Some("i1")), Verdict::Ours, "{what}");
                 assert_eq!(verdict(Some("i2")), held, "{what}");
                 assert_eq!(verdict(None), held, "{what}");
@@ -217,12 +217,13 @@ mod tests {
                 .map(|(what, instance)| (seen(what, *instance), (*what).to_owned()))
                 .collect(),
         };
-        let ours = |evidence: &Evidence| judge(evidence, ME, true, None) == Verdict::Ours;
+        let ours = |evidence: &Evidence| judge(evidence, ME, true, None).verdict == Verdict::Ours;
         let all = parts(&[("function api", Some("i1")), ("role api", Some("i1"))]);
         assert!(all.evidence(ME.instance).is_some_and(|e| ours(&e)));
         assert!(all.check(ours).is_ok());
-        let judged =
-            |parts: &Components| judge(&parts.evidence(ME.instance).unwrap(), ME, true, None);
+        let judged = |parts: &Components| {
+            judge(&parts.evidence(ME.instance).unwrap(), ME, true, None).verdict
+        };
         let role = parts(&[("function api", Some("i1")), ("role api", Some("i2"))]);
         let held = |what: &str| Verdict::Claimed(format!("the owner of {what}"));
         assert_eq!(judged(&role), held("role api"));

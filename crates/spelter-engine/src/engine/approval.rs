@@ -320,7 +320,7 @@ fn deleting(change: &Change) -> impl Iterator<Item = &crate::Removal> {
     change
         .removals
         .iter()
-        .filter(|removal| removal.disposition != Disposition::Retain)
+        .filter(|removal| removal.disposition.deletes())
 }
 
 fn stamp(approval: &str, row: &Row, confirmed: bool) -> Result<String> {
@@ -729,6 +729,15 @@ impl Engine<'_> {
             {
                 return Err(more.refusal(was, is).context(&is.id));
             }
+            let forgets_a_deletion = is.removals.iter().any(|removal| {
+                removal.disposition == Disposition::Forget
+                    && was.removals.iter().any(|shown| {
+                        shown.instance == removal.instance && shown.disposition.deletes()
+                    })
+            });
+            if forgets_a_deletion {
+                return Err(super::replaced_since_planned(&is.id));
+            }
             if untouched && !displayed(was, is) {
                 return Err(Error::conflict(format!(
                     "{} differs from the displayed review. Plan again",
@@ -793,7 +802,6 @@ impl Engine<'_> {
     async fn requested(&self, plan: &Plan) -> Result<Vec<AuthorizedEffect>> {
         let work = &plan.work;
         let rows = work.migration.as_ref().map_or(&work.rows, |m| &m.rows);
-        let generations = super::generations(rows.values(), Some(&work.document));
         let mut effects = Vec::new();
         for (index, change) in plan.changes.iter().enumerate() {
             let declared = work
@@ -811,17 +819,7 @@ impl Engine<'_> {
                 continue;
             };
             let deletions = self.deletions(&work.document, row, change)?;
-            for (removal, (effect, _)) in deleting(change).zip(deletions) {
-                let old = removal.generation(row)?;
-                if old.attrs().is_some()
-                    || self
-                        .held(&work.document, row, &old, &generations)
-                        .await?
-                        .is_none()
-                {
-                    effects.push(effect);
-                }
-            }
+            effects.extend(deletions.into_iter().map(|(effect, _)| effect));
         }
         Ok(effects)
     }

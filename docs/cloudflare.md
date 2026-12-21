@@ -203,8 +203,9 @@ no tags, so ownership follows from state and from the name, and nothing is
 kept anywhere else. An object state recorded is known by its ID, or for R2
 and Vectorize, which have none, by its name and the time Cloudflare created
 it: when someone deletes this stack's object and makes another under its
-name, the plan refuses to change it and a destroy refuses to delete it,
-whether the name was generated or fixed by hand. An adoption checks the
+name, the plan refuses to change it until `--adopt` takes it over, and a
+removal or destroy forgets the resource and leaves that object where it
+is, whether the name was generated or fixed by hand. An adoption checks the
 identity seen in the plan again before the write. When state has no record,
 as after a create whose reply was lost, a generated name decides: it ends
 in the suffix of the instance the engine chose when it planned the create,
@@ -213,10 +214,16 @@ object, so an object found under exactly that name is this resource's. A
 domain is this stack's when it is the one recorded for it, or when it
 routes to the script its declaration names and that script carries the
 owner tag of a Worker this stage holds. Worker scripts carry that tag. A
+domain that routes to a Worker Spelter made for another stack or stage
+is never taken, with `--adopt` or without. One that routes to another
+Worker of this stack and stage, or to a Worker made by hand, is taken
+only with `--adopt`. A
 plan refuses to adopt a foreign `Worker`, `WorkerScript` or
 `CustomDomain`. Choose another script name or hostname, or have the owner
 remove the existing script or binding first. A Worker's `.adopt()` can
-still take over a queue consumer.
+still take over a queue consumer that delivers to a Worker Spelter did
+not make, or to none. A consumer that delivers to another Worker that
+Spelter made, for this stack or any other, is never taken.
 
 For resources without tags, a create under a name fixed by hand, whose reply
 was lost, cannot be told from someone else's object of that name, so the
@@ -227,8 +234,12 @@ than left behind.
 A queue consumer is identified by its recorded consumer ID. If someone
 replaces it, even with one that delivers to the same script, the plan
 says that its recorded consumer is gone and requires `--adopt` to take
-the replacement over. Deleting the old consumer leaves the replacement
-in place. Before deleting a Worker, the plan checks the
+the replacement over. A replacement that delivers to another Worker
+Spelter made is never taken, with `--adopt` or without. Spelter knows
+such a Worker by its owner tag. When the Worker also carries this stage
+and the script name this stack gives it, the plan names it and says what
+to write to move the queue. Deleting the old consumer leaves the
+replacement in place. Before deleting a Worker, the plan checks the
 [account’s queues](https://developers.cloudflare.com/api/queues/methods/list/)
 for consumers still delivering to it. If the plan leaves one in place,
 it names the queue and consumer and refuses before the first deletion.

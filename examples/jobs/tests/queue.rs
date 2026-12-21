@@ -738,13 +738,28 @@ mod conformance {
         }
 
         async fn create_foreign(&self) -> Result<()> {
-            self.client
-                .create_queue()
-                .queue_name(expected(Revision::Initial).0)
-                .attributes(VisibilityTimeout, "20")
-                .send()
-                .await?;
-            Ok(())
+            loop {
+                let made = self
+                    .client
+                    .create_queue()
+                    .queue_name(expected(Revision::Initial).0)
+                    .attributes(VisibilityTimeout, "20")
+                    .send()
+                    .await;
+                match made {
+                    Err(error)
+                        if error
+                            .as_service_error()
+                            .is_some_and(|error| error.is_queue_deleted_recently()) =>
+                    {
+                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    }
+                    made => {
+                        made?;
+                        return Ok(());
+                    }
+                }
+            }
         }
 
         async fn check_foreign_and_remove(&self) -> Result<()> {
@@ -771,8 +786,73 @@ mod conformance {
 
 #[tokio::test]
 #[ignore = "scripts/aws-local --test"]
-async fn a_recorded_mapping_that_is_gone_is_found_by_its_tags_made_again_or_refused() {
+async fn a_recorded_mapping_that_is_gone_is_made_again_and_one_in_its_place_needs_adopt() {
     with_local_bootstrap(gone()).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "scripts/aws-local --test"]
+async fn a_subscription_update_whose_mapping_is_gone_plans_again() {
+    with_local_bootstrap(vanished()).await.unwrap();
+}
+
+async fn vanished() {
+    let config = spelter_aws::emulator::config().await.unwrap();
+    let client = aws_sdk_lambda::Client::new(&config);
+    let options = Options::stage("vanished");
+    let deployment = consumer(&MemoryState::new(), 128)
+        .deploy(&options)
+        .await
+        .unwrap();
+    let recorded = deployment.resources["ConsumeSubscription"].clone();
+    let attrs: sqs::SubscriptionAttrs = spelter::serde_json::from_value(recorded).unwrap();
+    let props = |batch: u32| -> <sqs::Subscription as spelter::Resource>::Props {
+        spelter::serde_json::from_value(json!({
+            "queue_arn": attrs.queue_arn,
+            "function_arn": attrs.function_arn,
+            "batch_size": batch,
+        }))
+        .unwrap()
+    };
+    let (previous, next) = (props(attrs.batch_size), props(attrs.batch_size - 1));
+    delete_mapping(&client, &attrs.uuid).await;
+    let (given, sealed) = (Default::default(), Default::default());
+    let aws = spelter_aws::Aws::from_config(config.clone());
+    let error = spelter::Provider::<sqs::Subscription>::apply(
+        &aws,
+        spelter::Apply {
+            adopting: false,
+            protected: false,
+            identity: spelter::Identity {
+                stack: "jobs",
+                stage: "vanished",
+                id: "ConsumeSubscription",
+                instance: "updating",
+                naming_id: None,
+            },
+            props: &next,
+            secrets: &(),
+            given: &given,
+            prior: Some(spelter::Prior {
+                props: &previous,
+                attrs: &attrs,
+                given: &sealed,
+            }),
+            attrs: Some(&attrs),
+            expected: None,
+            changes: &spelter::Changes::default(),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.kind(), spelter::ErrorKind::NotFound, "{error}");
+    let left = client
+        .list_event_source_mappings()
+        .event_source_arn(&attrs.queue_arn)
+        .send()
+        .await
+        .unwrap();
+    assert!(left.event_source_mappings().is_empty());
 }
 
 #[tokio::test]
@@ -1015,9 +1095,26 @@ async fn gone() {
             .collect::<Vec<_>>()
     };
 
+    let adopting = Options {
+        adopt: true,
+        ..options.clone()
+    };
     delete_mapping(&client, &first).await;
     let tagged = by_hand(&tags).await;
-    let deployment = app(6).deploy(&options).await.unwrap();
+    for attempt in [
+        app(6).plan(&options).await.map(|_| ()),
+        app(6).deploy(&options).await.map(|_| ()),
+    ] {
+        let error = attempt.unwrap_err().to_string();
+        assert!(
+            error.contains(
+                "ConsumeSubscription: its recorded object is gone and another is in its place"
+            ) && error.contains("adopt"),
+            "{error}"
+        );
+    }
+    assert_eq!(read_mapping(&client, &tagged).await.batch_size(), Some(10));
+    let deployment = app(6).deploy(&adopting).await.unwrap();
     assert_eq!(recorded(&deployment), tagged);
     assert_eq!(on_queue().await, std::slice::from_ref(&tagged));
     assert!(app(6).plan(&options).await.unwrap().is_noop());
@@ -1049,10 +1146,6 @@ async fn gone() {
     }
     let left = read_mapping(&client, &foreign).await;
     assert_eq!(left.batch_size(), Some(10));
-    let adopting = Options {
-        adopt: true,
-        ..options.clone()
-    };
     let deployment = app(8).deploy(&adopting).await.unwrap();
     assert_eq!(recorded(&deployment), foreign);
     assert_eq!(on_queue().await, std::slice::from_ref(&foreign));

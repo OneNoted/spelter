@@ -421,7 +421,11 @@ impl<B: Bindings<Worker>, F, Q, S> Draft<B, F, Q, S> {
         self.with(|worker| worker.renamed_from(previous))
     }
 
-    /// Allow adoption of [queue consumers](https://developers.cloudflare.com/queues/configuration/configure-queues/). The script still needs its ownership tag.
+    /// Allow adoption of [queue consumers](https://developers.cloudflare.com/queues/configuration/configure-queues/)
+    /// that deliver to a Worker Spelter did not make, or to none. A
+    /// consumer that delivers to another Worker that Spelter made, for this
+    /// stack or any other, is never adopted. The script still needs its
+    /// ownership tag.
     pub fn adopt(self) -> Self {
         self.with(ResourceExt::adopt)
     }

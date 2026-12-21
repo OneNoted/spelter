@@ -473,8 +473,10 @@ the dry run immediately before a write, including for those deferred
 objects. It checks the returned object and checks again at readiness.
 Creation is atomic.
 Updates use [server-side apply](https://kubernetes.io/docs/reference/using-api/server-side-apply/)
-with an ownership check and no forced field takeover. A changed UID blocks
-writes and deletion even if the ownership annotation was copied.
+with an ownership check and no forced field takeover. A changed UID means
+the recorded object is gone, even if the ownership annotation was copied:
+Spelter writes to the object in its place only with `--adopt`, and a
+removal forgets the resource and leaves that object alone.
 
 On a deletion conflict, Spelter checks the UID, owner, and object again.
 It retries only if the change is limited to status and revision metadata.

@@ -11,8 +11,8 @@ use futures::executor::block_on;
 use serde_json::{Value, json};
 use spelter_core::{Document, ErrorKind};
 use spelter_engine::{
-    Action, ApproveAll, ApprovePlanned, Gone, Line, LocalState, MemoryState, Plan, SavedPlan,
-    StateStore, Status, Step,
+    Action, ApproveAll, ApprovePlanned, Disposition, Drift, Gone, Line, LocalState, MemoryState,
+    Plan, SavedPlan, StateStore, Status, Step,
 };
 
 #[track_caller]
@@ -1013,11 +1013,7 @@ fn a_repair_takes_over_nothing_and_says_so() {
                 && !error.contains("adoption is disabled on this resource"),
             "{error}"
         );
-        assert_eq!(
-            error.contains("a repair takes over nothing"),
-            adopt,
-            "{error}"
-        );
+        assert!(error.contains("a repair takes over nothing"), "{error}");
         assert_eq!(world.cloud.get(&name).unwrap().owner, None);
         assert!(world.cloud.log().is_empty(), "{:?}", world.cloud.log());
     }
@@ -1041,6 +1037,31 @@ fn a_repair_takes_over_nothing_and_says_so() {
         error.contains("a repair takes over nothing; deploy allowing adoption to take it back"),
         "{error}"
     );
+}
+
+#[test]
+fn a_repair_refuses_a_replaced_object_before_it_repairs_anything() {
+    for adopt in [false, true] {
+        let mut world = World::new();
+        let app = document(json!([
+            widget("Drifted", json!({ "name": "drifted", "size": 3 })),
+            widget("Gone", json!({ "name": "gone", "size": 3 })),
+        ]));
+        world.deploy(&app).unwrap();
+        world.cloud.state().widgets.get_mut("drifted").unwrap().size = 9;
+        world.cloud.replace_by_hand("gone");
+        world.cloud.clear_log();
+        world.options.adopt = adopt;
+        let error = block_on(world.engine().repair("test", "unit"))
+            .unwrap_err()
+            .to_string();
+        assert!(world.cloud.log().is_empty(), "{:?}", world.cloud.log());
+        assert_eq!(world.cloud.get("drifted").unwrap().size, 9);
+        assert_eq!(
+            error,
+            "Gone: its recorded object is gone and another is in its place, and a repair takes over nothing; deploy allowing adoption to take it over"
+        );
+    }
 }
 
 #[test]
@@ -1812,6 +1833,502 @@ fn removing_a_resource_whose_object_changed_hands_names_both_ways_out() {
     .unwrap();
     let error = world.destroy("unit").unwrap_err().to_string();
     assert!(error.ends_with("Give it back to Data"), "{error}");
+}
+
+const OCCUPANT_STAYS: &str =
+    "Its recorded object is gone and another stands in its place. That one stays.";
+
+#[track_caller]
+fn assert_nothing_deleted(world: &World) {
+    assert!(
+        world
+            .cloud
+            .log()
+            .iter()
+            .all(|call| !call.starts_with("delete")),
+        "{:?}",
+        world.cloud.log()
+    );
+}
+
+#[test]
+fn a_replaced_object_is_forgotten_on_removal_and_its_occupant_stays() {
+    let empty = document(json!([]));
+    for destroy in [false, true] {
+        let world = World::new();
+        world.deploy(&named("target")).unwrap();
+        world.cloud.replace_by_hand("target");
+        let occupant = world.cloud.get("target").unwrap();
+        world.cloud.clear_log();
+
+        let plan = world.plan(&empty).unwrap();
+        assert_eq!(plan.change("Data").unwrap().action, Action::Forget);
+        let text = plan.to_string();
+        assert!(
+            text.contains("- Data (Test.Widget) retained\n")
+                && text.contains(&format!("    {OCCUPANT_STAYS}\n"))
+                && !text.contains("delete"),
+            "{text}"
+        );
+        let done = if destroy {
+            world.destroy("unit")
+        } else {
+            world.deploy(&empty)
+        }
+        .unwrap();
+        assert_eq!(done.action("Data"), Some(Action::Forget));
+        assert_nothing_deleted(&world);
+        assert!(world.row("Data").is_none());
+        assert_eq!(world.cloud.get("target"), Some(occupant));
+    }
+}
+
+#[test]
+fn a_generation_never_confirmed_is_forgotten_when_nothing_shows_the_object_at_its_address_is_ours()
+{
+    let empty = document(json!([]));
+    let world = World::new();
+    world.deploy(&named("target")).unwrap();
+    let mut pending = json!(world.row("Data").unwrap());
+    pending["status"] = json!({"pending":"create"});
+    pending["current"]["attrs"] = Value::Null;
+    block_on(
+        block_on(world.state.lock("test", "unit"))
+            .unwrap()
+            .put(&serde_json::from_value(pending).unwrap()),
+    )
+    .unwrap();
+    world.cloud.insert_foreign("target");
+    world.cloud.clear_log();
+
+    let plan = world.plan(&empty).unwrap();
+    let change = plan.change("Data").unwrap();
+    assert_eq!(change.action, Action::Forget, "{plan}");
+    assert!(
+        plan.to_string().contains(
+            "    No object was ever confirmed for it, and nothing shows that the one at its address is this stack's. That one stays.\n"
+        ),
+        "{plan}"
+    );
+    let (_, saved) = block_on(world.engine().save(&Document::read(&empty).unwrap())).unwrap();
+    assert!(saved.effects().is_empty());
+    let done = world.deploy(&empty).unwrap();
+    assert_eq!(done.action("Data"), Some(Action::Forget));
+    assert_nothing_deleted(&world);
+    assert!(world.row("Data").is_none());
+    assert_eq!(world.cloud.get("target").unwrap().owner, None);
+}
+
+#[test]
+fn a_copy_with_this_resources_marks_needs_adopt_and_never_loops() {
+    let mut world = World::new();
+    let resized = document(json!([widget(
+        "Data",
+        json!({ "name": "target", "size": 2 })
+    )]));
+    world.deploy(&named("target")).unwrap();
+    let ours = world.cloud.get("target").unwrap();
+    world.cloud.replace_by_hand("target");
+    {
+        let mut cloud = world.cloud.state();
+        let copy = cloud.widgets.get_mut("target").unwrap();
+        copy.owner = ours.owner.clone();
+        copy.writer = ours.writer.clone();
+    }
+    world.cloud.clear_log();
+    for error in [
+        world.plan(&resized).map(drop).unwrap_err(),
+        world.deploy(&resized).map(drop).unwrap_err(),
+    ] {
+        assert_eq!(
+            error.to_string(),
+            "Data: its recorded object is gone and another is in its place: it already exists and has no ownership record in this state; deploy allowing adoption to take it over"
+        );
+    }
+    assert!(world.cloud.log().is_empty(), "{:?}", world.cloud.log());
+
+    world.options.adopt = true;
+    let plan = world.plan(&resized).unwrap();
+    assert!(plan.change("Data").unwrap().adopting, "{plan}");
+    world.deploy(&resized).unwrap();
+    world.options.adopt = false;
+    assert!(world.plan(&resized).unwrap().is_noop());
+    assert_eq!(world.cloud.get("target").unwrap().size, 2);
+}
+
+#[test]
+fn a_missing_object_that_comes_back_before_the_write_is_planned_again() {
+    let world = World::new();
+    let resized = document(json!([widget(
+        "Data",
+        json!({ "name": "target", "size": 2 })
+    )]));
+    world.deploy(&named("target")).unwrap();
+    let rows = world.rows("unit");
+    let ours = world.cloud.state().widgets.remove("target").unwrap();
+    let plan = world.plan(&resized).unwrap();
+    assert_eq!(
+        plan.change("Data").unwrap().action,
+        Action::Create,
+        "{plan}"
+    );
+    world.cloud.clear_log();
+
+    let back = Meanwhile(
+        |_: &Plan| {
+            world
+                .cloud
+                .state()
+                .widgets
+                .insert("target".to_owned(), ours.clone());
+        },
+        true,
+    );
+    let error = world.deploy_with(&resized, &back).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Conflict, "{error}");
+    assert_eq!(
+        error.to_string(),
+        "Data: the missing object reappeared. Plan again"
+    );
+    assert!(world.cloud.log().is_empty(), "{:?}", world.cloud.log());
+    assert_eq!(world.cloud.get("target").unwrap(), ours);
+    assert_eq!(world.rows("unit"), rows);
+    let plan = world.plan(&resized).unwrap();
+    assert_eq!(
+        plan.change("Data").unwrap().action,
+        Action::Update,
+        "{plan}"
+    );
+}
+
+#[test]
+fn an_object_that_cannot_be_made_again_says_whether_another_stands_in_its_place() {
+    for (replaced, protect) in [(false, false), (true, false), (false, true), (true, true)] {
+        let world = World::new();
+        world.cloud.state().irreplaceable = true;
+        let app = if protect {
+            protected("target")
+        } else {
+            named("target")
+        };
+        world.deploy(&app).unwrap();
+        if replaced {
+            world.cloud.replace_by_hand("target");
+        } else {
+            world.cloud.state().widgets.clear();
+        }
+        let occupied = if replaced {
+            ", and another object stands at its address"
+        } else {
+            ""
+        };
+        let open = match (protect, replaced) {
+            (false, _) => {
+                "Restore the original object or rotate to a new name before deploying".to_owned()
+            }
+            (true, true) => "Restore the original object. While Data is protected, a new name is not open to it. To leave it and forget Data, remove Data from the stage's state".to_owned(),
+            (true, false) => "Restore the original object. While Data is protected, a new name is not open to it. To forget Data, remove Data from the stage's state".to_owned(),
+        };
+        assert_eq!(
+            world.plan(&app).unwrap_err().to_string(),
+            format!("Data: Data disappeared{occupied}. {open}")
+        );
+        assert_eq!(
+            block_on(world.engine().repair("test", "unit"))
+                .unwrap_err()
+                .to_string(),
+            format!("Data disappeared{occupied}. {open}")
+        );
+    }
+}
+
+#[test]
+fn nothing_is_planned_against_a_recorded_object_that_is_gone() {
+    let mut world = World::new();
+    world.deploy(&named("target")).unwrap();
+    world.cloud.replace_by_hand("target");
+    world.options.adopt = true;
+    let resized = document(json!([widget(
+        "Data",
+        json!({ "name": "target", "size": 2 })
+    )]));
+    let plan = world.plan(&resized).unwrap();
+    assert!(plan.change("Data").unwrap().adopting, "{plan}");
+    let cloud = world.cloud.state();
+    assert!(
+        cloud.planned_with_prior.is_empty(),
+        "{:?}",
+        cloud.planned_with_prior
+    );
+}
+
+#[test]
+fn a_declaration_that_moves_away_from_a_replaced_object_is_made_at_its_new_address() {
+    for adopt in [false, true] {
+        let mut world = World::new();
+        world.deploy(&named("target")).unwrap();
+        world.cloud.replace_by_hand("target");
+        {
+            let mut cloud = world.cloud.state();
+            let held = cloud.widgets.get_mut("target").unwrap();
+            held.owner = Some("shop".into());
+            held.writer = Some("theirs".into());
+        }
+        let occupant = world.cloud.get("target").unwrap();
+        world.options.adopt = adopt;
+        let plan = world.plan(&named("elsewhere")).unwrap();
+        let change = plan.change("Data").unwrap();
+        assert_eq!(change.action, Action::Replace, "{plan}");
+        assert_eq!(
+            change.removals[0].disposition,
+            Disposition::Forget,
+            "{plan}"
+        );
+        world.deploy(&named("elsewhere")).unwrap();
+        assert!(world.cloud.get("elsewhere").is_some());
+        assert_eq!(world.cloud.get("target"), Some(occupant));
+        assert!(world.plan(&named("elsewhere")).unwrap().is_noop());
+    }
+}
+
+#[test]
+fn a_resource_that_cannot_be_made_again_rotates_to_a_new_name_when_its_object_is_gone() {
+    for replaced in [false, true] {
+        let world = World::new();
+        world.cloud.state().irreplaceable = true;
+        world.deploy(&named("target")).unwrap();
+        if replaced {
+            world.cloud.replace_by_hand("target");
+        } else {
+            world.cloud.state().widgets.clear();
+        }
+        assert!(world.plan(&named("target")).is_err());
+        let plan = world.plan(&named("rotated")).unwrap();
+        assert_eq!(
+            plan.change("Data").unwrap().action,
+            Action::Replace,
+            "{plan}"
+        );
+        world.deploy(&named("rotated")).unwrap();
+        assert!(world.cloud.get("rotated").is_some());
+        assert!(world.plan(&named("rotated")).unwrap().is_noop());
+    }
+}
+
+#[test]
+fn a_delete_first_replacement_over_a_replaced_object_is_made_in_place() {
+    let mut world = World::new();
+    world.cloud.state().delete_first = true;
+    let declared = |region: &str| {
+        document(json!([widget(
+            "Data",
+            json!({ "name": "target", "region": region })
+        )]))
+    };
+    world.deploy(&declared("eu")).unwrap();
+    world.cloud.replace_by_hand("target");
+    let error = world.plan(&declared("west")).unwrap_err().to_string();
+    assert!(
+        error.contains("its recorded object is gone and another is in its place")
+            && error.contains("adoption to take it over"),
+        "{error}"
+    );
+    world.options.adopt = true;
+    let plan = world.plan(&declared("west")).unwrap();
+    let change = plan.change("Data").unwrap();
+    assert_eq!(change.action, Action::Create, "{plan}");
+    assert!(change.adopting, "{plan}");
+    world.deploy(&declared("west")).unwrap();
+    assert_eq!(world.cloud.get("target").unwrap().region, "west");
+    world.options.adopt = false;
+    assert!(world.plan(&declared("west")).unwrap().is_noop());
+}
+
+#[test]
+fn a_replaced_older_generation_is_forgotten_during_a_replacement_and_a_cleanup() {
+    for leftover in [false, true] {
+        let world = World::new();
+        world.deploy(&named("one")).unwrap();
+        if leftover {
+            world.cloud.state().refuse_delete = true;
+            assert!(world.deploy(&named("two")).is_err());
+            assert_eq!(world.row("Data").unwrap().retired().len(), 1);
+            world.cloud.state().refuse_delete = false;
+        }
+        world.cloud.replace_by_hand("one");
+        let occupant = world.cloud.get("one").unwrap();
+        world.cloud.clear_log();
+        let plan = world.plan(&named("two")).unwrap();
+        let change = plan.change("Data").unwrap();
+        let removal = change
+            .removals
+            .iter()
+            .find(|r| r.target.as_deref() == Some("one"));
+        assert_eq!(removal.unwrap().disposition, Disposition::Forget, "{plan}");
+        assert!(
+            plan.to_string()
+                .contains(&format!("    forget \"one\"\n    {OCCUPANT_STAYS}\n")),
+            "{plan}"
+        );
+        world.deploy(&named("two")).unwrap();
+        assert_nothing_deleted(&world);
+        assert!(world.row("Data").unwrap().retired().is_empty());
+        assert_eq!(world.cloud.get("one"), Some(occupant));
+        assert!(world.plan(&named("two")).unwrap().is_noop());
+    }
+}
+
+#[test]
+fn a_replaced_object_under_an_interrupted_update_or_removal() {
+    let resized = document(json!([widget(
+        "Data",
+        json!({ "name": "target", "size": 2 })
+    )]));
+    for step in ["update", "delete"] {
+        let world = World::new();
+        world.deploy(&named("target")).unwrap();
+        let mut pending = json!(world.row("Data").unwrap());
+        pending["status"] = json!({ "pending": step });
+        block_on(
+            block_on(world.state.lock("test", "unit"))
+                .unwrap()
+                .put(&serde_json::from_value(pending).unwrap()),
+        )
+        .unwrap();
+        world.cloud.replace_by_hand("target");
+        let occupant = world.cloud.get("target").unwrap();
+        world.cloud.clear_log();
+        let error = world.deploy(&resized).unwrap_err().to_string();
+        assert!(
+            error.contains("its recorded object is gone and another is in its place")
+                && error.contains("adoption"),
+            "{step}: {error}"
+        );
+        assert!(
+            world.cloud.log().is_empty(),
+            "{step}: {:?}",
+            world.cloud.log()
+        );
+        let done = world.deploy(&document(json!([]))).unwrap();
+        assert_eq!(done.action("Data"), Some(Action::Forget), "{step}");
+        assert_nothing_deleted(&world);
+        assert!(world.row("Data").is_none());
+        assert_eq!(world.cloud.get("target"), Some(occupant));
+    }
+}
+
+#[test]
+fn a_deletion_whose_object_is_replaced_while_the_run_deletes_refuses_and_deletes_nothing_of_it() {
+    let mut world = World::new();
+    world.options.concurrency = 1;
+    let both = document(json!([
+        widget("Alpha", json!({ "name": "alpha" })),
+        widget("Beta", json!({ "name": "beta" })),
+    ]));
+    world.deploy(&both).unwrap();
+    world.cloud.state().replace_while_deleting = Some(("Alpha".into(), "beta".into()));
+    let error = world.deploy(&document(json!([]))).unwrap_err().to_string();
+    assert!(
+        error.contains(
+            "Beta: its recorded object was replaced after the plan was made, so nothing is deleted. Plan again to forget it"
+        ),
+        "{error}"
+    );
+    assert!(world.cloud.get("beta").is_some());
+    assert!(world.row("Beta").is_some());
+}
+
+#[test]
+fn drift_reports_a_replaced_object_as_replaced() {
+    let world = World::new();
+    world.deploy(&named("target")).unwrap();
+    world.cloud.replace_by_hand("target");
+    let report = block_on(world.engine().drift("test", "unit")).unwrap();
+    assert_eq!(report.resources["Data"], Drift::Replaced);
+    assert_eq!(report.exit_code(), 2);
+
+    let world = World::new();
+    world.deploy(&named("target")).unwrap();
+    world.cloud.insert_foreign("target");
+    let report = block_on(world.engine().drift("test", "unit")).unwrap();
+    assert_eq!(report.resources["Data"], Drift::Unowned);
+}
+
+#[test]
+fn a_saved_removal_reviewed_before_a_replacement_is_refused_and_a_new_one_forgets() {
+    let world = World::new();
+    world.deploy(&named("target")).unwrap();
+    let empty = Document::read(&document(json!([]))).unwrap();
+    let (_, stale) = block_on(world.engine().save(&empty)).unwrap();
+    world.cloud.replace_by_hand("target");
+    let occupant = world.cloud.get("target").unwrap();
+    world.cloud.clear_log();
+
+    let error = block_on(world.engine().apply_saved(&stale, stale.digest(), false))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("Plan again"), "{error}");
+    assert!(world.row("Data").is_some());
+
+    let (plan, saved) = block_on(world.engine().save(&empty)).unwrap();
+    assert_eq!(plan.change("Data").unwrap().action, Action::Forget);
+    assert!(saved.effects().is_empty());
+    let (_, receipt) = block_on(world.engine().apply_saved(&saved, saved.digest(), false)).unwrap();
+    saved.verify_receipt(&receipt).unwrap();
+    assert!(receipt.effects.is_empty());
+    assert!(world.row("Data").is_none());
+    assert_eq!(world.cloud.get("target"), Some(occupant));
+    assert!(world.cloud.log().is_empty(), "{:?}", world.cloud.log());
+}
+
+#[test]
+fn a_resumed_saved_plan_never_forgets_what_its_review_showed_deleted() {
+    let world = World::new();
+    world
+        .deploy(&document(json!([widget("Old", json!({ "name": "old" }))])))
+        .unwrap();
+    let next = Document::read(&document(json!([widget("New", json!({ "name": "new" }))]))).unwrap();
+    let (_, saved) = block_on(world.engine().save(&next)).unwrap();
+    world.cloud.state().refuse_delete = true;
+    assert!(block_on(world.engine().apply_saved(&saved, saved.digest(), false)).is_err());
+    assert!(world.cloud.get("new").is_some() && world.cloud.get("old").is_some());
+    world.cloud.state().refuse_delete = false;
+    world.cloud.replace_by_hand("old");
+    let occupant = world.cloud.get("old").unwrap();
+    world.cloud.clear_log();
+    let error = block_on(world.engine().apply_saved(&saved, saved.digest(), false))
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        error,
+        "Old: its recorded object was replaced after the plan was made. Plan again"
+    );
+    assert!(world.row("Old").is_some());
+    assert_eq!(world.cloud.get("old"), Some(occupant));
+    assert!(world.cloud.log().is_empty(), "{:?}", world.cloud.log());
+}
+
+#[test]
+fn a_removal_approved_before_a_replacement_stops_and_deletes_nothing() {
+    let world = World::new();
+    world.deploy(&named("target")).unwrap();
+    let replace = Meanwhile(
+        |_: &Plan| {
+            world.cloud.replace_by_hand("target");
+            world.cloud.clear_log();
+        },
+        false,
+    );
+    let error = world
+        .deploy_with(&document(json!([])), &replace)
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        error,
+        "Data: its recorded object was replaced after the plan was made. Plan again"
+    );
+    assert_nothing_deleted(&world);
+    assert!(world.row("Data").is_some());
 }
 
 fn taken(world: &World, amend: bool) -> Meanwhile<impl Fn(&Plan) + Send + Sync + '_> {

@@ -11,6 +11,7 @@ use spelter::{
 
 use super::Cloudflare;
 use super::api::Api;
+use super::worker::{Whose, whose};
 use crate::ai::{SearchInstance, SearchInstanceAttrs};
 use crate::d1::{Database, DatabaseAttrs};
 use crate::kv::{Namespace, NamespaceAttrs};
@@ -65,11 +66,9 @@ pub(crate) trait Remote: Resource {
 
     fn same(found: &PublicAttrs<Self>, recorded: &PublicAttrs<Self>) -> bool;
 
-    fn identifies(_recorded: &PublicAttrs<Self>) -> bool {
+    fn identifies(_attrs: &PublicAttrs<Self>) -> bool {
         true
     }
-
-    fn identity(attrs: &PublicAttrs<Self>) -> String;
 
     fn parent(
         _: &Api,
@@ -77,6 +76,18 @@ pub(crate) trait Remote: Resource {
         _: &Self::Props,
         _: &PublicAttrs<Self>,
     ) -> impl Future<Output = Result<Option<Parent>>> + Send {
+        async { Ok(None) }
+    }
+
+    /// Whom the object found is held by when it is never to be taken, in
+    /// words that finish "it is held by ...".
+    fn holder(
+        _: &Api,
+        _: &str,
+        _: Identity<'_>,
+        _: &Self::Props,
+        _: &PublicAttrs<Self>,
+    ) -> impl Future<Output = Result<Option<String>>> + Send {
         async { Ok(None) }
     }
 
@@ -180,11 +191,7 @@ impl Cloudflare {
         found: &PublicAttrs<R>,
         recorded: Option<&PublicAttrs<R>>,
     ) -> Result<Evidence> {
-        let recorded = match recorded {
-            Some(recorded) if R::same(found, recorded) => AsRecorded::Same,
-            Some(recorded) if R::identifies(recorded) => AsRecorded::Different,
-            _ => AsRecorded::Unknown,
-        };
+        let recorded = as_recorded::<R>(found, recorded);
         Ok(Evidence {
             recorded,
             named_for_instance: R::generated(props)
@@ -192,6 +199,10 @@ impl Cloudflare {
             parent: match recorded {
                 AsRecorded::Same => None,
                 _ => R::parent(api, account, props, found).await?,
+            },
+            never_taken: match recorded {
+                AsRecorded::Same => None,
+                _ => R::holder(api, account, identity, props, found).await?,
             },
             ..Evidence::default()
         })
@@ -258,7 +269,7 @@ impl Cloudflare {
                             R::TYPE
                         ))
                     } else {
-                        replaced::<R>(&found, request.attrs)
+                        changed::<R>(&found, request.attrs)
                             .unwrap_or_else(|| not_ours::<R>(R::found_name(&found)))
                     });
                 }
@@ -290,7 +301,7 @@ impl Cloudflare {
         let parent = fresh.parent.as_ref();
         let declared = parent.map(|parent| R::declares(request.props, parent));
         if !request.may_write_under(&fresh, declared) {
-            return Err(replaced::<R>(&found, request.attrs).unwrap_or_else(|| {
+            return Err(changed::<R>(&found, request.attrs).unwrap_or_else(|| {
                 Error::conflict(format!(
                     "refusing to delete {}: nothing shows that this stack created it. Deploy with --adopt to take it over first, or delete it by hand",
                     R::found_name(&found)
@@ -301,15 +312,33 @@ impl Cloudflare {
     }
 }
 
-fn replaced<R: Remote>(found: &PublicAttrs<R>, recorded: Option<&PublicAttrs<R>>) -> Option<Error> {
-    let recorded = recorded.filter(|recorded| R::identifies(recorded))?;
+fn as_recorded<R: Remote>(found: &PublicAttrs<R>, recorded: Option<&PublicAttrs<R>>) -> AsRecorded {
+    match recorded {
+        Some(recorded) if R::same(found, recorded) => AsRecorded::Same,
+        Some(recorded) if R::identifies(recorded) && R::identifies(found) => AsRecorded::Different,
+        _ => AsRecorded::Unknown,
+    }
+}
+
+async fn worker_owner(api: &Api, account: &str, script: &str) -> Result<spelter::Mark> {
+    let path = format!("/accounts/{account}/workers/workers/{script}");
+    let worker: Value = match api.get(&path).await {
+        Ok(worker) => worker,
+        Err(error) if error.kind() == spelter::ErrorKind::NotFound => Value::Null,
+        Err(error) => return Err(error),
+    };
+    let tags = worker["tags"].as_array().into_iter().flatten();
+    Ok(super::owner_mark(tags.filter_map(Value::as_str)))
+}
+
+fn changed<R: Remote>(found: &PublicAttrs<R>, recorded: Option<&PublicAttrs<R>>) -> Option<Error> {
+    let recorded = recorded?;
     let name = R::found_name(found);
-    (name == R::found_name(recorded)).then(|| {
+    let replaced = as_recorded::<R>(found, Some(recorded)) == AsRecorded::Different;
+    (replaced && name == R::found_name(recorded)).then(|| {
         Error::conflict(format!(
-            "{} {name} is not the one this stack created: Cloudflare reports {}, and this stack recorded {}. This stack's was deleted and another made under its name, so Spelter changes and deletes nothing of it. Delete it by hand if it should go; to keep it and stop managing it, declare the resource as kept on removal and deploy, then remove it, or take it over with --adopt",
-            R::TYPE,
-            R::identity(found),
-            R::identity(recorded)
+            "{} {name} changed since it was planned. Plan again",
+            R::TYPE
         ))
     })
 }
@@ -366,10 +395,6 @@ impl Remote for Namespace {
 
     fn same(found: &NamespaceAttrs, recorded: &NamespaceAttrs) -> bool {
         found.id == recorded.id
-    }
-
-    fn identity(attrs: &NamespaceAttrs) -> String {
-        format!("ID {}", attrs.id)
     }
 
     /// A namespace [keeps its ID](https://developers.cloudflare.com/api/kv/namespaces/methods/update/) when its title changes.
@@ -505,12 +530,8 @@ impl<T: 'static> Remote for Queue<T> {
         found.id.is_some() && found.id == recorded.id
     }
 
-    fn identifies(recorded: &QueueAttrs) -> bool {
-        recorded.id.is_some()
-    }
-
-    fn identity(attrs: &QueueAttrs) -> String {
-        format!("ID {}", attrs.id.as_deref().unwrap_or("unknown"))
+    fn identifies(attrs: &QueueAttrs) -> bool {
+        attrs.id.is_some()
     }
 
     async fn find(
@@ -635,15 +656,8 @@ impl Remote for Bucket {
             && (recorded.created.is_none() || found.created == recorded.created)
     }
 
-    fn identifies(recorded: &BucketAttrs) -> bool {
-        recorded.created.is_some()
-    }
-
-    fn identity(attrs: &BucketAttrs) -> String {
-        format!(
-            "created {}",
-            attrs.created.as_deref().unwrap_or("at an unknown time")
-        )
+    fn identifies(attrs: &BucketAttrs) -> bool {
+        attrs.created.is_some()
     }
 
     /// The list of buckets comes in pages a [cursor](https://developers.cloudflare.com/api/r2/buckets/methods/list/) continues.
@@ -779,10 +793,6 @@ impl Remote for Database {
 
     fn same(found: &DatabaseAttrs, recorded: &DatabaseAttrs) -> bool {
         found.id == recorded.id
-    }
-
-    fn identity(attrs: &DatabaseAttrs) -> String {
-        format!("ID {}", attrs.id)
     }
 
     async fn find(
@@ -922,15 +932,8 @@ impl Remote for Index {
             && (recorded.created.is_none() || found.created == recorded.created)
     }
 
-    fn identifies(recorded: &IndexAttrs) -> bool {
-        recorded.created.is_some()
-    }
-
-    fn identity(attrs: &IndexAttrs) -> String {
-        format!(
-            "created {}",
-            attrs.created.as_deref().unwrap_or("at an unknown time")
-        )
+    fn identifies(attrs: &IndexAttrs) -> bool {
+        attrs.created.is_some()
     }
 
     async fn find(
@@ -1141,10 +1144,6 @@ impl Remote for Domain {
         found.id == recorded.id
     }
 
-    fn identity(attrs: &DomainAttrs) -> String {
-        format!("ID {}", attrs.id)
-    }
-
     async fn parent(
         api: &Api,
         account: &str,
@@ -1154,18 +1153,29 @@ impl Remote for Domain {
         if found.worker != props.worker {
             return Ok(None);
         }
-        let path = format!("/accounts/{account}/workers/workers/{}", found.worker);
-        let worker: Value = match api.get(&path).await {
-            Ok(worker) => worker,
-            Err(error) if error.kind() == spelter::ErrorKind::NotFound => Value::Null,
-            Err(error) => return Err(error),
-        };
-        let tags = worker["tags"].as_array().into_iter().flatten();
         Ok(Some(Parent {
             kind: crate::worker::TYPE.to_owned(),
             address: format!("{account}/workers/{}", found.worker),
-            mark: super::owner_mark(tags.filter_map(Value::as_str)),
+            mark: worker_owner(api, account, &found.worker).await?,
         }))
+    }
+
+    /// A domain that routes to a Worker Spelter made for another stack or
+    /// stage is that Worker's owner's. One that routes to another Worker
+    /// of this stack and stage, or to one Spelter did not make, is judged
+    /// as any other object found.
+    async fn holder(
+        api: &Api,
+        account: &str,
+        identity: Identity<'_>,
+        props: &Self::Props,
+        found: &DomainAttrs,
+    ) -> Result<Option<String>> {
+        if found.worker == props.worker {
+            return Ok(None);
+        }
+        let held = whose(api, account, &found.worker, identity).await? == Whose::Spelter;
+        Ok(held.then(|| format!("the owner of Worker {}", found.worker)))
     }
 
     fn declares(props: &Self::Props, parent: &Parent) -> bool {
@@ -1303,4 +1313,34 @@ pub(crate) async fn find_secret(
             };
             Found::new(attrs, Evidence::default())
         }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_identity_differs_only_where_both_sides_have_one() {
+        let bucket = |created: Option<&str>| -> crate::r2::BucketAttrs {
+            serde_json::from_value(serde_json::json!({"name": "files", "created": created}))
+                .unwrap()
+        };
+        let index = |created: Option<&str>| -> crate::vectorize::IndexAttrs {
+            serde_json::from_value(serde_json::json!({"name": "docs", "created": created})).unwrap()
+        };
+        let made = Some("2026-12-20T10:00:00Z");
+        let again = Some("2026-12-21T10:00:00Z");
+        let compare = |found, recorded| {
+            as_recorded::<crate::r2::Bucket>(&bucket(found), Some(&bucket(recorded)))
+        };
+        assert_eq!(compare(made, made), AsRecorded::Same);
+        assert_eq!(compare(again, made), AsRecorded::Different);
+        assert_eq!(compare(None, made), AsRecorded::Unknown);
+        assert_eq!(compare(made, None), AsRecorded::Same);
+        let compare = |found, recorded| {
+            as_recorded::<crate::vectorize::Index>(&index(found), Some(&index(recorded)))
+        };
+        assert_eq!(compare(again, made), AsRecorded::Different);
+        assert_eq!(compare(None, made), AsRecorded::Unknown);
+    }
 }

@@ -622,6 +622,110 @@ mod consumers {
     }
 
     #[tokio::test]
+    async fn a_consumer_update_whose_consumer_is_gone_plans_again() {
+        let (server, account) = simulator::account().await;
+        let state = MemoryState::new();
+        let deployed = prebuilt(
+            app(&server, &state, |cx| {
+                cx.add(Worker::new("Api").handler(jobs));
+            })
+            .deploy(&Options::stage("prod")),
+        )
+        .await
+        .unwrap();
+        let attrs: queues::ConsumerAttrs =
+            serde_json::from_value(deployed.resources["ApiJobsConsumer"].clone()).unwrap();
+        let props = |retries: Option<u32>| -> queues::ConsumerProps {
+            serde_json::from_value(serde_json::json!({
+                "queue": attrs.queue, "script": attrs.script, "max_retries": retries
+            }))
+            .unwrap()
+        };
+        let (previous, next) = (props(None), props(Some(5)));
+        account.lock().unwrap().consumers.clear();
+        let before = account.lock().unwrap().writes.len();
+        let (given, sealed) = (Default::default(), Default::default());
+        let error = Cloudflare::mock(server.uri())
+            .account(ACCOUNT)
+            .consumer_apply(spelter::Apply {
+                adopting: false,
+                protected: false,
+                identity: spelter::Identity {
+                    stack: "web",
+                    stage: "prod",
+                    id: "ApiJobsConsumer",
+                    instance: "original",
+                    naming_id: None,
+                },
+                props: &next,
+                secrets: &(),
+                given: &given,
+                prior: Some(spelter::Prior {
+                    props: &previous,
+                    attrs: &attrs,
+                    given: &sealed,
+                }),
+                attrs: Some(&attrs),
+                expected: None,
+                changes: &spelter::Changes::default(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), spelter::ErrorKind::NotFound);
+        assert!(error.to_string().ends_with("Plan again"), "{error}");
+        let account = account.lock().unwrap();
+        assert!(account.consumers.is_empty());
+        assert_eq!(account.writes.len(), before);
+    }
+
+    #[tokio::test]
+    async fn a_consumer_deletion_racing_a_replacement_refuses_and_deletes_nothing() {
+        let (server, account) = simulator::account().await;
+        let deployed = prebuilt(
+            app(&server, &MemoryState::new(), |cx| {
+                cx.add(Worker::new("Api").handler(jobs));
+            })
+            .deploy(&Options::stage("prod")),
+        )
+        .await
+        .unwrap();
+        let attrs: queues::ConsumerAttrs =
+            serde_json::from_value(deployed.resources["ApiJobsConsumer"].clone()).unwrap();
+        let props: queues::ConsumerProps = serde_json::from_value(serde_json::json!({
+            "queue": attrs.queue, "script": attrs.script
+        }))
+        .unwrap();
+        let before = replace_consumer(&account);
+        let error = Cloudflare::mock(server.uri())
+            .account(ACCOUNT)
+            .consumer_delete(spelter::Delete {
+                reason: spelter::DeleteReason::Removed,
+                identity: spelter::Identity {
+                    stack: "web",
+                    stage: "prod",
+                    id: "ApiJobsConsumer",
+                    instance: "original",
+                    naming_id: None,
+                },
+                props: &props,
+                attrs: Some(&attrs),
+                expected: None,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "the queue {} delivers through another consumer than the one planned. Plan again",
+                attrs.queue
+            )
+        );
+        let account = account.lock().unwrap();
+        assert_eq!(account.consumers.values().next().unwrap().id, "replacement");
+        assert_eq!(account.writes.len(), before);
+    }
+
+    #[tokio::test]
     async fn a_destroy_leaves_the_replacement_consumer_alone() {
         let (server, account) = simulator::account().await;
         let state = MemoryState::new();
@@ -782,6 +886,280 @@ mod consumers {
             assert!(!error.contains("--adopt"), "{error}");
         }
         assert_eq!(account.lock().unwrap().writes.len(), before);
+    }
+
+    #[tokio::test]
+    async fn a_consumer_put_in_place_for_another_worker_of_the_stack_is_never_taken() {
+        let (server, account) = simulator::account().await;
+        let state = MemoryState::new();
+        let mut options = Options::stage("prod");
+        let deploy = |retries: u32| {
+            app(&server, &state, move |cx| {
+                cx.add(Worker::new("Api").handler(jobs).max_retries(retries));
+                cx.add(Worker::new("Other").handler(serve));
+            })
+        };
+        prebuilt(deploy(3).deploy(&options)).await.unwrap();
+        let before = {
+            let mut account = account.lock().unwrap();
+            let other = account
+                .scripts
+                .keys()
+                .find(|script| script.contains("-other-"))
+                .unwrap()
+                .clone();
+            let consumer = account.consumers.values_mut().next().unwrap();
+            consumer.id = "replacement".into();
+            consumer.script = other;
+            account.writes.len()
+        };
+        for adopt in [false, true] {
+            options.adopt = adopt;
+            let error = prebuilt(deploy(5).plan(&options))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.starts_with("ApiJobsConsumer: its recorded object is gone and another is in its place: it already exists and is held by Other, a Worker of this stack.")
+                    && error.contains("`.renamed_from(\"Other\")`")
+                    && error.contains("`.consumer_renamed_from(\"Other\")`")
+                    && error.ends_with("even when asked to adopt"),
+                "{error}"
+            );
+            assert!(prebuilt(deploy(5).deploy(&options)).await.is_err());
+        }
+        assert_eq!(account.lock().unwrap().writes.len(), before);
+        options.adopt = false;
+        let removal = prebuilt(
+            app(&server, &state, |cx| {
+                cx.add(Worker::new("Other").handler(serve));
+            })
+            .plan(&options),
+        )
+        .await
+        .unwrap();
+        let change = removal.change("ApiJobsConsumer").unwrap();
+        assert_eq!(change.action, Action::Forget, "{removal}");
+    }
+
+    /// Where a consumer put in place by hand delivers.
+    #[derive(Clone, Copy, Debug)]
+    enum Elsewhere {
+        AnotherStack,
+        AnotherStage,
+        ByHand,
+        NoWorker,
+    }
+
+    /// Deploys `Api` with a handler for Jobs, then puts a new consumer in
+    /// place for Jobs that delivers to the Worker `elsewhere` names, and
+    /// gives that Worker's script. Without `recorded`, state forgets the
+    /// consumer it made.
+    async fn delivered_elsewhere(
+        server: &wiremock::MockServer,
+        account: &std::sync::Mutex<simulator::Account>,
+        state: &MemoryState,
+        (elsewhere, recorded): (Elsewhere, bool),
+    ) -> String {
+        let prod = Options::stage("prod");
+        prebuilt(
+            app(server, state, |cx| {
+                cx.add(Worker::new("Api").handler(jobs));
+            })
+            .deploy(&prod),
+        )
+        .await
+        .unwrap();
+        let made = |prefix: &str| {
+            let account = account.lock().unwrap();
+            let mut scripts = account.scripts.keys().filter(|s| s.starts_with(prefix));
+            scripts.next().unwrap().clone()
+        };
+        let script = match elsewhere {
+            Elsewhere::AnotherStack => {
+                let shop = Stack::new("shop")
+                    .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+                    .state(MemoryState::new())
+                    .program(|cx| async move {
+                        cx.add(Worker::new("Theirs").handler(serve));
+                        Ok(())
+                    });
+                prebuilt(shop.deploy(&prod)).await.unwrap();
+                made("shop-theirs-prod-")
+            }
+            Elsewhere::AnotherStage => {
+                let dev = app(server, &MemoryState::new(), |cx| {
+                    cx.add(Worker::new("Other").handler(serve));
+                });
+                prebuilt(dev.deploy(&Options::stage("dev"))).await.unwrap();
+                made("web-other-dev-")
+            }
+            Elsewhere::ByHand => {
+                account.lock().unwrap().scripts.insert(
+                    "by-hand".into(),
+                    simulator::Script {
+                        metadata: serde_json::json!({"tags": [], "bindings": []}),
+                        ..simulator::Script::default()
+                    },
+                );
+                "by-hand".into()
+            }
+            Elsewhere::NoWorker => "no-worker".into(),
+        };
+        {
+            let mut account = account.lock().unwrap();
+            let consumer = account.consumers.values_mut().next().unwrap();
+            consumer.id = "replacement".into();
+            consumer.script = script.clone();
+        }
+        if !recorded {
+            prebuilt(consuming(server, state).forget_state(&prod, "ApiJobsConsumer"))
+                .await
+                .unwrap();
+        }
+        script
+    }
+
+    fn consuming(server: &wiremock::MockServer, state: &MemoryState) -> spelter::App {
+        app(server, state, |cx| {
+            cx.add(Worker::new("Api").handler(jobs).max_retries(5));
+        })
+    }
+
+    #[tokio::test]
+    async fn a_consumer_of_a_worker_spelter_made_elsewhere_is_never_taken() {
+        for elsewhere in [Elsewhere::AnotherStack, Elsewhere::AnotherStage] {
+            for recorded in [true, false] {
+                let (server, account) = simulator::account().await;
+                let state = MemoryState::new();
+                let script =
+                    delivered_elsewhere(&server, &account, &state, (elsewhere, recorded)).await;
+                let before = account.lock().unwrap().writes.len();
+                for adopt in [true, false] {
+                    let mut options = Options::stage("prod");
+                    options.adopt = adopt;
+                    let app = consuming(&server, &state);
+                    let gone = if recorded {
+                        "its recorded object is gone and another is in its place: "
+                    } else {
+                        ""
+                    };
+                    let expected = format!(
+                        "ApiJobsConsumer: {gone}it already exists and is held by the owner of Worker {script}, and Spelter takes nothing from that holder, even when asked to adopt"
+                    );
+                    let planned = prebuilt(app.plan(&options)).await;
+                    let refused = planned.err().map(|error| error.to_string());
+                    assert_eq!(
+                        refused.as_deref(),
+                        Some(expected.as_str()),
+                        "{elsewhere:?}, recorded {recorded}, adopt {adopt}"
+                    );
+                    let deployed = prebuilt(app.deploy(&options)).await;
+                    let refused = deployed.err().map(|error| error.to_string());
+                    assert_eq!(
+                        refused.as_deref(),
+                        Some(expected.as_str()),
+                        "{elsewhere:?}, recorded {recorded}, adopt {adopt}"
+                    );
+                }
+                let account = account.lock().unwrap();
+                assert_eq!(account.writes.len(), before, "{elsewhere:?}");
+                let consumer = account.consumers.values().next().unwrap();
+                assert_eq!(consumer.id, "replacement");
+                assert_eq!(consumer.script, script);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_write_that_meets_a_consumer_of_another_owners_worker_does_not_offer_adoption() {
+        let (server, account) = simulator::account().await;
+        let state = MemoryState::new();
+        let elsewhere = (Elsewhere::AnotherStack, false);
+        let theirs = delivered_elsewhere(&server, &account, &state, elsewhere).await;
+        let (queue, script) = {
+            let account = account.lock().unwrap();
+            let queue = account.queues.values().next().unwrap().name.clone();
+            let mut scripts = account.scripts.keys();
+            let api = scripts.find(|s| s.starts_with("web-api-prod-")).unwrap();
+            (queue, api.clone())
+        };
+        let props: queues::ConsumerProps =
+            serde_json::from_value(serde_json::json!({"queue": queue, "script": script})).unwrap();
+        let before = account.lock().unwrap().writes.len();
+        let given = Default::default();
+        for adopting in [false, true] {
+            let error = Cloudflare::mock(server.uri())
+                .account(ACCOUNT)
+                .consumer_apply(spelter::Apply {
+                    adopting,
+                    protected: false,
+                    identity: spelter::Identity {
+                        stack: "web",
+                        stage: "prod",
+                        id: "ApiJobsConsumer",
+                        instance: "next",
+                        naming_id: None,
+                    },
+                    props: &props,
+                    secrets: &(),
+                    given: &given,
+                    prior: None,
+                    attrs: None,
+                    expected: None,
+                    changes: &spelter::Changes::default(),
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "the consumer of the queue {queue} is held by the owner of Worker {theirs}, and Spelter takes nothing from that holder, even when asked to adopt"
+                )
+            );
+        }
+        let account = account.lock().unwrap();
+        assert_eq!(account.writes.len(), before);
+        assert_eq!(account.consumers.values().next().unwrap().script, theirs);
+    }
+
+    #[tokio::test]
+    async fn a_consumer_of_a_worker_spelter_did_not_make_is_taken_only_with_adopt() {
+        for elsewhere in [Elsewhere::ByHand, Elsewhere::NoWorker] {
+            for recorded in [true, false] {
+                let (server, account) = simulator::account().await;
+                let state = MemoryState::new();
+                delivered_elsewhere(&server, &account, &state, (elsewhere, recorded)).await;
+                let before = account.lock().unwrap().writes.len();
+                let app = consuming(&server, &state);
+                let error = prebuilt(app.deploy(&Options::stage("prod")))
+                    .await
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    error.starts_with("ApiJobsConsumer: ")
+                        && error.contains(
+                            "it already exists and has no ownership record in this state;"
+                        )
+                        && error.ends_with(
+                            "Only use cargo spelter deploy --adopt for an unmanaged object"
+                        ),
+                    "{elsewhere:?}, recorded {recorded}: {error}"
+                );
+                assert_eq!(account.lock().unwrap().writes.len(), before);
+                let mut options = Options::stage("prod");
+                options.adopt = true;
+                prebuilt(app.deploy(&options)).await.unwrap();
+                let account = account.lock().unwrap();
+                let consumer = account.consumers.values().next().unwrap();
+                assert_eq!(consumer.id, "replacement", "{elsewhere:?}");
+                assert!(
+                    consumer.script.starts_with("web-api-prod-"),
+                    "{elsewhere:?}, recorded {recorded}: {}",
+                    consumer.script
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -1074,6 +1452,198 @@ mod consumers {
     }
 
     #[tokio::test]
+    async fn a_domain_routed_to_another_stacks_worker_is_never_taken() {
+        let (server, account) = simulator::account().await;
+        account
+            .lock()
+            .unwrap()
+            .zones
+            .insert("z".repeat(32), "example.com".into());
+        let options = Options::stage("prod");
+        prebuilt(
+            app(&server, &MemoryState::new(), |cx| {
+                cx.add(
+                    Worker::new("Site")
+                        .handler(super::serve)
+                        .domain("example.com"),
+                );
+            })
+            .deploy(&options),
+        )
+        .await
+        .unwrap();
+        let before = account.lock().unwrap().writes.len();
+        let other = Stack::new("other")
+            .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+            .state(MemoryState::new())
+            .program(|cx| async move {
+                cx.add(
+                    Worker::new("Mine")
+                        .handler(super::serve)
+                        .domain("example.com"),
+                );
+                Ok(())
+            });
+        let mut adopting = options.clone();
+        adopting.adopt = true;
+        for options in [&options, &adopting] {
+            let error = prebuilt(other.plan(options)).await.unwrap_err().to_string();
+            assert!(
+                error.contains(
+                    "MineDomain: it already exists and is held by the owner of Worker web-site-"
+                ) && error.contains("even when asked to adopt"),
+                "{error}"
+            );
+        }
+        assert_eq!(account.lock().unwrap().writes.len(), before);
+    }
+
+    fn with_zone(account: &std::sync::Mutex<simulator::Account>) {
+        account
+            .lock()
+            .unwrap()
+            .zones
+            .insert("z".repeat(32), "example.com".into());
+    }
+
+    fn routed_to(account: &std::sync::Mutex<simulator::Account>) -> String {
+        let account = account.lock().unwrap();
+        let mut domains = account.domains.values();
+        let (hostname, script, _) = domains.next().unwrap();
+        assert_eq!(hostname, "example.com");
+        assert!(domains.next().is_none());
+        script.clone()
+    }
+
+    #[tokio::test]
+    async fn a_kept_domain_moves_to_another_worker_of_the_stack_with_adopt() {
+        let (server, account) = simulator::account().await;
+        with_zone(&account);
+        let state = MemoryState::new();
+        let program = |step: u8| {
+            app(&server, &state, move |cx| {
+                let cx = cx.with_removal_policy(spelter::RemovalPolicy::Retain);
+                let a = Worker::new("A").handler(super::serve);
+                let b = Worker::new("B").handler(super::serve);
+                match step {
+                    0 => cx.add(a.domain("example.com")),
+                    1 => {
+                        cx.add(a);
+                        cx.add(b)
+                    }
+                    _ => cx.add(b.domain("example.com")),
+                };
+            })
+        };
+        let options = Options::stage("prod");
+        prebuilt(program(0).deploy(&options)).await.unwrap();
+        prebuilt(program(1).deploy(&options)).await.unwrap();
+        let kept = routed_to(&account);
+        assert!(kept.starts_with("web-a-prod-"), "{kept}");
+
+        let before = account.lock().unwrap().writes.len();
+        let error = prebuilt(program(2).deploy(&options))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with(
+                "BDomain: it already exists and has no ownership record in this state;"
+            ) && !error.contains("held by"),
+            "{error}"
+        );
+        assert_eq!(account.lock().unwrap().writes.len(), before);
+
+        let mut adopting = options.clone();
+        adopting.adopt = true;
+        let moved = prebuilt(program(2).deploy(&adopting)).await;
+        let refused = moved.err().map(|error| error.to_string());
+        assert_eq!(refused, None);
+        let routed = routed_to(&account);
+        assert!(routed.starts_with("web-b-prod-"), "{routed}");
+        assert!(account.lock().unwrap().scripts.contains_key(&kept));
+    }
+
+    #[tokio::test]
+    async fn a_domain_routed_to_a_worker_of_another_stage_is_never_taken() {
+        let (server, account) = simulator::account().await;
+        with_zone(&account);
+        let site = |id: &'static str| {
+            app(&server, &MemoryState::new(), move |cx| {
+                cx.add(Worker::new(id).handler(super::serve).domain("example.com"));
+            })
+        };
+        prebuilt(site("Site").deploy(&Options::stage("dev")))
+            .await
+            .unwrap();
+        let dev = routed_to(&account);
+        assert!(dev.starts_with("web-site-dev-"), "{dev}");
+        let before = account.lock().unwrap().writes.len();
+        for adopt in [false, true] {
+            let mut options = Options::stage("prod");
+            options.adopt = adopt;
+            let error = prebuilt(site("Site").plan(&options))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert_eq!(
+                error,
+                format!(
+                    "SiteDomain: it already exists and is held by the owner of Worker {dev}, and Spelter takes nothing from that holder, even when asked to adopt"
+                )
+            );
+        }
+        assert_eq!(account.lock().unwrap().writes.len(), before);
+        assert_eq!(routed_to(&account), dev);
+    }
+
+    #[tokio::test]
+    async fn a_domain_routed_to_a_worker_made_by_hand_is_taken_only_with_adopt() {
+        let (server, account) = simulator::account().await;
+        with_zone(&account);
+        {
+            let mut account = account.lock().unwrap();
+            account.scripts.insert(
+                "by-hand".into(),
+                simulator::Script {
+                    metadata: serde_json::json!({"tags": [], "bindings": []}),
+                    ..simulator::Script::default()
+                },
+            );
+            account.domains.insert(
+                "d".repeat(32),
+                ("example.com".into(), "by-hand".into(), "z".repeat(32)),
+            );
+        }
+        let state = MemoryState::new();
+        let site = || {
+            app(&server, &state, |cx| {
+                cx.add(
+                    Worker::new("Site")
+                        .handler(super::serve)
+                        .domain("example.com"),
+                );
+            })
+        };
+        let error = prebuilt(site().deploy(&Options::stage("prod")))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with(
+                "SiteDomain: it already exists and has no ownership record in this state;"
+            ),
+            "{error}"
+        );
+        assert_eq!(routed_to(&account), "by-hand");
+        let mut adopting = Options::stage("prod");
+        adopting.adopt = true;
+        prebuilt(site().deploy(&adopting)).await.unwrap();
+        let routed = routed_to(&account);
+        assert!(routed.starts_with("web-site-prod-"), "{routed}");
+    }
+
+    #[tokio::test]
     async fn a_domain_is_renamed_and_retained_with_its_worker() {
         let (server, account) = simulator::account().await;
         account
@@ -1234,10 +1804,10 @@ async fn a_plan_says_what_deleting_a_store_loses() {
 
 mod recreated {
     use spelter::prelude::*;
-    use spelter::{MemoryState, Options};
+    use spelter::{Action, MemoryState, Options, StateStore};
 
     use super::{Cloudflare, simulator};
-    use crate::{r2, vectorize};
+    use crate::{kv, r2, vectorize};
 
     fn app(
         server: &wiremock::MockServer,
@@ -1265,6 +1835,96 @@ mod recreated {
                 );
                 Ok(())
             })
+    }
+
+    #[tokio::test]
+    async fn a_bucket_deletion_racing_a_replacement_refuses_and_deletes_nothing() {
+        let (server, account) = simulator::account().await;
+        let deployed = app(&server, &MemoryState::new(), r2::StorageClass::Standard)
+            .deploy(&Options::stage("prod"))
+            .await
+            .unwrap();
+        let attrs: r2::BucketAttrs =
+            serde_json::from_value(deployed.resources["Logs"].clone()).unwrap();
+        let props: <r2::Bucket as spelter::Resource>::Props =
+            serde_json::from_value(serde_json::json!({ "name": "hand-logs" })).unwrap();
+        let writes = {
+            let mut account = account.lock().unwrap();
+            let created = account.now();
+            account.buckets.get_mut("hand-logs").unwrap().created = created;
+            account.writes.len()
+        };
+        let error = Cloudflare::mock(server.uri())
+            .account(simulator::ACCOUNT)
+            .remote_delete::<r2::Bucket>(spelter::Delete {
+                reason: spelter::DeleteReason::Removed,
+                identity: spelter::Identity {
+                    stack: "stores",
+                    stage: "prod",
+                    id: "Logs",
+                    instance: "original",
+                    naming_id: None,
+                },
+                props: &props,
+                attrs: Some(&attrs),
+                expected: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .ends_with("hand-logs changed since it was planned. Plan again"),
+            "{error}"
+        );
+        let account = account.lock().unwrap();
+        assert!(account.buckets.contains_key("hand-logs"));
+        assert_eq!(account.writes.len(), writes);
+    }
+
+    #[tokio::test]
+    async fn a_kv_namespace_made_again_under_its_generated_name_needs_adopt_and_a_destroy_leaves_it()
+     {
+        let (server, account) = simulator::account().await;
+        let state = MemoryState::new();
+        let app = || {
+            Stack::new("stores")
+                .provide(Cloudflare::mock(server.uri()).account(simulator::ACCOUNT))
+                .state(state.clone())
+                .program(|cx| async move {
+                    cx.add(kv::Namespace::new("Cache"));
+                    Ok(())
+                })
+        };
+        let mut options = Options::stage("prod");
+        app().deploy(&options).await.unwrap();
+        let (title, occupant) = {
+            let mut account = account.lock().unwrap();
+            let (id, kv) = account.kv.pop_first().unwrap();
+            account.kv.insert(format!("{id}-again"), kv.clone());
+            (kv.title, format!("{id}-again"))
+        };
+        let writes = account.lock().unwrap().writes.len();
+
+        let report = app().drift(&options).await.unwrap();
+        assert_eq!(report.resources["Cache"], spelter::Drift::Replaced);
+        options.force = true;
+        let error = app().plan(&options).await.unwrap_err().to_string();
+        assert!(
+            error.contains("Cache: its recorded object is gone and another is in its place: it already exists and has no ownership record in this state; "),
+            "{error}"
+        );
+        options.force = false;
+        let done = app().destroy(&options).await.unwrap();
+        assert_eq!(done.changes, [("Cache".to_owned(), Action::Forget)]);
+        assert!(state.list("stores", "prod").await.unwrap().is_empty());
+        let account = account.lock().unwrap();
+        assert!(
+            account.writes[writes..].is_empty(),
+            "{:?}",
+            &account.writes[writes..]
+        );
+        assert_eq!(account.kv[&occupant].title, title);
     }
 
     #[tokio::test]
@@ -1301,17 +1961,23 @@ mod recreated {
             .await
             .unwrap_err()
             .to_string();
-        assert_eq!(
-            error,
-            "Files: something else holds its object now, so it is not updated. Give it back to Files, or leave it where it is. To leave it and forget Files: cargo spelter state delete Files\nLogs: something else holds its object now, so it is not updated. Give it back to Logs, or leave it where it is. To leave it and forget Logs: cargo spelter state delete Logs"
+        assert!(
+            error.starts_with("Files and Logs: its recorded object is gone and another is in its place: it already exists and has no ownership record in this state; "),
+            "{error}"
         );
 
-        let error = app(&server, &state, r2::StorageClass::Standard)
+        let done = app(&server, &state, r2::StorageClass::Standard)
             .destroy(&options)
             .await
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("no longer owns its object"), "{error}");
+            .unwrap();
+        assert!(
+            done.changes
+                .iter()
+                .all(|(_, action)| *action == Action::Forget),
+            "{:?}",
+            done.changes
+        );
+        assert!(state.list("stores", "prod").await.unwrap().is_empty());
         let account = account.lock().unwrap();
         assert!(
             account.writes[writes..].is_empty(),

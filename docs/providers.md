@@ -50,16 +50,15 @@ unchanged.
 
 ### Find the object
 
-Return `None` if the object is missing. Identify it by an immutable
-service ID or ownership marker. If the service chooses the ID, look up
-the one in the recorded attributes first. If that object is gone, return
-an object bearing this resource's own marks if one exists. Otherwise
-return `None`, even if another object has taken its place.
+Return `None` if nothing stands where the object would be. Identify it by
+an immutable service ID or ownership marker. If the service chooses the
+ID, look up the one in the recorded attributes first. If that object is
+gone, report what stands at its address with `recorded: Different`, and
+Spelter decides.
 
 Without recorded attributes, report whatever stands where a new object
-would go. When the recorded object is missing, Spelter asks again this
-way before recreating it. A different object requires adoption, just as
-on the first deploy. Report what you can see and let Spelter check state.
+would go. A different object requires adoption, just as on the first
+deploy. Report what you can see and let Spelter check state.
 
 Report what the object says about who holds it as
 [Evidence](../crates/spelter-core/src/ownership.rs), never a verdict:
@@ -77,7 +76,8 @@ require fresh adoption. Never delete an occupant to abandon a reservation.
 - `recorded`: the object's own ID, UID or creation time against the
   recorded attributes. `Different` means someone made another object in
   its place: Spelter never updates or deletes it as the recorded one, and
-  takes it over only through adoption. Where Spelter writes the instance
+  takes it over only through adoption. Removing the resource forgets it
+  and leaves that object where it is. Where Spelter writes the instance
   and resource ID marks, `Same` keeps a confirmed object Spelter's when
   its marks are gone, as a log group whose tags were removed.
 - `named_for_instance`: the name is the one generated for this instance,
@@ -182,7 +182,9 @@ prior private attributes.
 
 For generated private attributes, `recreate_missing()` defaults to false.
 Spelter checks for loss even on an unchanged plan. Recover the object or
-rotate the credential explicitly. State-only drift repair cannot issue
+rotate the credential explicitly. A protected resource keeps its name, so
+rotating is not open to it: `state delete` forgets it once its object is
+gone, with the private attributes state holds for it. State-only drift repair cannot issue
 new credentials. See the [provider tests](../crates/spelter/tests/encrypted.rs)
 and [state key setup](stacks.md#secrets).
 

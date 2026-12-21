@@ -748,7 +748,7 @@ fn deletions(change: &Change) -> impl Iterator<Item = &crate::Removal> {
     change
         .removals
         .iter()
-        .filter(|removal| removal.disposition != Disposition::Retain)
+        .filter(|removal| removal.disposition.deletes())
 }
 
 fn planned<'a>(

@@ -35,7 +35,8 @@ async fn mapping_evidence(
 ) -> Result<Evidence> {
     let recorded = match known {
         Some(old) if Some(old.uuid.as_str()) == current.uuid() => AsRecorded::Same,
-        _ => AsRecorded::Unknown,
+        Some(_) => AsRecorded::Different,
+        None => AsRecorded::Unknown,
     };
     let Some(arn) = current.event_source_mapping_arn() else {
         return Ok(Evidence {
@@ -252,7 +253,7 @@ impl<T: 'static> Provider<Queue<T>> for Aws {
         };
         // CreateQueue may return an existing queue for matching attributes.
         let made = queue_evidence(&client, &url).await?;
-        if judge(&made, request.identity, false, None) != Verdict::Ours {
+        if judge(&made, request.identity, false, None).verdict != Verdict::Ours {
             return Err(Error::conflict(
                 "SQS returned a queue without the expected ownership tags",
             ));
@@ -309,17 +310,15 @@ async fn mapping(
                 .cloned(),
         );
     }
-    for candidate in &found {
-        let evidence = mapping_evidence(client, candidate, None).await?;
-        if judge(&evidence, id, false, None) == Verdict::Ours {
-            return Ok(Some(candidate.clone()));
+    if known.is_none() {
+        for candidate in &found {
+            let evidence = mapping_evidence(client, candidate, None).await?;
+            if evidence.mark.instance.as_deref() == Some(id.instance) {
+                return Ok(Some(candidate.clone()));
+            }
         }
     }
-    Ok(if known.is_some() {
-        None
-    } else {
-        found.into_iter().next()
-    })
+    Ok(found.into_iter().next())
 }
 
 async fn recorded(
@@ -583,6 +582,10 @@ impl Provider<Subscription> for Aws {
                     _ => describe(&e),
                 })?;
             uuid
+        } else if request.prior.is_some() {
+            return Err(Error::not_found(
+                "the event source mapping disappeared during an update. Plan again",
+            ));
         } else {
             client
                 .create_event_source_mapping()

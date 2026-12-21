@@ -785,15 +785,14 @@ impl App {
             };
             let exemption = if refused.contains_key(id) {
                 Some(spelter_core::Exemption::Unreadable)
-            } else if archive.kept_by_dependents(id) {
-                self.no_longer_ours(options, &archive, id)
+            } else if archive.exemptable(id) {
+                self.exemption(options, &archive, id)
                     .await
                     .map_err(|error| {
                         Error::conflict(format!(
                             "could not check whether {id} is still this stack's: {error}"
                         ))
                     })?
-                    .then_some(spelter_core::Exemption::NoLongerOurs)
             } else {
                 None
             };
@@ -807,19 +806,19 @@ impl App {
         .await
     }
 
-    async fn no_longer_ours(
+    async fn exemption(
         &self,
         options: &Options,
         archive: &crate::StateArchive,
         id: &str,
-    ) -> Result<bool> {
+    ) -> Result<Option<spelter_core::Exemption>> {
         let scope = self.configured_scope(&archive.stage, options, Phase::Plan);
         let rows: Vec<_> = archive.rows.values().cloned().collect();
         scope.recover_providers(&rows)?;
         let collected = scope.collect(Vec::new())?;
         let engine = self.engine(&collected, options, &Silent);
         let place = (self.name.as_str(), archive.stage.as_str());
-        engine.no_longer_ours(place, &archive.rows, id).await
+        engine.exemption(place, &archive.rows, id).await
     }
 
     pub async fn resources(&self, options: &Options) -> Result<Vec<Row>> {
