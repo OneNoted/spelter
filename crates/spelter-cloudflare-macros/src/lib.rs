@@ -15,9 +15,27 @@ use syn::{
 /// checked by the compiler on both sides. See `spelter_cloudflare::durable`.
 #[proc_macro_attribute]
 pub fn object(arguments: TokenStream, input: TokenStream) -> TokenStream {
-    expand(arguments.into(), input.into())
-        .unwrap_or_else(Error::into_compile_error)
-        .into()
+    match expand(arguments.into(), input.into()) {
+        Ok(expanded) => expanded.into(),
+        Err(Refused { kept, error }) => {
+            let error = error.into_compile_error();
+            quote!(#kept #error).into()
+        }
+    }
+}
+
+struct Refused {
+    kept: TokenStream2,
+    error: Error,
+}
+
+impl From<Error> for Refused {
+    fn from(error: Error) -> Self {
+        Refused {
+            kept: TokenStream2::new(),
+            error,
+        }
+    }
 }
 
 struct Call {
@@ -26,62 +44,82 @@ struct Call {
     answer: Type,
 }
 
-fn expand(arguments: TokenStream2, input: TokenStream2) -> syn::Result<TokenStream2> {
+fn expand(arguments: TokenStream2, input: TokenStream2) -> Result<TokenStream2, Refused> {
     let renamed = match arguments.is_empty() {
         true => None,
         false => Some(syn::parse2::<Renamed>(arguments)?.0),
     };
     let mut object: ItemImpl = syn::parse2(input)?;
     let class = class_of(&object)?;
-    if object.trait_.is_none() {
-        return Err(Error::new(
-            Span::call_site(),
-            format!(
-                "#[durable::object] goes on the `impl durable::Object for {class}` block: put the calls there"
-            ),
-        ));
-    }
-    if !object.generics.params.is_empty() {
-        let message = "a class with calls is not generic: give it a type of its own";
-        return Err(Error::new_spanned(&object.generics, message));
-    }
+    let mut errors: Vec<Error> = Vec::new();
     let mut calls = Vec::new();
     let mut kept = Vec::new();
     for item in std::mem::take(&mut object.items) {
         match item {
-            ImplItem::Fn(mut method) => match marked(&mut method.attrs)? {
-                true => calls.push(call(method)?),
-                false => kept.push(ImplItem::Fn(method)),
+            ImplItem::Fn(mut method) => match marked(&mut method.attrs) {
+                Ok(false) => kept.push(ImplItem::Fn(method)),
+                Ok(true) => match call(method) {
+                    Ok(call) => calls.push(call),
+                    Err(error) => errors.push(error),
+                },
+                Err(error) => errors.push(error),
             },
             item => kept.push(item),
         }
     }
-    let Some(first) = calls.first() else {
-        return Err(Error::new(
+    if object.trait_.is_none() {
+        errors.insert(
+            0,
+            Error::new(
+                Span::call_site(),
+                format!(
+                    "#[durable::object] goes on the `impl durable::Object for {class}` block: put the calls there"
+                ),
+            ),
+        );
+    } else if !object.generics.params.is_empty() {
+        let message = "a class with calls is not generic: give it a type of its own";
+        errors.insert(0, Error::new_spanned(&object.generics, message));
+    } else if calls.is_empty() && errors.is_empty() {
+        errors.push(Error::new(
             Span::call_site(),
             format!(
                 "#[durable::object] gives a class calls, and {class} has none: mark a method with #[call], or remove the attribute"
             ),
         ));
-    };
-    let vis = first.method.vis.clone();
-    for call in &calls[1..] {
-        if call.method.vis.to_token_stream().to_string() != vis.to_token_stream().to_string() {
-            let shown = match &vis {
-                Visibility::Inherited => "no visibility".to_owned(),
-                vis => format!("`{}`", vis.to_token_stream()),
-            };
-            return Err(Error::new_spanned(
-                &call.method.sig,
-                format!(
-                    "the calls of a class make one trait, so they share one visibility: write the same as on {}, {shown}, on {}",
-                    first.method.sig.ident, call.method.sig.ident
-                ),
-            ));
+    }
+    if let Some(first) = calls.first() {
+        let vis = first.method.vis.to_token_stream().to_string();
+        for call in &calls[1..] {
+            if call.method.vis.to_token_stream().to_string() != vis {
+                let shown = match &first.method.vis {
+                    Visibility::Inherited => "no visibility".to_owned(),
+                    vis => format!("`{}`", vis.to_token_stream()),
+                };
+                errors.push(Error::new_spanned(
+                    &call.method.sig,
+                    format!(
+                        "the calls of a class make one trait, so they share one visibility: write the same as on {}, {shown}, on {}",
+                        first.method.sig.ident, call.method.sig.ident
+                    ),
+                ));
+            }
         }
     }
-    let calls_trait = renamed.unwrap_or_else(|| format_ident!("{class}Calls"));
     object.items = kept;
+    if let Some(mut error) = errors.pop() {
+        for earlier in errors.into_iter().rev() {
+            let mut combined = earlier;
+            combined.combine(error);
+            error = combined;
+        }
+        return Err(Refused {
+            kept: object.into_token_stream(),
+            error,
+        });
+    }
+    let vis = calls[0].method.vis.clone();
+    let calls_trait = renamed.unwrap_or_else(|| format_ident!("{class}Calls"));
     let object_path = quote!(::spelter_cloudflare::durable);
     let private = quote!(::spelter_cloudflare::durable::__private);
     let names: Vec<String> = (calls.iter())
@@ -281,7 +319,6 @@ fn call(method: ImplItemFn) -> syn::Result<Call> {
     })
 }
 
-/// A type as a person writes it, without the spaces between its tokens.
 fn shown(ty: &Type) -> String {
     let mut text = ty.to_token_stream().to_string();
     for (spaced, tight) in [
@@ -354,13 +391,18 @@ impl durable::Object for Room {
 
     fn expanded(arguments: &str, input: &str) -> syn::File {
         let arguments = TokenStream2::from_str(arguments).unwrap();
-        let output = expand(arguments, TokenStream2::from_str(input).unwrap()).unwrap();
+        let Ok(output) = expand(arguments, TokenStream2::from_str(input).unwrap()) else {
+            panic!("refused");
+        };
         syn::parse2(output).unwrap()
     }
 
     fn refused(input: &str) -> (String, usize) {
-        let error =
-            expand(TokenStream2::new(), TokenStream2::from_str(input).unwrap()).unwrap_err();
+        let input = TokenStream2::from_str(input).unwrap();
+        let Err(refused) = expand(TokenStream2::new(), input) else {
+            panic!("expanded");
+        };
+        let error = refused.error;
         (error.to_string(), error.span().start().line)
     }
 
@@ -430,6 +472,23 @@ impl durable::Object for Room {
         format!(
             "impl durable::Object for Room {{\n    const CLASS: &'static str = \"Room\";\n    #[call]\n    {call}\n}}"
         )
+    }
+
+    #[test]
+    fn a_refused_class_keeps_its_impl_without_the_calls_and_hears_every_refusal() {
+        let input = with_call(
+            "pub fn say(&self, _: &ChatDeps) -> Result<u64> { Ok(1) }\n    #[call]\n    pub async fn said(&self) -> Result<u64> { Ok(1) }",
+        );
+        let Err(refused) = expand(TokenStream2::new(), TokenStream2::from_str(&input).unwrap())
+        else {
+            panic!("expanded");
+        };
+        let kept: syn::ItemImpl = syn::parse2(refused.kept).unwrap();
+        assert_eq!(names(&kept.items), ["CLASS"]);
+        let lines: Vec<usize> = (refused.error.into_iter())
+            .map(|error| error.span().start().line)
+            .collect();
+        assert_eq!(lines, [4, 6]);
     }
 
     #[test]
