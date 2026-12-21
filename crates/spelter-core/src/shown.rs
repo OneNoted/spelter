@@ -1,13 +1,11 @@
 //! How values read where a plan or a permission statement shows them.
 //!
-//! A placeholder stands for what is not shown: `<secret NAME>`, `<secret>`,
-//! `<known after deploy>`, `<Resource.attribute>`, `<computed>`. Plain text
-//! never reads as one. A plain string that holds a `<` is shown as
-//! `<text ...>`, whole. Inside text joined to a placeholder, where a
-//! wrapper would have no end, a plain `<` is written `<<`. So a single `<`
-//! that does not start `<text ` always begins a placeholder, and two
-//! values read the same only if they hold the same plain text and the
-//! same placeholders in the same places.
+//! Placeholders stand for what is not shown: `<secret NAME>`, `<secret>`,
+//! `<known after deploy>`, `<Resource.attribute>`, `<computed>`. A plain string
+//! holding a `<` is shown whole as `<text ...>`. Inside text joined to a
+//! placeholder, a plain `<` is written `<<`. So two values read the same only
+//! if they hold the same plain text and the same placeholders in the same
+//! places.
 
 /// A plain string, shown whole.
 pub fn literal(text: &str) -> String {
@@ -23,9 +21,9 @@ pub fn joined(text: &str) -> String {
     text.replace('<', "<<")
 }
 
-/// A name inside a placeholder: as it is when it holds only letters,
-/// digits, `_`, `-`, `/` and `:`, and quoted as JSON otherwise, so that no name can
-/// close its placeholder or read as two names.
+/// As it is when it holds only letters, digits, `_`, `-`, `/` and `:`, and
+/// quoted as JSON otherwise, so that no name can close its placeholder or read
+/// as two.
 pub fn name(name: &str) -> String {
     let plain = !name.is_empty()
         && name
@@ -38,8 +36,7 @@ pub fn name(name: &str) -> String {
     }
 }
 
-/// The secrets `names` at one place: `<secret A>`, `<secret A, B>`, or
-/// `<secret>` for one that has no name.
+/// `<secret A>`, `<secret A, B>`, or `<secret>` for one without a name.
 pub fn secret<'a>(names: impl IntoIterator<Item = &'a str>) -> String {
     let names: Vec<String> = names.into_iter().map(name).collect();
     if names.is_empty() {
@@ -49,8 +46,7 @@ pub fn secret<'a>(names: impl IntoIterator<Item = &'a str>) -> String {
     }
 }
 
-/// A reference to an attribute: `<Resource.path.to.it>`. A resource named
-/// as a placeholder is, and referred to whole, is quoted.
+/// `<Resource.path.to.it>`.
 pub fn reference<'a>(resource: &'a str, path: impl IntoIterator<Item = &'a str>) -> String {
     let mut parts: Vec<String> = std::iter::once(resource).chain(path).map(name).collect();
     if let [whole] = parts.as_mut_slice()

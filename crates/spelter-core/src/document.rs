@@ -7,7 +7,7 @@ use crate::error::{Error, Result};
 use crate::expr::{Expr, Hole, SecretRef};
 use crate::tree::{Tree, Written};
 
-/// Built-in graph node for a memoized deploy action.
+/// Resource type of a memoized deploy action.
 pub const ACTION: &str = "spelter.Action";
 
 /// The version of the written form this crate reads and writes.
@@ -17,16 +17,14 @@ pub const FORMAT: u64 = 1;
 #[derive(Clone, Debug, PartialEq)]
 pub struct Document {
     pub stack: String,
-    /// The stage the program was run for.
     pub stage: String,
-    /// The resources, in the order they were declared.
+    /// In declaration order.
     pub resources: Vec<Resource>,
-    /// The values the program reports once the stack is deployed.
     pub outputs: BTreeMap<String, Expr>,
 }
 
 /// Which configured provider handles an object. The empty selection is the
-/// original default. Persist it per generation so cleanup never follows a move.
+/// default.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ProviderConfig {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -48,89 +46,77 @@ impl ProviderConfig {
     }
 }
 
-/// What becomes of a resource's object when the resource leaves the
-/// stack, or its stage is destroyed.
+/// What becomes of a resource's object when it leaves the stack or its stage is
+/// destroyed.
 ///
-/// A program that says nothing gets [`Delete`](Self::Delete). Only the
-/// program's own word on the resource is [`Destroy`](Self::Destroy): a
-/// policy it inherits from a scope, or the default of its type, is not.
+/// The default is [`Delete`](Self::Delete). Only a choice made on the resource
+/// itself is [`Destroy`](Self::Destroy): a policy inherited from a scope, or
+/// the default of its type, is not.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OnRemoval {
-    /// Delete the object. What the service would delete along with it
-    /// and the stack does not declare stops the deletion.
+    /// Delete the object. Anything the service would delete with it that the
+    /// stack does not declare stops the deletion.
     #[default]
     Delete,
     /// Forget the object and leave it in the cloud.
     Retain,
-    /// Delete the object together with whatever it holds, including what
-    /// the stack never declared. The program said so on the resource.
+    /// Delete the object and whatever it holds, including what the stack never
+    /// declared.
     Destroy,
 }
 
 impl OnRemoval {
-    /// Whether the object is left in the cloud.
     pub fn retains(self) -> bool {
         self == OnRemoval::Retain
     }
 }
 
-/// One declared resource.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Resource {
-    /// Its name within the stack: path segments joined by `/`.
+    /// Path segments joined by `/`.
     pub id: String,
-    /// Its type, for example `AWS.S3.Bucket`. Written as `type`.
+    /// For example `AWS.S3.Bucket`. Written as `type`.
     pub kind: String,
-    /// What becomes of its object when it leaves the stack. Written as
-    /// `retain: true` or `destroy: true`, and left out for the default.
+    /// Written as `retain: true` or `destroy: true`, and left out for the
+    /// default.
     pub on_removal: OnRemoval,
     /// Refuse replacement or deletion until a deploy lifts protection.
     pub protect: bool,
-    /// Whether to take over an unowned object. None inherits the deploy flag.
+    /// Take over an unowned object. `None` inherits the deploy flag.
     pub adopt: Option<bool>,
-    /// Absolute IDs previously used by this resource, most recent first.
+    /// Earlier absolute IDs, most recent first.
     pub former: Vec<String>,
     /// Read through the provider without taking ownership or writing state.
     pub lookup: bool,
-    /// Select an explicitly registered configuration or the default.
     pub provider: ProviderConfig,
-    /// Its props, and what it is given if it runs code.
     pub inputs: Inputs<Hole>,
 }
 
-/// What a provider is told about a resource: its props, and for a resource
-/// that runs code, what that code is given.
+/// A resource's props and, for a resource that runs code, what that code is
+/// given.
 ///
-/// `L` is the kind of leaf the values may hold, which depends on the phase:
-/// expressions in a document, secrets once resolved, fingerprints in state.
+/// `L` is the leaf type: expressions in a document, secrets once resolved,
+/// fingerprints in state.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Inputs<L> {
-    /// The props: a map.
     pub props: Tree<L>,
-    /// What the resource's code is given, by the path of the field that
-    /// holds each client.
+    /// Keyed by the path of the field that holds each client.
     pub given: BTreeMap<String, Given<L>>,
 }
 
-/// One capability given to a resource that runs code.
-///
-/// The program has already worked out both halves. The engine fills in the
-/// values and hands the result to the provider of the resource that runs
-/// the code, which turns `allow` into permissions and `wiring` into
-/// configuration. The engine does not know what either means.
+/// One capability given to a resource that runs code. The provider of that
+/// resource turns `allow` into permissions and `wiring` into configuration.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Given<L> {
-    /// The name of the capability, for example `AWS.S3.GetObject`.
+    /// For example `AWS.S3.GetObject`.
     pub capability: String,
-    /// What the capability lets the code do, as a verb: `read`. A plan says
-    /// "Api may now read Notes".
+    /// A verb such as `read`, for plans: "Api may now read Notes".
     pub may: Option<String>,
-    /// The resources the capability is on.
     pub on: Vec<String>,
-    /// What to allow, in the terms of the resource that runs the code.
+    /// In the terms of the resource that runs the code.
     pub allow: Tree<L>,
-    /// What the client needs when the code runs.
+    /// What the client needs at runtime.
     pub wiring: Tree<L>,
 }
 
@@ -144,7 +130,6 @@ impl<L> Default for Inputs<L> {
 }
 
 impl<L> Inputs<L> {
-    /// The same inputs with each leaf replaced by what `leaf` makes of it.
     pub fn try_map<M, E>(
         &self,
         leaf: &mut impl FnMut(&L) -> std::result::Result<Tree<M>, E>,
@@ -168,8 +153,7 @@ impl<L> Inputs<L> {
         })
     }
 
-    /// Everything as one tree, `{"props": ..., "given": {...}}`, for code
-    /// that compares or walks inputs as a whole.
+    /// Everything as one tree, `{"props": ..., "given": {...}}`.
     pub fn to_tree(&self) -> Tree<L>
     where
         L: Clone,
@@ -201,7 +185,7 @@ impl<L> Inputs<L> {
         ]))
     }
 
-    /// Read back what [`Inputs::to_tree`] made.
+    /// Reads what [`Inputs::to_tree`] makes.
     pub fn from_tree(tree: Tree<L>) -> Result<Self> {
         let Tree::Map(mut map) = tree else {
             return Err(Error::invalid("inputs must be a map"));
@@ -272,15 +256,14 @@ impl<L: Written> Inputs<L> {
         object.insert("given".to_string(), Value::Object(given));
     }
 
-    /// The inputs as JSON: `{"props": ..., "given": {...}}`, without
-    /// `given` when there is none.
+    /// `{"props": ..., "given": {...}}`, without `given` when there is none.
     pub fn write(&self) -> Value {
         let mut object = Map::new();
         self.write_into(&mut object);
         Value::Object(object)
     }
 
-    /// Read what [`Inputs::write`] wrote.
+    /// Reads what [`Inputs::write`] wrote.
     pub fn read(json: &Value) -> Result<Self> {
         let props = match json.get("props") {
             None => Tree::map(),
@@ -306,7 +289,6 @@ impl<L: Written> Inputs<L> {
 }
 
 impl<L: Written> Serialize for Inputs<L> {
-    /// The [written form](Inputs::write).
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         self.write().serialize(serializer)
     }
@@ -318,9 +300,8 @@ impl<'de, L: Written> Deserialize<'de> for Inputs<L> {
     }
 }
 
-/// A capability is a leaf of the wiring tree. The empty path denotes a
-/// single binding at the root. Reject every shape that could erase a leaf
-/// while the runtime reconstructs nested groups.
+/// Rejects binding paths that could erase a leaf when the runtime rebuilds
+/// nested groups. The empty path is a single binding at the root.
 pub fn check_binding_paths<T>(entries: &BTreeMap<String, T>) -> Result<()> {
     if entries.len() > 1 && entries.contains_key("") {
         return Err(Error::invalid("a root binding cannot have sibling fields"));
@@ -379,14 +360,13 @@ fn strings(json: &Value) -> Option<Vec<String>> {
 }
 
 impl Resource {
-    /// Named credentials flowing to this resource, identified relative to
-    /// its public props and binding fields.
+    /// Named secrets flowing to this resource, by their place in its props and
+    /// binding fields.
     pub fn secret_inputs(&self) -> BTreeSet<crate::SecretUse> {
         self.inputs.to_tree().named_secrets()
     }
 
-    /// The IDs of the resources this one depends on: every resource its
-    /// values refer to and every resource a capability it is given is on.
+    /// IDs of every resource this one refers to or holds a capability on.
     pub fn upstream(&self) -> BTreeSet<String> {
         let mut ids = BTreeSet::new();
         self.inputs.props.references(&mut ids);
@@ -407,7 +387,6 @@ fn valid_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
-/// Why `id` cannot name a resource, if it cannot.
 pub fn invalid_id(id: &str) -> Option<String> {
     if id.is_empty() {
         return Some("the ID is empty".to_string());
@@ -429,8 +408,7 @@ pub fn invalid_id(id: &str) -> Option<String> {
 }
 
 impl Document {
-    /// An empty document for this stack and stage. Deploying it removes
-    /// everything the stage holds.
+    /// Deploying it removes everything the stage holds.
     pub fn empty(stack: impl Into<String>, stage: impl Into<String>) -> Self {
         Document {
             stack: stack.into(),
@@ -444,9 +422,8 @@ impl Document {
         self.resources.iter().find(|resource| resource.id == id)
     }
 
-    /// Check everything that can be checked without a cloud or state:
-    /// names, unique IDs, and that every reference names a declared
-    /// resource. Fails with every problem found, one per line.
+    /// Checks names, unique IDs and references without a cloud or state.
+    /// Reports every problem, one per line.
     pub fn check(&self) -> Result<()> {
         let mut problems = Vec::new();
         if !valid_name(&self.stack) {
@@ -575,8 +552,8 @@ impl Document {
         }
     }
 
-    /// Check that resolving the document never calls back into its author.
-    /// Named secrets are read by the host. Literal held values are not portable.
+    /// Checks that resolving the document never calls back into its author.
+    /// Named secrets are read by the host. Held values are not portable.
     pub fn check_closed(&self) -> Result<()> {
         self.check_portable(false)
     }
@@ -638,7 +615,6 @@ impl Document {
         Ok(())
     }
 
-    /// The written form.
     pub fn write(&self) -> Value {
         let resources: Vec<Value> = self
             .resources
@@ -692,8 +668,7 @@ impl Document {
         })
     }
 
-    /// Read the written form and [check](Document::check) the result. A
-    /// document that cannot be used is refused with the reason.
+    /// Also [checks](Document::check) the result.
     pub fn read(json: &Value) -> Result<Self> {
         let invalid = |reason: &str| Error::invalid(format!("not a stack document: {reason}"));
         let object = json

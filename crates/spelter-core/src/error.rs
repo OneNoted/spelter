@@ -1,31 +1,25 @@
 use std::fmt;
 
-/// `Result` with [`Error`] as the default error type.
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
-/// What kind of failure an [`Error`] is.
+/// What kind of failure an [`Error`] is. The engine acts on the kind, never the
+/// message: it retries [`NotReady`](ErrorKind::NotReady), and a delete that
+/// reports [`NotFound`](ErrorKind::NotFound) has succeeded.
 ///
-/// The engine acts on the kind and never on the message: it retries
-/// [`NotReady`](ErrorKind::NotReady), and a delete that reports
-/// [`NotFound`](ErrorKind::NotFound) has succeeded. A provider says which
-/// kind a service's error is at the one place it talks to that service.
-///
-/// An error type of your own keeps its kind when `?` turns it into an
-/// [`Error`] by returning [`ErrorKind::as_source`] from
-/// [`std::error::Error::source`](https://doc.rust-lang.org/std/error/trait.Error.html#method.source).
-/// Only a direct source supplies a kind. A wrapper must opt in itself.
-/// With [`anyhow`](https://docs.rs/anyhow/latest/anyhow/struct.Error.html#display-representations),
-/// `{:#}` appends the kind (for example `: not found`) and `{:?}` lists
-/// it under `Caused by:`. [`Other`](Self::Other) supplies no source.
+/// Your own error type keeps a kind through `?` when
+/// [`std::error::Error::source`](https://doc.rust-lang.org/std/error/trait.Error.html#method.source)
+/// returns [`ErrorKind::as_source`]. Only a direct source supplies a kind. With
+/// [`anyhow`](https://docs.rs/anyhow/latest/anyhow/struct.Error.html#display-representations),
+/// `{:#}` appends the kind (for example `: not found`) and `{:?}` lists it
+/// under `Caused by:`. [`Other`](Self::Other) supplies no source.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorKind {
-    /// The thing does not exist.
     NotFound,
     /// It exists already, or something else changed it first.
     Conflict,
-    /// The service cannot do this yet and will be able to shortly: a role
-    /// that was just created, a rate limit. Trying again is right.
+    /// The service will be able to do this shortly, as with a role just created
+    /// or a rate limit. The engine retries.
     NotReady,
     /// The request is wrong and will stay wrong.
     Invalid,
@@ -34,9 +28,8 @@ pub enum ErrorKind {
 }
 
 impl ErrorKind {
-    /// This kind as a source of another error, which gives that error
-    /// this kind when it converts into an [`Error`]. Its own text is left
-    /// out of the message.
+    /// Return this from `source` to give your error this kind when it converts
+    /// into an [`Error`]. Its text is left out of the message.
     pub fn as_source(self) -> Option<&'static (dyn std::error::Error + 'static)> {
         match self {
             ErrorKind::NotFound => Some(&KindSource(ErrorKind::NotFound)),
@@ -71,13 +64,11 @@ impl fmt::Display for KindSource {
 
 impl std::error::Error for KindSource {}
 
-/// An error with a kind, a message and a stack of context, outermost first.
+/// An error with a kind, a message and context, outermost first.
 ///
-/// Any `std::error::Error` converts into it with `?`, so provider code can
-/// call SDKs and HTTP clients without mapping each error by hand. To make
-/// that conversion possible `Error` does not implement `std::error::Error`
-/// itself; convert it with `Box::<dyn std::error::Error + Send + Sync>::from`
-/// when a caller needs one.
+/// Any `std::error::Error` converts into it with `?`. `Error` does not
+/// implement `std::error::Error` itself. Use `Box::<dyn std::error::Error +
+/// Send + Sync>::from` when a caller needs one.
 pub struct Error {
     kind: ErrorKind,
     message: String,
@@ -85,7 +76,7 @@ pub struct Error {
 }
 
 impl Error {
-    /// An error with this message, of kind [`ErrorKind::Other`].
+    /// Of kind [`ErrorKind::Other`].
     pub fn msg(message: impl Into<String>) -> Self {
         Error::new(ErrorKind::Other, message)
     }
@@ -98,22 +89,19 @@ impl Error {
         }
     }
 
-    /// The thing does not exist.
     pub fn not_found(message: impl Into<String>) -> Self {
         Error::new(ErrorKind::NotFound, message)
     }
 
-    /// It exists already, or something else changed it first.
     pub fn conflict(message: impl Into<String>) -> Self {
         Error::new(ErrorKind::Conflict, message)
     }
 
-    /// The service cannot do this yet. The engine tries again.
+    /// The engine retries it.
     pub fn not_ready(message: impl Into<String>) -> Self {
         Error::new(ErrorKind::NotReady, message)
     }
 
-    /// The request is wrong and will stay wrong.
     pub fn invalid(message: impl Into<String>) -> Self {
         Error::new(ErrorKind::Invalid, message)
     }
@@ -122,7 +110,7 @@ impl Error {
         self.kind
     }
 
-    /// Add what was being attempted when the error happened.
+    /// Adds what was being attempted.
     pub fn context(mut self, context: impl Into<String>) -> Self {
         self.context.push(context.into());
         self
@@ -133,7 +121,7 @@ impl Error {
         &self.message
     }
 
-    /// Operations leading to this error, starting with the outermost one.
+    /// Outermost first.
     pub fn contexts(&self) -> impl Iterator<Item = &str> {
         self.context.iter().rev().map(String::as_str)
     }
@@ -204,9 +192,7 @@ impl From<Error> for Box<dyn std::error::Error + 'static> {
     }
 }
 
-/// Add context to the error of a `Result`.
 pub trait ResultExt<T> {
-    /// Say what was being attempted.
     fn context(self, context: impl Into<String>) -> Result<T>;
 
     /// Like [`ResultExt::context`], computed only on failure.

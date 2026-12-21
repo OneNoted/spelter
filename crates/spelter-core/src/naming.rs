@@ -29,13 +29,11 @@ fn from_hex(hex: &str) -> Vec<u8> {
 /// How to shape a physical name for a service's naming rules.
 #[derive(Clone, Debug)]
 pub struct NameOptions {
-    /// Longest name the service accepts.
     pub max_length: usize,
     /// How many characters of the instance ID end the name.
     pub suffix_length: usize,
     /// Replaces every character the service does not accept.
     pub delimiter: char,
-    /// Lowercase the name, for services such as S3 that require it.
     pub lowercase: bool,
 }
 
@@ -51,27 +49,22 @@ impl Default for NameOptions {
 }
 
 impl NameOptions {
-    /// Lowercase names, as S3 buckets and DNS labels require.
     pub fn lowercase(mut self) -> Self {
         self.lowercase = true;
         self
     }
 
-    /// Limit the length of the name.
     pub fn max_length(mut self, max_length: usize) -> Self {
         self.max_length = max_length;
         self
     }
 }
 
-/// `{stack}-{id}-{stage}-{suffix}`, where the suffix comes from the
-/// instance.
+/// `{stack}-{id}-{stage}-{suffix}`, with the suffix from the instance.
 ///
-/// The name is the same every time for one instance of a resource, so a
-/// retried create finds what the first attempt made. It changes when the
-/// resource is replaced, so the replacement can exist beside the original.
-/// A name over the length limit keeps a hash of the full name next to the
-/// suffix, so two long names never collapse into one.
+/// One instance always gets the same name, so a retried create finds what the
+/// first attempt made. A replacement gets a new one. A name over the limit
+/// keeps a hash of the full name, so two long names never collapse into one.
 pub fn physical_name(
     stack: &str,
     stage: &str,

@@ -2,7 +2,7 @@ use crate::{BoxFuture, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// A random, 256-bit stage key. Never serialize or log the exposed bytes.
+/// A random 256-bit stage key. Never serialize or log its bytes.
 pub struct DataKey([u8; 32]);
 
 impl Drop for DataKey {
@@ -29,8 +29,8 @@ impl std::fmt::Debug for DataKey {
     }
 }
 
-/// A stage's public envelope. The payload must contain only ciphertext
-/// and public parameters. The wrapping time is Unix time in seconds.
+/// A stage's public key envelope. The payload holds only ciphertext and public
+/// parameters. The wrapping time is in Unix seconds.
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WrappedKey {
     pub source: String,
@@ -61,7 +61,7 @@ pub trait KeySource: Send + Sync + 'static {
         ))
     }
 
-    /// Generate a fresh random key and its envelope in one operation.
+    /// A fresh random key and its envelope, in one operation.
     fn generate<'a>(
         &'a self,
         stack: &'a str,

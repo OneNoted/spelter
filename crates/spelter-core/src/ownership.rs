@@ -1,7 +1,7 @@
 use crate::provider::Identity;
 
-/// Spelter's marks as read off an object: its tags, annotations or owner
-/// record. Each is `None` where the object carries none.
+/// Spelter's marks as read off an object's tags, annotations or owner record.
+/// Each is `None` where the object carries none.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Mark {
     pub stack: Option<String>,
@@ -9,15 +9,15 @@ pub struct Mark {
     /// The resource ID the object was named for.
     pub id: Option<String>,
     pub instance: Option<String>,
-    /// Something a person cannot copy onto another object, such as the
-    /// object's field managers, shows that Spelter wrote the instance mark.
+    /// Evidence a person cannot copy onto another object, such as field
+    /// managers, shows that Spelter wrote the instance mark.
     pub written_by_spelter: bool,
 }
 
 impl Mark {
-    /// Whom the object is held by when the mark names another stack or
-    /// stage than `stack` and `stage`, or names only one of the two where
-    /// Spelter `writes` both, in words that finish "it is held by ...".
+    /// Whom the object is held by when the mark names another stack or stage,
+    /// or only one of the two where Spelter `writes` both, in words that finish
+    /// "it is held by ...".
     pub fn held_by_another(&self, writes: Marks, stack: &str, stage: &str) -> Option<String> {
         match (self.stack.as_deref(), self.stage.as_deref()) {
             (Some(theirs), Some(at)) if theirs != stack || at != stage => {
@@ -32,8 +32,8 @@ impl Mark {
     }
 }
 
-/// What shows that an object is Spelter's: the marks Spelter writes on
-/// it, and whether it is Spelter's only through the object it belongs to.
+/// The marks Spelter writes on an object, and whether it is Spelter's only
+/// through its parent.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Marks {
     pub stack: bool,
@@ -54,7 +54,6 @@ impl Marks {
         parent: false,
     };
 
-    /// Stack, stage, resource ID and instance.
     pub const ALL: Marks = Marks {
         stack: true,
         stage: true,
@@ -64,33 +63,31 @@ impl Marks {
     };
 }
 
-/// The object's own identity, such as its ID, UID or creation time,
-/// against the one state recorded for it.
+/// The object's own identity, such as its ID, UID or creation time, against the
+/// one state recorded.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AsRecorded {
     Same,
-    /// Another object under the same name: the one state recorded was
-    /// deleted and this one made in its place.
+    /// The recorded object was deleted and another made in its place under the
+    /// same name.
     Different,
-    /// State recorded nothing to compare, or the service reports no
-    /// identity.
+    /// Nothing recorded to compare, or the service reports no identity.
     #[default]
     Unknown,
 }
 
-/// The object another one belongs to, when it is the one the declaration
-/// names: the Worker a custom domain routes to.
+/// The object another belongs to, when the declaration names it, such as the
+/// Worker a custom domain routes to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Parent {
-    /// Its resource type, such as `Cloudflare.Worker`.
     pub kind: String,
-    /// Its address, as its own provider's `physical_key` gives it.
+    /// As its own provider's `physical_key` gives it.
     pub address: String,
     pub mark: Mark,
 }
 
-/// What a provider read off an object about who holds it: facts, never a
-/// verdict. [`judge`] decides from them.
+/// Facts a provider read off an object about who holds it, never a verdict.
+/// [`judge`] decides from them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Evidence {
     pub mark: Mark,
@@ -99,26 +96,26 @@ pub struct Evidence {
     /// Its name is the one generated for this instance.
     pub named_for_instance: bool,
     pub parent: Option<Parent>,
-    /// This object never changes hands, with adoption or without: whom it
-    /// is held by when it is not Spelter's, in words that finish "it is
-    /// held by ...".
+    /// Set when the object never changes hands, even with adoption: whom it is
+    /// held by when it is not Spelter's, in words that finish "it is held by
+    /// ...".
     pub never_taken: Option<String>,
 }
 
-/// Who holds an object, as [`judge`] decides it.
+/// Who holds an object, as [`judge`] decides.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Verdict {
     /// The generation asked about.
     Ours,
-    /// It belongs to an object of this stage and state has no record of it
-    /// yet. A create takes it.
+    /// Belongs to an object of this stage that state has no record of yet. A
+    /// create takes it.
     Made,
-    /// Another generation of this stack and stage, by its instance.
+    /// Another generation of this stack and stage, by instance.
     Generation(String),
-    /// Nobody Spelter knows of. Adoption takes it over.
+    /// Nobody Spelter knows. Adoption takes it over.
     Foreign,
-    /// Someone who must not be displaced, with adoption or without, in
-    /// words that finish "it is held by ...".
+    /// Someone who must not be displaced, even with adoption, in words that
+    /// finish "it is held by ...".
     Claimed(String),
 }
 
@@ -126,23 +123,20 @@ pub enum Verdict {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Judged {
     pub verdict: Verdict,
-    /// State recorded another object at this address, and that one is
-    /// gone: [`AsRecorded::Different`]. Never with [`Verdict::Ours`] or
-    /// [`Verdict::Made`]: Spelter clears an object's recorded identity
-    /// before it makes a new one at its address, so marks on an object
-    /// made in another's place were copied.
+    /// The object state recorded is gone and this one stands in its place
+    /// ([`AsRecorded::Different`]). Never set with [`Verdict::Ours`] or
+    /// [`Verdict::Made`].
     pub replaced: bool,
 }
 
-/// Who holds the object `evidence` describes, for the generation `me`.
-/// `confirmed` says that state holds a confirmed deploy of `me`, and
-/// `parent_ours` whether the evidence's parent is a generation of this
-/// stage, where that is known.
+/// Who holds the object `evidence` describes, for generation `me`. `confirmed`
+/// says state holds a confirmed deploy of `me`, and `parent_ours` whether the
+/// evidence's parent is a generation of this stage, where known.
 ///
 /// An object without an instance mark, where Spelter writes one and the
 /// resource ID mark too, is the confirmed generation's when its other marks
-/// still name it or it is the object state recorded ([`AsRecorded::Same`]),
-/// and [`Verdict::Foreign`] otherwise.
+/// still name it or it is the recorded object ([`AsRecorded::Same`]), and
+/// [`Verdict::Foreign`] otherwise.
 pub fn judge(
     evidence: &Evidence,
     me: Identity<'_>,
@@ -190,11 +184,11 @@ fn verdict(
     }
 }
 
-/// Whether a provider may write to the object `fresh` describes, read
-/// just before the write: it is Spelter's or free to take, or it is as the
-/// engine found it when it decided to write, `expected`, and still the
-/// object the request's attributes name. `parent_ours` is what the provider
-/// knows of the parent its declaration names, where it knows anything.
+/// Whether a provider may write to the object `fresh` describes, read just
+/// before the write: it is Spelter's or free to take, or it is unchanged since
+/// the engine decided to write (`expected`) and still the object the request
+/// names. `parent_ours` is what the provider knows of the declared parent, if
+/// anything.
 pub fn may_write(
     fresh: &Evidence,
     expected: Option<&Evidence>,

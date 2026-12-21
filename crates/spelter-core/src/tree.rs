@@ -7,7 +7,7 @@ use serde_json::{Number, Value};
 
 use crate::error::{Error, Result};
 
-/// JSON in which some places hold an `L` instead.
+/// JSON in which some places hold an `L`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum Tree<L> {
     #[default]
@@ -16,14 +16,12 @@ pub enum Tree<L> {
     Number(Number),
     String(String),
     List(Vec<Tree<L>>),
-    /// A map with string keys, in key order.
+    /// In key order.
     Map(BTreeMap<String, Tree<L>>),
-    /// Something that is not JSON. What, depends on the phase.
     Leaf(L),
 }
 
 impl<L> From<Value> for Tree<L> {
-    /// Plain JSON as a tree without leaves. Nothing in it is interpreted.
     fn from(json: Value) -> Self {
         match json {
             Value::Null => Tree::Null,
@@ -57,7 +55,7 @@ impl<L> Tree<L> {
         Tree::Map(BTreeMap::new())
     }
 
-    /// The tree as plain JSON, or `None` if it holds a leaf anywhere.
+    /// `None` if it holds a leaf anywhere.
     pub fn as_plain(&self) -> Option<Value> {
         self.json_with(&|_| None)
     }
@@ -83,8 +81,7 @@ impl<L> Tree<L> {
         })
     }
 
-    /// The same tree with each leaf replaced by what `leaf` makes of it. A
-    /// leaf may become a whole subtree.
+    /// A leaf may become a whole subtree.
     pub fn try_map<M, E>(
         &self,
         leaf: &mut impl FnMut(&L) -> std::result::Result<Tree<M>, E>,
@@ -117,7 +114,7 @@ impl<L> Tree<L> {
         }
     }
 
-    /// Visit every leaf, in order.
+    /// In order.
     pub fn leaves<'a>(&'a self, visit: &mut impl FnMut(&'a L)) {
         match self {
             Tree::List(items) => items.iter().for_each(|item| item.leaves(visit)),
@@ -127,15 +124,13 @@ impl<L> Tree<L> {
         }
     }
 
-    /// True if the tree holds no leaf.
     pub fn is_plain(&self) -> bool {
         let mut plain = true;
         self.leaves(&mut |_| plain = false);
         plain
     }
 
-    /// The entry of a map under `key`. `None` for a missing key and for
-    /// anything that is not a map.
+    /// `None` for a missing key or a value that is not a map.
     pub fn get(&self, key: &str) -> Option<&Tree<L>> {
         match self {
             Tree::Map(map) => map.get(key),
@@ -143,7 +138,6 @@ impl<L> Tree<L> {
         }
     }
 
-    /// The text of a string.
     pub fn as_str(&self) -> Option<&str> {
         match self {
             Tree::String(text) => Some(text),
@@ -152,14 +146,14 @@ impl<L> Tree<L> {
     }
 }
 
-/// A kind of leaf that has a written form: a JSON object with one key that
-/// starts with `$`.
+/// A leaf type with a written form: a JSON object with one key that starts with
+/// `$`.
 pub trait Written: Sized {
-    /// The key and the value under it.
+    /// The key and its value.
     fn write(&self) -> (&'static str, Value);
 
-    /// The leaf written as `{key: value}`. Fails for a key this kind of
-    /// leaf does not have, and for a value of the wrong shape.
+    /// Fails for a key this leaf type does not have or a value of the wrong
+    /// shape.
     fn read(key: &str, value: &Value) -> Result<Self>;
 
     fn into_tree(self) -> Tree<Self> {
@@ -174,11 +168,8 @@ fn reserved(map: &BTreeMap<String, impl Sized>) -> bool {
 }
 
 impl<L: Written> Tree<L> {
-    /// The tree as JSON, each leaf as an object with one `$` key.
-    ///
-    /// Every object with exactly one key that starts with `$` is reserved
-    /// for leaves, now and later. A map of data that has that shape is
-    /// written inside `{"$literal": ...}`, so data never reads as a leaf.
+    /// Each leaf as an object with one `$` key. Data of that shape is written
+    /// inside `{"$literal": ...}`, so data never reads as a leaf.
     pub fn write(&self) -> Value {
         match self {
             Tree::Null => Value::Null,
@@ -206,7 +197,7 @@ impl<L: Written> Tree<L> {
         }
     }
 
-    /// Read what [`Tree::write`] wrote.
+    /// Reads what [`Tree::write`] wrote.
     pub fn read(json: &Value) -> Result<Self> {
         Ok(match json {
             Value::Null => Tree::Null,
@@ -243,7 +234,6 @@ impl<L: Written> Tree<L> {
 }
 
 impl<L: Written> Serialize for Tree<L> {
-    /// The [written form](Tree::write).
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         self.write().serialize(serializer)
     }
@@ -266,28 +256,24 @@ fn read_map<L: Written>(map: &serde_json::Map<String, Value>) -> Result<Tree<L>>
     Ok(Tree::Map(entries))
 }
 
-/// A kind of leaf that a Rust type can ask for while it is deserialized
-/// from a tree.
-///
-/// A type asks by deserializing itself as a newtype struct called
-/// [`MARKER`](Marked::MARKER). Any other type that meets the leaf fails, so
-/// a secret cannot end up in a field that is not typed as one.
+/// A leaf type a Rust type can ask for while it is deserialized from a tree, by
+/// deserializing itself as a newtype struct named [`MARKER`](Marked::MARKER).
+/// Any other type that meets the leaf fails, so a secret cannot end up in a
+/// field not typed as one.
 pub trait Marked: Sized {
-    /// The newtype struct name that asks for this leaf.
     const MARKER: &'static str;
 
-    /// Whether a type that asks for the leaf may be given plain JSON
-    /// instead.
+    /// Whether a type asking for the leaf may get plain JSON instead.
     const ACCEPTS_PLAIN: bool;
 
     /// What a type that did not ask is told when it meets the leaf.
     const MISPLACED: &'static str;
 
-    /// What the type that asked is given.
+    /// What the asking type is given.
     fn reveal(self) -> Value;
 }
 
-/// Build a `T` from a tree. See [`Marked`] for how leaves are handled.
+/// See [`Marked`] for how leaves are handled.
 pub fn from_tree<T: DeserializeOwned, L: Marked>(tree: Tree<L>) -> Result<T> {
     T::deserialize(tree).map_err(|error| Error::invalid(error.to_string()))
 }
