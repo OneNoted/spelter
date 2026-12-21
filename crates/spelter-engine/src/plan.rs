@@ -198,9 +198,11 @@ pub enum Disposition {
     AfterDeployment,
     /// Forget the state entry without touching the object.
     Retain,
-    /// Its recorded object is gone and another stands in its place: forget
-    /// the state entry and leave that object where it is.
-    Replaced,
+    /// The object at its address is not this generation's: its recorded
+    /// object is gone and another stands in its place, or it never
+    /// confirmed one and someone else's is there. Forget the state entry
+    /// and leave that object where it is.
+    Forget,
 }
 
 impl Disposition {
@@ -697,7 +699,7 @@ impl Change {
                 Disposition::BeforeReplacement => "delete before replacement",
                 Disposition::AfterDeployment => "delete after deployment",
                 Disposition::Retain => RETAINED,
-                Disposition::Replaced => "forget",
+                Disposition::Forget => "forget",
             };
             let target = removal.target.as_ref().unwrap_or(&removal.instance);
             let mut line = format!("{when} {target:?}");

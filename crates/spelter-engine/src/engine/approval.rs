@@ -7,7 +7,7 @@ use spelter_core::{
 };
 
 use super::admit::admit;
-use super::{Action, ApprovePlanned, Change, Deployment, Engine, Plan, Standing};
+use super::{Action, ApprovePlanned, Change, Deployment, Engine, Plan};
 use crate::plan::Decided;
 use crate::plan::{Going, Gone, Line};
 use crate::{
@@ -793,7 +793,6 @@ impl Engine<'_> {
     async fn requested(&self, plan: &Plan) -> Result<Vec<AuthorizedEffect>> {
         let work = &plan.work;
         let rows = work.migration.as_ref().map_or(&work.rows, |m| &m.rows);
-        let generations = super::generations(rows.values(), Some(&work.document));
         let mut effects = Vec::new();
         for (index, change) in plan.changes.iter().enumerate() {
             let declared = work
@@ -811,17 +810,7 @@ impl Engine<'_> {
                 continue;
             };
             let deletions = self.deletions(&work.document, row, change)?;
-            for (removal, (effect, _)) in deleting(change).zip(deletions) {
-                let old = removal.generation(row)?;
-                let skipped = old.attrs().is_none()
-                    && matches!(
-                        self.standing(&work.document, row, &old, &generations).await?,
-                        Standing::Recorded(found) if found.elsewhere()
-                    );
-                if !skipped {
-                    effects.push(effect);
-                }
-            }
+            effects.extend(deletions.into_iter().map(|(effect, _)| effect));
         }
         Ok(effects)
     }

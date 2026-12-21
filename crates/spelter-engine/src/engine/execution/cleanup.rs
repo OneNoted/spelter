@@ -135,10 +135,9 @@ impl Engine<'_> {
                     row.id()
                 )));
             }
-            Standing::Recorded(found) if before_replacement || old.attrs().is_some() => {
+            Standing::Recorded(found) => {
                 return Err(self.lost(row, reason == DeleteReason::Removed, Some(&found.verdict)));
             }
-            Standing::Recorded(_) => return Ok(()),
         }
         let removal = rows.claims.borrow().removal(
             row,

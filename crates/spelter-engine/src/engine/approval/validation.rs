@@ -156,7 +156,7 @@ impl SavedPlan {
                     .get(&change.id)
                     .ok_or_else(|| Error::invalid("removal without a previous row"))?;
                 let forgets =
-                    prior.on_removal.retains() || current.disposition == Disposition::Replaced;
+                    prior.on_removal.retains() || current.disposition == Disposition::Forget;
                 if prior.protect
                     || forgets != (change.action == Action::Forget)
                     || change.renamed_from.is_some()

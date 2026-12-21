@@ -64,7 +64,7 @@ fn forgotten(changes: &[Change]) -> BTreeSet<(String, String)> {
             change
                 .removals
                 .iter()
-                .filter(|removal| removal.disposition == Disposition::Replaced)
+                .filter(|removal| removal.disposition == Disposition::Forget)
                 .map(|removal| (change.id.clone(), removal.instance.clone()))
         })
         .collect()

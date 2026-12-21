@@ -1,6 +1,6 @@
 use super::{
-    Claims, Engine, Generations, OCCUPANT_STAYS, Planned, Standing, action_result, can_settle,
-    interrupted, known_inputs, naming_id, plain, walk,
+    Claims, Engine, Generations, NOT_CONFIRMED, OCCUPANT_STAYS, Planned, Standing, action_result,
+    can_settle, interrupted, known_inputs, naming_id, plain, walk,
 };
 use crate::graph::{Graph, Reservation, Reservations};
 use crate::plan::{Action, Change, Decided, Diff, Line, Plan, Work, diff};
@@ -36,9 +36,10 @@ impl crate::Removal {
 
 impl Engine<'_> {
     /// Read what each generation a plan deletes left at its address. One
-    /// that someone else holds now stops the plan. One whose recorded
-    /// object is gone with another in its place is forgotten instead, and
-    /// the change says that the other one stays.
+    /// whose confirmed object someone else holds now stops the plan. One
+    /// whose recorded object is gone with another in its place, or that
+    /// never confirmed an object and finds someone else's at its address,
+    /// is forgotten instead, and the change says that the other one stays.
     pub(super) async fn check_removals(
         &self,
         document: &Document,
@@ -47,7 +48,7 @@ impl Engine<'_> {
     ) -> Result<()> {
         let generations = super::generations(rows.values(), Some(document));
         for change in changes {
-            let mut replaced = Vec::new();
+            let mut forgotten = Vec::new();
             for (index, removal) in change.removals.iter().enumerate() {
                 if !removal.disposition.deletes() {
                     continue;
@@ -56,27 +57,27 @@ impl Engine<'_> {
                     .get(&change.id)
                     .ok_or_else(|| Error::invalid("no such resource for cleanup"))?;
                 let old = removal.generation(row)?;
-                if old.attrs().is_none() {
-                    continue;
-                }
                 match self.standing(document, row, &old, &generations).await? {
-                    Standing::Recorded(found) if found.elsewhere() => {
+                    Standing::Recorded(found) if found.elsewhere() && old.attrs().is_some() => {
                         let removed = change.action == Action::Delete;
                         return Err(self.lost(row, removed, Some(&found.verdict)));
                     }
-                    Standing::Gone { occupant: Some(_) } => replaced.push(index),
+                    Standing::Recorded(found) if found.elsewhere() => {
+                        forgotten.push((index, NOT_CONFIRMED));
+                    }
+                    Standing::Gone { occupant: Some(_) } => forgotten.push((index, OCCUPANT_STAYS)),
                     _ => {}
                 }
             }
-            if replaced.is_empty() {
-                continue;
+            for (index, note) in forgotten {
+                change.removals[index].disposition = crate::Disposition::Forget;
+                let note = Line::Note(note.into());
+                if !change.lines.contains(&note) {
+                    change.lines.push(note);
+                }
             }
-            for index in replaced {
-                change.removals[index].disposition = crate::Disposition::Replaced;
-            }
-            change.lines.push(Line::Note(OCCUPANT_STAYS.into()));
             let current = change.removals.last().map(|removal| removal.disposition);
-            if change.action == Action::Delete && current == Some(crate::Disposition::Replaced) {
+            if change.action == Action::Delete && current == Some(crate::Disposition::Forget) {
                 change.action = Action::Forget;
                 change.access = None;
             }

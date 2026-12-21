@@ -1884,6 +1884,41 @@ fn a_replaced_object_is_forgotten_on_removal_and_its_occupant_stays() {
 }
 
 #[test]
+fn a_generation_never_confirmed_is_forgotten_when_someone_elses_object_is_at_its_address() {
+    let empty = document(json!([]));
+    let world = World::new();
+    world.deploy(&named("target")).unwrap();
+    let mut pending = json!(world.row("Data").unwrap());
+    pending["status"] = json!({"pending":"create"});
+    pending["current"]["attrs"] = Value::Null;
+    block_on(
+        block_on(world.state.lock("test", "unit"))
+            .unwrap()
+            .put(&serde_json::from_value(pending).unwrap()),
+    )
+    .unwrap();
+    world.cloud.insert_foreign("target");
+    world.cloud.clear_log();
+
+    let plan = world.plan(&empty).unwrap();
+    let change = plan.change("Data").unwrap();
+    assert_eq!(change.action, Action::Forget, "{plan}");
+    assert!(
+        plan.to_string().contains(
+            "    Its object was never confirmed, and the one at its address is someone else's. That one stays.\n"
+        ),
+        "{plan}"
+    );
+    let (_, saved) = block_on(world.engine().save(&Document::read(&empty).unwrap())).unwrap();
+    assert!(saved.effects().is_empty());
+    let done = world.deploy(&empty).unwrap();
+    assert_eq!(done.action("Data"), Some(Action::Forget));
+    assert_nothing_deleted(&world);
+    assert!(world.row("Data").is_none());
+    assert_eq!(world.cloud.get("target").unwrap().owner, None);
+}
+
+#[test]
 fn a_copy_with_this_resources_marks_needs_adopt_and_never_loops() {
     let mut world = World::new();
     let resized = document(json!([widget(
