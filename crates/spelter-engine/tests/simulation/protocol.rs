@@ -80,7 +80,6 @@ impl Drop for Capture {
     }
 }
 
-/// The Lean model's kind of an object, from what the stage recorded.
 #[derive(Debug, PartialEq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Kind<'a> {
@@ -94,9 +93,6 @@ enum Kind<'a> {
     Child(&'a str),
 }
 
-/// Whether `row` recorded `obj`: one of its generations carries the
-/// object's instance, and recorded the object's own identity when it
-/// recorded one at all.
 fn recorded(row: &Row, obj: &Object) -> bool {
     let attrs = if row.current().instance() == obj.instance {
         Some(row.current().attrs())

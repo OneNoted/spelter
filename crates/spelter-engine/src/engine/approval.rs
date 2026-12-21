@@ -47,8 +47,6 @@ fn executable() -> Result<String> {
     Ok(hex(hash.finish().as_ref()))
 }
 
-/// The complete identity of a provider operation as checked at dispatch.
-/// The inputs commitment includes permission statements and private seals.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuthorizedEffect {
@@ -207,8 +205,6 @@ impl Pin {
     }
 }
 
-/// A closed, integrity-checked authorization. The digest must be obtained
-/// through a trusted channel, separate from the file being applied.
 #[derive(Clone, Debug, Serialize)]
 pub struct SavedPlan {
     sha256: String,
@@ -262,14 +258,10 @@ struct Review {
     changes: Vec<Change>,
 }
 
-/// Successful logical provider operations observed in this invocation.
-/// A receipt can be checked against the approved plan without credentials.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Receipt {
     pub approval: String,
-    /// Writes still confirmed by this approval's durable resource rows.
-    /// Deleted rows and effects with lost acknowledgements are absent.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub previous: Vec<AuthorizedEffect>,
     pub requested: Vec<AuthorizedEffect>,
@@ -333,7 +325,6 @@ fn stamp(approval: &str, row: &Row, confirmed: bool) -> Result<String> {
 }
 
 impl SavedPlan {
-    /// Applying this approval preserves unselected resources and stack outputs.
     pub fn is_partial(&self) -> bool {
         self.review.selection.is_some()
     }
@@ -344,8 +335,6 @@ impl SavedPlan {
     pub fn document(&self) -> Result<Document> {
         Document::read(&self.review.document)
     }
-    /// The concrete graph as reviewed, including source coordinates from
-    /// declaration time. Reading this requires no providers or credentials.
     pub fn graph(&self) -> Result<Graph> {
         Graph::assemble(&self.document()?, &self.review.sources, true, |r| {
             let pin = &self.pins[&r.id];
@@ -363,12 +352,10 @@ impl SavedPlan {
         Ok(self.graph()?.permissions())
     }
 
-    /// Display exactly what was approved without consulting the live stage.
     pub fn render(&self, color: bool) -> String {
         self.render_with(color, crate::Advice::plain)
     }
 
-    /// [`SavedPlan::render`], with what to do in the words of `advise`.
     pub fn render_with(&self, color: bool, advise: fn(&crate::Advice) -> String) -> String {
         crate::plan::render_changes(
             &self.review.changes,
@@ -398,7 +385,6 @@ impl SavedPlan {
         }
     }
 
-    /// Validate the effects reported by an apply, without re-reading state.
     pub fn verify_receipt(&self, receipt: &Receipt) -> Result<()> {
         self.expect(&receipt.approval)?;
         check_resume(&self.effects(), &receipt.previous, &receipt.requested)?;
@@ -600,12 +586,10 @@ impl Engine<'_> {
         })
     }
 
-    /// Build a durable authorization for only fully determined effects.
     pub async fn save(&self, document: &Document) -> Result<(Plan, SavedPlan)> {
         self.save_with_sources(document, Sources::new()).await
     }
 
-    /// Save a review with optional source locations for inspection.
     pub async fn save_with_sources(
         &self,
         document: &Document,
@@ -625,9 +609,6 @@ impl Engine<'_> {
         Ok((plan, SavedPlan::read(serde_json::to_value(&saved)?)?))
     }
 
-    /// Check the approved steps again inside the stage lock, then run them.
-    /// A retry can finish outstanding work, but changing inputs, a
-    /// destination or the executable needs new review.
     pub async fn apply_saved(
         &self,
         saved: &SavedPlan,

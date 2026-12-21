@@ -16,13 +16,11 @@ use crate::plan::{Action, Plan};
 use crate::resolve::Attrs;
 use crate::selection::Selection;
 
-/// How one recorded resource compares to the provider's observation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Drift {
     Unchanged,
     Missing,
-    /// The recorded object is gone and another stands in its place.
     Replaced,
     Changed,
     Unowned,
@@ -31,14 +29,12 @@ pub enum Drift {
     Repaired,
 }
 
-/// No props or observed values are exposed in a drift report.
 #[derive(Debug, Serialize)]
 pub struct DriftReport {
     pub resources: BTreeMap<String, Drift>,
 }
 
 impl DriftReport {
-    /// 1 is reserved for a failed check or repair.
     pub fn exit_code(&self) -> u8 {
         if self
             .resources
@@ -98,10 +94,6 @@ fn classify(row: &Row, standing: &Standing) -> Drift {
     }
 }
 
-/// The inputs `current` recorded, where state holds every value. A secret
-/// is held only as a fingerprint, and one sealed under the first scheme
-/// reads back as null, so a generation that records a secret use or text a
-/// secret was joined into is refused even where its inputs show none.
 fn recover(
     current: &spelter_core::Generation,
     id: &str,
@@ -119,14 +111,11 @@ fn recover(
     current.inputs().try_map(&mut |_| Err(refused()))
 }
 
-/// The attribute `path` selects from `attrs`, or null.
 pub(crate) fn select(attrs: Option<&Value>, path: &[String]) -> Value {
     let found = attrs.and_then(|attrs| path.iter().try_fold(attrs, |v, key| v.get(key)));
     found.cloned().unwrap_or_default()
 }
 
-/// What checking one recorded resource found: its drift, and the verdict
-/// on its object when there is one.
 #[derive(Clone, Debug)]
 pub(crate) struct Checked {
     pub(crate) drift: Drift,
@@ -162,11 +151,6 @@ impl Engine<'_> {
         Ok(Checked { drift, verdict })
     }
 
-    /// Why the object state records for `id` may be forgotten past the
-    /// checks that keep it: drift reports it unowned, or replaced, or
-    /// missing where its kind cannot be made again. It
-    /// reads that one object through the row's recorded provider
-    /// configuration and writes nothing.
     pub async fn exemption(
         &self,
         (stack, stage): (&str, &str),
@@ -191,14 +175,12 @@ impl Engine<'_> {
         })
     }
 
-    /// Check only resources recorded in this stage. No provider writes.
     pub async fn drift(&self, stack: &str, stage: &str) -> Result<DriftReport> {
         let runtime = self.existing_runtime(stack, stage).await?;
         let (rows, _) = self.scoped(&runtime).read_stage(stack, stage).await?;
         crate::in_pass(self.inspect_rows(stack, stage, &rows)).await
     }
 
-    /// The drift of every row.
     async fn inspect_rows(
         &self,
         stack: &str,
@@ -227,9 +209,6 @@ impl Engine<'_> {
         Ok(DriftReport { resources })
     }
 
-    /// Reconcile missing or changed resources with the last *confirmed*
-    /// inputs. Never evaluate new declarations, rerun actions, or rewrite
-    /// stack outputs. Interrupted rows must be recovered by a deploy.
     pub async fn repair(&self, stack: &str, stage: &str) -> Result<DriftReport> {
         let lock = self.state.lock(stack, stage).await?;
         lock.run(async |writer| {
@@ -241,9 +220,6 @@ impl Engine<'_> {
         .await
     }
 
-    /// Rebuild a declaration of the drifted rows and of the rows that read
-    /// them from what state recorded, and deploy it with the program
-    /// replaced by state: the planner reads every other row as recorded.
     async fn repair_locked(
         &self,
         writer: &dyn spelter_core::StateWriter,
@@ -322,9 +298,6 @@ impl Engine<'_> {
         Ok(report)
     }
 
-    /// The declaration `row` records: its inputs as deployed, with each
-    /// value another resource supplied read from that resource again, and
-    /// each value the program computed from one answered by `computed`.
     fn rebuild(
         &self,
         row: &Row,
@@ -374,11 +347,6 @@ impl Engine<'_> {
         })
     }
 
-    /// Refuse a repair whose plan a person would have to review: one that
-    /// deletes what an update takes with it, or changes what the provider is
-    /// asked to permit. A repair asks nobody. It takes over no object: it
-    /// plans with adoption off, and only a generation state never confirmed
-    /// takes an object without it.
     fn unreviewed(&self, plan: &Plan) -> Result<()> {
         let asked = |report: &Option<crate::AccessReport>| report.as_ref()?.additional.clone();
         for change in &plan.changes {
@@ -404,9 +372,6 @@ impl Engine<'_> {
     }
 }
 
-/// What a repair reads from state: the rows as they stood, and every input
-/// the program computed from another resource. It answers for the program,
-/// which a repair never runs.
 #[derive(Clone, Debug)]
 pub struct Repair(Arc<Recorded>);
 
@@ -416,8 +381,6 @@ struct Recorded {
     computed: Vec<Computed>,
 }
 
-/// An input the program computed from attributes of other resources, at
-/// `at`, and those attributes as state recorded them.
 #[derive(Debug)]
 struct Computed {
     at: String,
@@ -425,16 +388,11 @@ struct Computed {
     value: Value,
 }
 
-/// The attribute `source` names, as state recorded it.
 pub(crate) fn recorded(rows: &BTreeMap<String, Row>, source: &Ref) -> Value {
     let row = rows.get(&source.resource);
     select(row.and_then(|row| row.current().attrs()), &source.path)
 }
 
-/// What `row` read from `source` when it was deployed: the value it
-/// recorded for a direct link to that attribute, or else the attribute as
-/// state recorded it. A computed input is refused only when its source
-/// gives something else in the repair.
 fn expected(row: &Row, rows: &BTreeMap<String, Row>, source: &Ref) -> Value {
     let direct = (row.links().iter()).find(|link| !link.computed && link.source == *source);
     let Some(link) = direct else {
@@ -444,9 +402,6 @@ fn expected(row: &Row, rows: &BTreeMap<String, Row>, source: &Ref) -> Value {
     input.unwrap_or_default()
 }
 
-/// The value at `pointer`, a pointer into [`Inputs::to_tree`]. The written
-/// form cannot be walked with it: a map with `$` keys is written one level
-/// deeper.
 fn slot<'a, L>(inputs: &'a mut Inputs<L>, pointer: &str) -> Option<&'a mut Tree<L>> {
     let mut keys =
         (pointer.split('/').skip(1)).map(|key| key.replace("~1", "/").replace("~0", "~"));
@@ -490,10 +445,6 @@ impl Repair {
         &self.0.rows
     }
 
-    /// The attributes `resource` reads, as a repair shows them: each input
-    /// keeps the value state recorded for it unless its source changed in
-    /// this repair, and a source the repair does not touch is read from
-    /// what state recorded.
     pub(crate) fn view(&self, resource: &Resource, attrs: &mut Attrs) {
         let Some(row) = self.0.rows.get(&resource.id) else {
             return;

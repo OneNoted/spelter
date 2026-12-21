@@ -84,9 +84,8 @@ def Grant.allows (g : Grant) (who : String) (a : Action) (t : Target) : Bool :=
   (decide (g.id = who) && g.statement.allows a t) ||
   (g.statement.exposes && t == .resource g.id && (a == .invokeFunctionUrl || a == .invokeFunction))
 
-/-- A log group is known by its destination, which names its partition,
-account and region, and its name together, as its ARN is. A log group's
-name holds no `:`. -/
+-- A log group's name holds no `:`.
+-- https://docs.aws.amazon.com/AmazonCloudWatchLogs/latest/APIReference/API_CreateLogGroup.html
 private def Subject.physical (s : Subject) (t : Target) : Option Target := do
   let name ← s.target
   match t with
@@ -116,10 +115,6 @@ def Stack.readersOfSecret (s : Stack) (name : String) : List String :=
 def Stack.public (s : Stack) : List String :=
   s.grants.filterMap fun g => if g.statement.exposes then some g.id else none
 
-/-- Whether every grant of `who` for action `a` reaches no log group but
-`own`: by its ID, or, in a resolved report, by the place and name of a
-group the report declares, which must be `own`. `none` allows no log
-group at all. -/
 def Stack.confined (s : Stack) (who : String) (a : Action) (own : Option String) : Bool :=
   s.grants.all fun g => !(decide (g.id = who)) || match g.statement with
     | .allow actions resources => !(actions.contains a) || resources.all fun

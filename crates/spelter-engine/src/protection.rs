@@ -222,7 +222,6 @@ impl Runtime {
         }
     }
 
-    /// Authenticate a copied stage without touching it.
     pub async fn verify_archive(&self, archive: &StateArchive) -> Result<()> {
         archive.check(&archive.stack, &archive.stage)?;
         let runtime = self.archive_runtime(archive).await?;
@@ -235,8 +234,6 @@ impl Runtime {
         )
     }
 
-    /// The caller holds the lock from the snapshot through the single
-    /// atomic commit. Check the destination can read the key before publishing.
     pub async fn rotate(
         &self,
         writer: &dyn StateWriter,

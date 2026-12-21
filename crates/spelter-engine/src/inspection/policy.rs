@@ -7,16 +7,12 @@ use super::{AccessReport, ImportUse, Permission, Permissions, same_statement};
 
 pub(super) const FORMAT: &str = "spelter.permissions.v1";
 
-/// All reasons for refusal, grouped by the subject requesting access.
-/// An absent resource has no violations. The stack list includes exports.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PolicyVerdict {
     pub stack: Vec<PolicyViolation>,
     pub resources: BTreeMap<String, Vec<PolicyViolation>>,
 }
 
-/// Provider statements are opaque. A difference identifies the field to
-/// review, without echoing the contents of either statement.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "reason", rename_all = "snake_case")]
 #[non_exhaustive]
@@ -56,9 +52,6 @@ pub enum PolicyViolation {
 }
 
 impl Permissions {
-    /// Compare a resolved permission set to an explicit allowlist. Removing a
-    /// resource or an entire binding is allowed. Within a provider statement
-    /// only exact equality suffices.
     pub fn compare(&self, allowed: &Self) -> PolicyVerdict {
         use PolicyViolation::*;
         let mut verdict = PolicyVerdict::default();
@@ -95,7 +88,6 @@ impl Permissions {
         verdict
     }
 
-    /// Enforce exactly the same policy as [`Self::compare`].
     pub fn check(&self, allowed: &Self) -> Result<()> {
         self.compare(allowed).check()
     }
@@ -218,13 +210,10 @@ impl PolicyVerdict {
         self.stack.is_empty() && self.resources.is_empty()
     }
 
-    /// Convert a comparison to the same diagnostic as [`Permissions::check`].
     pub fn check(&self) -> Result<()> {
         self.check_with(crate::Advice::plain)
     }
 
-    /// [`PolicyVerdict::check`], saying what to do in the words of
-    /// `advise`.
     pub fn check_with(&self, advise: fn(&crate::Advice) -> String) -> Result<()> {
         if self.authorized() {
             return Ok(());

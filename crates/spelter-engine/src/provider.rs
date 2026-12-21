@@ -10,7 +10,6 @@ struct Registered {
     origin: Option<String>,
 }
 
-/// The providers of a deploy, by resource type.
 #[derive(Clone, Default)]
 pub struct Providers {
     by_kind: HashMap<String, Arc<Registered>>,
@@ -19,14 +18,10 @@ pub struct Providers {
 }
 
 impl Providers {
-    /// No providers.
     pub fn new() -> Self {
         Providers::default()
     }
 
-    /// Add the provider of one resource type, replacing any earlier one.
-    /// `origin` names the package the type comes from; it is recorded so
-    /// that a later error can say what to add back.
     pub fn insert(
         &mut self,
         kind: impl Into<String>,
@@ -44,7 +39,6 @@ impl Providers {
         );
     }
 
-    /// Record that this type can be rediscovered by its default constructor.
     pub fn mark_default(&mut self, kind: &str) {
         self.defaults.insert(kind.to_owned());
     }
@@ -53,13 +47,10 @@ impl Providers {
         self.defaults.contains(kind)
     }
 
-    /// Install a full set of resource implementations for an explicit target.
     pub fn configure(&mut self, config: ProviderConfig, providers: Providers) -> Result<()> {
         self.configure_with(config, providers, crate::Advice::plain)
     }
 
-    /// [`Providers::configure`], saying what to do in the words of
-    /// `advise`.
     pub fn configure_with(
         &mut self,
         config: ProviderConfig,
@@ -94,13 +85,11 @@ impl Providers {
         self.entries(config)?.get(kind).map(|p| &*p.provider)
     }
 
-    /// List without adopting, modifying state, or evaluating the stack.
     pub async fn list(&self, kind: &str, local: bool) -> Result<Vec<Value>> {
         self.list_config(kind, &ProviderConfig { local, name: None })
             .await
     }
 
-    /// List a particular provider configuration without evaluating the program.
     pub async fn list_config(&self, kind: &str, config: &ProviderConfig) -> Result<Vec<Value>> {
         self.select(kind, config)
             .ok_or_else(|| Error::invalid(format!("missing provider for {kind}")))?
@@ -108,7 +97,6 @@ impl Providers {
             .await
     }
 
-    /// True if this resource type has a provider.
     pub fn contains(&self, kind: &str) -> bool {
         self.by_kind.contains_key(kind)
     }
@@ -118,8 +106,6 @@ impl Providers {
     }
 }
 
-/// A program that holds no functions and no secrets: enough for a document
-/// that uses neither.
 pub struct NoProgram;
 
 impl Program for NoProgram {

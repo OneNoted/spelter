@@ -12,7 +12,6 @@ use spelter_engine::{
     PlanRequest, Planned, Provider, Selection,
 };
 
-/// A widget of the pretend cloud, with the traits a test asks for.
 #[derive(Clone, Default)]
 struct Shaped {
     cloud: Cloud,
@@ -20,13 +19,10 @@ struct Shaped {
     secrets: bool,
     replaces: bool,
     guarded: bool,
-    /// What a plan forecasts for an update, the arn reads differently.
     forecast_moves: bool,
-    /// What an update writes, the arn reads differently from its forecast.
     write_moves: bool,
 }
 
-/// `attrs` with its arn read differently, as a provider that moves it would.
 fn moved<L>(attrs: &mut Tree<L>) {
     if let Tree::Map(map) = attrs
         && let Some(Tree::String(arn)) = map.get_mut("arn")
@@ -96,7 +92,6 @@ impl Provider for Shaped {
     }
 }
 
-/// An object whose serial number the cloud assigns each time it is made.
 #[derive(Clone, Default)]
 struct Net(Arc<Mutex<(u64, bool)>>);
 
@@ -180,7 +175,6 @@ fn resize(world: &World, name: &str, size: u64) {
     world.cloud.state().widgets.get_mut(name).unwrap().size = size;
 }
 
-/// What nothing may change: every row, and every object in the cloud.
 fn snapshot(world: &World) -> (Vec<Row>, Vec<(String, u64, String)>) {
     let cloud = world
         .cloud
@@ -653,8 +647,6 @@ fn a_computed_input_whose_source_comes_back_different_is_left_to_a_deploy() {
     assert!(world.plan(&app).unwrap().is_noop());
 }
 
-/// Seal every secret in `value` under the first scheme, which state reads
-/// back as null.
 fn first_scheme(value: &mut Value) {
     match value {
         Value::Object(map) => {
@@ -779,8 +771,6 @@ fn a_secret_joined_into_permissions_under_the_first_scheme_is_refused_before_any
     assert!(world.cloud.log().is_empty(), "{:?}", world.cloud.log());
 }
 
-/// A consumer that reads `Source.size` both directly and through a function
-/// at `computed_key`, and lags behind a later partial deploy of `Source`.
 fn lagging_twice(computed_key: &str) -> World {
     let mut world = World::new();
     let app = |size| {

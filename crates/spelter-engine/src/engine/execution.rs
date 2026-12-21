@@ -410,9 +410,6 @@ impl Engine<'_> {
         }
     }
 
-    /// Reserves the identity of the peer `i` of a binding cycle. A peer
-    /// whose target turns out to be an object the plan did not adopt asks
-    /// the approver first, as its write would, before its record changes.
     async fn reserve_peer(
         &self,
         (plan, i): (&CyclePlan<'_>, usize),

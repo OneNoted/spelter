@@ -27,82 +27,58 @@ use std::future::Future;
 use std::rc::Rc;
 use std::time::Duration;
 
-/// Something that happened to one resource during a deploy.
 #[derive(Clone, Debug)]
 pub enum Event<'a> {
-    /// A provider call is about to start.
     Started {
         id: &'a str,
         kind: &'a str,
-        /// What is being done.
         action: Action,
     },
-    /// The resource reached its desired state.
     Finished {
         id: &'a str,
         kind: &'a str,
-        /// What was done.
         action: Action,
-        /// How long it took.
         elapsed: Duration,
     },
-    /// The provider is not ready yet. The engine waits and tries again.
     Waiting {
         id: &'a str,
-        /// What the provider said.
         reason: &'a str,
     },
-    /// The provider failed. State keeps what was in progress, so the next
-    /// deploy picks it up.
     Failed {
         id: &'a str,
         kind: &'a str,
-        /// Why it failed.
         error: &'a str,
     },
-    /// Nothing was attempted, because something this depends on failed.
     Skipped {
         id: &'a str,
         kind: &'a str,
-        /// The resource whose failure caused the skip.
         because: &'a str,
     },
 }
 
-/// Receives progress while a deploy runs.
 pub trait Reporter: Send + Sync {
-    /// Called once per event, in the order they happen.
     fn event(&self, event: Event<'_>);
 }
 
-/// A reporter that ignores everything.
 pub struct Silent;
 
 impl Reporter for Silent {
     fn event(&self, _: Event<'_>) {}
 }
 
-/// A resource that turned out to need more than the plan showed.
 #[derive(Clone, Copy, Debug)]
 pub struct Amendment<'a> {
-    /// What the plan showed.
     pub planned: &'a Change,
-    /// What it needs now that every value is known.
     pub now: &'a Change,
     pub more: More,
 }
 
-/// Decides whether a deploy may go ahead.
 pub trait Approver: Send + Sync {
-    /// Approve the plan before anything is changed.
     fn plan<'a>(&'a self, plan: &'a Plan) -> BoxFuture<'a, bool>;
 
-    /// Approve a resource that needs more than the plan showed. The deploy
-    /// has stopped before that resource.
     fn amendment<'a>(&'a self, amendment: Amendment<'a>) -> BoxFuture<'a, bool>;
 }
 
-/// Approves everything without asking.
 pub struct ApproveAll;
 
 impl Approver for ApproveAll {
@@ -115,7 +91,6 @@ impl Approver for ApproveAll {
     }
 }
 
-/// Approves the plan as shown and nothing beyond it.
 pub struct ApprovePlanned;
 
 impl Approver for ApprovePlanned {
@@ -128,29 +103,16 @@ impl Approver for ApprovePlanned {
     }
 }
 
-/// How a deploy behaves.
 #[derive(Clone, Debug)]
 pub struct Options {
-    /// Boundary returned by Selection::project alongside a partial document.
     pub selection: Option<crate::Selection>,
-    /// Reject remote declarations and remote generations in saved state.
     pub local_only: bool,
-    /// Take over resources that exist but were not created by this stack.
     pub adopt: bool,
-    /// Refresh managed objects and rerun actions even with unchanged inputs.
     pub force: bool,
-    /// How many provider calls may run at the same time.
     pub concurrency: usize,
-    /// How long to keep retrying a provider that says it is not ready.
     pub patience: Duration,
-    /// How a refusal says what to write, in the language of the program.
-    /// The default says it in words alone ([`Advice::plain`]).
     pub advise: fn(&Advice) -> String,
-    /// The plan destroys the stage, rather than deploy a program that
-    /// declares nothing. Only what a refusal advises differs.
     pub destroying: bool,
-    /// The plan rebuilds what state recorded, to repair drift. Only
-    /// [`Engine::repair`] sets it.
     pub repair: Option<crate::drift::Repair>,
 }
 
@@ -170,22 +132,16 @@ impl Default for Options {
     }
 }
 
-/// What a deploy did.
 #[derive(Clone, Debug)]
 pub struct Deployment {
     pub stage: String,
-    /// The outputs the document names, resolved.
     pub outputs: Data,
-    /// The resource types in the same deployment, by ID.
     pub resource_types: BTreeMap<String, String>,
-    /// The attributes of every declared resource, by ID.
     pub resources: BTreeMap<String, Value>,
-    /// What was done to each resource, in the order it finished.
     pub changes: Vec<(String, Action)>,
 }
 
 impl Deployment {
-    /// What was done to one resource. `None` if it was not touched.
     pub fn action(&self, id: &str) -> Option<Action> {
         self.changes
             .iter()
@@ -194,13 +150,10 @@ impl Deployment {
     }
 }
 
-/// Plans and applies stack documents.
 #[derive(Clone)]
 pub struct Engine<'a> {
-    /// The providers, by resource type.
     pub providers: &'a Providers,
     pub state: &'a dyn StateStore,
-    /// Answers for the document's functions and secrets.
     pub program: &'a dyn Program,
     pub reporter: &'a dyn Reporter,
     pub runtime: &'a Runtime,
@@ -316,35 +269,24 @@ pub(crate) struct Found {
     pub(crate) attrs: Value,
     pub(crate) evidence: Evidence,
     pub(crate) verdict: Verdict,
-    /// The object state recorded is gone, and this one stands in its place.
     pub(crate) replaced: bool,
 }
 
 impl Found {
-    /// Someone other than the generation asked about holds it.
     pub(crate) fn elsewhere(&self) -> bool {
         !matches!(self.verdict, Verdict::Ours | Verdict::Made)
     }
 }
 
-/// What a recorded generation's address holds: the one place that turns
-/// "replaced" into "gone".
 pub(crate) enum Standing {
-    /// The object state recorded, whoever holds it now.
     Recorded(Found),
-    /// The object state recorded is gone. Nothing stands in its place, or
-    /// another object does.
     Gone { occupant: Option<Found> },
 }
 
-/// Why the object found at a recorded generation's address is not taken.
 const OCCUPIED: &str = "its recorded object is gone and another is in its place";
 
-/// Said of a generation that never confirmed an object and finds one at its
-/// address that nothing shows to be this stack's, which a removal forgets.
 pub(crate) const NOT_CONFIRMED: &str = "No object was ever confirmed for it, and nothing shows that the one at its address is this stack's. That one stays.";
 
-/// Said of a generation whose object was replaced, which a removal forgets.
 pub(crate) const OCCUPANT_STAYS: &str =
     "Its recorded object is gone and another stands in its place. That one stays.";
 
@@ -427,10 +369,6 @@ impl Engine<'_> {
         ))
     }
 
-    /// The refusal for an object of a kind that cannot be made again,
-    /// which is gone, with another in its place or without. A protected
-    /// resource keeps its name, so only restoring it or forgetting it is
-    /// open to it.
     pub(crate) fn missing(&self, id: &str, drift: Drift, protected: bool) -> Error {
         let occupied = drift == Drift::Replaced;
         let open = if protected {
@@ -557,7 +495,6 @@ struct Holding {
     props: Sealed,
 }
 
-/// Who holds an object, as a sentence, when its verdict names them.
 pub(crate) fn held_by(verdict: Option<&Verdict>) -> String {
     match verdict {
         Some(Verdict::Claimed(by)) => format!("It is held by {by}. "),
@@ -620,7 +557,6 @@ pub(crate) fn plain_attrs(kind: &str, attrs: Data) -> Result<Value> {
     })
 }
 
-/// An action as a noun phrase: `an update`, `a replacement`.
 pub fn wording(action: Action) -> &'static str {
     match action {
         Action::Run => "an action",
@@ -794,8 +730,6 @@ impl<'e> Engine<'e> {
         Ok((rows, outputs))
     }
 
-    /// Refuse a row whose current or retired generation was recorded at
-    /// another destination than its provider now points to.
     pub(crate) async fn pinned(&self, row: &Row) -> Result<()> {
         let current = row.current();
         let configurations = std::iter::once((current.provider(), current.destination())).chain(
@@ -1028,14 +962,6 @@ impl<'e> Engine<'e> {
         })
     }
 
-    /// Plan a resource whose recorded object is gone, missing or replaced,
-    /// from its declaration alone: nothing is planned against what is gone.
-    /// A declaration at another address is made there, and the removal
-    /// check decides what becomes of the old generation. At the same
-    /// address the object is made again, over an occupant only as
-    /// [`Engine::may_take`] allows; the caller's probe of the address then
-    /// forecasts it as an adoption. While the declaration's address is not
-    /// known, it is taken to be the recorded one.
     async fn remake(
         &self,
         (identity, provider): (Identity<'_>, &dyn Provider),
@@ -1411,9 +1337,6 @@ impl<'e> Engine<'e> {
             .ok_or_else(|| Error::not_found("the external object does not exist"))
     }
 
-    /// Plan `document`, ask `approver`, then do what the plan shows. The
-    /// stage is held for the whole of it, so no other deploy can run in
-    /// between.
     pub async fn deploy(&self, document: &Document, approver: &dyn Approver) -> Result<Deployment> {
         self.check_key(document)?;
         let opening = |e| self.runtime.opening(e);
@@ -1434,8 +1357,6 @@ impl<'e> Engine<'e> {
         .await
     }
 
-    /// Ask `approver` about `plan`, check again what it removes, then do
-    /// what it shows, while the caller holds the stage.
     pub(crate) async fn run_plan(
         &self,
         writer: &dyn spelter_core::StateWriter,
@@ -1458,8 +1379,6 @@ impl<'e> Engine<'e> {
             .await
     }
 
-    /// Delete everything a stage holds. Resources marked `retain` are
-    /// forgotten and left in the cloud.
     pub async fn destroy(
         &self,
         stack: &str,
@@ -1487,8 +1406,6 @@ fn configuration(config: &spelter_core::ProviderConfig) -> String {
     }
 }
 
-/// Why a removal stops when what it would delete was replaced after the
-/// plan that shows the deletion was made.
 pub(crate) fn replaced_since_planned(id: &str) -> Error {
     Error::conflict(format!(
         "{id}: its recorded object was replaced after the plan was made. Plan again"

@@ -271,8 +271,6 @@ impl Engine<'_> {
 }
 
 impl Rows<'_> {
-    /// Whether the plan forgets this generation: its recorded object is gone
-    /// and another stands in its place.
     fn forgets(&self, row: &Row, instance: &str) -> bool {
         self.forgotten
             .contains(&(row.id().to_owned(), instance.to_owned()))
