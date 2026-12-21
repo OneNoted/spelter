@@ -1824,6 +1824,53 @@ mod consumers {
     }
 
     #[tokio::test]
+    async fn a_worker_whose_tags_read_as_null_is_one_made_by_hand() {
+        let (server, account) = simulator::account().await;
+        with_zone(&account);
+        {
+            let mut held = account.lock().unwrap();
+            held.scripts.insert(
+                "by-hand".into(),
+                simulator::Script {
+                    metadata: serde_json::json!({"tags": null, "bindings": []}),
+                    ..simulator::Script::default()
+                },
+            );
+            held.domains.insert(
+                "d".repeat(32),
+                ("example.com".into(), "by-hand".into(), "z".repeat(32)),
+            );
+        }
+        let site = app(&server, &MemoryState::new(), |cx| {
+            cx.add(
+                Worker::new("Site")
+                    .handler(super::serve)
+                    .domain("example.com"),
+            );
+        });
+        let error = prebuilt(site.plan(&Options::stage("prod")))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with(
+                "SiteDomain: it already exists and has no ownership record in this state;"
+            ),
+            "{error}"
+        );
+        let mut adopting = Options::stage("prod");
+        adopting.adopt = true;
+        assert!(
+            prebuilt(site.plan(&adopting))
+                .await
+                .unwrap()
+                .change("SiteDomain")
+                .unwrap()
+                .adopting
+        );
+    }
+
+    #[tokio::test]
     async fn tags_that_are_not_spelters_stay_on_every_write() {
         let (server, account) = simulator::account().await;
         let state = MemoryState::new();

@@ -614,10 +614,16 @@ struct Version {
 
 #[derive(Deserialize)]
 struct WorkerRecord {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "nullable")]
     tags: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "nullable")]
     subdomain: Subdomain,
+}
+
+fn nullable<'de, D: serde::Deserializer<'de>, T: Deserialize<'de> + Default>(
+    found: D,
+) -> std::result::Result<T, D::Error> {
+    Ok(Option::deserialize(found)?.unwrap_or_default())
 }
 
 #[derive(Default, Deserialize)]
