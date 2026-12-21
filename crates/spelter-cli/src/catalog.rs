@@ -3,7 +3,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use clap::{Arg, ArgAction, Command};
 use serde_json::{Map, Value, json};
 
-/// Build the machine-readable view from the same definitions used by Clap.
 pub fn describe(mut command: Command) -> Value {
     command.build();
     entry(&command, true)
@@ -14,8 +13,6 @@ fn entry(command: &Command, root: bool) -> Value {
         Some(name) => format!("--{name}"),
         None => arg.get_id().to_string(),
     };
-    // Clap records each constraint on the argument that declared it. Show
-    // both ends so an editor can disable conflicts in either order.
     let mut conflicts = BTreeMap::<_, BTreeSet<_>>::new();
     for arg in command.get_arguments() {
         for other in command.get_arg_conflicts_with(arg) {

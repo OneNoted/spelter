@@ -133,8 +133,7 @@ pub fn cargo(dir: &Path) -> Command {
     cargo_in(dir, &workspace_target(dir))
 }
 
-// Keep file mtimes stable so Cargo can reuse the previous compilation.
-fn install(path: &Path, data: &[u8]) -> io::Result<bool> {
+fn write_if_changed(path: &Path, data: &[u8]) -> io::Result<bool> {
     if fs::read(path).is_ok_and(|bytes| bytes == data) {
         return Ok(false);
     }
@@ -149,7 +148,7 @@ pub fn vendor(root: &Path, extra: &[&str]) -> io::Result<()> {
     let manifest = format!(
         "[workspace]\nresolver = \"3\"\nmembers = [\"crates/*\"]\n\n[workspace.package]{package}"
     );
-    install(&dir.join("Cargo.toml"), manifest.as_bytes())?;
+    write_if_changed(&dir.join("Cargo.toml"), manifest.as_bytes())?;
     for (name, contents) in SOURCES {
         let package = name.split('/').nth(1);
         if package.is_some_and(|p| extra.contains(&p))
@@ -165,11 +164,11 @@ pub fn vendor(root: &Path, extra: &[&str]) -> io::Result<()> {
             )
         {
             match std::str::from_utf8(contents) {
-                Ok(manifest) if name.ends_with("Cargo.toml") => install(
+                Ok(manifest) if name.ends_with("Cargo.toml") => write_if_changed(
                     &dir.join(name),
                     without_dev_dependencies(manifest).as_bytes(),
                 )?,
-                _ => install(&dir.join(name), contents)?,
+                _ => write_if_changed(&dir.join(name), contents)?,
             };
         }
     }
@@ -193,7 +192,7 @@ pub fn prepare(root: &Path) -> io::Result<PathBuf> {
         .open(dir.join(".install"))?;
     lock.lock()?;
     let manifest = dir.join("Cargo.toml");
-    let mut changed = install(
+    let mut changed = write_if_changed(
         &manifest,
         format!(
             "[workspace]\nresolver = \"3\"\nmembers = [\"crates/*\"]\n\n[workspace.package]{}\n{}",
@@ -204,20 +203,20 @@ pub fn prepare(root: &Path) -> io::Result<PathBuf> {
     )?;
     for (name, contents) in SOURCES {
         if !name.starts_with("crates/spelter-kubernetes/") {
-            changed |= install(&dir.join(name), contents)? && name.ends_with("Cargo.toml");
+            changed |= write_if_changed(&dir.join(name), contents)? && name.ends_with("Cargo.toml");
         }
     }
     let seed = dir.join("sdk.lock");
     if changed || !dir.join("Cargo.lock").exists() || !fs::read(&seed).is_ok_and(|s| s == LOCK) {
         eprintln!("Preparing the Spelter SDK for this project…");
         prepare_lock(&dir)?;
-        install(&seed, LOCK)?;
+        write_if_changed(&seed, LOCK)?;
     }
     Ok(manifest)
 }
 
 pub fn prepare_lock(dir: &Path) -> io::Result<()> {
-    install(&dir.join("Cargo.lock"), LOCK)?;
+    write_if_changed(&dir.join("Cargo.lock"), LOCK)?;
     let status = cargo_in(dir, &standalone_target(dir))
         .args(["tree", "--target", "host-tuple", "--depth", "0", "--quiet"])
         .stdout(Stdio::null())

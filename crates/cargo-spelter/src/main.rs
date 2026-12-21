@@ -376,8 +376,6 @@ fn messages(
 ) -> io::Result<bool> {
     let json = machine_output();
     if json {
-        // Cargo also writes a free-form summary, and build scripts may
-        // print arbitrary text. Only forward typed diagnostics here.
         cargo.stderr(Stdio::null());
     }
     let mut reported = false;
@@ -445,7 +443,7 @@ fn compile(cargo: Command, binary: &str, kind: &str) -> io::Result<PathBuf> {
 
 fn run() -> io::Result<ExitCode> {
     let mut args = env::args_os().skip(1).peekable();
-    // Cargo passes the subcommand name as argv[1].
+    // https://doc.rust-lang.org/cargo/reference/external-tools.html#custom-subcommands
     if args.peek().is_some_and(|a| a == BIN) {
         args.next();
     }
@@ -470,8 +468,9 @@ fn run() -> io::Result<ExitCode> {
         println!("{}", exe.display());
         return Ok(ExitCode::SUCCESS);
     }
-    // Cargo may replace this executable during a long first build. Linux
-    // reports a deleted inode as "/path (deleted)" once that happens.
+    // A first build can replace this executable, after which Linux reports
+    // its path with " (deleted)" appended.
+    // https://man7.org/linux/man-pages/man5/proc_pid_exe.5.html
     let launcher = env::current_exe()?;
     let (exe, prebuilt) = if is_dev && (project.worker || project.kubernetes) {
         build_dev(&project)?

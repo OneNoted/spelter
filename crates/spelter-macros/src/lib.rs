@@ -175,18 +175,15 @@ fn named_fields<'a>(
 /// }
 /// ```
 ///
-/// Write the fields as the provider reads them: plain values. The macro
-/// turns the struct into three things.
+/// Write the fields as plain values. The macro generates:
 ///
 /// - `Widget`, what a program declares: `Widget::new("Main", "eu").size(3)`.
-///   `new` takes the ID and the required props, and there is one setter
-///   per other prop. Every one accepts a plain value or an output of
-///   another resource.
-/// - `WidgetProps`, what the provider reads: the fields as written, every
-///   value filled in. It never holds a secret, so it is the same in a
-///   plan, in a deploy and when read back from state.
-/// - `WidgetSecrets`, if any field is a `Secret`: those fields. A provider
-///   is handed them only while applying.
+///   `new` takes the ID and the required props; every other prop has a
+///   setter. Each accepts a plain value or another resource's output.
+/// - `WidgetProps`, what the provider reads, every value filled in. It never
+///   holds a secret, so it reads the same in a plan, a deploy and state.
+/// - `WidgetSecrets`, if any field is a `Secret`: those fields, handed to
+///   the provider only while applying.
 ///
 /// Field flags, written `#[prop(...)]`:
 ///
@@ -197,9 +194,8 @@ fn named_fields<'a>(
 ///
 /// - `attrs = Type` (required): the output attributes, declared with
 ///   `#[spelter::attrs]`.
-/// - `provider = Type` (required): the type that implements
-///   `spelter::Provider` for this resource. The resource must be in that
-///   provider's `spelter::manages!` list.
+/// - `provider = Type` (required): the `spelter::Provider` for this
+///   resource, which must list it in `spelter::manages!`.
 #[proc_macro_attribute]
 pub fn resource(arguments: TokenStream, input: TokenStream) -> TokenStream {
     let arguments = parse_macro_input!(arguments as ResourceArgs);
@@ -442,15 +438,14 @@ fn expand_resource(arguments: ResourceArgs, mut item: DeriveInput) -> Result<Tok
 /// }
 /// ```
 ///
-/// The macro derives `Clone`, `Debug`, `Serialize` and `Deserialize`,
-/// implements `spelter::Attrs`, and generates `WidgetAttrsOutputs`: the
-/// same fields, each an `Output`. A resource handle dereferences to that
-/// struct, which is what makes `widget.url` an `Output<String>`.
+/// Derives `Clone`, `Debug`, `Serialize` and `Deserialize`, implements
+/// `spelter::Attrs`, and generates `WidgetAttrsOutputs`: the same fields,
+/// each an `Output`. A handle dereferences to it, so `widget.url` is an
+/// `Output<String>`.
 ///
-/// For a direct `Secret<T>` or `Option<Secret<T>>` field, the macro also
-/// creates `PublicWidgetAttrs` with just the public fields. Use it for
-/// observation, planning and listing. The authenticated value is available
-/// during an in-place update through `Apply::prior`.
+/// With a direct `Secret<T>` or `Option<Secret<T>>` field, it also generates
+/// `PublicWidgetAttrs` with the public fields, for observation, planning and
+/// listing. An in-place update gets the secret through `Apply::prior`.
 ///
 /// Keep the original field names. Output references use the Rust names.
 #[proc_macro_attribute]
@@ -584,13 +579,10 @@ fn expand_attrs(mut item: DeriveInput) -> Result<TokenStream2> {
 /// }
 /// ```
 ///
-/// Every field must implement `spelter::Bindings`: a single capability, a
-/// tuple of them, or another struct that derives it. A field may also be a
-/// type parameter, so a function can be written against a trait and given
-/// any service that implements it. The struct is then everything a
-/// function is given. While the stack is planned its fields say what the
-/// function needs; inside the deployed function it is built, one client per
-/// field, and passed to the handler.
+/// Every field must implement `spelter::Bindings`: a capability, a tuple of
+/// them, another struct that derives it, or a type parameter bound by a
+/// trait. While planning, the fields say what the function needs; inside the
+/// deployed function, one client per field is built and passed to the handler.
 #[proc_macro_derive(Bindings)]
 pub fn derive_bindings(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
@@ -737,11 +729,6 @@ fn expand_bindings(input: DeriveInput) -> Result<TokenStream2> {
     })
 }
 
-/// The `BindingFields` implementation, spanned at the struct's name rather
-/// than at the derive: rustc offers to implement by hand a trait whose
-/// failing implementation a derive wrote, and this one is the derive's
-/// alone. The message then names the field that is not a binding, and the
-/// chain of requirements says only that the struct's fields must be.
 #[allow(clippy::too_many_arguments)]
 fn fields_impl(
     name: &Ident,

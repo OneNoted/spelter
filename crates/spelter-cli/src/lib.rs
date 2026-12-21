@@ -17,7 +17,6 @@ pub fn machine_output() -> bool {
         .any(|arg| arg == "--json")
 }
 
-/// The function builder rejects binaries that still contain this CLI marker.
 pub const DEPLOYER: &str = "spelter: this binary can plan and deploy its stack";
 
 #[derive(Parser)]

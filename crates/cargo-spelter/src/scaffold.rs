@@ -333,7 +333,6 @@ pub fn test(test: TestProvider) -> io::Result<ExitCode> {
         .arg("--color=never")
         .stdout(Stdio::piped())
         .spawn()?;
-    // Cargo succeeds even when the suite is empty, ignored or filtered out.
     let mut passed = false;
     for line in io::BufReader::new(child.stdout.take().unwrap()).lines() {
         let line = line?;

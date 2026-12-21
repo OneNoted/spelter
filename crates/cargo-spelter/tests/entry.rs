@@ -730,9 +730,6 @@ required-features = ["deploy"]
 fn replacing_the_launcher_during_the_first_build_keeps_dev_reentry_working() {
     use std::os::unix::fs::MetadataExt;
 
-    // A copy temporarily opens the executable for writing. Concurrent forks
-    // can inherit that descriptor until exec and make the launch fail with
-    // ETXTBSY. Give the fixture its own directory entry on the same volume.
     let installed = Path::new(env!("CARGO_BIN_EXE_cargo-spelter"));
     let dir = tempfile::tempdir_in(installed.parent().unwrap()).unwrap();
     let root = dir.path();
