@@ -321,6 +321,7 @@ def edge():
         "--target", "wasm32-unknown-unknown", "--", "-D", "warnings",
         env=dict(os.environ, RUSTFLAGS="--cfg spelter_function",
                  CARGO_TARGET_DIR=str(ROOT / "target/spelter/worker-lint")))
+    run("node", "--test", "crates/spelter-cloudflare/src/build/entry.test.mjs")
     run("npm", "--prefix", "state-worker", "ci", "--ignore-scripts", "--no-audit", "--no-fund")
     run("npm", "--prefix", "state-worker", "test")
     run("scripts/edge-local", "--test")
