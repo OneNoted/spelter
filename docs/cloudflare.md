@@ -216,11 +216,14 @@ routes to the script its declaration names and that script carries the
 owner tag of a Worker this stage holds. Worker scripts carry that tag,
 `spelter-owner-<instance>`, with the marks every object Spelter can mark
 carries: `spelter-stack-<stack>`, `spelter-stage-<stage>` and
-`spelter-id-<id>`. A program adds no tags of its own. A Worker deployed
-before Workers carried all four has only its owner tag. Run
+`spelter-id-<id>`. A program adds no tags of its own. Every write keeps
+the tags a Worker carries without those prefixes and writes the four
+beside them; Cloudflare allows ten, so a write refuses a Worker that
+carries more than six others and says how many to remove. A Worker
+deployed before Workers carried all four has only its owner tag. Run
 `cargo spelter deploy` to give it the rest: the plan shows an update that
 writes its stack, stage and ID tags, and when its code did not change the
-deploy writes only its tags, which replace any it had. A Website's Worker
+deploy writes only its tags. A Website's Worker
 gets its tags with its next write. A Worker whose only Spelter tag is its
 owner tag, such as one kept on removal before the marks, which no deploy
 updates, is still judged as it was before them: it is this stack and

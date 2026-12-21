@@ -451,12 +451,29 @@ impl Service {
         }
     }
 
-    /// Writes `tags` on the Worker when it carries others, as one uploaded
-    /// before Workers carried all four marks does. The write makes no new
-    /// version.
-    async fn tag(&self, api: &Api, tags: &[String]) -> Result<()> {
+    /// The tags a write gives the Worker: the four `marks`, beside those
+    /// it carries that are not Spelter's, within Cloudflare's ten; and
+    /// whether the Spelter tags it carries differ from the marks.
+    async fn tags(&self, api: &Api, marks: [String; 4]) -> Result<(Vec<String>, bool)> {
         let carried = self.worker(api).await?.map(|w| w.tags).unwrap_or_default();
-        if carried.len() != tags.len() || tags.iter().any(|tag| !carried.contains(tag)) {
+        let (ours, mut tags): (Vec<_>, Vec<_>) =
+            (carried.into_iter()).partition(|tag| MARKS.iter().any(|mark| tag.starts_with(mark)));
+        let (name, theirs) = (&self.name, tags.len());
+        if let over @ 1.. = (theirs + marks.len()).saturating_sub(10) {
+            return Err(Error::conflict(format!(
+                "Worker {name} carries {theirs} tags that are not Spelter's, and Cloudflare allows ten with Spelter's four. Remove {over} of them"
+            )));
+        }
+        let differ = ours.len() != marks.len() || marks.iter().any(|mark| !ours.contains(mark));
+        tags.extend(marks);
+        Ok((tags, differ))
+    }
+
+    /// Writes the four `marks` on the Worker when its Spelter tags differ,
+    /// as on one uploaded before Workers carried all four. The write keeps
+    /// its other tags and makes no new version.
+    async fn tag(&self, api: &Api, marks: [String; 4]) -> Result<()> {
+        if let (tags, true) = self.tags(api, marks).await? {
             let request = api.request(Method::PATCH, &self.worker_path());
             let _: Value = api.send(request.json(&json!({"tags": tags}))).await?;
         }
@@ -694,6 +711,7 @@ impl Provider<WorkerScript> for Cloudflare {
         let public = p.workers_dev_subdomain.is_some();
         let may_write = |evidence: &Evidence| req.may_write(evidence);
         let mut current = service.managed(api, may_write).await?;
+        let (marked, _) = service.tags(api, tags(req.identity)).await?;
         if let Some(slot) = &self.publication {
             let permit = slot
                 .get()
@@ -724,7 +742,7 @@ impl Provider<WorkerScript> for Cloudflare {
             .is_none_or(|a| a.digest.as_ref() != Some(&digest))
         {
             let mut metadata = p.metadata();
-            metadata["tags"] = json!(tags(req.identity));
+            metadata["tags"] = json!(marked);
             metadata["annotations"] = json!({"workers/message":format!("spelter:{digest}")});
             let (form, assets) = p.upload_parts()?;
             if self.publication.is_none() && current.is_none() {
@@ -788,7 +806,7 @@ impl Provider<WorkerScript> for Cloudflare {
             }
         }
         if self.publication.is_none() {
-            service.tag(api, &tags(req.identity)).await?;
+            service.tag(api, tags(req.identity)).await?;
         }
         Ok(attrs)
     }

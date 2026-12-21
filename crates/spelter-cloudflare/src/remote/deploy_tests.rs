@@ -1824,6 +1824,78 @@ mod consumers {
     }
 
     #[tokio::test]
+    async fn tags_that_are_not_spelters_stay_on_every_write() {
+        let (server, account) = simulator::account().await;
+        let state = MemoryState::new();
+        let options = Options::stage("prod");
+        let api = |cpu: u32| {
+            app(&server, &state, move |cx| {
+                cx.add(Worker::new("Api").handler(serve).cpu_ms(cpu));
+            })
+        };
+        prebuilt(api(10).deploy(&options)).await.unwrap();
+        let script = script(&account, "web-api-prod-");
+        let tags = || -> Vec<String> {
+            let held = account.lock().unwrap();
+            let mut tags: Vec<String> =
+                serde_json::from_value(held.scripts[&script].metadata["tags"].clone()).unwrap();
+            tags.sort();
+            tags
+        };
+        let add = |extra: &[&str]| {
+            let mut held = account.lock().unwrap();
+            let tags = &mut held.scripts.get_mut(&script).unwrap().metadata["tags"];
+            tags.as_array_mut()
+                .unwrap()
+                .extend(extra.iter().map(|tag| serde_json::json!(tag)));
+        };
+        let theirs = |tags: Vec<String>| -> Vec<String> {
+            tags.into_iter()
+                .filter(|tag| !tag.starts_with("spelter-"))
+                .collect()
+        };
+
+        add(&["team-a", "cost-1"]);
+        prebuilt(api(20).deploy(&options)).await.unwrap();
+        assert_eq!(theirs(tags()), ["cost-1", "team-a"]);
+        assert_eq!(tags().len(), 6, "{:?}", tags());
+
+        made_before_the_marks(&account, &script);
+        add(&["team-a", "cost-1"]);
+        let rows = api(20).resources(&options).await.unwrap();
+        let mut row = serde_json::to_value(&rows[0]).unwrap();
+        row["current"].as_object_mut().unwrap().remove("version");
+        let row: spelter::Row = serde_json::from_value(row).unwrap();
+        let lock = spelter::StateStore::lock(&state, "web", "prod")
+            .await
+            .unwrap();
+        lock.put(&row).await.unwrap();
+        drop(lock);
+        let before = written(&account);
+        prebuilt(api(20).deploy(&options)).await.unwrap();
+        assert_eq!(
+            account.lock().unwrap().writes[before..],
+            [format!("PATCH workers/workers/{script}")]
+        );
+        assert_eq!(theirs(tags()), ["cost-1", "team-a"]);
+        assert_eq!(tags().len(), 6, "{:?}", tags());
+
+        add(&["a", "b", "c", "d", "e"]);
+        let before = written(&account);
+        let error = prebuilt(api(30).deploy(&options))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            format!(
+                "Api: Worker {script} carries 7 tags that are not Spelter's, and Cloudflare allows ten with Spelter's four. Remove 1 of them"
+            )
+        );
+        assert_eq!(written(&account), before);
+    }
+
+    #[tokio::test]
     async fn review_an_old_worker_kept_and_forgotten_still_gives_its_domain_with_adopt() {
         let (server, account) = simulator::account().await;
         with_zone(&account);

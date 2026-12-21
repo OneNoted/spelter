@@ -256,7 +256,7 @@ impl Cloudflare {
         let mut metadata = metadata(identity, props, allow, secrets)?;
         let digest = digest(&metadata, props);
         let current = service.managed(api, &may_write).await?;
-        metadata["tags"] = json!(tags(identity));
+        metadata["tags"] = json!(service.tags(api, tags(identity)).await?.0);
         metadata["annotations"] = json!({"workers/message": format!("spelter:{digest}")});
         let upload = async || {
             let form = modules(&props.module)?.part(
@@ -284,7 +284,7 @@ impl Cloudflare {
             .ok_or_else(|| {
                 Error::not_ready("waiting for Cloudflare to report the deployed Worker")
             })?;
-        service.tag(api, &tags(identity)).await?;
+        service.tag(api, tags(identity)).await?;
         if deployed.workers_dev != props.public || deployed.preview_urls {
             service.set_route(api, props.public).await?;
         }
