@@ -42,6 +42,7 @@ pub enum Binding {
         script_name: Option<String>,
     },
     VersionMetadata {},
+    Assets {},
     Ratelimit {
         namespace_id: String,
         simple: RateLimit,
@@ -344,8 +345,6 @@ pub(crate) fn base_name(path: &str) -> &str {
     base.rsplit("::").next().unwrap_or(base)
 }
 
-/// Refuses a second type that takes the same account-wide `name` in a stage,
-/// so the two would not share it unseen.
 pub(crate) fn claim(
     cx: &spelter::Scope,
     what: &str,

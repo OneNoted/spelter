@@ -119,6 +119,7 @@ fn kind(binding: &Binding, label: &str) -> String {
         Binding::DurableObjectNamespace { .. } => "Objects",
         Binding::VersionMetadata {} => "VersionMetadata",
         Binding::Ratelimit { .. } => "Limiter",
+        Binding::Assets {} => "Files",
         Binding::AnalyticsEngine { .. } => "Write",
     }
     .to_owned()

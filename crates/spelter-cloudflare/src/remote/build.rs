@@ -51,7 +51,7 @@ fn configure(command: &mut Command, dir: &Path, target: Target) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn check_assets(cache: &Path, assets: &Path) -> Result<()> {
+pub(crate) fn check_assets(cache: &Path, assets: &Path) -> Result<()> {
     let assets = assets.canonicalize()?;
     let cache = cache.canonicalize()?;
     if cache.starts_with(&assets) || assets.starts_with(&cache) {

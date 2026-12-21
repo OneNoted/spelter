@@ -181,6 +181,9 @@ pub(crate) fn metadata(
         "bindings": all.into_values().collect::<Vec<_>>(),
     });
     super::limits_and_logs(&mut metadata, props.cpu_ms, props.subrequests, props.logs);
+    if props.assets.is_some() {
+        metadata["assets"] = json!({"config": props.asset_handling.clone().unwrap_or_default()});
+    }
     if let Some(exports) = crate::durable::exports(props, prior) {
         metadata["exports"] = exports;
     }
@@ -223,7 +226,17 @@ fn modules(module: &Artifact, classes: &[String]) -> Result<Form> {
 }
 
 pub(crate) fn digest(metadata: &Value, props: &WorkerProps) -> String {
-    Artifact::content_digest(json!([metadata, props.module.digest, props.crons]).to_string())
+    let mut parts = vec![
+        metadata.clone(),
+        json!(props.module.digest),
+        json!(props.crons),
+    ];
+    parts.extend(props.assets.as_ref().map(|assets| json!(assets.digest)));
+    Artifact::content_digest(Value::Array(parts).to_string())
+}
+
+pub(crate) fn check_files(files: &Artifact) -> Result<()> {
+    super::assets::Assets::read(files).map(drop)
 }
 
 /// A secret binding carries its text, as `wrangler deploy --secrets-file`
@@ -299,11 +312,20 @@ impl Cloudflare {
         let (marked, retag) = service.tags(carried, tags(identity)?)?;
         metadata["tags"] = json!(marked);
         metadata["annotations"] = json!({"workers/message": format!("spelter:{digest}")});
-        let upload = async || {
+        let upload = async |create: bool| {
+            let mut metadata = with_secrets(metadata.clone(), secrets);
+            if let Some(files) = &props.assets {
+                if create {
+                    service.create(api, &marked).await?;
+                }
+                let jwt = super::assets::Assets::read(files)?
+                    .upload(api, &service)
+                    .await?;
+                metadata["assets"]["jwt"] = json!(jwt);
+            }
             let form = modules(&props.module, &props.classes)?.part(
                 "metadata",
-                Part::text(with_secrets(metadata.clone(), secrets).to_string())
-                    .mime_str("application/json")?,
+                Part::text(metadata.to_string()).mime_str("application/json")?,
             );
             let request = api.request(Method::PUT, &service.path()).multipart(form);
             match api.send_or_refused(request, UNRECONCILED).await? {
@@ -316,11 +338,11 @@ impl Cloudflare {
             .is_none_or(|a| a.digest.as_ref() != Some(&digest))
             || (given_changed && !secrets.is_empty());
         if stale {
-            upload().await?;
+            upload(current.is_none()).await?;
         }
         let forgot = service.forget_secrets(api, &metadata["bindings"]).await?;
         if forgot {
-            upload().await?;
+            upload(false).await?;
         }
         let deployed = service
             .managed(api, &may_write)

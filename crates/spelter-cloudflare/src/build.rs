@@ -15,6 +15,19 @@ tokio::task_local! {
     pub(crate) static LOCAL: bool;
 }
 
+pub(crate) fn assets(path: PathBuf) -> Output<Artifact> {
+    Output::compute(move || {
+        let path = crate::local::package().join(&path);
+        async move {
+            let cache = crate::local::package().join("target");
+            if cache.try_exists()? {
+                crate::remote::check_assets(&cache, &path)?;
+            }
+            Artifact::from_path(path)
+        }
+    })
+}
+
 pub(crate) fn module<B: Bindings<Worker>>() -> Output<Artifact> {
     let contract = B::CONTRACT;
     Output::shared(Module).try_map(move |module: Artifact| {

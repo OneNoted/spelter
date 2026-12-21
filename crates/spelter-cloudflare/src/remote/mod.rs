@@ -27,6 +27,7 @@ use crate::Binding;
 use api::Api;
 pub use api::Cloudflare;
 use assets::Assets;
+pub(crate) use build::check_assets;
 pub use build::{BrowserWasm, WorkerBuild};
 pub use d1::D1State;
 pub use domain::*;
@@ -378,6 +379,21 @@ async fn account_subdomain(api: &Api, account: &str) -> Result<String> {
 }
 
 impl Service {
+    async fn create(&self, api: &Api, tags: &[String]) -> Result<()> {
+        // Starting an asset session creates the Worker, untagged, as seen on the
+        // service on 2026-12-19. The reference does not say so:
+        // https://developers.cloudflare.com/api/workers/assets/upload/methods/create-session/
+        let url = format!("/accounts/{}/workers/workers", self.account_id);
+        let _: Value = api
+            .send(api.request(Method::POST, &url).json(&json!({
+                "name": self.name,
+                "tags": tags,
+                "subdomain": {"enabled": false, "previews_enabled": false}
+            })))
+            .await?;
+        Ok(())
+    }
+
     async fn check_subdomain(&self, api: &Api, expected: &str) -> Result<()> {
         if !valid_label(expected) {
             return Err(Error::invalid(
@@ -749,17 +765,7 @@ impl Provider<WorkerScript> for Cloudflare {
             metadata["annotations"] = json!({"workers/message":format!("spelter:{digest}")});
             let (form, assets) = p.upload_parts()?;
             if self.publication.is_none() && current.is_none() {
-                // Starting an asset session creates the Worker, untagged, as seen on the
-                // service on 2026-12-19. The reference does not say so:
-                // https://developers.cloudflare.com/api/workers/assets/upload/methods/create-session/
-                let url = format!("/accounts/{}/workers/workers", service.account_id);
-                let _: Value = api
-                    .send(api.request(Method::POST, &url).json(&json!({
-                        "name": service.name,
-                        "tags": tags(req.identity)?,
-                        "subdomain": {"enabled":false, "previews_enabled":false}
-                    })))
-                    .await?;
+                service.create(api, &tags(req.identity)?).await?;
             }
             if let Some(assets) = assets {
                 let jwt = assets.upload(api, &service).await?;

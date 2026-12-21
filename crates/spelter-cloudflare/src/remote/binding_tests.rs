@@ -6,7 +6,8 @@ use spelter::{Artifact, Bindings, LocalState, MemoryState, Options};
 
 use super::Cloudflare;
 use super::simulator::{self, ACCOUNT};
-use crate::analytics::{self, Blob, Dataset, Point, Write};
+use crate::analytics::{Blob, Dataset, Point, Write};
+use crate::assets;
 use crate::ratelimit::{self, Limit, Limiter, Period};
 use crate::version;
 use crate::worker::{Request, Response, Worker};
@@ -17,6 +18,7 @@ pub struct Deps {
     version: version::Metadata,
     logins: Limiter<Logins>,
     hits: Write<Hits>,
+    files: assets::Files,
 }
 
 pub struct Hits;
@@ -66,19 +68,23 @@ fn module<B: Bindings<Worker>>(dir: &std::path::Path) -> Artifact {
     Artifact::from_path(&module).unwrap()
 }
 
-fn app(cloud: Cloudflare) -> spelter::App {
+fn app(cloud: Cloudflare, dir: &std::path::Path) -> spelter::App {
+    let public = directory(dir);
     Stack::new("web")
         .provide(cloud)
         .state(MemoryState::new())
-        .program(|cx| async move {
-            cx.add(Worker::new("Api").handler(serve));
-            Ok(())
+        .program(move |cx| {
+            let public = public.clone();
+            async move {
+                cx.add(Worker::new("Api").assets(public).handler(serve));
+                Ok(())
+            }
         })
 }
 
 async fn uploaded(dir: &std::path::Path) -> (String, Value) {
     let (server, account) = simulator::account().await;
-    let app = app(Cloudflare::mock(server.uri()).account(ACCOUNT));
+    let app = app(Cloudflare::mock(server.uri()).account(ACCOUNT), dir);
     let options = Options::stage("prod");
     let module = module::<Deps>(dir);
     let plan = crate::build::PREBUILT
@@ -96,9 +102,13 @@ async fn uploaded(dir: &std::path::Path) -> (String, Value) {
 
 async fn written(dir: &std::path::Path) -> Value {
     let store = LocalState::new(dir.join("state"));
-    let app = Stack::new("web").program(|cx| async move {
-        cx.add(Worker::new("Api").handler(serve));
-        Ok(())
+    let public = directory(dir);
+    let app = Stack::new("web").program(move |cx| {
+        let public = public.clone();
+        async move {
+            cx.add(Worker::new("Api").assets(public).handler(serve));
+            Ok(())
+        }
     });
     let deployment = crate::local::ROOT
         .scope(
@@ -261,7 +271,7 @@ fn a_recording_dataset_keeps_each_point_and_refuses_what_cloudflare_would() {
     hits.write(&hit("SE", "/")).unwrap();
     assert_eq!(
         hits.written(),
-        [analytics::Row {
+        [crate::analytics::Row {
             index: Some("SE".into()),
             blobs: vec![b"/".to_vec()],
             doubles: vec![1.5],
@@ -295,4 +305,196 @@ fn a_recording_dataset_keeps_each_point_and_refuses_what_cloudflare_would() {
             .is_ok()
     );
     assert_eq!(hits.written().len(), 2);
+}
+
+fn site(dir: &std::path::Path) -> std::path::PathBuf {
+    let public = dir.join("public");
+    fs::create_dir_all(public.join("app")).unwrap();
+    fs::write(public.join("index.html"), "<p>home</p>").unwrap();
+    fs::write(public.join("app/main.js"), "export {}").unwrap();
+    public
+}
+
+fn directory(dir: &std::path::Path) -> assets::Directory {
+    assets::Directory::new(site(dir))
+        .not_found(assets::NotFound::SinglePageApplication)
+        .worker_first(["/api/*", "!/api/docs"])
+}
+
+#[tokio::test]
+async fn assets_are_uploaded_with_the_worker_and_fetched_through_one_binding() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, account) = simulator::account().await;
+    let cloud = Cloudflare::mock(server.uri()).account(ACCOUNT);
+    let state = MemoryState::new();
+    let public = directory(dir.path());
+    let app = |cloud: Cloudflare| {
+        let public = public.clone();
+        Stack::new("web")
+            .provide(cloud)
+            .state(state.clone())
+            .program(move |cx| {
+                let public = public.clone();
+                async move {
+                    cx.add(Worker::new("Api").assets(public).handler(serve));
+                    Ok(())
+                }
+            })
+    };
+    let options = Options::stage("prod");
+    let module = module::<Deps>(dir.path());
+    let deploy = async |cloud| {
+        let app = app(cloud);
+        crate::build::PREBUILT
+            .scope(module.clone(), app.deploy(&options))
+            .await
+    };
+    deploy(cloud.clone()).await.unwrap();
+    {
+        let account = account.lock().unwrap();
+        let (name, script) = account.scripts.iter().next().unwrap();
+        let metadata = script.uploaded();
+        assert_eq!(
+            metadata["assets"],
+            json!({
+                "jwt": format!("completed-{name}"),
+                "config": {"not_found_handling": "single-page-application", "run_worker_first": ["/api/*", "!/api/docs"]},
+            })
+        );
+        assert_eq!(
+            binding(&metadata, "ASSETS"),
+            &json!({"name": "ASSETS", "type": "assets"})
+        );
+        let files: Vec<&String> = script.assets.as_object().unwrap().keys().collect();
+        assert_eq!(files, ["/app/main.js", "/index.html"]);
+        let writes: Vec<&str> = account.writes.iter().map(String::as_str).collect();
+        let at = |write: &str| {
+            writes
+                .iter()
+                .position(|w| *w == write)
+                .unwrap_or_else(|| panic!("{write} in {writes:?}"))
+        };
+        assert!(
+            at("POST workers/workers")
+                < at(&format!(
+                    "POST workers/scripts/{name}/assets-upload-session"
+                ))
+        );
+        assert!(at("POST workers/assets/upload") < at(&format!("PUT workers/scripts/{name}")));
+    }
+    let plan = crate::build::PREBUILT
+        .scope(module.clone(), app(cloud.clone()).plan(&options))
+        .await
+        .unwrap();
+    assert_eq!(plan.change("Api").unwrap().action, spelter::Action::Noop);
+    fs::write(dir.path().join("public/index.html"), "<p>changed</p>").unwrap();
+    let plan = crate::build::PREBUILT
+        .scope(module.clone(), app(cloud.clone()).plan(&options))
+        .await
+        .unwrap();
+    assert_eq!(plan.change("Api").unwrap().action, spelter::Action::Update);
+    let writes = account.lock().unwrap().writes.len();
+    deploy(cloud).await.unwrap();
+    let account = account.lock().unwrap();
+    assert!(
+        !account.writes[writes..]
+            .iter()
+            .any(|w| w == "POST workers/workers")
+    );
+    assert!(
+        account.writes[writes..]
+            .iter()
+            .any(|w| w == "POST workers/assets/upload")
+    );
+}
+
+#[tokio::test]
+async fn local_wrangler_serves_the_assets_with_the_same_handling() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = written(dir.path()).await;
+    assert_eq!(
+        config["assets"],
+        json!({
+            "directory": std::path::absolute(dir.path().join("public")).unwrap(),
+            "binding": "ASSETS",
+            "not_found_handling": "single-page-application",
+            "run_worker_first": ["/api/*", "!/api/docs"],
+        })
+    );
+}
+
+async fn refusal(program: impl Fn(&Scope) + Send + Sync + 'static) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, _) = simulator::account().await;
+    let app = Stack::new("refused")
+        .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+        .state(MemoryState::new())
+        .program(move |cx| {
+            program(&cx);
+            async { Ok(()) }
+        });
+    let options = Options::stage("prod");
+    let error = crate::build::PREBUILT
+        .scope(module::<Deps>(dir.path()), app.plan(&options))
+        .await;
+    error.unwrap_err().to_string()
+}
+
+#[tokio::test]
+async fn a_files_binding_needs_assets_and_the_rules_cloudflare_takes() {
+    let none = refusal(|cx| {
+        cx.add(Worker::new("Api").handler(serve));
+    })
+    .await;
+    assert!(
+        none.contains("the binding ASSETS fetches the Worker's static assets, and this Worker has none; give it a directory with .assets()"),
+        "{none}"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let public = site(dir.path());
+    let rules = |rules: &'static [&'static str]| {
+        let public = public.clone();
+        refusal(move |cx| {
+            let directory =
+                assets::Directory::new(public.clone()).worker_first(rules.iter().copied());
+            cx.add(Worker::new("Api").assets(directory).handler(serve));
+        })
+    };
+    let relative = rules(&["api/*"]).await;
+    assert!(
+        relative
+            .contains("the rule \"api/*\" for running the Worker first must start with / or !/"),
+        "{relative}"
+    );
+    let excluded = rules(&["!/api/*"]).await;
+    assert!(
+        excluded
+            .contains("the rules for running the Worker first need one that is not an exclusion"),
+        "{excluded}"
+    );
+    fs::write(public.join("_headers"), "/*\n  X-Frame-Options: DENY").unwrap();
+    let special = rules(&["/api/*"]).await;
+    assert!(
+        special.contains("refusing to publish special asset \"_headers\""),
+        "{special}"
+    );
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn files_from_a_directory_answer_a_native_test() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = assets::Files::directory(site(dir.path()));
+    let home = files.get("/").await.unwrap();
+    assert_eq!(home.status(), 200);
+    assert_eq!(home.headers()["content-type"], "text/html");
+    assert_eq!(home.text_body().await.unwrap(), "<p>home</p>");
+    let script = files
+        .fetch(Request::get("https://example.com/app/main.js"))
+        .await
+        .unwrap();
+    assert_eq!(script.headers()["content-type"], "text/javascript");
+    for missing in ["/nothing", "/../public/index.html", "/app/../index.html"] {
+        assert_eq!(files.get(missing).await.unwrap().status(), 404, "{missing}");
+    }
 }

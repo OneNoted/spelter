@@ -181,6 +181,29 @@ one object per ID, with calls going through the same JSON as on Cloudflare.
 A class that holds its `State` cannot be made outside Cloudflare yet, so
 test it in local Wrangler.
 
+## Static assets
+
+`.assets("public")` on a Worker uploads that directory, relative to the
+package, with the Worker. Every file in it is public, and Cloudflare serves
+a request for one of them
+[without running the Worker](https://developers.cloudflare.com/workers/static-assets/binding/).
+
+- `assets::Directory` also sets how HTML paths are redirected, what a
+  request that matches no file gets, and with `worker_first(["/api/*"])`
+  the paths that run the Worker first. Rules must start with `/` or `!/`,
+  and one must not be an exclusion.
+- A path with a part that starts with a dot, and `_headers`, `_redirects`
+  or `_worker.js`, are refused when planning.
+- The plan shows the directory's digest. A changed file uploads the Worker
+  again.
+- An `assets::Files` field, bound as `ASSETS`, fetches the files from code.
+  A Worker without `.assets()` that has one is refused. `Files::directory`
+  serves a directory to a native test: the file at the path, its
+  `index.html` for a path that ends in `/`, and a 404 otherwise.
+- Local Wrangler gets the directory and its settings.
+
+A `Website` cannot have a `Files` field yet.
+
 ## Version metadata
 
 A `version::Metadata` field gives the running version's ID, tag and
@@ -497,6 +520,9 @@ still need checking on Cloudflare:
   after a semicolon, duplicate column names and exact refusal text.
 - A service binding returns a plain 500 for a failed handler. Check the
   response body and headers as well as the status.
+- Uploading the assets of a new Worker. Spelter makes the Worker, tagged,
+  before the upload session, which made a `WorkerScript` untagged when
+  seen on 2026-12-19.
 - The range of rate limit namespaces Cloudflare accepts. Spelter's are
   below 2^31.
 - Which dataset names Cloudflare accepts, and whether its 16 KB of blobs is

@@ -58,6 +58,7 @@ extern crate self as spelter_cloudflare;
 
 pub mod ai;
 pub mod analytics;
+pub mod assets;
 mod binding;
 pub mod cron;
 pub mod d1;

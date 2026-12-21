@@ -269,14 +269,17 @@ pub(crate) struct OnDisk {
     pub(crate) fixtures: Option<String>,
 }
 
+pub(crate) fn package() -> PathBuf {
+    std::env::var_os("CARGO_MANIFEST_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
 pub(crate) fn fixtures_path() -> Result<Option<PathBuf>> {
     if let Some(path) = std::env::var_os("SPELTER_AI_FIXTURES") {
         return Ok(Some(path.into()));
     }
-    let dir = std::env::var_os("CARGO_MANIFEST_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    let path = dir.join("ai.fixtures.json");
+    let path = package().join("ai.fixtures.json");
     Ok(path.try_exists()?.then_some(path))
 }
 
@@ -354,6 +357,7 @@ impl LocalWorker {
             (vec![], vec![], vec![], vec![], vec![], vec![]);
         let mut stand_ins = StandIns::default();
         let mut optional = serde_json::Map::new();
+        let mut files = None;
         for (name, binding) in &bindings {
             match binding {
                 Binding::PlainText { text } => {
@@ -397,6 +401,7 @@ impl LocalWorker {
                     "analytics_engine_datasets",
                     json!({"binding": name, "dataset": dataset}),
                 ),
+                Binding::Assets {} => files = Some(name.clone()),
                 Binding::VersionMetadata {} => {
                     optional.insert("version_metadata".into(), json!({"binding": name}));
                 }
@@ -466,6 +471,14 @@ impl LocalWorker {
         });
         if !objects.is_empty() {
             document["durable_objects"] = json!({"bindings": objects});
+        }
+        if let Some(assets) = &props.assets {
+            let mut entry = json!(props.asset_handling.clone().unwrap_or_default());
+            entry["directory"] = json!(assets.path);
+            if let Some(name) = files {
+                entry["binding"] = json!(name);
+            }
+            optional.insert("assets".into(), entry);
         }
         if let Some(document) = document.as_object_mut() {
             document.extend(optional);
@@ -867,6 +880,8 @@ mod tests {
             subrequests: Some(20),
             classes: Vec::new(),
             renamed_classes: Default::default(),
+            assets: None,
+            asset_handling: None,
         };
         let binding = |name: &str, binding| {
             Allow::Binding(Allowed {

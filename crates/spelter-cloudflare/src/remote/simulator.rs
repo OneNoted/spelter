@@ -83,6 +83,8 @@ pub struct Script {
     pub modules: Vec<String>,
     pub workers_dev: bool,
     pub schedules: Vec<String>,
+    /// The manifest of the last asset upload session.
+    pub assets: Value,
 }
 
 impl Script {
@@ -383,6 +385,12 @@ impl Account {
                 .collect::<Vec<_>>()));
         }
         let prefix = format!("/accounts/{ACCOUNT}/");
+        if req.url.path() == format!("{prefix}workers/assets/upload") {
+            assert_eq!(query(req, "base64").as_deref(), Some("true"));
+            let session = req.headers["authorization"].to_str().unwrap();
+            self.writes.push("POST workers/assets/upload".into());
+            return ok(json!({"jwt": session.replace("Bearer session", "completed")}));
+        }
         let Some(path) = req.url.path().strip_prefix(&prefix) else {
             panic!("a request outside the account: {}", req.url.path());
         };
@@ -754,6 +762,20 @@ impl Account {
                 script.metadata = metadata;
                 script.modules = modules;
                 ok(json!({}))
+            }
+            ("POST", ["workers", "workers"]) => {
+                let name = body["name"].as_str().unwrap().to_owned();
+                let script = self.scripts.entry(name.clone()).or_default();
+                script.metadata["tags"] = body["tags"].clone();
+                ok(json!({"id": format!("{:0>32}", name.len()), "name": name, "tags": body["tags"]}))
+            }
+            ("POST", ["workers", "scripts", name, "assets-upload-session"]) => {
+                let script = self.scripts.entry(name.to_string()).or_default();
+                script.assets = body["manifest"].clone();
+                let hashes: Vec<Value> = (body["manifest"].as_object().into_iter())
+                    .flat_map(|files| files.values().map(|file| file["hash"].clone()))
+                    .collect();
+                ok(json!({"jwt": format!("session-{name}"), "buckets": [hashes]}))
             }
             ("GET", ["workers", "scripts", name, "secrets"]) => match self.scripts.get(*name) {
                 Some(script) => ok(script

@@ -220,7 +220,8 @@ fn matches_kind(value: &Binding, kind: &str) -> bool {
         Binding::DurableObjectNamespace { .. } => kind == "Objects",
         Binding::VersionMetadata {}
         | Binding::Ratelimit { .. }
-        | Binding::AnalyticsEngine { .. } => false,
+        | Binding::AnalyticsEngine { .. }
+        | Binding::Assets {} => false,
     }
 }
 
