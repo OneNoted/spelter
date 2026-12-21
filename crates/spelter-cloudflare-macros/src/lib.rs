@@ -107,6 +107,21 @@ fn expand(arguments: TokenStream2, input: TokenStream2) -> Result<TokenStream2, 
         }
     }
     object.items = kept;
+    let object_path = quote!(::spelter_cloudflare::durable);
+    let private = quote!(::spelter_cloudflare::durable::__private);
+    let fetches =
+        (object.items.iter()).any(|item| matches!(item, ImplItem::Fn(f) if f.sig.ident == "fetch"));
+    if object.trait_.is_some() && !fetches {
+        object.items.push(syn::parse_quote! {
+            fn fetch(
+                &self,
+                _: &<Self as #object_path::Object>::Given,
+                _: #private::Request,
+            ) -> impl #private::Future<Output = #private::Result<#private::Response>> {
+                async { Err(#private::no_fetch(<Self as #object_path::Object>::CLASS)) }
+            }
+        });
+    }
     if let Some(mut error) = errors.pop() {
         for earlier in errors.into_iter().rev() {
             let mut combined = earlier;
@@ -120,8 +135,6 @@ fn expand(arguments: TokenStream2, input: TokenStream2) -> Result<TokenStream2, 
     }
     let vis = calls[0].method.vis.clone();
     let calls_trait = renamed.unwrap_or_else(|| format_ident!("{class}Calls"));
-    let object_path = quote!(::spelter_cloudflare::durable);
-    let private = quote!(::spelter_cloudflare::durable::__private);
     let names: Vec<String> = (calls.iter())
         .map(|call| call.method.sig.ident.to_string())
         .collect();
@@ -437,7 +450,7 @@ impl durable::Object for Room {
         assert!(object.trait_.is_some());
         assert_eq!(
             names(&object.items),
-            ["CLASS", "Given", "start", "CALLS", "__call"]
+            ["CLASS", "Given", "start", "fetch", "CALLS", "__call"]
         );
         assert!(class.trait_.is_none());
         assert_eq!(names(&class.items), ["say", "said"]);
@@ -469,6 +482,17 @@ impl durable::Object for Room {
             quote::quote!(#path).to_string(),
             ":: spelter_cloudflare :: durable :: Stub < Room >"
         );
+        let fetching = ROOM.replace(
+            "    /// Say a line in the room.",
+            "    async fn fetch(&self, _: &ChatDeps, _: Request) -> Result<Response> { todo!() }\n\n    /// Say a line in the room.",
+        );
+        let [syn::Item::Impl(object), ..] = &expanded("", &fetching).items[..] else {
+            panic!("no impl");
+        };
+        assert_eq!(
+            names(&object.items),
+            ["CLASS", "Given", "start", "fetch", "CALLS", "__call"]
+        );
         let renamed = expanded("calls = RoomApi", ROOM);
         assert!(matches!(&renamed.items[2], syn::Item::Trait(t) if t.ident == "RoomApi"));
     }
@@ -489,7 +513,7 @@ impl durable::Object for Room {
             panic!("expanded");
         };
         let kept: syn::ItemImpl = syn::parse2(refused.kept).unwrap();
-        assert_eq!(names(&kept.items), ["CLASS"]);
+        assert_eq!(names(&kept.items), ["CLASS", "fetch"]);
         let lines: Vec<usize> = (refused.error.into_iter())
             .map(|error| error.span().start().line)
             .collect();

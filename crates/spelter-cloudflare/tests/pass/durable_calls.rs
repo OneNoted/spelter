@@ -32,14 +32,20 @@ impl durable::Object for Room {
     }
 }
 
-pub struct Counter;
+pub struct Bell;
 
-impl durable::Object for Counter {
-    const CLASS: &'static str = "Counter";
+#[durable::object]
+impl durable::Object for Bell {
+    const CLASS: &'static str = "Bell";
     type Given = ();
 
     async fn start(_: State, _: &()) -> Result<Self> {
-        Ok(Counter)
+        Ok(Bell)
+    }
+
+    #[call]
+    pub async fn ring(&self, _: &()) -> Result<()> {
+        Ok(())
     }
 }
 

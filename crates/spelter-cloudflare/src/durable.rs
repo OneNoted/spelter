@@ -88,14 +88,13 @@ pub trait Object: Sized + 'static {
     /// Nothing reaches the object until this returns.
     fn start(state: State, given: &Self::Given) -> impl Future<Output = spelter::Result<Self>>;
 
-    /// Answer a request sent through a [`Stub`].
+    /// Answer a request sent through a [`Stub`]. [`object`] writes one that
+    /// refuses every request into a class with calls that has none.
     fn fetch(
         &self,
-        _given: &Self::Given,
-        _request: Request,
-    ) -> impl Future<Output = spelter::Result<Response>> {
-        async { Err(missing::<Self>("fetch")) }
-    }
+        given: &Self::Given,
+        request: Request,
+    ) -> impl Future<Output = spelter::Result<Response>>;
 
     /// Runs when the alarm set with [`Storage::set_alarm`] goes off.
     fn alarm(&self, _given: &Self::Given) -> impl Future<Output = spelter::Result<()>> {
@@ -610,6 +609,7 @@ fn read<T: serde::de::DeserializeOwned>(
 
 #[doc(hidden)]
 pub mod __private {
+    pub use crate::worker::{Request, Response};
     pub use spelter::Result;
     pub use std::future::Future;
 
@@ -624,6 +624,12 @@ pub mod __private {
         NotFinite,
         Unknown,
         Unread(String),
+    }
+
+    pub fn no_fetch(class: &str) -> spelter::Error {
+        spelter::Error::msg(format!(
+            "the class {class} answers only calls, not requests"
+        ))
     }
 
     pub fn arguments<T: DeserializeOwned>(arguments: &str) -> std::result::Result<T, Outcome> {
