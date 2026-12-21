@@ -64,6 +64,7 @@ pub mod durable;
 pub mod kv;
 pub mod queues;
 pub mod r2;
+pub mod ratelimit;
 mod refusal;
 #[cfg(target_arch = "wasm32")]
 #[doc(hidden)]
@@ -74,7 +75,7 @@ pub mod vectorize;
 pub mod version;
 pub mod worker;
 
-pub use binding::{Allow, Allowed, Binding, Delivery};
+pub use binding::{Allow, Allowed, Binding, Delivery, RateLimit};
 
 #[cfg(not(spelter_function))]
 mod build;

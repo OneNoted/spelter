@@ -6,6 +6,7 @@ use spelter::{Artifact, Bindings, LocalState, MemoryState, Options};
 
 use super::Cloudflare;
 use super::simulator::{self, ACCOUNT};
+use crate::ratelimit::{self, Limit, Limiter, Period};
 use crate::version;
 use crate::worker::{Request, Response, Worker};
 
@@ -13,6 +14,14 @@ use crate::worker::{Request, Response, Worker};
 #[derive(spelter::Bindings)]
 pub struct Deps {
     version: version::Metadata,
+    logins: Limiter<Logins>,
+}
+
+pub struct Logins;
+
+impl Limit for Logins {
+    const LIMIT: u32 = 2;
+    const PERIOD: Period = Period::TenSeconds;
 }
 
 async fn serve(_: &Deps, _: Request) -> spelter::Result<Response> {
@@ -105,4 +114,49 @@ fn a_test_gives_version_metadata_its_own_values() {
     assert_eq!(metadata.tag(), None);
     assert_eq!(version::Metadata::new("3a9e", "v2", "").tag(), Some("v2"));
     assert_eq!(metadata.timestamp(), "2026-12-21T10:00:00Z");
+}
+
+#[tokio::test]
+async fn a_rate_limiter_counts_in_a_namespace_of_its_stage_and_type() {
+    let dir = tempfile::tempdir().unwrap();
+    let (plan, metadata) = uploaded(dir.path()).await;
+    let path = std::any::type_name::<Logins>();
+    let prod = ratelimit::namespace("web", "prod", path).to_string();
+    let simple = json!({"limit": 2, "period": 10});
+    assert_eq!(
+        binding(&metadata, "LOGINS"),
+        &json!({"name": "LOGINS", "type": "ratelimit", "namespace_id": prod, "simple": simple})
+    );
+    assert!(
+        plan.contains(&format!("\"namespace_id\":\"{prod}\"")),
+        "{plan}"
+    );
+    let config = written(dir.path()).await;
+    let dev = ratelimit::namespace("web", "dev", path).to_string();
+    assert_ne!(dev, prod);
+    assert_eq!(
+        config["ratelimits"],
+        json!([{"name": "LOGINS", "namespace_id": dev, "simple": simple}])
+    );
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn a_rate_limiter_in_memory_lets_the_limit_pass_in_each_window() {
+    let window = || {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        now.unwrap().as_secs() / 10
+    };
+    loop {
+        let started = window();
+        let limiter = Limiter::<Logins>::memory();
+        let mut passed = Vec::new();
+        for key in ["a", "a", "a", "b", "a"] {
+            passed.push(limiter.allows(key).await.unwrap());
+        }
+        if window() == started {
+            assert_eq!(passed, [true, true, false, true, false]);
+            return;
+        }
+    }
 }

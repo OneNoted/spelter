@@ -293,6 +293,12 @@ impl StandIns {
     }
 }
 
+fn listed(document: &mut serde_json::Map<String, Value>, key: &str, entry: Value) {
+    if let Value::Array(list) = document.entry(key).or_insert_with(|| json!([])) {
+        list.push(entry);
+    }
+}
+
 pub(crate) fn bindings(allow: Vec<Allow>) -> Result<(BTreeMap<String, Binding>, Vec<Delivery>)> {
     let mut bindings = BTreeMap::new();
     let mut deliveries = Vec::new();
@@ -378,6 +384,14 @@ impl LocalWorker {
                     }
                     objects.push(binding);
                 }
+                Binding::Ratelimit {
+                    namespace_id,
+                    simple,
+                } => listed(
+                    &mut optional,
+                    "ratelimits",
+                    json!({"name": name, "namespace_id": namespace_id, "simple": simple}),
+                ),
                 Binding::VersionMetadata {} => {
                     optional.insert("version_metadata".into(), json!({"binding": name}));
                 }

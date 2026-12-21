@@ -118,6 +118,7 @@ fn kind(binding: &Binding, label: &str) -> String {
         Binding::SecretsStoreSecret { .. } => "Secret",
         Binding::DurableObjectNamespace { .. } => "Objects",
         Binding::VersionMetadata {} => "VersionMetadata",
+        Binding::Ratelimit { .. } => "Limiter",
     }
     .to_owned()
 }

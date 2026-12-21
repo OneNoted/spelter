@@ -218,7 +218,7 @@ fn matches_kind(value: &Binding, kind: &str) -> bool {
         Binding::Service { .. } => kind == "Service",
         Binding::SecretsStoreSecret { .. } => kind == "Secret",
         Binding::DurableObjectNamespace { .. } => kind == "Objects",
-        Binding::VersionMetadata {} => false,
+        Binding::VersionMetadata {} | Binding::Ratelimit { .. } => false,
     }
 }
 

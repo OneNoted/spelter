@@ -42,6 +42,18 @@ pub enum Binding {
         script_name: Option<String>,
     },
     VersionMetadata {},
+    Ratelimit {
+        namespace_id: String,
+        simple: RateLimit,
+    },
+}
+
+/// A rate limiter's limit, as its binding gives it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RateLimit {
+    pub limit: u32,
+    pub period: u32,
 }
 
 /// A binding under a name, as a capability asks a Worker to be given it.
@@ -318,18 +330,62 @@ pub(crate) fn binding_name_of<D: spelter::Declare>() -> String {
 
 pub(crate) fn declared_name<D: spelter::Declare>() -> &'static str {
     if D::NAME.is_empty() {
-        let full = std::any::type_name::<D>();
-        let base = full.split('<').next().unwrap_or(full);
-        base.rsplit("::").next().unwrap_or(base)
+        base_name(std::any::type_name::<D>())
     } else {
         D::NAME
     }
+}
+
+pub(crate) fn base_name(path: &str) -> &str {
+    let base = path.split('<').next().unwrap_or(path);
+    base.rsplit("::").next().unwrap_or(base)
+}
+
+/// Refuses a second type that takes the same account-wide `name` in a stage,
+/// so the two would not share it unseen.
+pub(crate) fn claim(
+    cx: &spelter::Scope,
+    what: &str,
+    name: &str,
+    by: &'static str,
+) -> spelter::Result<()> {
+    claimed([what, cx.stack(), cx.stage(), name], by)
+}
+
+fn claimed(key: [&str; 4], by: &'static str) -> spelter::Result<()> {
+    static CLAIMED: std::sync::Mutex<std::collections::BTreeMap<[String; 4], &'static str>> =
+        std::sync::Mutex::new(std::collections::BTreeMap::new());
+    let mut claimed = CLAIMED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let first = *claimed.entry(key.map(str::to_owned)).or_insert(by);
+    if first == by {
+        return Ok(());
+    }
+    let [what, _, stage, name] = key;
+    Err(spelter::Error::invalid(format!(
+        "the {what} {first} and {by} both take {name} in the stage {stage}, so they would share it; rename one of the types"
+    )))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn two_types_cannot_take_one_name_in_a_stage() {
+        let key = |stage| ["rate limiters", "web", stage, "the namespace 7"];
+        assert!(claimed(key("prod"), "app::Logins").is_ok());
+        assert!(claimed(key("prod"), "app::Logins").is_ok());
+        assert!(claimed(key("dev"), "app::Signups").is_ok());
+        assert_eq!(
+            claimed(key("prod"), "app::Signups")
+                .unwrap_err()
+                .to_string(),
+            "the rate limiters app::Logins and app::Signups both take the namespace 7 in the stage prod, so they would share it; rename one of the types"
+        );
+    }
 
     #[test]
     fn a_binding_is_the_upload_metadata_itself() {

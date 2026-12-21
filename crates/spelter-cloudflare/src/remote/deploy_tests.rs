@@ -119,7 +119,14 @@ async fn several_workers_a_schedule_and_a_domain_below_the_apex() {
 
 mod every_binding {
     use super::*;
-    use crate::{ai, d1, kv, queues, r2, secrets_store, vectorize, version};
+    use crate::{ai, d1, kv, queues, r2, ratelimit, secrets_store, vectorize, version};
+
+    pub struct Signups;
+
+    impl ratelimit::Limit for Signups {
+        const LIMIT: u32 = 100;
+        const PERIOD: ratelimit::Period = ratelimit::Period::Minute;
+    }
 
     spelter::vars! {
         pub Greeting: String = "hello";
@@ -163,6 +170,7 @@ mod every_binding {
         help: ai::Search<Help>,
         docs: vectorize::Vectors<Docs>,
         version: version::Metadata,
+        signups: ratelimit::Limiter<Signups>,
     }
 
     async fn front(_: &Everything, _: Request) -> spelter::Result<Response> {
@@ -251,6 +259,11 @@ mod every_binding {
             "ai_search": [{"binding": "HELP", "instance_name": "help-center"}],
             "vectorize": [{"binding": "DOCS", "index_name": values["docs"]}],
             "version_metadata": {"binding": "VERSION"},
+            "ratelimits": [{
+                "name": "SIGNUPS",
+                "namespace_id": ratelimit::namespace("web", "prod", std::any::type_name::<Signups>()).to_string(),
+                "simple": {"limit": 100, "period": 60},
+            }],
         });
         fs::write(
             path.join("secrets.json"),

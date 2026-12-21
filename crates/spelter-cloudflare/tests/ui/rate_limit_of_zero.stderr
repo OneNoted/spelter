@@ -1,0 +1,23 @@
+error[E0080]: evaluation panicked: a rate limit lets at least one call pass
+ --> $RUST/core/src/panic.rs
+  |
+  = note: evaluation of `<spelter_cloudflare::ratelimit::Limiter<Never> as spelter::Bindings<spelter_cloudflare::worker::Worker>>::grant::{constant#0}` failed here
+  |
+ ::: src/ratelimit.rs
+  |
+  |         const { assert!(L::LIMIT > 0, "a rate limit lets at least one call pass") };
+  |                 ----------------------------------------------------------------- in this macro invocation
+
+note: erroneous constant encountered
+ --> src/ratelimit.rs
+  |
+  |         const { assert!(L::LIMIT > 0, "a rate limit lets at least one call pass") };
+  |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+note: the above error was encountered while instantiating `fn <Limiter<Never> as Bindings<Worker>>::grant`
+  --> tests/ui/rate_limit_of_zero.rs:11:10
+   |
+11 | #[derive(spelter::Bindings)]
+   |          ^^^^^^^^^^^^^^^^^
+   |
+   = note: this note originates in the derive macro `spelter::Bindings` (in Nightly builds, run with -Z macro-backtrace for more info)

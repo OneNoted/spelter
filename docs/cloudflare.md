@@ -189,6 +189,23 @@ for a version without a tag; Spelter gives a version none. In local
 Wrangler the ID is a new random UUID each time the Worker starts.
 `Metadata::new` gives a native test its own values.
 
+## Rate limits
+
+A [rate limit](https://developers.cloudflare.com/workers/runtime-apis/bindings/rate-limit/)
+is a type that implements `ratelimit::Limit`, with a limit of at least one
+call per ten seconds or per minute. A `Limiter<Logins>` field binds it as
+`LOGINS`, and `allows(key)` says whether that key may pass now.
+
+- Cloudflare counts in each location separately and approximately, so a
+  key can pass more often than the limit.
+- Every Worker of a stage with a `Limiter<Logins>` shares its counts, and
+  no other stage does. The namespace Cloudflare counts in is a number from 1
+  to 2^31 − 1, hashed from the stack, the stage and the type's full path,
+  and the plan shows it. Two types that come to the same number in one
+  program are refused.
+- `Limiter::memory()` counts in memory for a native test, in windows of the
+  period aligned to the clock.
+
 ## Variables and secrets
 
 Variables are public `plain_text`: anyone with settings access can read
@@ -462,6 +479,8 @@ still need checking on Cloudflare:
   after a semicolon, duplicate column names and exact refusal text.
 - A service binding returns a plain 500 for a failed handler. Check the
   response body and headers as well as the status.
+- The range of rate limit namespaces Cloudflare accepts. Spelter's are
+  below 2^31.
 - Local Wrangler gives version metadata an empty tag. Check what Cloudflare
   gives a version uploaded without one.
 
