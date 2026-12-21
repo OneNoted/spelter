@@ -58,7 +58,7 @@ fn has_unknown(partial: &Partial) -> bool {
     found
 }
 
-fn pick(attrs: &Partial, path: &[String]) -> Partial {
+pub(crate) fn pick(attrs: &Partial, path: &[String]) -> Partial {
     let mut current = attrs;
     for (index, key) in path.iter().enumerate() {
         match current {

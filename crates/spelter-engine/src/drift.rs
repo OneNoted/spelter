@@ -1,16 +1,20 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
+use std::sync::Arc;
 
 use serde::Serialize;
 use serde_json::Value;
 use spelter_core::{
-    ACTION, Document, Error, Exemption, Expr, Hole, Identity, InputLink, Inputs, Observe, Resource,
-    Result, ResultExt, Row, Seal, Status, Verdict,
+    ACTION, BoxFuture, Call, Data, Document, Error, ErrorKind, Exemption, Expr, Hidden, Hole,
+    Identity, InputLink, Inputs, Observe, Partial, Program, Ref, Resource, Result, ResultExt, Row,
+    Seal, SecretRef, Status, Tree, Verdict,
 };
 
 use crate::Engine;
-use crate::engine::{Claims, Generations, Standing, generations};
-use crate::graph::Graph;
-use crate::plan::{Action, Change, Decided, Plan, Work};
+use crate::engine::{Generations, Standing, generations};
+use crate::plan::{Action, Plan};
+use crate::resolve::Attrs;
+use crate::selection::Selection;
 
 /// How one recorded resource compares to the provider's observation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -107,49 +111,10 @@ pub(crate) fn recover<L>(
     })
 }
 
-pub(crate) fn changed_value(link: &InputLink, source: &Row, attrs: &Value) -> Option<Value> {
-    let select = |value: &Value| {
-        link.source
-            .path
-            .iter()
-            .try_fold(value, |v, key| v.get(key))
-            .cloned()
-    };
-    let value = select(attrs);
-    (source.current().attrs().and_then(select) != value).then(|| value.unwrap_or(Value::Null))
-}
-
-pub(crate) fn rewire(
-    row: &Row,
-    rows: &BTreeMap<String, Row>,
-    repaired: &BTreeMap<String, Row>,
-) -> Result<Inputs<Seal>> {
-    let mut inputs = row.current().inputs().write();
-    for link in row.links() {
-        let source = &link.source.resource;
-        let Some(attrs) = repaired.get(source).and_then(|r| r.current().attrs()) else {
-            continue;
-        };
-        let Some(value) = changed_value(link, &rows[source], attrs) else {
-            continue;
-        };
-        if link.computed {
-            return Err(Error::conflict(format!(
-                "{}{} depends on a changed attribute of {source}. Run deploy to recompute it",
-                row.id(),
-                link.pointer
-            )));
-        }
-        let target = inputs.pointer_mut(&link.pointer).ok_or_else(|| {
-            Error::invalid(format!(
-                "missing deployed input {}{}",
-                row.id(),
-                link.pointer
-            ))
-        })?;
-        *target = value;
-    }
-    Inputs::read(&inputs)
+/// The attribute `path` selects from `attrs`, or null.
+pub(crate) fn select(attrs: Option<&Value>, path: &[String]) -> Value {
+    let found = attrs.and_then(|attrs| path.iter().try_fold(attrs, |v, key| v.get(key)));
+    found.cloned().unwrap_or_default()
 }
 
 /// What checking one recorded resource found: its drift, and the verdict
@@ -222,19 +187,17 @@ impl Engine<'_> {
     pub async fn drift(&self, stack: &str, stage: &str) -> Result<DriftReport> {
         let runtime = self.existing_runtime(stack, stage).await?;
         let (rows, _) = self.scoped(&runtime).read_stage(stack, stage).await?;
-        let (report, _) = crate::in_pass(self.inspect_rows(stack, stage, &rows)).await?;
-        Ok(report)
+        crate::in_pass(self.inspect_rows(stack, stage, &rows)).await
     }
 
-    /// The drift of every row, and the verdict on each object found.
+    /// The drift of every row.
     async fn inspect_rows(
         &self,
         stack: &str,
         stage: &str,
         rows: &BTreeMap<String, Row>,
-    ) -> Result<(DriftReport, BTreeMap<String, Verdict>)> {
+    ) -> Result<DriftReport> {
         let mut resources = BTreeMap::new();
-        let mut verdicts = BTreeMap::new();
         let generations = generations(rows.values(), None);
         for row in rows.values() {
             let status = if row.status() != Status::Live || !row.retired().is_empty() {
@@ -247,17 +210,13 @@ impl Engine<'_> {
             {
                 Drift::Skipped
             } else {
-                let checked = self
-                    .current_drift((stack, stage), row, &generations)
-                    .await?;
-                if let Some(verdict) = checked.verdict {
-                    verdicts.insert(row.id().to_owned(), verdict);
-                }
-                checked.drift
+                self.current_drift((stack, stage), row, &generations)
+                    .await?
+                    .drift
             };
             resources.insert(row.id().to_owned(), status);
         }
-        Ok((DriftReport { resources }, verdicts))
+        Ok(DriftReport { resources })
     }
 
     /// Reconcile missing or changed resources with the last *confirmed*
@@ -274,6 +233,9 @@ impl Engine<'_> {
         .await
     }
 
+    /// Rebuild a declaration of the drifted rows and of the rows that read
+    /// them from what state recorded, and deploy it with the program
+    /// replaced by state: the planner reads every other row as recorded.
     async fn repair_locked(
         &self,
         writer: &dyn spelter_core::StateWriter,
@@ -281,33 +243,16 @@ impl Engine<'_> {
         stage: &str,
     ) -> Result<DriftReport> {
         let (rows, _) = self.read_stage(stack, stage).await?;
-        let (mut report, verdicts) = crate::in_pass(self.inspect_rows(stack, stage, &rows)).await?;
+        let mut report = crate::in_pass(self.inspect_rows(stack, stage, &rows)).await?;
         if report.resources.values().any(|d| *d == Drift::Interrupted) {
             return Ok(report);
         }
-        let mut pending = BTreeSet::new();
-        for (id, status) in &report.resources {
-            if *status == Drift::Unowned {
-                return Err(Error::conflict(format!(
-                    "{id} is no longer owned by this stage"
-                )));
-            }
-            if status.needs_repair() {
-                let row = &rows[id];
-                let provider = self.provider_of(row, row.current().provider())?;
-                if matches!(status, Drift::Missing | Drift::Replaced)
-                    && !provider.recreate_missing()
-                {
-                    return Err(self.missing(id, *status, row.protect()));
-                }
-                if *status == Drift::Replaced {
-                    return Err(self
-                        .repair_takes_nothing(verdicts.get(id))
-                        .context(id.clone()));
-                }
-                pending.insert(id);
-            }
-        }
+        let mut pending: BTreeSet<&String> = report
+            .resources
+            .iter()
+            .filter(|(_, drift)| drift.needs_repair() || **drift == Drift::Unowned)
+            .map(|(id, _)| id)
+            .collect();
         let mut consumers = BTreeMap::<&String, BTreeSet<&String>>::new();
         for (id, row) in &rows {
             if report.resources[id] != Drift::Skipped {
@@ -327,132 +272,52 @@ impl Engine<'_> {
                 }
             }
         }
+        let mut document = Document::empty(stack, stage);
+        let mut computed = Vec::new();
         for &id in &pending {
             let row = &rows[id];
-            if row.current().encrypted_attrs().is_some()
-                || self
-                    .provider_of(row, row.current().provider())?
-                    .generates_secrets()
-            {
+            let provider = self.provider_of(row, row.current().provider())?;
+            if row.current().encrypted_attrs().is_some() || provider.generates_secrets() {
                 return Err(Error::conflict(format!(
                     "{id} has private attributes. {}",
                     (self.options.advise)(&crate::Advice::Force { supply: false })
                 )));
             }
-        }
-        if pending.is_empty() {
-            return Ok(report);
-        }
-
-        let mut document = Document::empty(stack, stage);
-        let mut changes = Vec::new();
-        let mut decided = Vec::new();
-        for id in pending {
-            let row = &rows[id];
-            let provider = self.provider_of(row, row.current().provider())?;
             if provider.version() != row.current().version() {
                 return Err(Error::conflict(format!(
                     "{id} needs a provider upgrade. Run deploy"
                 )));
             }
-            let resource = Resource {
-                id: id.clone(),
-                kind: row.kind().to_owned(),
-                provider: row.current().provider().clone(),
-                on_removal: row.on_removal(),
-                protect: row.protect(),
-                adopt: None,
-                lookup: false,
-                former: Vec::new(),
-                inputs: recover(row.current().inputs(), id, self.options.advise)?,
-            };
-            let observed = report.resources[id];
-            let action = if observed.needs_repair() {
-                let inputs = recover(row.current().inputs(), id, self.options.advise)?;
-                self.repair_action(
-                    identity(stack, stage, row),
-                    row,
-                    &resource,
-                    &inputs,
-                    observed,
-                    &generations(rows.values(), None),
-                )
-                .await?
-            } else {
-                Action::Noop
-            };
-            document.resources.push(resource);
-            changes.push(Change {
-                id: id.clone(),
-                kind: row.kind().to_owned(),
-                provider: row.current().provider().clone(),
-                action,
-                destination: row.current().destination().map(ToOwned::to_owned),
-                target: None,
-                renamed_from: None,
-                adopting: false,
-                conditional: true,
-                props: vec![],
-                grants: vec![],
-                access: None,
-                protect: None,
-                on_removal: None,
-                leftovers: 0,
-                removals: vec![],
-                lines: Vec::new(),
-                after: Vec::new(),
-            });
-            decided.push(Decided {
-                adoption: None,
-                takes: Default::default(),
-                instance: row.current().instance().to_owned(),
-                delete_first: false,
-                expect: Some(row.current().inputs().clone()),
-            });
+            document
+                .resources
+                .push(self.rebuild(row, &rows, &mut computed)?);
         }
-        let graph = Graph::recorded(&document, &rows);
-        let reserved = graph.reserve(&document, &rows, self)?;
-        for (id, slot) in &reserved {
-            for link in rows[id].links() {
-                let source = &link.source;
-                if slot.peers.contains(&source.resource)
-                    && (source.path.is_empty()
-                        || source
-                            .path
-                            .iter()
-                            .try_fold(&reserved[&source.resource].attrs, |v, key| v.get(key))
-                            .is_none())
-                {
-                    return Err(Error::conflict(format!(
-                        "{id} needs a late attribute in a cycle. Run deploy"
-                    )));
-                }
-            }
+        if document.resources.is_empty() {
+            return Ok(report);
         }
-        let claims = Claims::collect(self, &document, &rows, &decided).await?;
-        let plan = Plan {
-            stack: stack.into(),
-            stage: stage.into(),
-            selection: None,
-            changes,
-            first_key: false,
-            work: Work {
-                key: self.runtime.record.clone(),
-                repair: true,
-                outputs: None,
-                leaves: None,
-                rows,
-                document,
-                decided,
-                reserved,
-                claims,
-                imports: Default::default(),
-                migration: None,
-                secret_pins: Default::default(),
+        let repair = Repair(Arc::new(Recorded { rows, computed }));
+        let engine = Engine {
+            program: &repair,
+            options: crate::Options {
+                selection: Some(Selection::of(&document)),
+                adopt: false,
+                force: true,
+                repair: Some(repair.clone()),
+                ..self.options.clone()
             },
+            ..*self
         };
-        let deployment = self
-            .execute(writer, plan, &crate::ApprovePlanned, &Default::default())
+        let plan =
+            engine
+                .plan_pinned(&document, None)
+                .await
+                .map_err(|error| match error.kind() {
+                    ErrorKind::Invalid => Error::conflict(error.to_string()),
+                    _ => error,
+                })?;
+        engine.unreviewed(&plan)?;
+        let deployment = engine
+            .run_plan(writer, plan, &crate::ApprovePlanned)
             .await?;
         for (id, action) in deployment.changes {
             if action != Action::Noop {
@@ -460,5 +325,188 @@ impl Engine<'_> {
             }
         }
         Ok(report)
+    }
+
+    /// The declaration `row` records: its inputs as deployed, with each
+    /// value another resource supplied read from that resource again, and
+    /// each value the program computed from one answered by `computed`.
+    fn rebuild(
+        &self,
+        row: &Row,
+        rows: &BTreeMap<String, Row>,
+        computed: &mut Vec<Computed>,
+    ) -> Result<Resource> {
+        let id = row.id();
+        let mut written = recover::<Hole>(row.current().inputs(), id, self.options.advise)?.write();
+        let mut at = BTreeMap::<&str, Vec<&InputLink>>::new();
+        for link in row.links() {
+            at.entry(&link.pointer).or_default().push(link);
+        }
+        for (pointer, links) in at {
+            let missing = || Error::invalid(format!("missing deployed input {id}{pointer}"));
+            let slot = written.pointer_mut(pointer).ok_or_else(missing)?;
+            let refs = links
+                .iter()
+                .map(|link| Tree::Leaf(Hole::Ref(link.source.clone())));
+            let hole = if links[0].computed {
+                let closure = u32::try_from(computed.len()).map_err(|_| missing())?;
+                computed.push(Computed {
+                    at: format!("{id}{pointer}"),
+                    sources: (links.iter())
+                        .map(|link| (link.source.resource.clone(), recorded(rows, &link.source)))
+                        .collect(),
+                    value: slot.take(),
+                });
+                Hole::Call(Call {
+                    closure,
+                    args: refs.collect(),
+                })
+            } else {
+                Hole::Ref(links[0].source.clone())
+            };
+            *slot = Tree::Leaf(hole).write();
+        }
+        Ok(Resource {
+            id: id.to_owned(),
+            kind: row.kind().to_owned(),
+            provider: row.current().provider().clone(),
+            on_removal: row.on_removal(),
+            protect: row.protect(),
+            adopt: None,
+            lookup: false,
+            former: Vec::new(),
+            inputs: Inputs::read(&written)?,
+        })
+    }
+
+    /// Refuse a repair whose plan a person would have to review: one that
+    /// takes over an object, deletes what an update takes with it, or
+    /// changes what the provider is asked to permit. A repair asks nobody.
+    fn unreviewed(&self, plan: &Plan) -> Result<()> {
+        let asked = |report: &Option<crate::AccessReport>| report.as_ref()?.additional.clone();
+        for change in &plan.changes {
+            let going: Vec<String> = change.going().map(|going| going.to_string()).collect();
+            let refusal = if change.adopting {
+                self.repair_takes_nothing(None)
+            } else if !going.is_empty() || !change.removals.is_empty() {
+                Error::conflict(format!(
+                    "repairing it would delete {}. Run deploy to review that",
+                    going.join(", ")
+                ))
+            } else if (change.access.as_ref())
+                .is_some_and(|a| !a.unresolved && asked(&a.before) != asked(&a.after))
+            {
+                Error::conflict("repair needs different permissions. Review a new plan")
+            } else {
+                continue;
+            };
+            return Err(refusal.context(change.id.clone()));
+        }
+        Ok(())
+    }
+}
+
+/// What a repair reads from state: the rows as they stood, and every input
+/// the program computed from another resource. It answers for the program,
+/// which a repair never runs.
+#[derive(Clone, Debug)]
+pub struct Repair(Arc<Recorded>);
+
+#[derive(Debug)]
+struct Recorded {
+    rows: BTreeMap<String, Row>,
+    computed: Vec<Computed>,
+}
+
+/// An input the program computed from attributes of other resources, at
+/// `at`, and those attributes as state recorded them.
+#[derive(Debug)]
+struct Computed {
+    at: String,
+    sources: Vec<(String, Value)>,
+    value: Value,
+}
+
+/// The attribute `source` names, as state recorded it.
+pub(crate) fn recorded(rows: &BTreeMap<String, Row>, source: &Ref) -> Value {
+    let row = rows.get(&source.resource);
+    select(row.and_then(|row| row.current().attrs()), &source.path)
+}
+
+fn place(tree: &mut Partial, path: &[String], value: Partial) {
+    let Some((key, rest)) = path.split_first() else {
+        *tree = value;
+        return;
+    };
+    if !matches!(tree, Tree::Map(_)) {
+        *tree = Tree::map();
+    }
+    if let Tree::Map(map) = tree {
+        place(map.entry(key.clone()).or_insert(Tree::Null), rest, value);
+    }
+}
+
+impl Repair {
+    pub(crate) fn rows(&self) -> &BTreeMap<String, Row> {
+        &self.0.rows
+    }
+
+    pub(crate) fn current(&self, id: &str) -> &spelter_core::Generation {
+        self.0.rows[id].current()
+    }
+
+    /// The attributes `resource` reads, as a repair shows them: each input
+    /// keeps the value state recorded for it unless its source changed in
+    /// this repair, and a source the repair does not touch is read from
+    /// what state recorded.
+    pub(crate) fn view(&self, resource: &Resource, attrs: &mut Attrs) {
+        let Some(row) = self.0.rows.get(&resource.id) else {
+            return;
+        };
+        let inputs = row.current().inputs().write();
+        for link in row.links() {
+            let source = &link.source;
+            let before = recorded(&self.0.rows, source);
+            if (attrs.get(&source.resource)).is_some_and(|now| {
+                crate::resolve::pick(now, &source.path).as_plain() != Some(before.clone())
+            }) {
+                continue;
+            }
+            let kept = match link.computed {
+                true => before,
+                false => inputs.pointer(&link.pointer).cloned().unwrap_or_default(),
+            };
+            let entry = attrs.entry(source.resource.clone()).or_insert_with(|| {
+                let base = self
+                    .0
+                    .rows
+                    .get(&source.resource)
+                    .and_then(|row| row.current().attrs());
+                Rc::new(base.map_or_else(Tree::map, |attrs| Tree::from(attrs.clone())))
+            });
+            place(Rc::make_mut(entry), &source.path, Tree::from(kept));
+        }
+    }
+}
+
+impl Program for Repair {
+    fn call<'a>(&'a self, closure: u32, args: Vec<Data>) -> BoxFuture<'a, Result<Data>> {
+        Box::pin(async move {
+            let computed = (self.0.computed.get(closure as usize))
+                .ok_or_else(|| Error::msg("spelter bug: a repair has no such computed input"))?;
+            for ((source, before), arg) in computed.sources.iter().zip(&args) {
+                if arg.expose() != *before {
+                    return Err(Error::conflict(format!(
+                        "{} depends on a changed attribute of {source}. Run deploy to recompute it",
+                        computed.at
+                    )));
+                }
+            }
+            Ok(Data::from(computed.value.clone()))
+        })
+    }
+
+    fn secret<'a>(&'a self, _: &'a SecretRef) -> BoxFuture<'a, Result<Hidden>> {
+        Box::pin(async { Err(Error::msg("spelter bug: a repair reads no secret")) })
     }
 }

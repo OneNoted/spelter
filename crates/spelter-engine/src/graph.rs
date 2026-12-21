@@ -70,19 +70,6 @@ impl Graph {
         Self::build(document, |r| r.upstream())
     }
 
-    pub fn recorded(document: &Document, rows: &BTreeMap<String, Row>) -> Self {
-        let ids: BTreeSet<_> = document.resources.iter().map(|r| &r.id).collect();
-        Self::build(document, |r| {
-            rows[&r.id]
-                .current()
-                .upstream()
-                .iter()
-                .filter(|id| ids.contains(*id))
-                .cloned()
-                .collect()
-        })
-    }
-
     fn build(
         document: &Document,
         dependencies: impl Fn(&spelter_core::Resource) -> BTreeSet<String>,

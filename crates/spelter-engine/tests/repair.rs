@@ -267,7 +267,10 @@ fn a_repair_whose_update_would_take_contents_writes_nothing() {
         world.cloud.clear_log();
         let main = world.row("Main").unwrap();
 
+        let before = snapshot(&world);
         assert!(repair(&world).is_err());
+        assert_eq!(snapshot(&world), before);
+        assert!(world.cloud.log().is_empty(), "{:?}", world.cloud.log());
         assert_eq!(world.row("Main").unwrap(), main);
         assert_eq!(world.cloud.get("main").unwrap().size, 8);
         assert!(world.cloud.get("main/inner").is_some());

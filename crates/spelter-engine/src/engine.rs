@@ -149,6 +149,9 @@ pub struct Options {
     /// The plan destroys the stage, rather than deploy a program that
     /// declares nothing. Only what a refusal advises differs.
     pub destroying: bool,
+    /// The plan rebuilds what state recorded, to repair drift. Only
+    /// [`Engine::repair`] sets it.
+    pub repair: Option<crate::drift::Repair>,
 }
 
 impl Default for Options {
@@ -162,6 +165,7 @@ impl Default for Options {
             patience: Duration::from_secs(180),
             advise: Advice::plain,
             destroying: false,
+            repair: None,
         }
     }
 }
@@ -201,22 +205,6 @@ pub struct Engine<'a> {
     pub reporter: &'a dyn Reporter,
     pub runtime: &'a Runtime,
     pub options: Options,
-}
-
-fn known_inputs(resource: &Resource, attrs: &Attrs, reserved: &Reservations) -> Attrs {
-    resource
-        .upstream()
-        .into_iter()
-        .filter_map(|id| {
-            if let Some(reservation) = reserved.get(&resource.id)
-                && reservation.peers.contains(&id)
-            {
-                let stable = plain(&reserved[&id].attrs);
-                return Some((id, Rc::new(stable)));
-            }
-            attrs.get(&id).map(|value| (id, value.clone()))
-        })
-        .collect()
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -387,6 +375,26 @@ fn can_settle(row: &Row, resource: &Resource) -> bool {
 }
 
 impl Engine<'_> {
+    fn known_inputs(&self, resource: &Resource, attrs: &Attrs, reserved: &Reservations) -> Attrs {
+        let mut known: Attrs = resource
+            .upstream()
+            .into_iter()
+            .filter_map(|id| {
+                if let Some(reservation) = reserved.get(&resource.id)
+                    && reservation.peers.contains(&id)
+                {
+                    let stable = plain(&reserved[&id].attrs);
+                    return Some((id, Rc::new(stable)));
+                }
+                attrs.get(&id).map(|value| (id, value.clone()))
+            })
+            .collect();
+        if let Some(repair) = &self.options.repair {
+            repair.view(resource, &mut known);
+        }
+        known
+    }
+
     fn kept_replacement(&self, id: &str, notes: &[String]) -> Error {
         let advice = (self.options.advise)(&Advice::AllowReplacement { id: id.into() });
         let mut reason = format!(
@@ -887,37 +895,6 @@ impl<'e> Engine<'e> {
             .collect()
     }
 
-    pub(crate) async fn repair_action(
-        &self,
-        identity: Identity<'_>,
-        row: &Row,
-        resource: &Resource,
-        inputs: &Inputs<Veil>,
-        observed: Drift,
-        generations: &Generations,
-    ) -> Result<Action> {
-        let provider = self.provider_of(row, row.current().provider())?;
-        let decision = self
-            .settle(
-                (identity, provider),
-                row,
-                (inputs, resource),
-                Some(crate::drift::Checked {
-                    drift: observed,
-                    verdict: None,
-                }),
-                generations,
-            )
-            .await?;
-        if decision.action == Action::Replace {
-            return Err(Error::conflict(format!(
-                "{} needs a replacement. Run deploy",
-                row.id()
-            )));
-        }
-        Ok(decision.action)
-    }
-
     async fn settle(
         &self,
         (identity, provider): (Identity<'_>, &dyn Provider),
@@ -927,10 +904,12 @@ impl<'e> Engine<'e> {
         generations: &Generations,
     ) -> Result<Settled> {
         let diff = diff(row.current().inputs(), veiled);
+        let declared = self.options.repair.is_none();
         let mut interrupted = row.status() == Status::Pending(Step::Update)
-            || row.current().secret_inputs() != &resource.secret_inputs()
-            || row.current().permission_text()
-                != &crate::inspection::joined_in_permissions(resource);
+            || declared
+                && (row.current().secret_inputs() != &resource.secret_inputs()
+                    || row.current().permission_text()
+                        != &crate::inspection::joined_in_permissions(resource));
         if diff.is_empty() && row.current().access().is_some() {
             let requested = crate::inspection::confirmed(provider, identity, row.current())?;
             interrupted |=

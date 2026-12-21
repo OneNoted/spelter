@@ -1013,7 +1013,10 @@ fn a_repair_takes_over_nothing_and_says_so() {
                 && !error.contains("adoption is disabled on this resource"),
             "{error}"
         );
-        assert!(error.contains("a repair takes over nothing"), "{error}");
+        assert!(
+            error.contains("it already exists and has no ownership record in this state"),
+            "{error}"
+        );
         assert_eq!(world.cloud.get(&name).unwrap().owner, None);
         assert!(world.cloud.log().is_empty(), "{:?}", world.cloud.log());
     }
@@ -1034,7 +1037,9 @@ fn a_repair_takes_over_nothing_and_says_so() {
         .unwrap_err()
         .to_string();
     assert!(
-        error.contains("a repair takes over nothing; deploy allowing adoption to take it back"),
+        error.contains(
+            "it already exists: it was kept by an earlier deploy or destroy of this stack and stage; deploy allowing adoption to take it back"
+        ),
         "{error}"
     );
 }
@@ -1059,7 +1064,7 @@ fn a_repair_refuses_a_replaced_object_before_it_repairs_anything() {
         assert_eq!(world.cloud.get("drifted").unwrap().size, 9);
         assert_eq!(
             error,
-            "Gone: its recorded object is gone and another is in its place, and a repair takes over nothing; deploy allowing adoption to take it over"
+            "Gone: its recorded object is gone and another is in its place: it already exists and has no ownership record in this state; deploy allowing adoption to take it over"
         );
     }
 }
@@ -2037,7 +2042,7 @@ fn an_object_that_cannot_be_made_again_says_whether_another_stands_in_its_place(
             block_on(world.engine().repair("test", "unit"))
                 .unwrap_err()
                 .to_string(),
-            format!("Data disappeared{occupied}. {open}")
+            format!("Data: Data disappeared{occupied}. {open}")
         );
     }
 }
