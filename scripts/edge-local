@@ -79,6 +79,8 @@ def smoke(api):
         raise SystemExit("The Durable Object did not count in its SQLite storage.")
     if request("/visits/other") != b"1":
         raise SystemExit("Two names reached the same Durable Object.")
+    if request("/seen/shopping") != b"2" or request("/seen/nobody") != b"0":
+        raise SystemExit("A call to the Durable Object did not answer its count.")
     deadline = time.monotonic() + 20
     while request("/rang/shopping") == b"0":
         if time.monotonic() > deadline:
