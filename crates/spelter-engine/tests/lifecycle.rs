@@ -2083,6 +2083,100 @@ fn a_delete_first_replacement_over_a_replaced_object_is_made_in_place() {
 }
 
 #[test]
+fn a_replaced_older_generation_is_forgotten_during_a_replacement_and_a_cleanup() {
+    for leftover in [false, true] {
+        let world = World::new();
+        world.deploy(&named("one")).unwrap();
+        if leftover {
+            world.cloud.state().refuse_delete = true;
+            assert!(world.deploy(&named("two")).is_err());
+            assert_eq!(world.row("Data").unwrap().retired().len(), 1);
+            world.cloud.state().refuse_delete = false;
+        }
+        world.cloud.replace_by_hand("one");
+        let occupant = world.cloud.get("one").unwrap();
+        world.cloud.clear_log();
+        let plan = world.plan(&named("two")).unwrap();
+        let change = plan.change("Data").unwrap();
+        let removal = change
+            .removals
+            .iter()
+            .find(|r| r.target.as_deref() == Some("one"));
+        assert_eq!(removal.unwrap().disposition, Disposition::Forget, "{plan}");
+        assert!(
+            plan.to_string()
+                .contains(&format!("    forget \"one\"\n    {OCCUPANT_STAYS}\n")),
+            "{plan}"
+        );
+        world.deploy(&named("two")).unwrap();
+        assert_nothing_deleted(&world);
+        assert!(world.row("Data").unwrap().retired().is_empty());
+        assert_eq!(world.cloud.get("one"), Some(occupant));
+        assert!(world.plan(&named("two")).unwrap().is_noop());
+    }
+}
+
+#[test]
+fn a_replaced_object_under_an_interrupted_update_or_removal() {
+    let resized = document(json!([widget(
+        "Data",
+        json!({ "name": "target", "size": 2 })
+    )]));
+    for step in ["update", "delete"] {
+        let world = World::new();
+        world.deploy(&named("target")).unwrap();
+        let mut pending = json!(world.row("Data").unwrap());
+        pending["status"] = json!({ "pending": step });
+        block_on(
+            block_on(world.state.lock("test", "unit"))
+                .unwrap()
+                .put(&serde_json::from_value(pending).unwrap()),
+        )
+        .unwrap();
+        world.cloud.replace_by_hand("target");
+        let occupant = world.cloud.get("target").unwrap();
+        world.cloud.clear_log();
+        let error = world.deploy(&resized).unwrap_err().to_string();
+        assert!(
+            error.contains("its recorded object is gone and another is in its place")
+                && error.contains("adoption"),
+            "{step}: {error}"
+        );
+        assert!(
+            world.cloud.log().is_empty(),
+            "{step}: {:?}",
+            world.cloud.log()
+        );
+        let done = world.deploy(&document(json!([]))).unwrap();
+        assert_eq!(done.action("Data"), Some(Action::Forget), "{step}");
+        assert_nothing_deleted(&world);
+        assert!(world.row("Data").is_none());
+        assert_eq!(world.cloud.get("target"), Some(occupant));
+    }
+}
+
+#[test]
+fn a_deletion_whose_object_is_replaced_while_the_run_deletes_refuses_and_deletes_nothing_of_it() {
+    let mut world = World::new();
+    world.options.concurrency = 1;
+    let both = document(json!([
+        widget("Alpha", json!({ "name": "alpha" })),
+        widget("Beta", json!({ "name": "beta" })),
+    ]));
+    world.deploy(&both).unwrap();
+    world.cloud.state().replace_while_deleting = Some(("Alpha".into(), "beta".into()));
+    let error = world.deploy(&document(json!([]))).unwrap_err().to_string();
+    assert!(
+        error.contains(
+            "Beta: its recorded object was replaced after the plan was made, so nothing is deleted. Plan again to forget it"
+        ),
+        "{error}"
+    );
+    assert!(world.cloud.get("beta").is_some());
+    assert!(world.row("Beta").is_some());
+}
+
+#[test]
 fn drift_reports_a_replaced_object_as_replaced() {
     let world = World::new();
     world.deploy(&named("target")).unwrap();

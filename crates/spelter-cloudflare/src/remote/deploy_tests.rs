@@ -679,6 +679,53 @@ mod consumers {
     }
 
     #[tokio::test]
+    async fn a_consumer_deletion_racing_a_replacement_refuses_and_deletes_nothing() {
+        let (server, account) = simulator::account().await;
+        let deployed = prebuilt(
+            app(&server, &MemoryState::new(), |cx| {
+                cx.add(Worker::new("Api").handler(jobs));
+            })
+            .deploy(&Options::stage("prod")),
+        )
+        .await
+        .unwrap();
+        let attrs: queues::ConsumerAttrs =
+            serde_json::from_value(deployed.resources["ApiJobsConsumer"].clone()).unwrap();
+        let props: queues::ConsumerProps = serde_json::from_value(serde_json::json!({
+            "queue": attrs.queue, "script": attrs.script
+        }))
+        .unwrap();
+        let before = replace_consumer(&account);
+        let error = Cloudflare::mock(server.uri())
+            .account(ACCOUNT)
+            .consumer_delete(spelter::Delete {
+                reason: spelter::DeleteReason::Removed,
+                identity: spelter::Identity {
+                    stack: "web",
+                    stage: "prod",
+                    id: "ApiJobsConsumer",
+                    instance: "original",
+                    naming_id: None,
+                },
+                props: &props,
+                attrs: Some(&attrs),
+                expected: None,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "the queue {} delivers through another consumer than the one planned. Plan again",
+                attrs.queue
+            )
+        );
+        let account = account.lock().unwrap();
+        assert_eq!(account.consumers.values().next().unwrap().id, "replacement");
+        assert_eq!(account.writes.len(), before);
+    }
+
+    #[tokio::test]
     async fn a_destroy_leaves_the_replacement_consumer_alone() {
         let (server, account) = simulator::account().await;
         let state = MemoryState::new();
@@ -1423,6 +1470,51 @@ mod recreated {
                 );
                 Ok(())
             })
+    }
+
+    #[tokio::test]
+    async fn a_bucket_deletion_racing_a_replacement_refuses_and_deletes_nothing() {
+        let (server, account) = simulator::account().await;
+        let deployed = app(&server, &MemoryState::new(), r2::StorageClass::Standard)
+            .deploy(&Options::stage("prod"))
+            .await
+            .unwrap();
+        let attrs: r2::BucketAttrs =
+            serde_json::from_value(deployed.resources["Logs"].clone()).unwrap();
+        let props: <r2::Bucket as spelter::Resource>::Props =
+            serde_json::from_value(serde_json::json!({ "name": "hand-logs" })).unwrap();
+        let writes = {
+            let mut account = account.lock().unwrap();
+            let created = account.now();
+            account.buckets.get_mut("hand-logs").unwrap().created = created;
+            account.writes.len()
+        };
+        let error = Cloudflare::mock(server.uri())
+            .account(simulator::ACCOUNT)
+            .remote_delete::<r2::Bucket>(spelter::Delete {
+                reason: spelter::DeleteReason::Removed,
+                identity: spelter::Identity {
+                    stack: "stores",
+                    stage: "prod",
+                    id: "Logs",
+                    instance: "original",
+                    naming_id: None,
+                },
+                props: &props,
+                attrs: Some(&attrs),
+                expected: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .ends_with("hand-logs changed since it was planned. Plan again"),
+            "{error}"
+        );
+        let account = account.lock().unwrap();
+        assert!(account.buckets.contains_key("hand-logs"));
+        assert_eq!(account.writes.len(), writes);
     }
 
     #[tokio::test]

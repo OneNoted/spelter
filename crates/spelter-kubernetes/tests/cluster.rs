@@ -457,6 +457,108 @@ async fn a_copied_annotation_does_not_authorize_changes_to_a_new_uid() -> Result
     Ok(())
 }
 
+fn exported(ns: &str, name: &str) -> serde_json::Value {
+    let mut value: serde_json::Value =
+        serde_json::from_str(&in_ns(ns, &format!("get cm {name} -o json"))).unwrap();
+    for field in [
+        "uid",
+        "resourceVersion",
+        "creationTimestamp",
+        "managedFields",
+    ] {
+        value["metadata"].as_object_mut().unwrap().remove(field);
+    }
+    value
+}
+
+#[tokio::test]
+#[ignore = "scripts/check kubernetes"]
+async fn an_adoption_over_an_exported_copy_completes_unless_it_would_take_anothers_fields()
+-> Result<()> {
+    let state = MemoryState::new();
+    let ns = format!("adopted-{}", std::process::id());
+    kubectl(&["create", "namespace", &ns]);
+    let app = |color: &'static str| {
+        namespaced("adopted", state.clone(), &ns, move |cx, name| {
+            Namespace::existing(&cx, name).config_map("theme", [("color", color)])?;
+            Ok(())
+        })
+    };
+    let options = Options::stage("test");
+    let adopting = Options {
+        adopt: true,
+        ..Options::stage("test")
+    };
+    app("blue").deploy(&options).await?;
+    let copy = exported(&ns, "theme");
+    in_ns(&ns, "delete cm theme");
+    create(&copy);
+    let error = app("green").plan(&adopting).await.unwrap_err().to_string();
+    assert!(error.contains("is managed by"), "{error}");
+    app("blue").deploy(&adopting).await?;
+    assert_eq!(in_ns(&ns, "get cm theme -o jsonpath={.data.color}"), "blue");
+    assert!(app("blue").plan(&options).await?.is_noop());
+    kubectl(&["delete", "namespace", &ns]);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "scripts/check kubernetes"]
+async fn an_adoption_over_a_kept_earlier_generation_completes_with_changed_data() -> Result<()> {
+    let ns = format!("earlier-{}", std::process::id());
+    kubectl(&["create", "namespace", &ns]);
+    let app = |state: &MemoryState, color: &'static str| {
+        namespaced("earlier", state.clone(), &ns, move |cx, name| {
+            Namespace::existing(&cx, name).config_map("theme", [("color", color)])?;
+            Ok(())
+        })
+    };
+    let options = Options::stage("test");
+    let adopting = Options {
+        adopt: true,
+        ..Options::stage("test")
+    };
+    app(&MemoryState::new(), "blue").deploy(&options).await?;
+    let manager = in_ns(
+        &ns,
+        "get cm theme -o jsonpath={.metadata.managedFields[0].manager}",
+    );
+    assert!(manager.starts_with("spelter-"), "{manager}");
+    let earlier = exported(&ns, "theme");
+    in_ns(&ns, "delete cm theme");
+    let later = MemoryState::new();
+    app(&later, "blue").deploy(&options).await?;
+    in_ns(&ns, "delete cm theme");
+    let file = tempfile::NamedTempFile::new().unwrap();
+    serde_json::to_writer(&file, &earlier).unwrap();
+    kubectl(&[
+        "apply",
+        "--server-side",
+        "--field-manager",
+        &manager,
+        "-f",
+        file.path().to_str().unwrap(),
+    ]);
+    let error = app(&later, "green")
+        .plan(&options)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("its recorded object is gone and another is in its place")
+            && error.contains("kept by an earlier deploy"),
+        "{error}"
+    );
+    app(&later, "green").deploy(&adopting).await?;
+    assert_eq!(
+        in_ns(&ns, "get cm theme -o jsonpath={.data.color}"),
+        "green"
+    );
+    assert!(app(&later, "green").plan(&options).await?.is_noop());
+    kubectl(&["delete", "namespace", &ns]);
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "scripts/check kubernetes"]
 async fn an_exported_copy_of_this_stacks_object_needs_adopt_and_a_destroy_leaves_it() -> Result<()>

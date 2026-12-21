@@ -65,6 +65,9 @@ pub struct CloudState {
     pub irreplaceable: bool,
     pub planned_adopting: Vec<String>,
     pub planned_with_prior: Vec<String>,
+    /// While the resource named first is deleted, someone deletes the
+    /// widget named second and makes another in its place.
+    pub replace_while_deleting: Option<(String, String)>,
     pub held: BTreeMap<String, String>,
     pub acts: BTreeMap<String, Vec<String>>,
     pub takes_unseen: BTreeMap<String, Vec<String>>,
@@ -576,6 +579,16 @@ impl Provider for Cloud {
                 return Err(spelter_core::Error::conflict("deletion interrupted"));
             }
             cloud.log.push(format!("delete {}", request.identity.id));
+            if let Some((deleting, other)) = cloud.replace_while_deleting.clone()
+                && deleting == request.identity.id
+            {
+                cloud.uids += 1;
+                let uid = cloud.uids;
+                if let Some(widget) = cloud.widgets.get_mut(&other) {
+                    widget.uid = uid;
+                    widget.owner = None;
+                }
+            }
             cloud.widgets.remove(&name);
             if request.props.get("container") == Some(&Tree::Bool(true)) {
                 let prefix = format!("{name}/");
