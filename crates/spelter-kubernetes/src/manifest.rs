@@ -8,8 +8,8 @@ pub(crate) const OWNER: &str = "spelter.run/owner";
 // The Deployment controller copies our annotations to ReplicaSets but skips some built-in keys.
 // https://github.com/kubernetes/kubernetes/blob/v1.36.0/pkg/controller/deployment/util/deployment_util.go#L295-L328
 pub(crate) const STACK: &str = "spelter.run/stack";
-/// A single, public object with a stable name. There is deliberately no
-/// constructor for Secret bodies. Use a secretKeyRef or a mounted volume.
+/// A single public object with a stable name. There is no constructor for
+/// Secret bodies: use a `secretKeyRef` or a mounted volume.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(try_from = "Value")]
 pub struct Manifest(pub(crate) Value);
@@ -151,7 +151,7 @@ impl TryFrom<Value> for Manifest {
 }
 
 impl Manifest {
-    /// Accept a native k8s-openapi type or the equivalent JSON value.
+    /// A k8s-openapi type or the equivalent JSON value.
     pub fn new(object: impl Serialize) -> Result<Self> {
         serde_json::to_value(object)?.try_into()
     }
@@ -271,20 +271,18 @@ pub struct Object {
     holds_data: bool,
 }
 
-/// The props of an [`Object`] as its provider reads them.
 #[derive(Clone, Debug, Deserialize)]
 pub struct ObjectProps {
     pub manifest: Manifest,
     #[serde(default)]
     pub after: Vec<String>,
-    /// The CRD that this object depends on, when installed in one graph.
+    /// The CRD this object depends on, when installed in one graph.
     #[serde(default)]
     pub definition: Option<String>,
 }
 
-/// What an [`Object`] is declared with: a [`Manifest`], whose kind says
-/// whether the object holds data, or an [`Input`] built from other
-/// resources' outputs, which is taken not to.
+/// A [`Manifest`], whose kind says whether the object holds data, or an
+/// [`Input`] built from outputs, which is taken not to.
 pub trait IntoManifest {
     #[doc(hidden)]
     fn into_manifest(self) -> (Input<Manifest>, bool);
@@ -309,7 +307,7 @@ impl Object {
         self
     }
 
-    /// Declare a `Kubernetes.Object` with this ID: its name within the stack.
+    /// Declare a `Kubernetes.Object` with this ID.
     pub fn new(id: impl Into<String>, manifest: impl IntoManifest) -> Self {
         let (manifest, holds_data) = manifest.into_manifest();
         let mut declaration = Declaration::new(id);
@@ -330,7 +328,7 @@ impl Object {
         self
     }
 
-    /// The CRD that this object depends on, when installed in one graph.
+    /// The CRD this object depends on, when installed in one graph.
     pub fn definition(mut self, value: impl Into<Input<String>>) -> Self {
         self.declaration.set::<String>("definition", value);
         self

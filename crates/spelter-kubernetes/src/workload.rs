@@ -18,13 +18,12 @@ use crate::{
     runtime,
 };
 
-/// The code of a workload that has none yet: neither a handler nor an
-/// image. Give it one with `handler` or `image`. Until then it is not a
-/// resource, so it can be neither declared nor added.
+/// A workload with neither handler nor image yet. Give it one with `handler` or
+/// `image`. Until then it cannot be declared or added.
 pub struct NoHandler(());
 
-/// The code of a workload that runs a container image built elsewhere,
-/// such as a database. It is the default, so `Deployment` alone is one.
+/// A workload that runs a container image built elsewhere, such as a database.
+/// The default, so `Deployment` alone is one.
 pub struct Image(());
 
 const HTTP_PORT: u16 = 8080;
@@ -129,9 +128,8 @@ enum Handler<B> {
     Run(runtime::Process<B>),
 }
 
-/// What a Deployment's handler returns, which chooses how its pod runs it:
-/// a [`Router`] that Spelter serves, or `()` for a process that runs until
-/// it ends or is told to stop.
+/// What a Deployment's handler returns: a [`Router`] Spelter serves, or `()`
+/// for a process that runs until it ends or is told to stop.
 #[diagnostic::on_unimplemented(
     message = "a Deployment's handler returns `Result<Router>` to be served or `Result<()>` to run until it ends, not `Result<{Self}>`",
     label = "this handler's result chooses neither"
@@ -195,9 +193,8 @@ where
 }
 
 impl Deployment<NoHandler> {
-    /// A Deployment with this ID, which is also its Kubernetes name. Give
-    /// it code with [`handler`](Self::handler) or an image with
-    /// [`image`](Self::image).
+    /// Its ID is also its Kubernetes name. Give it code with
+    /// [`handler`](Self::handler) or an image with [`image`](Self::image).
     pub fn new(id: impl Into<String>) -> Self {
         Deployment {
             parts: Parts::new(id),
@@ -213,18 +210,17 @@ impl Deployment<NoHandler> {
         }
     }
 
-    /// Run `handler`, a plain `async fn` of what the workload is given.
-    /// What it returns chooses how:
+    /// Run `handler`, a plain `async fn` of what the workload is given. Its
+    /// return type decides how:
     ///
-    /// - A [`Router`] is served. Spelter listens on port 8080 unless
-    ///   [`port`](Self::port) says otherwise, answers the readiness probe
-    ///   at `/ready` unless the routes answer it, and finishes the requests
-    ///   in flight when the pod is asked to stop. Other workloads can call
-    ///   it as [`Service<T>`](crate::Service).
+    /// - A [`Router`] is served on port 8080 unless [`port`](Self::port) says
+    ///   otherwise. Spelter answers the readiness probe at `/ready` unless the
+    ///   routes do, and finishes requests in flight when the pod is stopped.
+    ///   Other workloads call it as [`Service<T>`](crate::Service).
     /// - `()` is a process that is not HTTP, such as a queue consumer, which
-    ///   runs until it ends or is told to stop. Without a port it is ready
-    ///   once what it is given has connected and its own code has started.
-    ///   Select on [`shutdown`](crate::shutdown) to stop cleanly.
+    ///   runs until it ends or is stopped. Without a port it is ready once its
+    ///   bindings connected and its code started. Select on
+    ///   [`shutdown`](crate::shutdown) to stop cleanly.
     pub fn handler<B, T, F, Fut>(self, handler: F) -> Deployment<B>
     where
         B: Bindings<Pod>,
@@ -239,8 +235,8 @@ impl Deployment<NoHandler> {
         }
     }
 
-    /// Run a container image built elsewhere. Use an image pinned by
-    /// `repository@sha256:…` for a saved approval.
+    /// Run a container image built elsewhere. A saved approval needs one pinned
+    /// by `repository@sha256:…`.
     pub fn image(self, reference: impl Into<String>) -> Deployment<Image> {
         let mut parts = self.parts;
         parts.image = Some(reference.into());
@@ -253,8 +249,8 @@ impl Deployment<NoHandler> {
 }
 
 impl Job<NoHandler> {
-    /// A Job with this ID. Give it code with [`handler`](Self::handler) or
-    /// an image with [`image`](Self::image).
+    /// Give it code with [`handler`](Self::handler) or an image with
+    /// [`image`](Self::image).
     pub fn new(id: impl Into<String>) -> Self {
         Job {
             parts: Parts::new(id),
@@ -291,9 +287,8 @@ impl Job<NoHandler> {
 }
 
 impl CronJob<NoHandler> {
-    /// A CronJob with this ID that runs on `schedule`, in cron syntax. Give
-    /// it code with [`handler`](Self::handler) or an image with
-    /// [`image`](Self::image).
+    /// Runs on `schedule`, in cron syntax. Give it code with
+    /// [`handler`](Self::handler) or an image with [`image`](Self::image).
     /// <https://kubernetes.io/docs/concepts/workloads/controllers/cron-jobs/#schedule-syntax>
     pub fn new(id: impl Into<String>, schedule: impl Into<String>) -> Self {
         CronJob {
@@ -303,8 +298,8 @@ impl CronJob<NoHandler> {
         }
     }
 
-    /// Run `handler`, a plain `async fn` of what the CronJob is given, on
-    /// each run, to completion.
+    /// Run `handler`, a plain `async fn` of what the CronJob is given, to
+    /// completion on each run.
     pub fn handler<B, F, Fut>(self, handler: F) -> CronJob<B>
     where
         B: Bindings<Pod>,
@@ -331,15 +326,15 @@ impl CronJob<NoHandler> {
 }
 
 impl<B> Deployment<B> {
-    /// Expose a ClusterIP Service on this port. A handler that serves HTTP
-    /// has one on 8080 already.
+    /// Expose a ClusterIP Service on this port. An HTTP handler has one on 8080
+    /// already.
     pub fn port(mut self, port: u16) -> Self {
         self.rollout.port = Some(port);
         self
     }
-    /// The path the readiness probe asks with GET, on the Service's port.
-    /// Without one an image's port is checked with TCP, and an HTTP handler
-    /// is asked at `/ready`.
+    /// The path the readiness probe GETs on the Service's port. Without it, an
+    /// image's port is checked over TCP and an HTTP handler is asked at
+    /// `/ready`.
     pub fn readiness(mut self, path: impl Into<String>) -> Self {
         self.rollout.ready = Some(path.into());
         self
@@ -353,8 +348,7 @@ impl<B> Deployment<B> {
         self
     }
     /// Leave the replica count to a HorizontalPodAutoscaler or another
-    /// controller. This drops a count set earlier, for example by the
-    /// declaration a stage starts from. A later
+    /// controller, dropping any count set earlier. A later
     /// [`replicas`](Self::replicas) call is an error.
     pub fn autoscaled(mut self) -> Self {
         self.rollout.replicas = None;
@@ -378,8 +372,8 @@ impl<B> Deployment<B> {
 }
 
 impl<B> Job<B> {
-    /// Every other workload in the namespace that runs this program waits
-    /// until this Job has completed, as services wait for their migration.
+    /// Every other workload in the namespace that runs this program waits until
+    /// this Job completes, as services wait for their migration.
     pub fn runs_first(mut self) -> Self {
         self.first = true;
         self
@@ -402,17 +396,17 @@ macro_rules! common {
                 self.parts.read_maps.insert(name.into());
                 self
             }
-            /// Start only once `dependency` is ready, or for a Job, completed.
+            /// Start once `dependency` is ready, or for a Job, completed.
             pub fn after(mut self, dependency: &Handle<Object>) -> Self {
                 self.parts.dependencies.push(dependency.name.clone());
                 self
             }
-            /// CPU request in millicores.
+            /// In millicores.
             pub fn cpu_millis(mut self, millis: u32) -> Self {
                 self.parts.cpu = Some(millis);
                 self
             }
-            /// Memory request and limit in MiB.
+            /// Request and limit, in MiB.
             pub fn memory_mib(mut self, mib: u32) -> Self {
                 self.parts.memory = Some(mib);
                 self
@@ -420,8 +414,7 @@ macro_rules! common {
         }
 
         impl<B: Bindings<Pod>> $kind<B> {
-            /// How this program is built into the image its handler runs in,
-            /// when the default does not fit.
+            /// When the default image build does not fit.
             pub fn build(mut self, image: RustImage) -> Self {
                 self.parts.build = image;
                 self
@@ -434,12 +427,11 @@ macro_rules! common {
                 self.parts.command = command.into_iter().map(Into::into).collect();
                 self
             }
-            /// Arguments for the image's command.
             pub fn args(mut self, args: impl IntoIterator<Item = impl Into<String>>) -> Self {
                 self.parts.args = args.into_iter().map(Into::into).collect();
                 self
             }
-            /// Use the UID configured by an existing non-root image.
+            /// The UID an existing non-root image is configured for.
             pub fn run_as(mut self, uid: u32) -> Self {
                 self.parts.user = Some(uid.into());
                 self
@@ -449,8 +441,7 @@ macro_rules! common {
                 self.parts.writable = true;
                 self
             }
-            /// Give the image a typed key in a variable, as in
-            /// `.secret::<DatabasePassword>("POSTGRES_PASSWORD")`.
+            /// As in `.secret::<DatabasePassword>("POSTGRES_PASSWORD")`.
             pub fn secret<S: crate::SecretKey>(mut self, variable: &str) -> Self {
                 self.parts.env.insert(
                     variable.into(),
@@ -462,8 +453,7 @@ macro_rules! common {
                 );
                 self
             }
-            /// Give the image a key of an existing Secret in a variable. No
-            /// Secret is created or adopted.
+            /// No Secret is created or adopted.
             pub fn secret_key(mut self, variable: &str, name: &str, key: &str) -> Self {
                 self.parts.env.insert(
                     variable.into(),
@@ -475,7 +465,6 @@ macro_rules! common {
                 );
                 self
             }
-            /// Give the image a ConfigMap key in a variable.
             pub fn config_key(mut self, variable: &str, name: &str, key: &str) -> Self {
                 self.parts.env.insert(
                     variable.into(),
@@ -513,8 +502,7 @@ pub trait Kind: ObjectKind + Send {
     }
 }
 
-/// A Deployment, Job or CronJob with code or an image: what
-/// [`Namespace::add`] runs.
+/// A Deployment, Job or CronJob with code or an image.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` has neither a handler nor an image",
     label = "nothing to run",
@@ -522,8 +510,8 @@ pub trait Kind: ObjectKind + Send {
 )]
 pub trait Workload: Kind {}
 
-/// What [`Namespace::add`] takes: a Deployment, Job or CronJob that has
-/// code or an image, as a value or as the type that declares it.
+/// What [`Namespace::add`] takes: a Deployment, Job or CronJob with code or an
+/// image, as a value or as the type that declares it.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` is not a workload with something to run",
     label = "not a Deployment, Job or CronJob with a handler or an image",
@@ -784,11 +772,10 @@ pub struct Deployed {
 }
 
 impl Deployed {
-    /// Its Kubernetes name, which is also its Service's.
+    /// Also its Service's name.
     pub fn name(&self) -> &str {
         &self.name
     }
-    /// The port of its Service, if it has one.
     pub fn port(&self) -> Option<u16> {
         self.port
     }
@@ -802,18 +789,14 @@ impl std::ops::Deref for Deployed {
 }
 
 impl Namespace {
-    /// Run a workload in this namespace: a Deployment, Job or CronJob,
-    /// given as the type that declares it or as a value.
+    /// Run a Deployment, Job or CronJob in this namespace, given as the type
+    /// that declares it or as a value.
     ///
-    /// The ConfigMaps, Secrets and Services it binds may be declared before
-    /// or after it. It is completed once the program has finished
-    /// ([`Scope::on_settle`]). Its ID is its Kubernetes name, and its
-    /// ServiceAccount, Role, RoleBinding and Service have IDs below it, such
-    /// as `redirect/Service`.
-    ///
-    /// A mistake in it is reported with the program's other mistakes once
-    /// the program has finished, with the `ns.add` it was made in, as
-    /// `cx.add` collects its own.
+    /// What it binds may be declared before or after it: it is completed when
+    /// the program finishes ([`Scope::on_settle`]). Its ID is its Kubernetes
+    /// name, and its ServiceAccount, Role, RoleBinding and Service have IDs
+    /// below it, such as `redirect/Service`. Mistakes are reported with the
+    /// program's others, naming the `ns.add` call.
     #[track_caller]
     pub fn add<D: Runs>(&self, workload: D) -> Deployed {
         let added = format!(

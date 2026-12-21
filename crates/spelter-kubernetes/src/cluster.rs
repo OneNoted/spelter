@@ -112,7 +112,7 @@ impl Default for Kubernetes {
 }
 
 impl Kubernetes {
-    /// Select a context from the standard kubeconfig search path.
+    /// From the standard kubeconfig search path.
     pub fn context(name: impl Into<String>) -> Self {
         Self {
             context: Some(name.into()),
@@ -120,7 +120,7 @@ impl Kubernetes {
         }
     }
 
-    /// Use just this file, regardless of KUBECONFIG or the current context.
+    /// Only this file, regardless of `KUBECONFIG` or the current context.
     pub fn from_kubeconfig(path: impl Into<PathBuf>, context: impl Into<String>) -> Self {
         Self {
             path: Some(path.into()),
@@ -128,7 +128,7 @@ impl Kubernetes {
         }
     }
 
-    /// Bound rollout and deletion waits. The default is three minutes.
+    /// Bounds rollout and deletion waits. Defaults to three minutes.
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self

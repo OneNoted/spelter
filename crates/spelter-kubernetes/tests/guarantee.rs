@@ -342,8 +342,6 @@ pub enum Step {
     Patch(String, String, String, Value),
     Bind(String, String),
     Kubectl(Vec<String>),
-    /// Delete a ConfigMap, by namespace and name, and create it again from
-    /// its export, with its annotations and a new UID.
     Remake(String, String),
     DeployAs(String, Vec<Decl>),
     DeployStage(String, Vec<Decl>),

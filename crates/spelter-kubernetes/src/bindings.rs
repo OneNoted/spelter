@@ -3,8 +3,8 @@ use std::{cell::RefCell, collections::BTreeMap};
 use serde::{Deserialize, Serialize};
 use spelter::{Bindings, Data, Declare, Error, Host, Result};
 
-/// The Kubernetes binding host. Application crates can implement
-/// `Bindings<Pod>` for their own typed clients.
+/// The Kubernetes binding host. Implement `Bindings<Pod>` for your own typed
+/// clients.
 pub struct Pod;
 
 impl Host for Pod {
@@ -38,7 +38,7 @@ pub enum Access {
     },
 }
 
-/// Materialize the exact bindings requested by this workload.
+/// The bindings this workload requested.
 pub async fn connect<B: Bindings<Pod>>() -> Result<B> {
     let source = match std::env::var("SPELTER_BINDINGS") {
         Ok(source) => source,
@@ -53,8 +53,8 @@ pub async fn connect<B: Bindings<Pod>>() -> Result<B> {
     spelter::connect::<Pod, B>(wired, &()).await
 }
 
-/// A client's address of a Service: a Deployment this stack declares, or
-/// one another owner manages, declared with [`service!`](crate::service).
+/// A client's address of a Service: a Deployment this stack declares, or one
+/// another owner manages, declared with [`service!`](crate::service).
 pub trait Endpoint: Bindings<Pod> {
     /// `host:port` within the workload's namespace.
     fn address(&self) -> &str;
@@ -68,8 +68,8 @@ pub fn service_grant(name: &str, port: u16) -> spelter::Grant<Pod, String> {
     })
 }
 
-/// Something that has a Kubernetes Service: a [`Deployment`](crate::Deployment)
-/// whose handler returns a `Router`, or an image's with a port.
+/// A [`Deployment`](crate::Deployment) whose handler returns a `Router`, or an
+/// image's with a port.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` has no Kubernetes Service",
     label = "only a Deployment serves",
@@ -116,12 +116,11 @@ impl<S: Declare<Resource: Serves>> Service<S> {
         &self.address
     }
 
-    /// The Service's DNS name within the caller's namespace.
+    /// DNS name within the caller's namespace.
     pub fn host(&self) -> &str {
         self.address.rsplit_once(':').map_or("", |(host, _)| host)
     }
 
-    /// The Service's port.
     pub fn port(&self) -> u16 {
         let port = self.address.rsplit_once(':').map(|(_, port)| port);
         port.and_then(|port| port.parse().ok()).unwrap_or_default()
@@ -179,9 +178,9 @@ pub trait SecretKey: Bindings<Pod> {
     fn expose(&self) -> &str;
 }
 
-/// Define a dependency on a Service that another owner manages in the
-/// workload's namespace. Borrow it with `Namespace::existing_service`. A
-/// Deployment this stack declares is bound as [`Service<T>`](Service).
+/// A Service another owner manages in the workload's namespace. Borrow it with
+/// `Namespace::existing_service`. Bind a Deployment this stack declares as
+/// [`Service<T>`](Service).
 #[macro_export]
 macro_rules! service {
     ($vis:vis $name:ident, $service:literal, $port:literal $(,)?) => {
@@ -216,9 +215,9 @@ macro_rules! service {
     };
 }
 
-/// Request a new immutable Secret, shared only by the workloads that bind
-/// this key. Each generated key has a distinct Secret name. Spelter generates
-/// the value at first creation and never returns it to the stack.
+/// A new immutable Secret, shared only by the workloads that bind this key,
+/// with its own name. Spelter generates the value at first creation and never
+/// returns it to the stack.
 #[macro_export]
 macro_rules! generated_key {
     ($vis:vis $name:ident, $secret:literal, $key:literal $(,)?) => {
@@ -226,8 +225,8 @@ macro_rules! generated_key {
     };
 }
 
-/// Define access to one key in an existing Secret. Its name and key are
-/// public. Its value enters only the container that requests this binding.
+/// One key in an existing Secret. Its name and key are public. Its value enters
+/// only the container that binds it.
 #[macro_export]
 macro_rules! secret_key {
     ($vis:vis $name:ident, $secret:literal, $key:literal $(,)?) => {
@@ -278,10 +277,10 @@ macro_rules! secret_key {
     };
 }
 
-/// Bind one public ConfigMap entry without giving a pod a Kubernetes API
-/// token. Managed ConfigMaps trigger a rollout when their contents change.
-/// Declare the ConfigMap in the workload's namespace, in any order, or
-/// borrow it with `Namespace::existing_config_map`.
+/// One public ConfigMap entry, without a Kubernetes API token. A managed
+/// ConfigMap rolls its readers when it changes. Declare the ConfigMap in the
+/// workload's namespace, in any order, or borrow it with
+/// `Namespace::existing_config_map`.
 #[macro_export]
 macro_rules! config_key {
     ($vis:vis $name:ident, $map:literal, $key:literal $(,)?) => {
