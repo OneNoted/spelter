@@ -707,7 +707,8 @@ def outsider (w : World) (o : Object) : Prop :=
 
 def admits (o : Object) : Event → Prop
   | .apply y p => y.address = o.name.address ∧ p.resource.getD p.global = true
-  | .save _ p => o.kind = .copy ∧ p.resource.getD p.global = true
+  | .save n p => o.kind = .copy ∧ o.name ∈ names n ∧ confirmedAt n o.name = false ∧
+      p.resource.getD p.global = true
   | _ => False
 
 instance (o e) : Decidable (admits o e) := by cases e <;> simp only [admits] <;> infer_instance
@@ -778,7 +779,7 @@ private theorem outsiderStep {w e o} (ok : allows w e) (k : outsider w o) (m : o
         · have foreign := foreignTo k before rfl
           have taken := clear o.name mem was now o m rfl (by simp [own, foreign])
           rw [foreign] at taken
-          exact absurd ⟨c, taken⟩ keep
+          exact absurd ⟨c, mem, now, taken⟩ keep
         · exact now
       · exact ((young o.name mem before o m) rfl).elim
     · exact kept _ rfl (removes rm)
