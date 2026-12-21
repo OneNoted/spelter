@@ -276,10 +276,14 @@ pub(crate) fn package() -> PathBuf {
 }
 
 pub(crate) fn fixtures_path() -> Result<Option<PathBuf>> {
+    fixtures_in(&package())
+}
+
+pub(crate) fn fixtures_in(package: &Path) -> Result<Option<PathBuf>> {
     if let Some(path) = std::env::var_os("SPELTER_AI_FIXTURES") {
         return Ok(Some(path.into()));
     }
-    let path = package().join("ai.fixtures.json");
+    let path = package.join("ai.fixtures.json");
     Ok(path.try_exists()?.then_some(path))
 }
 
