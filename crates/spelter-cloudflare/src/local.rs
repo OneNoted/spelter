@@ -347,6 +347,7 @@ impl LocalWorker {
         let (mut kv, mut d1, mut r2, mut producers, mut services, mut objects) =
             (vec![], vec![], vec![], vec![], vec![], vec![]);
         let mut stand_ins = StandIns::default();
+        let mut optional = serde_json::Map::new();
         for (name, binding) in &bindings {
             match binding {
                 Binding::PlainText { text } => {
@@ -376,6 +377,9 @@ impl LocalWorker {
                         binding["script_name"] = json!(script);
                     }
                     objects.push(binding);
+                }
+                Binding::VersionMetadata {} => {
+                    optional.insert("version_metadata".into(), json!({"binding": name}));
                 }
                 Binding::Ai {} => stand_ins.ai = Some(name.clone()),
                 Binding::AiSearch { .. } => stand_ins.searches.push(name.clone()),
@@ -443,6 +447,9 @@ impl LocalWorker {
         });
         if !objects.is_empty() {
             document["durable_objects"] = json!({"bindings": objects});
+        }
+        if let Some(document) = document.as_object_mut() {
+            document.extend(optional);
         }
         if let Some(exports) = crate::durable::exports(props, None) {
             document["exports"] = exports;
@@ -862,10 +869,8 @@ mod tests {
                 handler: "JOBS".into(),
             }),
         ];
-        let secrets = super::Secrets::from([(
-            "TOKEN".to_owned(),
-            spelter::Secret::new("t".to_owned()),
-        )]);
+        let secrets =
+            super::Secrets::from([("TOKEN".to_owned(), spelter::Secret::new("t".to_owned()))]);
         let identity = spelter::Identity {
             stack: "web",
             stage: "prod",

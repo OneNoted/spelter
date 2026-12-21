@@ -838,6 +838,8 @@ impl Provider<WorkerScript> for Cloudflare {
 }
 
 #[cfg(test)]
+mod binding_tests;
+#[cfg(test)]
 mod conformance;
 #[cfg(test)]
 mod deploy_tests;

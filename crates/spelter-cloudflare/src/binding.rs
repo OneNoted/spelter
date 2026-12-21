@@ -41,6 +41,7 @@ pub enum Binding {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         script_name: Option<String>,
     },
+    VersionMetadata {},
 }
 
 /// A binding under a name, as a capability asks a Worker to be given it.
@@ -292,6 +293,19 @@ pub(crate) fn split(
     let (allow, _) = spelter::allowed::<crate::worker::Worker>(&public)?;
     check_given(&allow, &secrets)?;
     Ok((allow, secrets))
+}
+
+pub(crate) fn object(
+    env: &crate::worker::Env,
+    name: &str,
+    what: &str,
+) -> spelter::Result<wasm_bindgen::JsValue> {
+    ::worker::js_sys::Reflect::get(env, &name.into())
+        .ok()
+        .filter(wasm_bindgen::JsValue::is_object)
+        .ok_or_else(|| {
+            spelter::Error::invalid(format!("the binding {name} is missing: expected {what}"))
+        })
 }
 
 pub(crate) fn binding_name(name: &str) -> String {

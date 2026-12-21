@@ -119,7 +119,7 @@ async fn several_workers_a_schedule_and_a_domain_below_the_apex() {
 
 mod every_binding {
     use super::*;
-    use crate::{ai, d1, kv, queues, r2, secrets_store, vectorize};
+    use crate::{ai, d1, kv, queues, r2, secrets_store, vectorize, version};
 
     spelter::vars! {
         pub Greeting: String = "hello";
@@ -162,6 +162,7 @@ mod every_binding {
         ai: ai::Run,
         help: ai::Search<Help>,
         docs: vectorize::Vectors<Docs>,
+        version: version::Metadata,
     }
 
     async fn front(_: &Everything, _: Request) -> spelter::Result<Response> {
@@ -249,6 +250,7 @@ mod every_binding {
             "ai": {"binding": "AI"},
             "ai_search": [{"binding": "HELP", "instance_name": "help-center"}],
             "vectorize": [{"binding": "DOCS", "index_name": values["docs"]}],
+            "version_metadata": {"binding": "VERSION"},
         });
         fs::write(
             path.join("secrets.json"),

@@ -181,6 +181,14 @@ one object per ID, with calls going through the same JSON as on Cloudflare.
 A class that holds its `State` cannot be made outside Cloudflare yet, so
 test it in local Wrangler.
 
+## Version metadata
+
+A `version::Metadata` field gives the running version's ID, tag and
+creation time, bound as `VERSION`. It reaches nothing. `tag()` is `None`
+for a version without a tag; Spelter gives a version none. In local
+Wrangler the ID is a new random UUID each time the Worker starts.
+`Metadata::new` gives a native test its own values.
+
 ## Variables and secrets
 
 Variables are public `plain_text`: anyone with settings access can read
@@ -454,6 +462,8 @@ still need checking on Cloudflare:
   after a semicolon, duplicate column names and exact refusal text.
 - A service binding returns a plain 500 for a failed handler. Check the
   response body and headers as well as the status.
+- Local Wrangler gives version metadata an empty tag. Check what Cloudflare
+  gives a version uploaded without one.
 
 ## Website compatibility
 

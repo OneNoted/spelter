@@ -71,6 +71,7 @@ pub use refusal::message as binding_error;
 pub mod secrets_store;
 mod values;
 pub mod vectorize;
+pub mod version;
 pub mod worker;
 
 pub use binding::{Allow, Allowed, Binding, Delivery};
