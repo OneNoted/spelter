@@ -129,12 +129,17 @@ fn expand(arguments: TokenStream2, input: TokenStream2) -> Result<TokenStream2, 
         let method = &call.method.sig.ident;
         let (bound, types): (Vec<_>, Vec<_>) = call.arguments.iter().cloned().unzip();
         let read = quote_spanned! {call.method.sig.inputs.span()=>
-            let (#(#bound,)*): (#(#types,)*) = #private::arguments(<Self as #object_path::Object>::CLASS, name, arguments)?;
+            #private::arguments::<(#(#types,)*)>(arguments)
         };
         let answered = quote_spanned! {call.answer.span()=>
             #private::answer(self.#method(given, #(#bound),*).await)
         };
-        quote!(#name => { #read #answered })
+        quote! {
+            #name => match #read {
+                Ok((#(#bound,)*)) => #answered,
+                Err(unread) => unread,
+            },
+        }
     });
     object.items.push(syn::parse_quote! {
         #[doc(hidden)]
@@ -147,11 +152,11 @@ fn expand(arguments: TokenStream2, input: TokenStream2) -> Result<TokenStream2, 
             given: &'a <Self as #object_path::Object>::Given,
             name: &'a str,
             arguments: &'a str,
-        ) -> impl #private::Future<Output = #private::Result<#private::Value>> + 'a {
+        ) -> impl #private::Future<Output = #private::Outcome> + 'a {
             async move {
                 match name {
                     #(#arms)*
-                    _ => #private::unknown(<Self as #object_path::Object>::CLASS, name),
+                    _ => #private::Outcome::Unknown,
                 }
             }
         }

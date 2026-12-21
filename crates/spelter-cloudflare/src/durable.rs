@@ -140,10 +140,10 @@ pub trait Object: Sized + 'static {
     fn __call<'a>(
         &'a self,
         _given: &'a Self::Given,
-        name: &'a str,
+        _name: &'a str,
         _arguments: &'a str,
-    ) -> impl Future<Output = spelter::Result<serde_json::Value>> + 'a {
-        async move { __private::unknown(Self::CLASS, name) }
+    ) -> impl Future<Output = __private::Outcome> + 'a {
+        async { __private::Outcome::Unknown }
     }
 }
 
@@ -494,14 +494,23 @@ fn kind_name(kind: spelter::ErrorKind) -> &'static str {
 }
 
 #[cfg_attr(not(all(target_arch = "wasm32", spelter_function)), allow(dead_code))]
-pub(crate) fn reply(answered: spelter::Result<serde_json::Value>) -> String {
-    let reply = match answered {
-        Ok(value) => serde_json::json!({"ok": value}),
-        Err(error) => serde_json::json!({
-            "error": {"kind": kind_name(error.kind()), "message": error.to_string()}
-        }),
+pub(crate) fn reply(class: &str, name: &str, outcome: __private::Outcome) -> String {
+    use __private::Outcome;
+    let refused = |error: spelter::Error| {
+        let error =
+            serde_json::json!({"kind": kind_name(error.kind()), "message": error.to_string()});
+        serde_json::json!({ "error": error }).to_string()
     };
-    reply.to_string()
+    match outcome {
+        Outcome::Answered(answer) => format!("{{\"ok\":{answer}}}"),
+        Outcome::Failed(error) => refused(error),
+        Outcome::Unknown => refused(spelter::Error::not_ready(format!(
+            "the class {class} answers no call {name}: {SKEW}"
+        ))),
+        Outcome::Unread(error) => refused(spelter::Error::not_ready(format!(
+            "the class {class} cannot read the arguments of the call {name} ({error}): {SKEW}"
+        ))),
+    }
 }
 
 fn read<T: serde::de::DeserializeOwned>(
@@ -511,8 +520,8 @@ fn read<T: serde::de::DeserializeOwned>(
 ) -> spelter::Result<T> {
     #[derive(serde::Deserialize)]
     #[serde(rename_all = "lowercase")]
-    enum Reply {
-        Ok(serde_json::Value),
+    enum Reply<T> {
+        Ok(T),
         Error { kind: String, message: String },
     }
     let unread = |error: serde_json::Error| {
@@ -521,7 +530,7 @@ fn read<T: serde::de::DeserializeOwned>(
         ))
     };
     match serde_json::from_str(reply).map_err(unread)? {
-        Reply::Ok(value) => serde_json::from_value(value).map_err(unread),
+        Reply::Ok(answer) => Ok(answer),
         Reply::Error { kind, message } => {
             let kind = [
                 spelter::ErrorKind::NotFound,
@@ -539,31 +548,30 @@ fn read<T: serde::de::DeserializeOwned>(
 
 #[doc(hidden)]
 pub mod __private {
-    pub use serde_json::Value;
     pub use spelter::Result;
     pub use std::future::Future;
 
     use serde::Serialize;
     use serde::de::DeserializeOwned;
 
-    use super::{Object, SKEW, Stub};
+    use super::{Object, Stub};
 
-    pub fn arguments<T: DeserializeOwned>(class: &str, name: &str, arguments: &str) -> Result<T> {
-        serde_json::from_str(arguments).map_err(|error| {
-            spelter::Error::not_ready(format!(
-                "the class {class} cannot read the arguments of the call {name} ({error}): {SKEW}"
-            ))
-        })
+    pub enum Outcome {
+        Answered(String),
+        Failed(spelter::Error),
+        Unknown,
+        Unread(String),
     }
 
-    pub fn answer<T: Serialize>(answer: Result<T>) -> Result<Value> {
-        Ok(serde_json::to_value(answer?)?)
+    pub fn arguments<T: DeserializeOwned>(arguments: &str) -> std::result::Result<T, Outcome> {
+        serde_json::from_str(arguments).map_err(|error| Outcome::Unread(error.to_string()))
     }
 
-    pub fn unknown(class: &str, name: &str) -> Result<Value> {
-        Err(spelter::Error::not_ready(format!(
-            "the class {class} answers no call {name}: {SKEW}"
-        )))
+    pub fn answer<T: Serialize>(answer: Result<T>) -> Outcome {
+        match answer.and_then(|answer| Ok(serde_json::to_string(&answer)?)) {
+            Ok(answer) => Outcome::Answered(answer),
+            Err(error) => Outcome::Failed(error),
+        }
     }
 
     pub fn call<'a, C: Object, A: Serialize, T: DeserializeOwned>(
@@ -656,7 +664,10 @@ impl<C: Object> Running for Live<C> {
         Box::pin(self.object.websocket_error(&self.given, socket, error))
     }
     fn call(&self, name: String, arguments: String) -> LocalBoxFuture<'_, String> {
-        Box::pin(async move { reply(self.object.__call(&self.given, &name, &arguments).await) })
+        Box::pin(async move {
+            let outcome = self.object.__call(&self.given, &name, &arguments).await;
+            reply(C::CLASS, &name, outcome)
+        })
     }
 }
 
@@ -979,14 +990,75 @@ mod tests {
         async fn refuse(&self, _: &()) -> spelter::Result<()> {
             Err(spelter::Error::conflict("the counter is full"))
         }
+
+        #[call]
+        async fn ordered(&self, _: &()) -> spelter::Result<Ordered> {
+            Ok(Ordered(vec![("z".into(), 1), ("a".into(), 2)]))
+        }
+
+        #[call]
+        async fn big(&self, _: &(), n: u128) -> spelter::Result<u128> {
+            Ok(n)
+        }
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct Ordered(Vec<(String, u64)>);
+
+    impl serde::Serialize for Ordered {
+        fn serialize<S: serde::Serializer>(&self, to: S) -> std::result::Result<S::Ok, S::Error> {
+            use serde::ser::SerializeMap;
+            let mut map = to.serialize_map(Some(self.0.len()))?;
+            for (key, value) in &self.0 {
+                map.serialize_entry(key, value)?;
+            }
+            map.end()
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for Ordered {
+        fn deserialize<D: serde::Deserializer<'de>>(
+            from: D,
+        ) -> std::result::Result<Self, D::Error> {
+            struct Entries;
+            impl<'de> serde::de::Visitor<'de> for Entries {
+                type Value = Ordered;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("a map")
+                }
+                fn visit_map<A: serde::de::MapAccess<'de>>(
+                    self,
+                    mut map: A,
+                ) -> std::result::Result<Ordered, A::Error> {
+                    let mut entries = Vec::new();
+                    while let Some(entry) = map.next_entry()? {
+                        entries.push(entry);
+                    }
+                    Ok(Ordered(entries))
+                }
+            }
+            from.deserialize_map(Entries)
+        }
+    }
+
+    fn counters() -> Objects<Counter> {
+        Objects::serving((), |id| Counter {
+            name: id.to_owned(),
+            count: Cell::new(0),
+        })
+    }
+
+    #[tokio::test]
+    async fn an_answer_keeps_the_order_of_a_map_and_a_number_beyond_u64() {
+        let one = counters().named("one").unwrap();
+        let ordered = Ordered(vec![("z".into(), 1), ("a".into(), 2)]);
+        assert_eq!(one.ordered().await.unwrap(), ordered);
+        assert_eq!(one.big(u128::MAX).await.unwrap(), u128::MAX);
     }
 
     #[tokio::test]
     async fn serving_objects_answer_calls_and_requests_with_one_object_per_name() {
-        let counters = Objects::<Counter>::serving((), |id| Counter {
-            name: id.to_owned(),
-            count: Cell::new(0),
-        });
+        let counters = counters();
         let one = counters.named("one").unwrap();
         assert_eq!(one.add(2).await.unwrap(), 2);
         assert_eq!(counters.named("one").unwrap().add(3).await.unwrap(), 5);
@@ -1009,14 +1081,15 @@ mod tests {
 
     #[test]
     fn a_reply_reads_back_as_the_answer_or_the_error_with_its_kind() {
-        let answered = reply(Ok(serde_json::json!(["a", "b"])));
+        let answered = reply("Room", "said", __private::answer(Ok(["a", "b"])));
         let lines: Vec<String> = read("Room", "said", &answered).unwrap();
         assert_eq!(lines, ["a", "b"]);
-        let refused = reply(Err(spelter::Error::conflict("the room is closed")));
+        let closed = spelter::Error::conflict("the room is closed");
+        let refused = reply("Room", "said", __private::Outcome::Failed(closed));
         let refused = read::<Vec<String>>("Room", "said", &refused).unwrap_err();
         assert_eq!(refused.kind(), spelter::ErrorKind::Conflict);
         assert_eq!(refused.to_string(), "the room is closed");
-        let unknown = reply(__private::unknown("Room", "shout"));
+        let unknown = reply("Room", "shout", __private::Outcome::Unknown);
         let unknown = read::<()>("Room", "shout", &unknown).unwrap_err();
         assert_eq!(unknown.kind(), spelter::ErrorKind::NotReady);
     }
@@ -1037,13 +1110,8 @@ mod tests {
                 .starts_with("the answer of the class Room to the call say cannot be read"),
             "{older}"
         );
-        let unknown = __private::unknown("Room", "said").unwrap_err();
-        assert_eq!(unknown.kind(), spelter::ErrorKind::NotReady);
-        assert_eq!(
-            unknown.to_string(),
-            "the class Room answers no call said: an object can run the code of another deploy for a short while after a deploy"
-        );
-        let unread = __private::arguments::<(String,)>("Room", "say", "[3]").unwrap_err();
+        let unread = __private::arguments::<(String,)>("[3]").err().unwrap();
+        let unread = read::<()>("Room", "say", &reply("Room", "say", unread)).unwrap_err();
         assert_eq!(unread.kind(), spelter::ErrorKind::NotReady);
     }
 
