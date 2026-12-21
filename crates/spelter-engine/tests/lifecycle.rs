@@ -1977,6 +1977,14 @@ fn an_object_that_cannot_be_made_again_says_whether_another_stands_in_its_place(
                 "Data: Data disappeared{occupied}. Restore the original object or rotate to a new name before deploying"
             )
         );
+        assert_eq!(
+            block_on(world.engine().repair("test", "unit"))
+                .unwrap_err()
+                .to_string(),
+            format!(
+                "Data disappeared{occupied}. Restore the original object or rotate to a new name before deploying"
+            )
+        );
     }
 }
 

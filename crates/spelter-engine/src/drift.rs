@@ -292,11 +292,6 @@ impl Engine<'_> {
                     "{id} is no longer owned by this stage"
                 )));
             }
-            if *status == Drift::Replaced {
-                return Err(self
-                    .repair_takes_nothing(verdicts.get(id))
-                    .context(id.clone()));
-            }
             if status.needs_repair() {
                 let row = &rows[id];
                 let provider = self.provider_of(row, row.current().provider())?;
@@ -304,6 +299,11 @@ impl Engine<'_> {
                     && !provider.recreate_missing()
                 {
                     return Err(crate::engine::missing(id, *status));
+                }
+                if *status == Drift::Replaced {
+                    return Err(self
+                        .repair_takes_nothing(verdicts.get(id))
+                        .context(id.clone()));
                 }
                 pending.insert(id);
             }
