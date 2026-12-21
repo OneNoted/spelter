@@ -424,6 +424,13 @@ pub trait Provider<R: Resource>: Send + Sync + 'static {
         0
     }
 
+    /// What this version writes when it updates an object that version
+    /// `from` recorded, for the plan to say. Without it the plan says only
+    /// that the update brings the object up to this version.
+    fn upgrade(&self, _from: u32) -> Option<String> {
+        None
+    }
+
     /// Stable attributes available before any of the object's bindings.
     /// Opt in only if peers can be configured from these values before
     /// creation and the provider always returns them unchanged.

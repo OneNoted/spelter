@@ -91,14 +91,12 @@ async fn a_new_provider_version_reconciles_once_and_keeps_the_same_object() {
     };
     let row = save(0).await;
     cloud.clear_log();
-    assert_eq!(
-        app.plan(&options())
-            .await
-            .unwrap()
-            .change("Data")
-            .unwrap()
-            .action,
-        Action::Update
+    let plan = app.plan(&options()).await.unwrap();
+    assert_eq!(plan.change("Data").unwrap().action, Action::Update);
+    assert!(
+        plan.to_string()
+            .contains("\n    brings it up to version 1 of the Test.Widget provider\n"),
+        "{plan}"
     );
     assert!(app.resources(&options()).await.unwrap().contains(&row));
     assert_eq!(

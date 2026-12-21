@@ -646,6 +646,18 @@ impl Engine<'_> {
             entry.0.renamed_from = migration
                 .as_ref()
                 .and_then(|m| m.sources.get(&entry.0.id).cloned());
+            let source = entry.0.renamed_from.as_ref().unwrap_or(&entry.0.id);
+            if let Some(row) = saved
+                .get(source)
+                .filter(|_| entry.0.action == Action::Update)
+                && let Some(provider) = self.providers.select(row.kind(), row.current().provider())
+                && provider.version() > row.current().version()
+            {
+                let (to, kind) = (provider.version(), row.kind());
+                let generic = format!("brings it up to version {to} of the {kind} provider");
+                let note = provider.upgrade(row.current().version()).unwrap_or(generic);
+                entry.0.lines.push(Line::Note(note));
+            }
             changes.push(entry.0);
             decided.push(entry.1);
         }

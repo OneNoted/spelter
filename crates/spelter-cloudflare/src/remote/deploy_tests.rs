@@ -1719,6 +1719,12 @@ mod consumers {
             "{plan}"
         );
         assert!(
+            plan.to_string().contains(
+                "\n    writes its stack, stage and ID tags, and uploads nothing when its code did not change\n"
+            ),
+            "{plan}"
+        );
+        assert!(
             plan.changes
                 .iter()
                 .all(|change| change.id == "Api" || change.action == Action::Noop),

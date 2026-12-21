@@ -362,6 +362,12 @@ impl<B: Bindings<Worker>> Provider<Worker<B>> for Cloudflare {
         u32::from(!self.is_local())
     }
 
+    fn upgrade(&self, from: u32) -> Option<String> {
+        let tags =
+            "writes its stack, stage and ID tags, and uploads nothing when its code did not change";
+        (from == 0).then(|| tags.to_owned())
+    }
+
     fn physical_key(
         &self,
         identity: spelter::Identity<'_>,
