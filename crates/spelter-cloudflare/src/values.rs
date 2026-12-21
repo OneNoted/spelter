@@ -8,8 +8,7 @@ use crate::worker::{Env, Worker};
 
 pub(crate) const SECRET_TEXT: &str = "secret_text";
 
-/// A variable is a plain text binding named after its declaration, whose
-/// text the plan shows.
+/// A plain text binding named after the declaration. The plan shows its text.
 impl<V: Variable> Bindings<Worker> for Var<V> {
     const CONTRACT: BindingContract = BindingContract::Label(V::KIND);
     type Wiring = String;
@@ -36,8 +35,8 @@ impl<V: Variable> Bindings<Worker> for Var<V> {
     }
 }
 
-/// A secret is a secret binding named after its declaration, uploaded
-/// with the Worker. What the plan and state hold is the secret's name.
+/// A secret binding named after the declaration, uploaded with the Worker. The
+/// plan and state hold only its name.
 impl<S: SecretSource> Bindings<Worker> for SecretValue<S> {
     const CONTRACT: BindingContract = BindingContract::Label("secret");
     type Wiring = String;

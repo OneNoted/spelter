@@ -224,8 +224,8 @@ fn describe<B: Bindings<Worker>>(
 }
 
 impl Website {
-    /// The stack name doubles as the production Worker name. The domain
-    /// must be the apex of an existing Cloudflare zone.
+    /// The stack name is also the production Worker name. The domain must be
+    /// the apex of an existing Cloudflare zone.
     pub fn new<D, B>(stack: &str, domain: &str, worker: D) -> Self
     where
         D: Declare<Resource = Worker<B>> + Clone + Send + Sync + 'static,
@@ -236,8 +236,8 @@ impl Website {
         site
     }
 
-    /// Deploy a Worker without creating a domain or enabling workers.dev or
-    /// preview URLs. Set CLOUDFLARE_ACCOUNT_ID for remote operations.
+    /// Deploy a Worker without a domain, workers.dev or preview URLs. Remote
+    /// operations need `CLOUDFLARE_ACCOUNT_ID`.
     pub fn private<D, B>(stack: &str, worker: D) -> Self
     where
         D: Declare<Resource = Worker<B>> + Clone + Send + Sync + 'static,
@@ -282,29 +282,29 @@ impl Website {
         }
     }
 
-    /// Keep state in an existing database in the Worker's account.
+    /// An existing database in the Worker's account.
     pub fn state_d1(mut self, name: &str) -> Self {
         self.database = Some(name.into());
         self
     }
 
-    /// Persist application log messages on Cloudflare. Invocation logging
-    /// stays off. Avoid printing secrets or user data from your handler.
+    /// Persist application log messages on Cloudflare. Invocation logging stays
+    /// off. Do not print secrets or user data from handlers.
     pub fn logs(mut self, enabled: bool) -> Self {
         self.site.logs = Some(enabled);
         self
     }
 
-    /// Make each deployed non-production stage public at
-    /// `WORKER.SUBDOMAIN.workers.dev`. Only applies outside `prod` and dev.
-    /// Use the account's existing subdomain label. This never changes DNS
-    /// or enables per-version URLs. Each stage still uses its declared bindings.
+    /// Make each deployed stage other than `prod` and dev public at
+    /// `WORKER.SUBDOMAIN.workers.dev`, on the account's existing subdomain
+    /// label. DNS and per-version URLs are untouched. Each stage keeps its
+    /// declared bindings.
     pub fn preview_stages(mut self, subdomain: &str) -> Self {
         self.site.preview_stages = Some(subdomain.into());
         self
     }
 
-    /// Override the default Rust build, including the directory it runs in.
+    /// Override the default Rust build, including its directory.
     pub fn build(mut self, build: WorkerBuild) -> Self {
         let contract = self.build.contract.take();
         self.build = build;
@@ -312,19 +312,19 @@ impl Website {
         self
     }
 
-    /// Compile the handler and any browser crates with this Cargo profile.
+    /// For the handler and any browser crates.
     pub fn profile(mut self, profile: &str) -> Self {
         self.build = self.build.profile(profile);
         self
     }
 
-    /// Serve public files relative to the Worker crate.
+    /// Public files, relative to the Worker crate.
     pub fn assets(mut self, path: impl Into<std::path::PathBuf>) -> Self {
         self.build = self.build.assets(path);
         self
     }
 
-    /// Build a separate Rust crate for the browser into the public assets.
+    /// A separate Rust crate built for the browser into the public assets.
     pub fn browser(mut self, browser: super::BrowserWasm) -> Self {
         self.build = self.build.browser(browser);
         self
@@ -345,7 +345,7 @@ impl Website {
         self
     }
 
-    /// Access the same stack for testing and programmatic deployments.
+    /// The same stack, for tests and programmatic deployments.
     pub fn app(self) -> App {
         let cloud = Cloudflare::with_wrangler();
         let state = self

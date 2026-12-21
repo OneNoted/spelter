@@ -21,9 +21,6 @@ pub(crate) fn owner_tag(identity: Identity<'_>) -> String {
     format!("{}{}", super::OWNER_TAG, identity.instance)
 }
 
-/// The tags Spelter writes on `identity`'s Worker: the stack, stage,
-/// resource ID and instance it marks every object with. Cloudflare takes
-/// a tag of at most 1024 bytes.
 pub(crate) fn tags(of: Identity<'_>) -> Result<[String; 4]> {
     let marks = [of.instance, of.stack, of.stage, of.id];
     let tags: [String; 4] = std::array::from_fn(|i| format!("{}{}", super::MARKS[i], marks[i]));
@@ -37,25 +34,14 @@ pub(crate) fn tags(of: Identity<'_>) -> Result<[String; 4]> {
     }
 }
 
-/// Whose a Worker is, by the marks its tags carry.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Whose {
-    /// A Worker of this stack in this stage, by its ID in the program.
     ThisStage(String),
-    /// A Worker with a Spelter mark that does not show it to be this
-    /// stack and stage's.
     Spelter,
-    /// A Worker that Spelter did not mark, or no Worker at all.
     NotSpelter,
 }
 
 impl Whose {
-    /// Whose the Worker `script` is, for the stack and stage of
-    /// `identity`. Only single marks of this stack and stage, with an
-    /// instance and an ID, show it to be this stage's. A Worker whose only
-    /// Spelter tag is its owner tag was made before the other three, and
-    /// is this stage's when its stage binding and the script name this
-    /// stack gives its `SPELTER_FUNCTION` and owner say so.
     pub(crate) async fn of(
         api: &super::api::Api,
         account: &str,
@@ -109,9 +95,6 @@ impl Whose {
 /// The code of Cloudflare's refusal of a Worker's [exports](https://developers.cloudflare.com/durable-objects/reference/durable-objects-migrations/).
 const UNRECONCILED: u64 = 100402;
 
-/// Cloudflare's refusal of a Worker's exports in Spelter's words, with
-/// each script that still binds a class named by its ID when it is a
-/// Worker of this stack and stage.
 async fn unreconciled(
     api: &super::api::Api,
     account: &str,

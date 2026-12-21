@@ -68,18 +68,17 @@ pub use ::worker::{SqlStorage, WebSocket, WebSocketIncomingMessage as Message};
 use crate::binding::{Allow, binding_name, binding_name_of};
 use crate::worker::{Env, Request, Response, Target, Worker};
 
-/// A Durable Object class written in Rust: what one object keeps and how
-/// it answers. Cloudflare makes an object on its first use and runs one
-/// call of it at a time.
+/// A Durable Object class in Rust: what one object keeps and how it answers.
+/// Cloudflare makes an object on first use and runs one call of it at a time.
 pub trait Object: Sized + 'static {
-    /// The name Cloudflare knows the class by: a JavaScript identifier,
-    /// unique in its Worker. Changing it is a rename; see
+    /// The name Cloudflare knows the class by: a JavaScript identifier, unique
+    /// in its Worker. Changing it is a rename; see
     /// [`Draft::class_renamed_from`](crate::worker::Draft::class_renamed_from).
     const CLASS: &'static str;
-    /// What the class is given: its Worker's capabilities.
+    /// Its Worker's capabilities.
     type Given: Bindings<Worker>;
 
-    /// Make one object. Nothing reaches it until this returns.
+    /// Nothing reaches the object until this returns.
     fn start(state: State, given: &Self::Given) -> impl Future<Output = spelter::Result<Self>>;
 
     /// Answer a request sent through a [`Stub`].
@@ -89,7 +88,7 @@ pub trait Object: Sized + 'static {
         request: Request,
     ) -> impl Future<Output = spelter::Result<Response>>;
 
-    /// Run when the alarm set with [`Storage::set_alarm`] goes off.
+    /// Runs when the alarm set with [`Storage::set_alarm`] goes off.
     fn alarm(&self, _given: &Self::Given) -> impl Future<Output = spelter::Result<()>> {
         async { Err(missing::<Self>("alarm")) }
     }
@@ -132,21 +131,20 @@ fn missing<C: Object>(handler: &str) -> spelter::Error {
     spelter::Error::msg(format!("the class {} has no {handler} handler", C::CLASS))
 }
 
-/// The Worker that binds a class hosts it.
+/// The Worker that binds the class hosts it.
 pub struct Here;
 
 /// The Worker `W` hosts the class.
 pub struct On<W>(PhantomData<fn() -> W>);
 
-/// The capability to reach the objects of the class `C`, and no other.
+/// The objects of the class `C`, and no other.
 ///
-/// `Objects<C>` binds a class this Worker hosts, under the class's name:
-/// `Objects<Room>` is `ROOM`. `Objects<C, On<W>>` binds one the Worker `W`
-/// hosts, under both names: `CHAT_ROOM`.
+/// `Objects<C>` binds a class this Worker hosts under the class's name:
+/// `Objects<Room>` is `ROOM`. `Objects<C, On<W>>` binds one `W` hosts under
+/// both names: `CHAT_ROOM`.
 ///
-/// With the `testing` feature, [`Objects::answering`] gives one whose
-/// objects hand each request to a function, so a handler that reaches
-/// them can be called in a native test.
+/// With the `testing` feature, [`Objects::answering`] hands each request to a
+/// function, for a native test.
 pub struct Objects<C, H = Here> {
     namespace: Lookup,
     class: PhantomData<fn() -> (C, H)>,
@@ -251,8 +249,7 @@ impl<C, H> Objects<C, H> {
         }
     }
 
-    /// The object called `name`: the same one wherever it is asked for,
-    /// made on its first use.
+    /// The same object wherever it is asked for, made on first use.
     pub fn named(&self, name: &str) -> spelter::Result<Stub<C>> {
         self.stub(Some(name), |namespace| namespace.id_from_name(name))
     }
@@ -262,7 +259,7 @@ impl<C, H> Objects<C, H> {
         self.stub(None, |namespace| namespace.unique_id())
     }
 
-    /// The object with this ID, as [`Stub::id`] gave it.
+    /// The object with an ID from [`Stub::id`].
     pub fn with_id(&self, id: &str) -> spelter::Result<Stub<C>> {
         self.stub(Some(id), |namespace| namespace.id_from_string(id))
     }
@@ -305,7 +302,7 @@ impl<C, H> Objects<C, H> {
     }
 }
 
-/// One object of the class `C`, to call.
+/// One object of the class `C`.
 pub struct Stub<C> {
     id: String,
     target: Target,
@@ -313,19 +310,18 @@ pub struct Stub<C> {
 }
 
 impl<C> Stub<C> {
-    /// The object's ID, for [`Objects::with_id`].
+    /// For [`Objects::with_id`].
     pub fn id(&self) -> &str {
         &self.id
     }
 
-    /// Send a request to the object. One that names a path alone goes to
-    /// that path at [`SERVICE_ORIGIN`](crate::worker::SERVICE_ORIGIN).
+    /// A request naming only a path goes to that path at
+    /// [`SERVICE_ORIGIN`](crate::worker::SERVICE_ORIGIN).
     pub async fn fetch(&self, request: Request) -> spelter::Result<Response> {
         self.target.fetch(request).await
     }
 }
 
-/// One running object, whichever class it is.
 #[cfg_attr(not(all(target_arch = "wasm32", spelter_function)), allow(dead_code))]
 pub(crate) trait Running {
     fn fetch(&self, request: Request) -> LocalBoxFuture<'_, spelter::Result<Response>>;
@@ -390,8 +386,6 @@ impl<C: Object> Running for Live<C> {
     }
 }
 
-/// How a Worker starts one object of a class it hosts, given what the
-/// Worker is given.
 pub(crate) type Start<B> = Arc<
     dyn Fn(Rc<B>, State) -> LocalBoxFuture<'static, spelter::Result<Rc<dyn Running>>> + Send + Sync,
 >;
@@ -421,15 +415,12 @@ mod deploy {
     /// module, and each class as a [named export](https://developers.cloudflare.com/durable-objects/reference/durable-objects-migrations/#omitting-a-class-from-exports).
     pub(crate) const MAIN: &str = "spelter.mjs";
 
-    /// A module that exports everything `module` does, and each class.
     pub(crate) fn main_module(module: &str, classes: &[String]) -> String {
         let module = serde_json::to_string(module).unwrap_or_default();
         let all = format!("export * from {module};\nexport {{ default }} from {module};\n");
         all + &class_exports(&module, classes)
     }
 
-    /// Each class as a named export of `module`, which is quoted, and
-    /// nothing when there is no class.
     pub(crate) fn class_exports(module: &str, classes: &[String]) -> String {
         if classes.is_empty() {
             return String::new();
@@ -450,8 +441,6 @@ mod deploy {
                 .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
     }
 
-    /// Why the classes a Worker hosts, and their renames, cannot be
-    /// deployed, if they cannot.
     pub(crate) fn invalid(
         classes: &[String],
         renamed: &[(Option<String>, String)],
@@ -501,8 +490,6 @@ mod deploy {
         None
     }
 
-    /// Why a rename cannot be deployed over `prior`: a class this Worker
-    /// already has cannot take the objects of another.
     pub(crate) fn occupied(props: &WorkerProps, prior: Option<&WorkerProps>) -> Option<String> {
         let had: &[String] = prior.map_or(&[], |prior| &prior.classes);
         let (class, previous) = (props.renamed_classes.iter())
@@ -544,8 +531,6 @@ mod deploy {
         (!exports.is_empty()).then_some(Value::Object(exports))
     }
 
-    /// What the plan says of a Worker's classes as `props` changes them
-    /// from `prior`.
     pub(crate) fn notes(props: &WorkerProps, prior: Option<&WorkerProps>) -> Vec<String> {
         let had: &[String] = prior.map_or(&[], |prior| &prior.classes);
         let renamed: BTreeMap<&String, &String> = (props.renamed_classes.iter())
@@ -568,7 +553,6 @@ mod deploy {
         notes
     }
 
-    /// The classes `prior` hosted that `props` neither hosts nor renames.
     pub(crate) fn removed<'a>(
         props: &'a WorkerProps,
         prior: Option<&'a WorkerProps>,
@@ -620,9 +604,6 @@ mod deploy {
         reasons
     }
 
-    /// One reason of a refusal in Spelter's words. `ours` are the
-    /// Workers of this stack and stage that still bind the class, by ID,
-    /// and `theirs` the other scripts that do.
     pub(crate) fn unreconciled(
         scenario: &str,
         class: &str,
@@ -676,9 +657,6 @@ mod deploy {
         }
     }
 
-    /// The storage of each of the Worker `script`'s `classes`, which goes
-    /// with the class. Cloudflare does not show it: a namespace lists no
-    /// objects even when they store data, so it needs the program's word.
     pub(crate) fn storage<'a>(
         script: &str,
         classes: impl IntoIterator<Item = &'a String>,

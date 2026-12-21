@@ -8,8 +8,8 @@ use crate::worker::Worker;
 
 type AddWorker = Arc<dyn Fn(&Scope) + Send + Sync>;
 
-/// A Rust Worker with an optional production domain. See the deploying
-/// build's documentation.
+/// A Rust Worker with an optional production domain. See the deploying build's
+/// documentation.
 pub struct Website {
     stack: String,
     worker: AddWorker,

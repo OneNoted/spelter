@@ -41,23 +41,21 @@ use spelter::{Bindings, Grant, Input};
 use crate::binding::{Allow, binding_name_of};
 use crate::worker::{Env, Worker};
 
-/// What a looked-up secret reports. Never its value.
+/// Never its value.
 #[spelter::attrs]
 pub struct SecretAttrs {
-    /// The store it is in.
     pub store_id: String,
     /// Its name in the store.
     pub name: String,
 }
 
-/// A secret in a Secrets Store, which Spelter reads the existence of and
-/// never creates, changes or deletes. Declare it with `cx.lookup`.
+/// A secret in a Secrets Store. Spelter checks that it exists and never
+/// creates, changes or deletes it. Declare it with `cx.lookup`.
 #[spelter::resource("Cloudflare.SecretsStore.Secret", attrs = SecretAttrs, provider = crate::Cloudflare)]
 pub struct Secret {
-    /// The store's ID.
     #[prop(required, immutable)]
     pub store_id: String,
-    /// The secret's name in the store.
+    /// Its name in the store.
     #[prop(required, immutable)]
     pub name: String,
 }
@@ -102,7 +100,6 @@ where
 }
 
 impl<S> Read<S> {
-    /// The secret's value.
     pub async fn get(&self) -> spelter::Result<spelter::Secret<String>> {
         let value = self
             .store

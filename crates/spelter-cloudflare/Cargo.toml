@@ -17,7 +17,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde-wasm-bindgen = "0.6"
 spelter.workspace = true
-# wasm-bindgen-cli-support processes the module only at the same version.
+# The CLI support crate refuses a module from another wasm-bindgen schema version.
+# https://github.com/wasm-bindgen/wasm-bindgen/blob/0.2.130/crates/cli-support/src/wit/mod.rs
 wasm-bindgen = "=0.2.130"
 worker = { version = "0.9", features = ["d1", "queue", "http"] }
 

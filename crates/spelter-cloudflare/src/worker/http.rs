@@ -9,8 +9,8 @@ use http_body::{Body as HttpBody, Frame, SizeHint};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-/// A request or response body: bytes held in memory, or the stream
-/// Cloudflare delivered. Read it with [`Body::bytes`] or [`Body::text`].
+/// Bytes in memory, or the stream Cloudflare delivered. Read it with
+/// [`Body::bytes`] or [`Body::text`].
 #[derive(Default)]
 pub struct Body(Inner);
 
@@ -23,7 +23,6 @@ enum Inner {
 }
 
 impl Body {
-    /// No body.
     pub fn empty() -> Self {
         Body(Inner::Empty)
     }
@@ -32,7 +31,7 @@ impl Body {
         Body(Inner::Stream(body))
     }
 
-    /// The whole body. A streamed body is read to its end.
+    /// A streamed body is read to its end.
     pub async fn bytes(self) -> spelter::Result<Bytes> {
         match self.0 {
             Inner::Empty => Ok(Bytes::new()),
@@ -51,12 +50,12 @@ impl Body {
         }
     }
 
-    /// The whole body as UTF-8 text.
+    /// As UTF-8 text.
     pub async fn text(self) -> spelter::Result<String> {
         Ok(String::from_utf8(self.bytes().await?.to_vec())?)
     }
 
-    /// The whole body as JSON of the type `T`.
+    /// As JSON of type `T`.
     pub async fn json<T: DeserializeOwned>(self) -> spelter::Result<T> {
         Ok(serde_json::from_slice(&self.bytes().await?)?)
     }
@@ -154,7 +153,7 @@ impl HttpBody for Body {
 pub struct Request(http::Request<Body>);
 
 impl Request {
-    /// A request with this method and URI and no headers.
+    /// No headers.
     pub fn new(method: http::Method, uri: &str, body: impl Into<Body>) -> Self {
         let mut request = http::Request::new(body.into());
         *request.method_mut() = method;
@@ -182,27 +181,26 @@ impl Request {
         Self::new(http::Method::DELETE, uri, Body::empty())
     }
 
-    /// The path of the URI, such as `/notes/shopping`.
+    /// Such as `/notes/shopping`.
     pub fn path(&self) -> &str {
         self.0.uri().path()
     }
 
-    /// The body as text, read to its end.
+    /// Read to its end.
     pub async fn text(self) -> spelter::Result<String> {
         self.0.into_body().text().await
     }
 
-    /// The body as bytes, read to its end.
+    /// Read to its end.
     pub async fn bytes(self) -> spelter::Result<Bytes> {
         self.0.into_body().bytes().await
     }
 
-    /// The body as JSON of the type `T`.
+    /// As JSON of type `T`.
     pub async fn json<T: DeserializeOwned>(self) -> spelter::Result<T> {
         self.0.into_body().json().await
     }
 
-    /// The `http` request.
     pub fn into_inner(self) -> http::Request<Body> {
         self.0
     }
@@ -241,7 +239,6 @@ impl DerefMut for Request {
 pub struct Response(http::Response<Body>);
 
 impl Response {
-    /// A response with this status and body.
     pub fn new(status: StatusCode, body: impl Into<Body>) -> Self {
         let mut response = http::Response::new(body.into());
         *response.status_mut() = status;
@@ -253,14 +250,13 @@ impl Response {
         Self::text(StatusCode::OK, text)
     }
 
-    /// A status other than 2xx, with a text explaining it. A status that
-    /// is not a valid HTTP status becomes 500.
+    /// A non-2xx status with an explanation. An invalid status becomes 500.
     pub fn error(text: impl Into<String>, status: u16) -> Self {
         let status = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
         Self::text(status, text)
     }
 
-    /// Text with this status, as `text/plain; charset=utf-8`.
+    /// As `text/plain; charset=utf-8`.
     pub fn text(status: StatusCode, text: impl Into<String>) -> Self {
         let mut response = Self::new(status, text.into());
         response.0.headers_mut().insert(
@@ -270,7 +266,7 @@ impl Response {
         response
     }
 
-    /// JSON with status 200, as `application/json`.
+    /// Status 200, as `application/json`.
     pub fn json(value: &impl Serialize) -> spelter::Result<Self> {
         let mut response = Self::new(StatusCode::OK, serde_json::to_vec(value)?);
         response.0.headers_mut().insert(
@@ -280,13 +276,11 @@ impl Response {
         Ok(response)
     }
 
-    /// The body as text, read to its end. For tests and for a response
-    /// from another Worker.
+    /// Read to its end, for tests and responses from another Worker.
     pub async fn text_body(self) -> spelter::Result<String> {
         self.0.into_body().text().await
     }
 
-    /// The `http` response.
     pub fn into_inner(self) -> http::Response<Body> {
         self.0
     }

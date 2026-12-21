@@ -34,13 +34,12 @@ use crate::binding::{Allow, binding_name_of};
 use crate::worker::{Env, Worker};
 use serde::de::DeserializeOwned;
 
-/// What a deployed database reports.
 #[spelter::attrs]
 pub struct DatabaseAttrs {
-    /// The database's UUID, which a binding names.
+    /// The UUID a binding names.
     pub id: String,
     pub name: String,
-    /// The account it is in. `None` in local Wrangler.
+    /// `None` in local Wrangler.
     pub account_id: Option<String>,
     /// Whether Cloudflare places [read replicas](https://developers.cloudflare.com/d1/configuration/data-location/#read-replica-locations) around the world.
     pub read_replication: Option<bool>,
@@ -175,7 +174,7 @@ fn statement(
 mod memory;
 
 impl<D> Sql<D> {
-    /// A SQLite database in memory, empty, for a native test.
+    /// An empty in-memory SQLite database, for a native test.
     #[cfg(all(feature = "testing", not(spelter_function)))]
     pub fn memory() -> Self {
         Sql {
@@ -186,8 +185,8 @@ impl<D> Sql<D> {
         }
     }
 
-    /// Run a statement that returns no rows, such as an `INSERT` or a
-    /// `CREATE TABLE`, and return how many rows it changed.
+    /// Run a statement that returns no rows, such as `INSERT` or `CREATE
+    /// TABLE`, and return how many rows it changed.
     pub async fn execute(&self, sql: &str, params: &[Value]) -> spelter::Result<u64> {
         match &self.backend {
             Backend::Live(database) => {
@@ -208,7 +207,7 @@ impl<D> Sql<D> {
         }
     }
 
-    /// Every row a query returns, each read as a `T` by column name.
+    /// Every row, each read as a `T` by column name.
     pub async fn query<T: DeserializeOwned>(
         &self,
         sql: &str,
@@ -226,7 +225,7 @@ impl<D> Sql<D> {
         }
     }
 
-    /// The first row a query returns, read as a `T`, or `None`.
+    /// The first row read as a `T`, or `None`.
     pub async fn first<T: DeserializeOwned>(
         &self,
         sql: &str,

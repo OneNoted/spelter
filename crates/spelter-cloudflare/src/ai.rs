@@ -64,7 +64,6 @@ enum Backend {
     Fixtures(Arc<Fixtures>),
 }
 
-/// A release of a `Website` carries the Workers AI binding.
 impl spelter::Keeps<crate::CarriedByARelease> for Run {}
 
 impl Bindings<Worker> for Run {
@@ -88,9 +87,8 @@ impl Bindings<Worker> for Run {
 }
 
 impl Run {
-    /// Answer from recorded calls instead of Workers AI, in the format of
-    /// `ai.fixtures.json`: for a handler's unit test. A call that is not
-    /// recorded fails.
+    /// Answer from recorded calls in the `ai.fixtures.json` format instead of
+    /// Workers AI, for a handler's unit test. An unrecorded call fails.
     #[cfg(not(spelter_function))]
     pub fn fixtures(json: &str) -> spelter::Result<Self> {
         Ok(Run(Backend::Fixtures(Arc::new(Fixtures::parse(
@@ -115,7 +113,6 @@ impl Run {
         }
     }
 
-    /// Select a model for one or more requests.
     pub fn model<'a>(&'a self, name: &'a str) -> Model<'a> {
         Model {
             client: self,
@@ -149,7 +146,7 @@ pub(crate) fn encode(input: impl Serialize) -> spelter::Result<JsValue> {
     Ok(input.serialize(&serde_wasm_bindgen::Serializer::json_compatible())?)
 }
 
-/// One model returned by the Workers AI catalog.
+/// One model in the Workers AI catalog.
 #[derive(Debug, Deserialize)]
 pub struct ModelInfo {
     pub id: String,
@@ -157,7 +154,7 @@ pub struct ModelInfo {
     pub description: String,
 }
 
-/// One turn of a conversation for models with a messages interface.
+/// One turn of a conversation, for models with a messages interface.
 #[derive(Serialize, Debug, Copy, Clone)]
 #[serde(tag = "role", content = "content", rename_all = "lowercase")]
 pub enum Message<'a> {
@@ -166,8 +163,8 @@ pub enum Message<'a> {
     Assistant(&'a str),
 }
 
-/// A Clef choice drawn from the supplied alternatives. The scores
-/// describe the model's prediction, not the correctness of its answer.
+/// A Clef choice among the supplied alternatives. The scores describe the
+/// model's prediction, not whether the answer is right.
 #[derive(Debug, Deserialize)]
 pub struct Choice {
     pub choice: String,
@@ -186,7 +183,7 @@ struct Text {
     response: String,
 }
 
-/// A model selection. No request is made until a method is awaited.
+/// No request is made until a method is awaited.
 pub struct Model<'a> {
     client: &'a Run,
     name: &'a str,
@@ -226,7 +223,7 @@ impl<'a> Model<'a> {
         crate::js(::worker::js_sys::futures::JsFuture::from(promise).await)
     }
 
-    /// Use a model-specific input and deserialize its response.
+    /// Send model-specific input and deserialize the response.
     pub async fn run<T: DeserializeOwned>(&self, input: impl Serialize) -> spelter::Result<T> {
         match &self.client.0 {
             Backend::Cloudflare(_) => {
@@ -241,9 +238,8 @@ impl<'a> Model<'a> {
         }
     }
 
-    /// Read binary output or a streaming response without buffering it.
-    /// Return it as the body of a response, or read it with
-    /// [`Body::bytes`](crate::worker::Body::bytes).
+    /// Binary or streaming output, unbuffered. Return it as a response body, or
+    /// read it with [`Body::bytes`](crate::worker::Body::bytes).
     pub async fn run_bytes(&self, input: impl Serialize) -> spelter::Result<worker::Body> {
         let stream = self
             .invoke(input)
@@ -253,7 +249,7 @@ impl<'a> Model<'a> {
         Ok(worker::Body::stream(::worker::Body::new(stream)))
     }
 
-    /// For instruction models that accept a prompt and return a response.
+    /// For instruction models that take a prompt and return a response.
     pub async fn prompt(&self, prompt: &str) -> spelter::Result<String> {
         #[derive(Serialize)]
         struct Input<'a> {
@@ -262,7 +258,7 @@ impl<'a> Model<'a> {
         Ok(self.run::<Text>(Input { prompt }).await?.response)
     }
 
-    /// Send a conversation to a model that returns a `response` string.
+    /// For models that return a `response` string.
     pub async fn chat(&self, messages: &[Message<'_>]) -> spelter::Result<String> {
         Ok(self
             .run::<Text>(Chat {
@@ -273,8 +269,8 @@ impl<'a> Model<'a> {
             .response)
     }
 
-    /// Stream the model's raw server-sent events. Forward them as the body
-    /// of a response with Content-Type `text/event-stream`.
+    /// The model's raw server-sent events. Forward them as a response body with
+    /// Content-Type `text/event-stream`.
     pub async fn stream(&self, messages: &[Message<'_>]) -> spelter::Result<worker::Body> {
         self.run_bytes(Chat {
             messages,
@@ -365,7 +361,7 @@ impl<'a> Model<'a> {
         Ok(self.embed_many(&[text]).await?.remove(0))
     }
 
-    /// Embed a batch in one request. Preserve the order of the input.
+    /// One request, results in input order.
     pub async fn embed_many(&self, text: &[&str]) -> spelter::Result<Vec<Vec<f32>>> {
         #[derive(Serialize)]
         struct Input<'a> {

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use spelter::{Error, Result};
 
-/// Recorded calls, in the format of `ai.fixtures.json`.
+/// Recorded calls, in the `ai.fixtures.json` format.
 #[derive(Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Fixtures {

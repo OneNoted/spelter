@@ -17,7 +17,7 @@ use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::any};
 
 pub const ACCOUNT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
-/// A Durable Object namespace: the objects of one class of one script.
+/// The objects of one class of one script.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ObjectNamespace {
     pub script: String,
@@ -38,7 +38,7 @@ pub struct Queue {
     pub message_retention_period: Option<u32>,
 }
 
-/// The Worker that a queue delivers to.
+/// The Worker a queue delivers to.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Consumer {
     pub id: String,
@@ -51,9 +51,8 @@ pub struct Consumer {
 pub struct Bucket {
     pub storage_class: String,
     pub location: Option<String>,
-    /// How many objects it holds.
     pub objects: usize,
-    /// When it was created, as the list reports it.
+    /// As the list reports it.
     pub created: String,
 }
 
@@ -70,7 +69,7 @@ pub struct Index {
     pub metric: String,
     pub description: Option<String>,
     pub metadata: BTreeMap<String, String>,
-    /// When it was created, as the list reports it.
+    /// As the list reports it.
     pub created: String,
 }
 
@@ -87,7 +86,7 @@ pub struct Script {
 }
 
 impl Script {
-    /// The metadata as it was uploaded, secrets' text included.
+    /// As uploaded, secrets' text included.
     pub fn uploaded(&self) -> Value {
         let mut metadata = self.metadata.clone();
         for binding in metadata["bindings"].as_array_mut().into_iter().flatten() {
@@ -118,25 +117,25 @@ pub struct Account {
     pub consumers: BTreeMap<String, Consumer>,
     /// The account's `workers.dev` subdomain.
     pub subdomain: Option<String>,
-    /// Active zones, by ID.
+    /// By ID.
     pub zones: BTreeMap<String, String>,
-    /// Worker domains: ID to hostname, script and zone.
+    /// By ID: hostname, script and zone.
     pub domains: BTreeMap<String, (String, String, String)>,
     pub kv: BTreeMap<String, Kv>,
     pub queues: BTreeMap<String, Queue>,
     pub buckets: BTreeMap<String, Bucket>,
     pub databases: BTreeMap<String, Database>,
     pub indexes: BTreeMap<String, Index>,
-    /// Metadata index changes Vectorize has accepted and not yet applied:
-    /// the index, the property, and its new type or `None` to remove it.
+    /// Metadata index changes Vectorize accepted and has not applied: index,
+    /// property, and new type or `None` to remove it.
     pub pending_metadata: Vec<(String, String, Option<String>)>,
     pub search_instances: Vec<String>,
     pub secrets: BTreeMap<String, Vec<String>>,
-    /// Every write, as `METHOD path`.
+    /// As `METHOD path`.
     pub writes: Vec<String>,
-    /// Every read, as its path.
+    /// By path.
     pub reads: Vec<String>,
-    /// Durable Object namespaces, by ID.
+    /// By ID.
     pub namespaces: BTreeMap<String, ObjectNamespace>,
     next: u64,
 }
@@ -188,7 +187,7 @@ fn page(
     })))
 }
 
-/// A creation time, the `n`th second of the simulated day.
+/// The `n`th second of the simulated day.
 pub fn created_at(n: u64) -> String {
     format!(
         "2026-12-17T{:02}:{:02}:{:02}.000Z",
@@ -287,7 +286,7 @@ impl Account {
         format!("{:0width$x}", self.next)
     }
 
-    /// A new creation time, later than every one before.
+    /// Later than every one before.
     pub fn now(&mut self) -> String {
         self.next += 1;
         created_at(self.next)
@@ -915,7 +914,7 @@ impl Account {
     }
 }
 
-/// A simulated account behind a local server.
+/// Behind a local server.
 pub async fn account() -> (MockServer, Arc<Mutex<Account>>) {
     let server = MockServer::start().await;
     let account = Arc::new(Mutex::new(Account::default()));

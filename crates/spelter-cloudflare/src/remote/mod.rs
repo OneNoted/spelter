@@ -36,7 +36,8 @@ pub use website::{Release, Website};
 pub(crate) use worker::{owner_tag, script_name, service_name, tags};
 pub use zone::Zone;
 
-/// The managed target of a domain. The version can change without moving the domain.
+/// The managed target of a domain. The version can change without moving the
+/// domain.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Service {
     pub account_id: String,
@@ -148,8 +149,8 @@ impl Service {
     }
 }
 
-/// A Worker with optional static assets. By default neither a workers.dev
-/// route nor a version preview URL is enabled.
+/// A Worker with optional static assets. Neither a workers.dev route nor a
+/// version preview URL is enabled by default.
 #[spelter::resource("Cloudflare.WorkerScript", attrs=ScriptAttrs, provider=Cloudflare)]
 pub struct WorkerScript {
     #[prop(required, immutable)]
@@ -160,16 +161,17 @@ pub struct WorkerScript {
     pub bundle: Artifact,
     #[prop(required)]
     pub compatibility_date: String,
-    /// All files in this directory are public.
+    /// Every file in this directory is public.
     pub assets: Option<Artifact>,
     /// Public text bindings. Never pass secrets here.
     pub vars: BTreeMap<String, String>,
-    /// References to existing Cloudflare resources. Prefer [`WorkerScript::with_bindings`].
+    /// References to existing Cloudflare resources. Prefer
+    /// [`WorkerScript::with_bindings`].
     pub resources: BTreeMap<String, Binding>,
-    /// Explicitly control persisted application logs. Omit to keep the default upload.
+    /// Persisted application logs. Omit to keep the default.
     pub logs: Option<bool>,
-    /// Publish this Worker at NAME.SUBDOMAIN.workers.dev. Supply the bare
-    /// subdomain already registered on this account. Versions stay private.
+    /// Publish at `NAME.SUBDOMAIN.workers.dev`, given the bare subdomain
+    /// already registered on the account. Versions stay private.
     pub workers_dev_subdomain: Option<String>,
     pub cpu_ms: Option<u32>,
     pub subrequests: Option<u32>,
@@ -186,7 +188,7 @@ pub struct ScriptAttrs {
 }
 
 impl WorkerScript {
-    /// Bindings by name: public text and references to existing resources.
+    /// By name: public text and references to existing resources.
     pub fn with_bindings(self, bindings: BTreeMap<String, Binding>) -> Self {
         let (vars, resources) = split_bindings(bindings);
         let script = self.vars(vars);
@@ -447,7 +449,6 @@ impl Service {
         Ok(self.current(api, may_write).await?.0)
     }
 
-    /// [`Service::managed`], with the tags the Worker carries.
     async fn current(
         &self,
         api: &Api,
@@ -460,9 +461,6 @@ impl Service {
         }
     }
 
-    /// The tags a write gives a Worker that carries `carried`: the four
-    /// `marks`, beside those that are not Spelter's, within Cloudflare's
-    /// ten; and whether the Spelter tags it carries differ from the marks.
     fn tags(&self, carried: Vec<String>, marks: [String; 4]) -> Result<(Vec<String>, bool)> {
         let (ours, mut tags): (Vec<_>, Vec<_>) =
             (carried.into_iter()).partition(|tag| MARKS.iter().any(|mark| tag.starts_with(mark)));
@@ -477,8 +475,6 @@ impl Service {
         Ok((tags, differ))
     }
 
-    /// Writes `tags` on the Worker, as on one uploaded before Workers
-    /// carried all four marks. The write makes no new version.
     async fn tag(&self, api: &Api, tags: &[String]) -> Result<()> {
         let request = api.request(Method::PATCH, &self.worker_path());
         let _: Value = api.send(request.json(&json!({"tags": tags}))).await?;
@@ -560,16 +556,12 @@ impl Service {
 }
 
 pub(crate) const OWNER_TAG: &str = "spelter-owner-";
-/// The prefixes of a Worker's instance, stack, stage and resource ID tags.
 const MARKS: [&str; 4] = [OWNER_TAG, "spelter-stack-", "spelter-stage-", "spelter-id-"];
 
-/// Whether `mark` is the one the owner tag `owner` writes.
 fn carries(owner: &str, mark: &Mark) -> bool {
     mark.instance.is_some() && mark.instance.as_deref() == owner.strip_prefix(OWNER_TAG)
 }
 
-/// The marks a Worker's tags carry. A mark whose tag appears twice has no
-/// value.
 pub(crate) fn owner_mark(tags: impl IntoIterator<Item = impl AsRef<str>> + Clone) -> Mark {
     let [instance, stack, stage, id] = MARKS.map(|prefix| {
         let mut values = (tags.clone().into_iter())
@@ -592,7 +584,6 @@ async fn worker_record(api: &Api, path: &str) -> Result<Option<WorkerRecord>> {
     }
 }
 
-/// The tags on the Worker `script`, and none when there is no such Worker.
 pub(crate) async fn tags_of(api: &Api, account: &str, script: &str) -> Result<Vec<String>> {
     let path = format!("/accounts/{account}/workers/workers/{script}");
     Ok(worker_record(api, &path)

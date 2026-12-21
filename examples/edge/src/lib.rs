@@ -49,8 +49,6 @@ struct Count {
     n: u64,
 }
 
-/// Counts the visits to one name in its own SQLite storage, and rings an
-/// alarm after each.
 pub struct Visits {
     state: State,
 }

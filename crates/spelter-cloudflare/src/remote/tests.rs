@@ -107,8 +107,6 @@ fn a_workers_marks_are_read_from_single_tags() {
     assert!(!declares("spelter-owner-i2"));
 }
 
-/// Leaves only the owner tag on the mock's Worker, as a build before the
-/// four marks wrote it, and gives the four it had.
 pub(super) fn owner_tag_only(cloud: &Mutex<Cloud>) -> Value {
     let mut cloud = cloud.lock().unwrap();
     let tags = &mut cloud.metadata.as_mut().unwrap()["tags"];

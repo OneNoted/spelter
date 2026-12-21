@@ -28,13 +28,12 @@ use spelter::{Bindings, Grant, Input};
 use crate::binding::{Allow, binding_name_of};
 use crate::worker::{Env, Worker};
 
-/// What a deployed namespace reports.
 #[spelter::attrs]
 pub struct NamespaceAttrs {
-    /// The namespace's ID, which a binding names.
+    /// The ID a binding names.
     pub id: String,
     pub title: String,
-    /// The account it is in. `None` in local Wrangler.
+    /// `None` in local Wrangler.
     pub account_id: Option<String>,
     /// Where its data is kept, if restricted.
     pub jurisdiction: Option<String>,
@@ -133,7 +132,7 @@ fn refused(key: &str, operation: &str) -> spelter::Result<()> {
 }
 
 impl<N> Store<N> {
-    /// A store that keeps its keys in memory, empty, for a native test.
+    /// An empty in-memory store, for a native test.
     #[cfg(all(feature = "testing", not(spelter_function)))]
     pub fn memory() -> Self {
         Store {
@@ -142,7 +141,7 @@ impl<N> Store<N> {
         }
     }
 
-    /// The value of `key` as text, or `None` if there is none.
+    /// As text. `None` if absent.
     pub async fn get(&self, key: &str) -> spelter::Result<Option<String>> {
         match self.get_bytes(key).await? {
             Some(bytes) => Ok(Some(String::from_utf8(bytes)?)),
@@ -150,7 +149,7 @@ impl<N> Store<N> {
         }
     }
 
-    /// The value of `key` as bytes, or `None` if there is none.
+    /// As bytes. `None` if absent.
     pub async fn get_bytes(&self, key: &str) -> spelter::Result<Option<Vec<u8>>> {
         match &self.backend {
             Backend::Live(store) => store.get(key).bytes().await.map_err(crate::refusal::kv),
@@ -162,7 +161,6 @@ impl<N> Store<N> {
         }
     }
 
-    /// Set `key` to `value`.
     pub async fn put(&self, key: &str, value: impl AsRef<[u8]>) -> spelter::Result<()> {
         match &self.backend {
             Backend::Live(store) => store
@@ -188,7 +186,7 @@ impl<N> Store<N> {
         }
     }
 
-    /// Remove `key`. Removing a key that is not there is not an error.
+    /// Removing an absent key is not an error.
     pub async fn delete(&self, key: &str) -> spelter::Result<()> {
         match &self.backend {
             Backend::Live(store) => store.delete(key).await.map_err(crate::refusal::kv),
@@ -201,7 +199,7 @@ impl<N> Store<N> {
         }
     }
 
-    /// Every key that starts with `prefix`, in order.
+    /// In order.
     pub async fn list(&self, prefix: &str) -> spelter::Result<Vec<String>> {
         match &self.backend {
             Backend::Live(store) => {

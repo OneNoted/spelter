@@ -9,10 +9,9 @@ use super::{Chat, Message, encode};
 use crate::binding::{Allow, binding_name_of};
 use crate::worker::{self, Env, Worker};
 
-/// What a looked-up instance reports.
 #[spelter::attrs]
 pub struct SearchInstanceAttrs {
-    /// The instance's name, which a binding names.
+    /// The name a binding uses.
     pub name: String,
 }
 
@@ -20,7 +19,6 @@ pub struct SearchInstanceAttrs {
 /// does not create or change it: declare it with `cx.lookup`.
 #[spelter::resource("Cloudflare.AiSearch.Instance", attrs = SearchInstanceAttrs, provider = crate::Cloudflare)]
 pub struct SearchInstance {
-    /// The instance's name.
     #[prop(required, immutable)]
     pub name: String,
 }
@@ -90,7 +88,9 @@ extern "C" {
     ) -> std::result::Result<::worker::js_sys::Promise, JsValue>;
 }
 
-/// Configuration reported by the bound instance. [Status](https://developers.cloudflare.com/ai-search/api/instances/workers-binding/#info) tracks the indexing phase.
+/// Configuration the bound instance reports.
+/// [Status](https://developers.cloudflare.com/ai-search/api/instances/workers-binding/#info)
+/// tracks the indexing phase.
 #[derive(Debug, Deserialize)]
 pub struct SearchInfo {
     pub id: String,
@@ -104,7 +104,7 @@ pub struct SearchInfo {
     pub ai_search_model: Option<String>,
 }
 
-/// Snapshot of indexing progress. Missing counters are unknown, not zero.
+/// Indexing progress. Missing counters are unknown, not zero.
 #[derive(Debug, Deserialize)]
 pub struct SearchStats {
     pub queued: Option<u64>,
@@ -119,7 +119,7 @@ pub struct SearchStats {
 
 #[derive(Debug, Deserialize)]
 pub struct SearchItem {
-    /// Identifies the source document in the index.
+    /// The source document in the index.
     pub key: String,
 }
 
@@ -133,7 +133,7 @@ pub struct SearchChunk {
 
 #[derive(Debug, Deserialize)]
 pub struct SearchResults {
-    /// The query actually used by the instance after optional rewriting.
+    /// The query the instance used, after any rewriting.
     pub search_query: String,
     pub chunks: Vec<SearchChunk>,
 }
@@ -141,7 +141,7 @@ pub struct SearchResults {
 #[derive(Debug)]
 pub struct SearchAnswer {
     pub content: String,
-    /// Context retrieved by the instance. It may include unused passages.
+    /// Retrieved context, possibly including unused passages.
     pub chunks: Vec<SearchChunk>,
 }
 
@@ -157,14 +157,14 @@ async fn resolve(promise: ::worker::js_sys::Promise) -> spelter::Result<JsValue>
 }
 
 impl<S> Search<S> {
-    /// Read the source, models and lifecycle state without starting a job.
+    /// The source, models and lifecycle state, without starting a job.
     pub async fn info(&self) -> spelter::Result<SearchInfo> {
         Ok(serde_wasm_bindgen::from_value(
             resolve(crate::js(self.instance.info())?).await?,
         )?)
     }
 
-    /// Read indexing progress without running a query or generating text.
+    /// Indexing progress, without running a query or generating text.
     pub async fn stats(&self) -> spelter::Result<SearchStats> {
         Ok(serde_wasm_bindgen::from_value(
             resolve(crate::js(self.instance.stats())?).await?,
@@ -221,7 +221,7 @@ impl<S> Search<S> {
         .await
     }
 
-    /// Ask the instance's configured chat model to answer using indexed data.
+    /// Answer with the instance's configured chat model from indexed data.
     pub async fn chat(&self, messages: &[Message<'_>]) -> spelter::Result<SearchAnswer> {
         #[derive(Deserialize)]
         struct Said {
@@ -250,7 +250,7 @@ impl<S> Search<S> {
         })
     }
 
-    /// Stream the raw server-sent events.
+    /// The raw server-sent events.
     pub async fn stream(&self, messages: &[Message<'_>]) -> spelter::Result<worker::Body> {
         let stream = self
             .completion(messages, true)

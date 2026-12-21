@@ -70,8 +70,8 @@ impl Host for Worker {
     type Env = Env;
 }
 
-/// The bindings of a Worker that has no handler yet. A Worker without a
-/// handler is not a resource.
+/// The bindings of a Worker with no handler yet. Such a Worker is not a
+/// resource.
 pub struct NoHandler(());
 
 #[doc(hidden)]
@@ -110,13 +110,12 @@ impl<B> Clone for Handlers<B> {
 
 /// A Cloudflare Worker whose code is this program.
 ///
-/// `B` is what its handlers are given: a struct of capabilities. Build
-/// one with [`Worker::new`] and [`Draft::handler`]; declare it as a type
-/// with `declare!` when something else names it, such as a
-/// [`Service`] binding.
+/// `B` is what its handlers are given, a struct of capabilities. Build one with
+/// [`Worker::new`] and [`Draft::handler`], and declare it as a type with
+/// `declare!` when something else names it, such as a [`Service`] binding.
 ///
-/// A Worker is private: nothing outside the account reaches it until the
-/// program asks, with [`Draft::public`], and the plan shows it.
+/// A Worker is private until the program calls [`Draft::public`], which the
+/// plan shows.
 pub struct Worker<B = NoHandler> {
     declaration: Declaration,
     pub(crate) handlers: Handlers<B>,
@@ -128,13 +127,12 @@ pub struct Worker<B = NoHandler> {
     wiring: Arc<std::sync::OnceLock<spelter::Result<spelter::Wired>>>,
 }
 
-/// A Worker while its handlers are being attached. The type tracks which
-/// events already have one, so that a second handler for the same event
-/// does not compile. It becomes a [`Worker`] once it has at least one.
+/// A Worker while handlers are attached. The type tracks which events have one,
+/// so a second handler for the same event does not compile, and it becomes a
+/// [`Worker`] once it has one.
 ///
-/// `F` and `S` say whether it has an HTTP and a scheduled handler. `Q`
-/// lists the queues it consumes, the queue of the latest handler first:
-/// `()` for none, `(Changes, ())` for one.
+/// `F` and `S` track the HTTP and scheduled handlers. `Q` lists the consumed
+/// queues, latest first: `()` for none, `(Changes, ())` for one.
 pub struct Draft<B, F = slot::Free, Q = (), S = slot::Free> {
     pub(crate) worker: Worker<B>,
     slots: Slots<F, Q, S>,
@@ -142,7 +140,7 @@ pub struct Draft<B, F = slot::Free, Q = (), S = slot::Free> {
 
 type Slots<F, Q, S> = PhantomData<fn() -> (F, Q, S)>;
 
-/// Which events a [`Draft`] handles. The names appear in the compiler's
+/// Which events a [`Draft`] handles. These names appear in the compiler's
 /// message when an event is handled twice.
 pub mod slot {
     use std::marker::PhantomData;
@@ -186,18 +184,14 @@ impl Worker {
     }
 }
 
-/// The compatibility date of a Worker that does not choose one.
+/// For a Worker that does not choose one.
 pub const COMPATIBILITY_DATE: &str = "2026-10-01";
 
-/// An async function from what a Worker is given and one event to an
-/// answer: the shape of every handler.
-///
-/// It is implemented for `async fn(&B, E) -> T` and async closures of
-/// that shape.
+/// The shape of every handler: an async function from what a Worker is given
+/// and one event to an answer. Implemented for `async fn(&B, E) -> T` and async
+/// closures of that shape.
 pub trait Handler<'a, B: 'a, E>: Fn(&'a B, E) -> <Self as Handler<'a, B, E>>::Future {
-    /// The future one call returns.
     type Future: Future<Output = Self::Reply> + 'a;
-    /// What the handler answers with.
     type Reply;
 }
 
@@ -212,21 +206,19 @@ where
 
 /// What starts a Worker: the type of a handler's second argument.
 ///
-/// - [`Request`], HTTP.
-/// - [`queues::Batch<Q>`](crate::queues::Batch), messages from the queue
-///   `Q`. The Worker becomes `Q`'s consumer, and the plan says it may
-///   consume `Q`. A Worker takes one such handler for each queue.
-/// - [`cron::Tick`](crate::cron::Tick), the Worker's schedule.
+/// - HTTP: [`Request`].
+/// - [`queues::Batch<Q>`](crate::queues::Batch): messages from the queue `Q`.
+///   The Worker becomes `Q`'s consumer, and the plan says it may consume `Q`.
+///   One handler per queue.
+/// - [`cron::Tick`](crate::cron::Tick): the Worker's schedule.
 #[diagnostic::on_unimplemented(
     message = "a Worker cannot be started with `{Self}`",
     label = "not an event a Worker handles",
     note = "an HTTP handler takes `worker::Request`, a queue consumer takes `queues::Batch<Q>`, and a scheduled handler takes `cron::Tick`"
 )]
 pub trait Trigger: Sized + 'static {
-    /// Which kind of event this is.
     #[doc(hidden)]
     type Slot;
-    /// What Cloudflare receives back.
     #[doc(hidden)]
     type Out: 'static;
 
@@ -266,15 +258,13 @@ impl<T: Into<Response>> Answer<Request> for spelter::Result<T> {
     }
 }
 
-/// A [`Draft`] that can take a handler for `Slot`: one that does not have
-/// one yet.
+/// A [`Draft`] that can still take a handler for `Slot`.
 #[diagnostic::on_unimplemented(
     message = "this Worker already has a handler for `{Slot}`",
     label = "a second handler for the same kind of event",
     note = "a Worker has one handler per type of event, and one per queue; route inside that handler instead"
 )]
 pub trait Fill<Slot> {
-    /// The draft once it has the handler.
     type Then;
     #[doc(hidden)]
     fn fill(self) -> Self::Then;
@@ -318,14 +308,13 @@ where
     }
 }
 
-/// Holds for a queue the Worker has no handler for yet: the list of its
-/// queues does not hold the queue's key.
+/// Holds for a queue the Worker has no handler for yet.
 pub trait NewQueue<Queue> {}
 
 impl<Queue> NewQueue<Queue> for False {}
 
-/// A set of handler kinds with at least one handler: what a Worker needs
-/// to be declared.
+/// A set of handler kinds with at least one handler, which a Worker needs to be
+/// declared.
 #[diagnostic::on_unimplemented(
     message = "a Worker needs a handler",
     label = "this Worker has no handler",
@@ -338,10 +327,9 @@ impl<Queue, Rest, S> Handled for (slot::Free, (Queue, Rest), S) {}
 impl Handled for (slot::Free, (), slot::Taken) {}
 
 impl<B: 'static, F, Q, S> Draft<B, F, Q, S> {
-    /// Attach a handler: a plain `async fn` whose first argument is what
-    /// the Worker is given and whose second is the event. The event
-    /// chooses the trigger; see [`Trigger`]. What the handler may return
-    /// depends on it; see [`Answer`].
+    /// A plain `async fn` taking what the Worker is given and the event. The
+    /// event chooses the trigger ([`Trigger`]) and what the handler may return
+    /// ([`Answer`]).
     pub fn handler<E, H, O>(self, handler: H) -> <Self as Fill<E::Slot>>::Then
     where
         E: Trigger,
@@ -372,13 +360,13 @@ impl<B: 'static, F, Q, S> Draft<B, F, Q, S> {
         self
     }
 
-    /// The most CPU time one invocation may use, in milliseconds.
+    /// In milliseconds, per invocation.
     pub fn cpu_ms(mut self, milliseconds: u32) -> Self {
         self.worker.declaration.set::<u32>("cpu_ms", milliseconds);
         self
     }
 
-    /// The most subrequests one invocation may make.
+    /// Per invocation.
     pub fn subrequests(mut self, count: u32) -> Self {
         self.worker.declaration.set::<u32>("subrequests", count);
         self
@@ -391,9 +379,9 @@ impl<B: 'static, F, Q, S> Draft<B, F, Q, S> {
         self
     }
 
-    /// Host the Durable Object class `C`: Cloudflare runs its objects in
-    /// this Worker, given what the Worker is given. The plan shows the
-    /// class; see [`durable`](crate::durable).
+    /// Host the Durable Object class `C`: Cloudflare runs its objects in this
+    /// Worker, with what the Worker is given. The plan shows the class; see
+    /// [`durable`](crate::durable).
     pub fn hosts<C: crate::durable::Object<Given = B>>(mut self) -> Self {
         let start = crate::durable::start::<C>();
         self.worker
@@ -407,8 +395,8 @@ impl<B: 'static, F, Q, S> Draft<B, F, Q, S> {
         self
     }
 
-    /// The class hosted last was this Worker's class `previous` until now.
-    /// Cloudflare renames it, and its objects keep their storage.
+    /// The class hosted last was this Worker's class `previous`. Cloudflare
+    /// renames it, and its objects keep their storage.
     pub fn class_renamed_from(mut self, previous: &str) -> Self {
         let class = self.worker.handlers.classes.last().map(|(class, _)| class);
         let renamed = (class.cloned(), previous.to_owned());
@@ -422,15 +410,14 @@ impl<B: 'static, F, Q, S> Draft<B, F, Q, S> {
     }
 }
 
-/// What every resource declaration accepts, on a Worker whose handlers
-/// are still being attached: the same as [`spelter::ResourceExt`].
+/// The same options as [`spelter::ResourceExt`], while handlers are attached.
 impl<B: Bindings<Worker>, F, Q, S> Draft<B, F, Q, S> {
     fn with(mut self, change: impl FnOnce(Worker<B>) -> Worker<B>) -> Self {
         self.worker = change(self.worker);
         self
     }
 
-    /// The ID: the name of the Worker within its scope.
+    /// The Worker's name within its scope.
     pub fn id(&self) -> &str {
         self.worker.declaration.id()
     }
@@ -440,8 +427,7 @@ impl<B: Bindings<Worker>, F, Q, S> Draft<B, F, Q, S> {
         self.with(|worker| worker.provider(name))
     }
 
-    /// Deploy this Worker through the local provider registered on the
-    /// stack.
+    /// Deploy through the local provider registered on the stack.
     pub fn local(self) -> Self {
         self.with(ResourceExt::local)
     }
@@ -452,7 +438,7 @@ impl<B: Bindings<Worker>, F, Q, S> Draft<B, F, Q, S> {
     }
 
     /// Claim state under a previous ID relative to the current scope. Its
-    /// domains and queue consumers are renamed with it.
+    /// domains and queue consumers are renamed too.
     pub fn renamed_from(self, previous: impl Into<String>) -> Self {
         self.with(|worker| worker.renamed_from(previous))
     }
@@ -480,8 +466,8 @@ impl<B: Bindings<Worker>, F, Q, S> Draft<B, F, Q, S> {
         self.with(|worker| worker.protect_if(protect))
     }
 
-    /// Leave the Worker, its domains and consumers in place when they
-    /// leave the stack.
+    /// Leave the Worker, its domains and consumers in place when they leave the
+    /// stack.
     pub fn retain(self) -> Self {
         self.with(ResourceExt::retain)
     }
@@ -514,29 +500,26 @@ impl<B: 'static, Q, S> Draft<B, slot::Taken, Q, S> {
     }
 }
 
-/// What a deployed domain reports.
 #[spelter::attrs]
 pub struct DomainAttrs {
-    /// The domain's ID on Cloudflare, or a local stand-in's.
+    /// On Cloudflare, or a local stand-in's.
     pub id: String,
     /// `https://` and the hostname.
     pub url: String,
-    /// The zone the hostname is in. `None` in local Wrangler.
+    /// `None` in local Wrangler.
     pub zone_id: Option<String>,
-    /// The account it is in. `None` in local Wrangler.
+    /// `None` in local Wrangler.
     pub account_id: Option<String>,
     /// The script it routes to.
     pub worker: String,
 }
 
-/// A hostname that routes to a Worker. A Worker with
-/// [`Draft::domain`] declares one beside itself.
-///
-/// A domain is this stack's when it routes to a script that carries the
-/// owner tag of the Worker it goes with.
+/// A hostname that routes to a Worker. A Worker with [`Draft::domain`] declares
+/// one beside itself. It is this stack's when it routes to a script carrying
+/// the owner tag of its Worker.
 #[spelter::resource("Cloudflare.Worker.Domain", attrs = DomainAttrs, provider = crate::Cloudflare)]
 pub struct Domain {
-    /// The hostname. Changing it replaces the domain.
+    /// Changing it replaces the domain.
     #[prop(required, immutable)]
     pub hostname: String,
     /// The script the hostname routes to.
@@ -612,33 +595,31 @@ impl<B> Worker<B> {
     }
 }
 
-/// What a deployed Worker reports.
 #[spelter::attrs]
 pub struct WorkerAttrs {
-    /// The script's name on Cloudflare, or in local Wrangler.
+    /// The script's name on Cloudflare or in local Wrangler.
     pub name: String,
-    /// Its public address, if it has one.
+    /// Its public address, if any.
     pub url: Option<String>,
-    /// The content digest of what was deployed: the module and settings.
+    /// Of the module and settings deployed.
     pub digest: String,
-    /// The tag that marks the script as this stack's: `spelter-owner-`
-    /// and the Worker's instance.
+    /// `spelter-owner-` and the Worker's instance: the tag that marks the
+    /// script as this stack's.
     #[serde(default)]
     pub owner: String,
-    /// The name a service binding calls it by: its name when it has an
-    /// HTTP handler, `None` when it has none.
+    /// The name a service binding calls it by. `None` without an HTTP handler.
     pub service: Option<String>,
     /// The version Cloudflare serves. `None` in local Wrangler.
     pub version: Option<String>,
-    /// The account it is in. `None` in local Wrangler.
+    /// `None` in local Wrangler.
     pub account_id: Option<String>,
     /// The generated Wrangler configuration, in local development.
     pub config: Option<String>,
-    /// Served on the internet at its `workers.dev` address.
+    /// Served at its `workers.dev` address.
     #[serde(default)]
     pub public: bool,
-    /// In local development, the digest of the recorded AI calls the
-    /// Worker answers from, so that editing them reloads it.
+    /// In local development, the digest of the recorded AI calls it answers
+    /// from, so editing them reloads it.
     pub fixtures: Option<String>,
 }
 
@@ -647,12 +628,11 @@ pub struct WorkerAttrs {
 pub struct WorkerProps {
     /// The built module every Worker of the stack runs.
     pub module: spelter::Artifact,
-    /// Cloudflare's compatibility date.
     pub compatibility_date: String,
-    /// The kinds of event the Worker handles.
+    /// The kinds of event it handles.
     #[serde(default)]
     pub events: Vec<String>,
-    /// Cron schedules for the scheduled handler.
+    /// For the scheduled handler.
     #[serde(default)]
     pub crons: Vec<String>,
     /// Served at its `workers.dev` address.
@@ -661,11 +641,10 @@ pub struct WorkerProps {
     pub logs: Option<bool>,
     pub cpu_ms: Option<u32>,
     pub subrequests: Option<u32>,
-    /// The Durable Object classes the Worker hosts.
+    /// The Durable Object classes it hosts.
     #[serde(default)]
     pub classes: Vec<String>,
-    /// A hosted class that this Worker hosted under another name before:
-    /// its name, to that one.
+    /// Each hosted class's earlier name, by current name.
     #[serde(default)]
     pub renamed_classes: std::collections::BTreeMap<String, String>,
 }

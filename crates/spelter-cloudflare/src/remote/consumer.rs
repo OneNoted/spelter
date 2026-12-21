@@ -68,10 +68,6 @@ fn as_recorded(recorded: Option<&ConsumerAttrs>, consumer: &ConsumerRecord) -> A
     }
 }
 
-/// What a consumer found says about who holds it. One that is not the
-/// recorded one and delivers to another Worker that Spelter made is never
-/// taken; without a record, one that delivers to another Worker of this
-/// stack is refused with what to write instead.
 async fn evidence(
     api: &Api,
     account: &str,
@@ -117,8 +113,6 @@ fn held_by(queue: &str, worker: &str) -> Error {
     ))
 }
 
-/// Who holds a consumer that another Worker of this stack receives through,
-/// in words that finish "it is held by ...".
 fn worker_of_this_stack(worker: &str) -> String {
     format!(
         "{worker}, a Worker of this stack. {}. A queue delivers to one Worker",
