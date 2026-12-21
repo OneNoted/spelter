@@ -18,10 +18,10 @@ cargo spelter document --closed --stage preview
 cargo spelter dev --port 0
 ```
 
-Check the image reference for `@sha256:` and 64 hex digits. The closed
-build needs no cluster. A manual musl build can include deployment code
-and require a C cross-compiler. Use the launcher. The bundled project
-still needs Cargo dependencies or a warm cache.
+The closed document needs no cluster; its image reference ends in
+`@sha256:` and 64 hex digits. Build through the launcher: a manual musl
+build can include deployment code and need a C cross-compiler. The bundled
+project still needs Cargo dependencies or a warm cache.
 
 Open the printed URL, change the greeting in [main.rs](../crates/cargo-spelter/templates/kubernetes.rs)
 and save. Stop with Ctrl-C.
@@ -31,14 +31,14 @@ and save. Stop with Ctrl-C.
 Use [the Kubernetes tools](testing.md) and `rustup target add x86_64-unknown-linux-musl`.
 Run `cargo spelter dev --port 0` from the generated project or from Links.
 
-For a disposable cluster, `dev` checks `docker info` and then `podman info`.
-It uses the first working runtime for the whole session, including image
-delivery, test commands and cleanup. To choose one explicitly, set
-`KIND_EXPERIMENTAL_PROVIDER=docker` or `KIND_EXPERIMENTAL_PROVIDER=podman`.
-Spelter stops if the selected runtime is unavailable. On Linux with Podman
-and a user session bus, the launcher uses a delegated systemd scope.
-See [kind's rootless setup](https://kind.sigs.k8s.io/docs/user/rootless/)
-if your engine needs cgroup delegation.
+For a disposable cluster, `dev` tries `docker info`, then `podman info`, and
+uses the first working runtime for the whole session, including image
+delivery, test commands and cleanup. Choose one with
+`KIND_EXPERIMENTAL_PROVIDER=docker` or `KIND_EXPERIMENTAL_PROVIDER=podman`;
+Spelter stops if it is unavailable. On Linux with Podman and a user session
+bus, the launcher uses a delegated systemd scope. See
+[kind's rootless setup](https://kind.sigs.k8s.io/docs/user/rootless/) if
+your engine needs cgroup delegation.
 
 A first run downloads the kind node and application images.
 `SPELTER_KIND_IMAGE` overrides the node image. `SPELTER_KIND_ARCHIVE`
@@ -46,59 +46,63 @@ optionally preloads an image archive.
 
 The dev service owns a private kubeconfig and in-memory state, verifies
 the cluster destination, loads the built image and forwards the selected
-Service to loopback. It streams logs and watches Cargo sources. A compile
-failure leaves the previous version running. Fix the source to retry.
-Stop with Ctrl-C to remove the cluster. A hard kill can leave a cluster
-named `spelter-dev-…`. Check its exact name with `kind get clusters`
-before cleaning it up.
+Service to loopback. It streams logs and watches Cargo sources; a failed
+compile leaves the previous version running. Ctrl-C removes the cluster. A
+hard kill can leave a cluster named `spelter-dev-…`; check its exact name
+with `kind get clusters` before cleaning up.
 
-`SPELTER_DEV_CLUSTER=NAME` reuses a kind cluster created by dev. A session
-cleans up its stage but leaves this cluster running. It refuses unrelated
-clusters and existing objects it cannot identify as its own. Dev overrides
-protection and permits deletion, including other people's additions to a
-dedicated namespace. An explicit `.retain()` on the resource still applies.
-Deleting the cluster itself destroys even retained data. After a hard kill
-or a retained object, a later session may refuse the occupied name.
-Verify the cluster is disposable before `kind delete cluster --name NAME`.
-Never share a cluster between sessions of the same stack and stage.
+`SPELTER_DEV_CLUSTER=NAME` reuses a kind cluster that dev created:
+
+- The session cleans up its stage and leaves the cluster running. It
+  refuses unrelated clusters and existing objects it cannot identify as its
+  own.
+- Dev overrides protection and permits deletion, including others'
+  additions to a dedicated namespace. An explicit `.retain()` still applies,
+  but deleting the cluster destroys even retained data.
+- After a hard kill or a retained object, a later session may refuse the
+  occupied name. Check the cluster is disposable before
+  `kind delete cluster --name NAME`.
+- Never share a cluster between sessions of the same stack and stage.
 
 The loopback URL survives rollout. An interrupted request can be replayed
 only for a single complete, bodyless GET, HEAD or OPTIONS request. Other
 requests may have taken effect even if you receive no reply.
 
-`dev NAME` selects a Service by name or logical ID. Without a name, Spelter
+`dev NAME` selects a Service by name or logical ID; without one, Spelter
 uses the `service` stack output or the only Service. `dev -- COMMAND` runs a
 test with `SPELTER_URL`, `KUBECONFIG`, `SPELTER_KUBE_CONTEXT` and
-`SPELTER_KUBE_NAMESPACE` set, then tears down. The child has access to
-that temporary cluster. `dev --prepare` emits the closed local document
-without starting kind.
+`SPELTER_KUBE_NAMESPACE` set, with access to the temporary cluster, then
+tears down. `dev --prepare` emits the closed local document without
+starting kind.
 
 Local dev rejects remote resources, cross-stage imports, secret inputs and
-callbacks that haven't been materialized. It ignores remote image
-repositories. Rust declarations, build scripts, charts and commands are
-native code and inputs that you must trust.
+unmaterialized callbacks, and ignores remote image repositories. Rust
+declarations, build scripts, charts and commands are native code you must
+trust.
 
 ## Target an existing cluster
 
-Use a dedicated test cluster for Links. Its database and both Redis services
-use ephemeral pod storage. Choose the cluster explicitly. The default
-provider never silently falls back to your current kubeconfig context.
+Use a dedicated test cluster for Links: its database and both Redis
+services use ephemeral pod storage. The default provider never falls back
+to your current kubeconfig context, so choose the cluster explicitly:
 
-Set `SPELTER_KUBE_CONTEXT` to a context you control. Check
-`cargo spelter auth status kubernetes`. Review `cargo spelter plan --stage preview`
-before `cargo spelter deploy --stage preview`. Check drift and destroy
-the same stage after testing. Registry pulls and ingress on managed
-clusters need separate verification.
+1. Set `SPELTER_KUBE_CONTEXT` to a context you control.
+2. Check `cargo spelter auth status kubernetes`.
+3. Review `cargo spelter plan --stage preview`, then run
+   `cargo spelter deploy --stage preview`.
+4. After testing, check drift and destroy the same stage.
 
-A kind context must match the local cluster's endpoint and trust roots.
-For an existing kind cluster, set `KIND_EXPERIMENTAL_PROVIDER` to the
-runtime that owns it if you used something other than Docker.
-For other clusters, also set `SPELTER_KUBE_REPOSITORY` to a repository
-such as `registry.example.org/team/links`, with no tag or digest. Install
-skopeo, configure its registry login and give cluster nodes pull access.
-Spelter publishes a content-addressed tag with `--preserve-digests` and
-checks the registry bytes. The pod always uses the digest. A private
-registry may also require cluster-side configuration or a custom manifest.
+Registry pulls and ingress on managed clusters need separate verification.
+
+A kind context must match the local cluster's endpoint and trust roots. For
+an existing kind cluster on a runtime other than Docker, set
+`KIND_EXPERIMENTAL_PROVIDER` to that runtime. For other clusters, also set
+`SPELTER_KUBE_REPOSITORY` to a repository such as
+`registry.example.org/team/links`, with no tag or digest, install skopeo
+with its registry login, and give the nodes pull access. Spelter publishes
+a content-addressed tag with `--preserve-digests` and checks the registry
+bytes; the pod always uses the digest. A private registry may also need
+cluster-side configuration or a custom manifest.
 
 Use `Kubernetes::context("test")` or `Kubernetes::from_kubeconfig(path, "test")`
 for an explicitly configured provider. The default client checks `--profile`,
@@ -111,18 +115,19 @@ its trust settings. A kubeconfig context name alone cannot authorize a move.
 
 ## Declare a workload
 
-Start with [Links](../examples/links/src/lib.rs). A Deployment can serve
-a Router or run a background process. Jobs and CronJobs run to completion.
-Use `spelter_kubernetes::shutdown()` for a clean background stop. A served
-handler drains requests on shutdown and supplies a default readiness
-endpoint. Without a port, a Deployment can be ready as soon as its clients
-connect and its code starts. An external image supplies its own command,
-arguments and environment. Pin it by digest for a [saved approval](approvals.md).
+Start with [Links](../examples/links/src/lib.rs). A Deployment serves a
+Router or runs a background process; Jobs and CronJobs run to completion. A
+served handler drains requests on shutdown and has a default readiness
+endpoint. A background process stops cleanly on
+`spelter_kubernetes::shutdown()`, and without a port it is ready once its
+clients connect and its code starts. An external image brings its own
+command, arguments and environment; pin it by digest for a
+[saved approval](approvals.md).
 
-`Job::runs_first()` gates other workloads running this program in the same
-namespace. Use `.after(&deployed)` for a single dependency. The declaration
-also runs on startup and process readiness checks. Keep file and network
-access inside handlers.
+`Job::runs_first()` holds back other workloads running this program in the
+namespace; `.after(&deployed)` waits for a single dependency. The
+declaration also runs at startup and in readiness checks, so keep file and
+network access inside handlers.
 
 A workload's ID is its Kubernetes name, so it must be a DNS label:
 lowercase letters, digits and `-`. Its ServiceAccount, its Role and
@@ -133,22 +138,22 @@ deployed before workloads were built from handlers had each workload's
 object at `api/Workload`; it moves to `api` on the next deploy without the
 program saying so.
 
-`Namespace::existing` borrows an existing namespace. `Namespace::stage`
-derives a dedicated name from the stack and stage. `Namespace::dedicated`
-takes a name directly. **Deleting a dedicated namespace also deletes
-objects added by others, and every claim's data in it.** Never use it for
-a shared namespace. A dedicated namespace goes with its stage when nothing
-declared in it is kept, as in Links. When something in it is kept, such as
-a claim, the namespace is [kept](#what-holds-data) too.
+`Namespace::existing` borrows a namespace. `Namespace::stage` derives a
+dedicated name from the stack and stage, and `Namespace::dedicated` takes
+one directly. **Deleting a dedicated namespace also deletes objects others
+added, and every claim's data in it.** Never use it for a shared namespace.
+It goes with its stage when nothing declared in it is kept, as in Links;
+when something is, such as a claim, the namespace is [kept](#what-holds-data)
+too.
 
-Every workload gets its own ServiceAccount. The pod runs as non-root with
-a read-only root filesystem, a default seccomp profile, no added
-capabilities and no API token. `read_config_map("settings")` opts into API
-access and generates a Role and RoleBinding limited to named ConfigMaps.
-Prefer a mounted `config_key!` field for simple configuration. It needs no
-API token. A port declares a ClusterIP Service. An image's port is checked
-with TCP unless `.readiness(path)` names an HTTP path. `ns.ingress(...)`
-adds an explicit route through an existing ingress controller.
+Every workload gets its own ServiceAccount. The pod runs as non-root with a
+read-only root filesystem, a default seccomp profile, no added capabilities
+and no API token. `read_config_map("settings")` opts into API access with a
+Role and RoleBinding limited to named ConfigMaps; for simple configuration
+prefer a mounted `config_key!` field, which needs no token. A port declares
+a ClusterIP Service. An image's port is checked over TCP unless
+`.readiness(path)` names an HTTP path. `ns.ingress(...)` adds a route
+through an existing ingress controller.
 
 ### Application clients
 
@@ -179,50 +184,51 @@ adds an explicit route through an existing ingress controller.
   `.secret_key("API_TOKEN", "api-token", "token")`. Treat `.env`, command
   text, ConfigMaps, Helm values and arbitrary manifests as public.
 
-Kubernetes makes a mounted value available to its receiving container.
-Spelter cannot prevent that container, another privileged process or an
-administrator from reading or disclosing it. The API permission to get
-Secret metadata is also powerful. Scope provider credentials accordingly.
+Spelter cannot stop the receiving container, another privileged process or
+an administrator from reading or disclosing a mounted value. The API
+permission to get Secret metadata is also powerful, so scope provider
+credentials accordingly.
 
 ### The image
 
-A plan builds Linux musl and pins the executable. Workloads sharing one
-binary share the build and rollout. A new digest can rerun every migration.
-Job template changes produce new physical names. Make retries safe.
-Use `.binary("other")` for independent releases. Its main must declare the
-same workloads. Agree on features and architecture for each image.
-C dependencies can need a custom linker and compiler.
+A plan builds for Linux musl and pins the executable. Workloads sharing one
+binary share the build and rollout, so a new digest can rerun every
+migration, and a changed Job template gets a new physical name: make
+retries safe. Use `.binary("other")` for independent releases; its `main`
+must declare the same workloads. Agree on features and architecture per
+image. C dependencies can need a custom linker and compiler.
 
-The OCI image contains a static binary, pinned Mozilla roots, `/etc/passwd`,
-`/etc/group` and `/tmp`. It runs as 65532 without a shell. Add private
+The OCI image holds a static binary, pinned Mozilla roots, `/etc/passwd`,
+`/etc/group` and `/tmp`, and runs as 65532 without a shell. Add private
 roots with `.ca_certificates("ca.pem")`. Workloads mount an empty temporary
-directory. Use matching targets and linkers for amd64 or arm64. Tests
-exercise amd64. Planning rejects dynamic binaries, architecture mismatches
-and binaries carrying the deployer.
+directory. Use matching targets and linkers for amd64 or arm64; tests cover
+amd64. Planning rejects dynamic binaries, architecture mismatches and
+binaries carrying the deployer.
 
-Image deliveries default to retention. Replacement leaves old digests.
-Teardown forgets them. The registry or node controls garbage collection
-because other releases or stages can use the bytes. Protection still
-blocks replacement and teardown.
+Image deliveries are retained by default: a replacement leaves old digests
+and teardown forgets them, since other releases or stages can use the
+bytes. The registry or node collects garbage. Protection still blocks
+replacement and teardown.
 
 ## Objects, custom resources and charts
 
-Use `ns.apply("Id", object)?` for a serializable API object. Use
-`ns.install(Bundle::yaml("app", input)?)?` for multiple documents.
-`ns.chart(Chart::local("app", "./chart"))?` and
-`Chart::versioned("app", "oci://…", "1.2.3")` use `helm template`.
-The plan contains individual objects. There is no Helm release record,
-hook runner or automatic rollback. Rendered Secret objects, server-written
-identity fields and cross-namespace objects are rejected. Keep chart values
-public. An explicit version can still be republished. Review the rendered
+- `ns.apply("Id", object)?` applies a serializable API object.
+- `ns.install(Bundle::yaml("app", input)?)?` applies several documents.
+- `ns.chart(Chart::local("app", "./chart"))?` and
+  `Chart::versioned("app", "oci://…", "1.2.3")` render with `helm template`.
+
+The plan holds individual objects. There is no Helm release record, hook
+runner or automatic rollback. Rendered Secrets, server-written identity
+fields and cross-namespace objects are rejected. Keep chart values public.
+An explicit chart version can still be republished, so review the rendered
 document and image digests.
 
-Declare namespaces separately. Cluster-scoped objects in bundles require
-`allow_cluster_objects()`. **Removing a CRD deletes every instance in
-every namespace**, so a CRD is [retained](#what-holds-data) unless the
-program says otherwise. The [cluster tests](../crates/spelter-kubernetes/tests/cluster.rs)
-install a CRD and an instance in one pass. Arbitrary custom resources do
-not automatically have a readiness or permissions model.
+Declare namespaces separately. Cluster-scoped objects in bundles need
+`allow_cluster_objects()`. **Removing a CRD deletes every instance in every
+namespace**, so a CRD is [retained](#what-holds-data) unless the program
+says otherwise. The [cluster tests](../crates/spelter-kubernetes/tests/cluster.rs)
+install a CRD and an instance in one pass. Custom resources have no
+readiness or permissions model of their own.
 
 ### What holds data
 
@@ -394,29 +400,33 @@ own beyond what is said above: what goes with them is named, and what
 holds data among it refuses. A volume holds the data, whether it goes with
 its claim or by itself.
 
-The program's word is `.destroy()` on the object that is deleted or
-written, a plain `Object` included, recorded in state, so a removal and a
-destroy of the stage read it there; deploy it before destroying. For a
-write or replacement, the current declaration decides what may go with
-it. To replace the object at the same address, both its recorded policy
-and its current declaration must allow deletion. A namespace's
-`.destroy()` speaks for the namespace alone. What is declared in it keeps
-its own removal policy. A
-PersistentVolumeClaim, a PersistentVolume, a VolumeSnapshot, a
-StatefulSet, a CustomResourceDefinition and any object a chart marks
-`helm.sh/resource-policy: keep` are retained when they are removed from
-the program or their stage is destroyed, unless the program says
-`.destroy()` on them; a dedicated namespace is kept when something kept is
-declared in it. An object whose manifest is an input, computed from
-another resource's output, has no kind until it is deployed, and is not
-retained by default: its removal is decided by what goes with it, so a
-claim's volume refuses it without the word. A scope's policy only makes
-this stronger: a protecting scope protects them, and a destroying scope
-does not destroy them. `.retain()` keeps an object, in a dev session too.
-A chart's objects take Helm's policy. Delete a retained object yourself
-once its data may go. A refusal says what to write, for the deletion it
-is: a replacement that takes the old object's place cannot keep it, and is
-not told to, and a saved destroy is advised as a destroy.
+The program's word is `.destroy()` on the object deleted or written, a
+plain `Object` included:
+
+- State records it, and a removal or stage destroy reads it there, so
+  deploy it before destroying.
+- For a write or replacement, the current declaration decides what may go
+  with it. Replacing the object at the same address needs both its recorded
+  policy and its current declaration to allow deletion.
+- A namespace's `.destroy()` speaks for the namespace alone. What is
+  declared in it keeps its own removal policy.
+
+A PersistentVolumeClaim, PersistentVolume, VolumeSnapshot, StatefulSet,
+CustomResourceDefinition and any object a chart marks
+`helm.sh/resource-policy: keep` are retained when removed from the program
+or when their stage is destroyed, unless the program says `.destroy()` on
+them. A dedicated namespace is kept when something kept is declared in it.
+An object whose manifest is computed from another resource's output has no
+kind until deployed and is not retained by default; what goes with it
+decides, so a claim's volume refuses it without the word. A scope's policy
+only makes this stronger: a protecting scope protects them, a destroying
+scope does not destroy them. `.retain()` keeps an object, in a dev session
+too. A chart's objects take Helm's policy. Delete a retained object
+yourself once its data may go.
+
+A refusal says what to write for its kind of deletion: a replacement that
+takes the old object's place is not told to keep it, and a saved destroy is
+advised as a destroy.
 
 A saved plan may take less than the review showed only if the missing
 objects are already gone at their own destinations. It may never take
@@ -438,22 +448,22 @@ policy it was deployed with. A change to what can be recreated stays a
 replacement: a Job whose name follows its template, a renamed ConfigMap or
 a Deployment that becomes a Job.
 
-What a deploy or destroy kept stays in the cluster with this stack and
-stage, and the generation that wrote it, written on it. Declaring it again
-is refused with that reason until the deploy says `--adopt`, which takes
-it back as it is, a namespace included, in one write that gives it to the
-new generation: if the cluster refuses that write, the object stays as it
-was. Spelter believes it wrote an object only where the API server's
-record of who set each field says Spelter's field manager for that
-generation set the annotations. Annotations copied onto another object by
-hand are set under the tool that copied them, and that object is foreign.
-This tells a copy from the original. It does not stop a forger: whoever
-may update an object may also
+What a deploy or destroy kept stays in the cluster with this stack, stage
+and writing generation written on it. Declaring it again is refused until
+the deploy says `--adopt`, which takes it back as it is, a namespace
+included, in one write to the new generation. If the cluster refuses that
+write, the object stays as it was.
+
+Spelter counts an object as its own only where the API server's record of
+who set each field shows Spelter's field manager for that generation set
+the annotations. Annotations copied by hand are set under the copying tool,
+so the copy is foreign. This tells a copy from the original but does not
+stop a forger: whoever may update an object may also
 [write that record](https://kubernetes.io/docs/reference/using-api/server-side-apply/#field-management).
-Annotations that name another stack or stage are enough to refuse an
-object, whoever set them. An adoption runs while planning the same
-server-side apply that the deploy will run, so a field another manager
-holds, or an admission policy, refuses it before anything is written.
+Annotations that name another stack or stage refuse an object, whoever set
+them. Adoption runs the deploy's server-side apply while planning, so a
+field another manager holds, or an admission policy, refuses it before any
+write.
 
 An object that another resource of the stack and stage still holds is
 refused, naming that resource. To move it to a new ID, say so with
@@ -497,16 +507,16 @@ submitted values. A ValidatingAdmissionPolicy's denial is said to its
 first line, since it is the reason the cluster's administrator wrote.
 A refusal to create or delete a Secret says only its code and reason.
 
-Typed Deployments use `minReadySeconds: 3`. Kubernetes records readiness
-with whole-second timestamps. The extra second leaves room for a full
-two-second probe interval.
-Failure to make progress for 120 seconds fails the rollout by default.
-`progress_deadline_seconds` adjusts the controller deadline and must exceed three seconds.
+Typed Deployments use `minReadySeconds: 3`: Kubernetes records readiness in
+whole seconds, and the extra second covers a full two-second probe
+interval. A deploy returns once new pods stay ready that long, so a worker
+that connects and exits 30 seconds later still passes.
+
+A rollout that makes no progress for 120 seconds fails by default;
+`progress_deadline_seconds` changes that and must exceed three seconds.
 `Kubernetes::timeout` bounds the provider wait, three minutes by default.
-After an error, inspect the pod events and logs, correct the declaration
-and deploy again. Confirmed work remains recorded.
-A deploy returns once the new pods have stayed ready for `minReadySeconds`,
-so a worker that connects and exits 30 seconds later still passes.
+After an error, inspect pod events and logs, fix the declaration and deploy
+again. Confirmed work stays recorded.
 
 ### Provider permissions
 
@@ -515,35 +525,36 @@ needs get, create and patch for ConfigMaps in its namespace. Its
 [fixture](../scripts/test_kubernetes.py) removes each verb separately.
 The following broader permissions depend on the workload.
 
-Besides the objects a stack declares, the provider reads the cluster's
-nodes (`list nodes`, cluster-wide) to build Rust images for their
-architecture, and the metadata of each Secret a long-running workload
-reads (`get secrets`) to roll it when the Secret changes. For Deployments
-it lists ReplicaSets and pods and reads `pods/log` to report a container
-that cannot start, and deletes ReplicaSets and patches `deployments/scale`
-to hand over a Deployment whose selector changes. To say what goes with an
-object it deletes, it lists the kinds that can be in a namespace it
-deletes, a definition's custom resources and the claims in the namespace
-of what it deletes, and reads the owners of those claims and their
-volumes. It also lists a ServiceAccount's token Secrets by their type, the
-pods in the namespace of a claim it deletes, reads the claim a volume is
-bound to, a snapshot's content and an owner outside a namespace by its
-name, and sets the `orphan` finalizer on a definition it deletes. What it
-may not read is named in the plan instead. Checking claim loss also
-requires reading the target StatefulSet and listing autoscalers in its
-namespace. To see the outcome of a Job even if it expires immediately,
-the deploy watches that Job from the version returned by the write.
+Besides the declared objects, the provider needs:
+
+- `list nodes`, cluster-wide, to build Rust images for the nodes'
+  architecture.
+- `get secrets` on each Secret a long-running workload reads, to roll it
+  when the Secret changes.
+- For Deployments: list ReplicaSets and pods and read `pods/log` to report
+  a container that cannot start; delete ReplicaSets and patch
+  `deployments/scale` to hand over a Deployment whose selector changes.
+- To say what goes with a deletion: list the kinds that can be in a deleted
+  namespace, a definition's custom resources, the claims in the deleted
+  object's namespace, a ServiceAccount's token Secrets by type and the pods
+  in a deleted claim's namespace; read those claims' owners and volumes, the
+  claim a volume is bound to, a snapshot's content and an owner outside a
+  namespace by name; set the `orphan` finalizer on a deleted definition.
+  What it may not read is named in the plan instead.
+- To check claim loss: read the target StatefulSet and list autoscalers in
+  its namespace.
+- To see a Job's outcome even if it expires at once, watch that Job from the
+  version the write returned.
 
 ### Workload logs
 
-Use `cargo spelter logs --stage NAME -r redirect --since 10m`
-to read a deployed Links service. Add `--tail` to follow its current pods.
-The reader follows controller UIDs through ReplicaSets and Jobs. It selects
-the declared containers and checks each pod UID before opening the stream.
-The Kubernetes log endpoint takes the pod name and has no UID precondition.
-Restart the tail to include pods created after the command started.
-The caller needs access to list and read the relevant workloads and pods
-and to read `pods/log`.
+`cargo spelter logs --stage NAME -r redirect --since 10m` reads a deployed
+Links service; `--tail` follows its current pods. The reader follows
+controller UIDs through ReplicaSets and Jobs, selects the declared
+containers and checks each pod UID before opening the stream, since the log
+endpoint takes only a pod name. Restart the tail to include pods created
+since. The caller needs to list and read the workloads and pods and read
+`pods/log`.
 
 ### Observed fields
 

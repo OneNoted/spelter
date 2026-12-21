@@ -10,24 +10,27 @@ for selecting and protecting the policy. Lean accepts arbitrary axioms.
 
 ## What to ask
 
-Compare `stack.holders` with the exact intended list. A universal restriction
-can pass when a grant or resource is missing. Principals include declared
-resources without grants. Check physical aliases as well as logical IDs.
-`stack.secretRoutes` and `stack.readersOfSecret` cover explicit inputs only.
-Check `stack.report.secretOutputs` separately. Other credentials may give
-indirect access. A public Lambda URL permits both reported invoke actions
-through the URL for anyone, including callers outside the stack.
+- Compare `stack.holders` with the exact intended list. A universal
+  restriction can pass when a grant or resource is missing. Principals
+  include declared resources without grants.
+- Check physical aliases as well as logical IDs.
+- `stack.secretRoutes` and `stack.readersOfSecret` cover explicit inputs
+  only. Check `stack.report.secretOutputs` separately; other credentials may
+  give indirect access.
+- A public Lambda URL lets anyone, including callers outside the stack, use
+  both reported invoke actions through the URL.
 
 ## Meaning of a grant
 
 [Report.lean](Report.lean) decodes requests into the typed actions, targets
-and statements in [Grants.lean](Grants.lean). A decode error grants every
-action on every target to the principal and prints the ID, field or
-`additional`, and reason. This includes missing disclosure, unknown actions
-or managed policies, unsupported resource patterns or expressions, conditions,
-denies and unrecognized provider additions. Unknown additions may also expose
-the principal's URL. An empty object explicitly discloses no extra grants.
-A proof can still pass if it does not depend on the unknown permission.
+and statements in [Grants.lean](Grants.lean). A decode error grants the
+principal every action on every target and prints the ID, field or
+`additional`, and the reason: missing disclosure, unknown actions or
+managed policies, unsupported resource patterns or expressions,
+conditions, denies or unrecognized provider additions. Unknown additions
+may also expose the principal's URL. An empty object discloses no extra
+grants. A proof that does not depend on the unknown permission can still
+pass.
 
 ### AWS
 
@@ -87,18 +90,17 @@ nor [Jobs](../../../examples/jobs/tests/queue.rs) establishes general report
 fidelity, managed policy contents, enforcement, reachability, out-of-band
 grants, physical aliasing or handler behavior.
 
-`permissions --lean` emits the generated Spelter module. Rust quotes the
-same projection used for allowlist comparison as a single string literal.
-The pinned Lean process starts in a fresh directory with a cleared environment
-and just the bundled modules, the generated module and the selected policy.
-The trusted `permissions%` elaborator parses JSON and quotes concrete
-constructors. No provider data is interpreted as Lean source. The projection,
+`permissions --lean` emits the generated Spelter module: Rust quotes the
+projection used for allowlist comparison as a single string literal. The
+pinned Lean process starts in a fresh directory with a cleared environment,
+the bundled modules, the generated module and the selected policy. The
+trusted `permissions%` elaborator parses the JSON and quotes concrete
+constructors, so no provider data is read as Lean source. The projection,
 decoder and quotation are part of the trusted input path. The kernel checks
-`by decide` over the resulting stack. Both examples work with ordinary
-`decide` and no Mathlib. For larger reports, splitting goals or increasing
-heartbeats retains that boundary. `native_decide` additionally trusts compiled
+`by decide` over the resulting stack; both examples need only ordinary
+`decide` and no Mathlib. For larger reports, splitting goals or raising
+heartbeats keeps that boundary. `native_decide` also trusts compiled
 evaluation and adds an axiom.
-
 
 Run `scripts/check proof` for the examples, round trips and [axioms](Checks.lean).
 Grant transfer and conservative decoding assume independent decoding of one
