@@ -3401,6 +3401,33 @@ mod durable_objects {
         Ok(Response::ok(""))
     }
 
+    pub struct Booth;
+
+    #[object]
+    impl Object for Booth {
+        const CLASS: &'static str = "Booth";
+        type Given = BoothDeps;
+
+        async fn start(_: State, _: &BoothDeps) -> spelter::Result<Self> {
+            Ok(Booth)
+        }
+
+        #[call]
+        async fn book(&self, _: &BoothDeps) -> spelter::Result<u64> {
+            Ok(1)
+        }
+    }
+
+    #[allow(dead_code)]
+    #[derive(spelter::Bindings)]
+    pub struct BoothDeps {
+        booths: Objects<Booth>,
+    }
+
+    async fn booths(_: &BoothDeps, _: Request) -> spelter::Result<Response> {
+        Ok(Response::ok(""))
+    }
+
     async fn lobby(_: &LobbyDeps, _: Request) -> spelter::Result<Response> {
         Ok(Response::ok(""))
     }
@@ -3433,6 +3460,7 @@ mod durable_objects {
                 &<FrontDeps as Bindings<Worker>>::CONTRACT,
                 &<LobbyDeps as Bindings<Worker>>::CONTRACT,
                 &<CallerDeps as Bindings<Worker>>::CONTRACT,
+                &<BoothDeps as Bindings<Worker>>::CONTRACT,
             ] {
                 wasm.extend_from_slice(&crate::build::evidence(contract)[8..]);
             }
@@ -3729,6 +3757,18 @@ mod durable_objects {
             "{refused}"
         );
         built(program("2024-04-03").plan(&options)).await.unwrap();
+        let own = |date: &'static str| {
+            app(&server, &MemoryState::new(), move |cx| {
+                let booths = Worker::new("Booths").handler(booths).hosts::<Booth>();
+                cx.add(booths.compatibility_date(date));
+            })
+        };
+        let refused = built(own("2024-04-02").plan(&options)).await.unwrap_err();
+        assert!(
+            refused.to_string().contains("the binding BOOTH makes calls to the Durable Object class Booth, which need a compatibility date of 2024-04-03 or later, and the Worker has 2024-04-02"),
+            "{refused}"
+        );
+        built(own("2024-04-03").plan(&options)).await.unwrap();
         let fetching = app(&server, &MemoryState::new(), |cx| {
             cx.add(
                 Worker::new("Front")
