@@ -114,16 +114,17 @@ fn recorded(row: &Row, obj: &Object) -> bool {
 }
 
 fn classify<'a>(d: &Durable, id: &str, addr: &str, obj: &'a Object) -> Kind<'a> {
-    if d.released.contains(addr) {
-        Kind::Released
-    } else if d.rows.get(id).is_some_and(|r| recorded(r, obj)) {
-        Kind::Managed
-    } else if !obj.parent.is_empty() {
+    let mine = d.rows.get(id).is_some_and(|r| recorded(r, obj));
+    if !obj.parent.is_empty() && !mine {
         Kind::Child(&obj.parent)
     } else if obj.owner.is_empty() {
         Kind::Foreign
     } else if !obj.stack.is_empty() {
         Kind::Claimed
+    } else if d.released.contains(addr) {
+        Kind::Released
+    } else if mine {
+        Kind::Managed
     } else if d.rows.values().any(|other| recorded(other, obj)) {
         Kind::Held
     } else {
@@ -153,11 +154,25 @@ fn a_copy_is_told_by_the_identity_its_row_recorded() {
         classify(&durable, "Data", "Data", &durable.cloud["Data"]),
         Kind::Managed
     );
+    let ours = durable.cloud["Data"].clone();
     let copy = durable.cloud.get_mut("Data").unwrap();
     copy.uid += 100;
     let copy = copy.clone();
     assert_eq!(classify(&durable, "Data", "Data", &copy), Kind::Copy);
     assert_eq!(classify(&durable, "Other", "Data", &copy), Kind::Copy);
+
+    let claimed = Object {
+        stack: "other".into(),
+        ..ours.clone()
+    };
+    assert_eq!(classify(&durable, "Data", "Data", &claimed), Kind::Claimed);
+    let foreign = Object {
+        owner: String::new(),
+        ..ours
+    };
+    durable.released.insert("Data".into());
+    assert_eq!(classify(&durable, "Data", "Data", &foreign), Kind::Foreign);
+    assert_eq!(classify(&durable, "Data", "Data", &claimed), Kind::Claimed);
 }
 
 impl Capture {
