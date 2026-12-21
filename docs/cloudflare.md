@@ -97,6 +97,41 @@ the permission report shows as `<Api.name>`. That Worker must
 have an HTTP handler: one that has none is refused when the program has
 run, before anything is planned, also when a scope binds another Worker.
 
+## Durable Objects
+
+A [Durable Object](https://developers.cloudflare.com/durable-objects/) class
+is a Rust type that implements `durable::Object`, hosted by one Worker with
+`.hosts::<Room>()`. The class is given what its Worker is given, and answers
+`fetch`, `alarm` and, for WebSockets it accepted, messages, closes and
+errors. `start` runs before anything reaches a new object, so it can make
+tables. Every class is stored in [SQLite](https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/).
+[Edge Notes](../examples/edge/src/lib.rs) counts visits in one.
+
+A Worker reaches a class only through a field: `Objects<Room>` for a class
+it hosts, bound as `ROOM`, and `Objects<Room, On<Chat>>` for one the Worker
+`Chat` hosts, bound as `CHAT_ROOM`. Binding a class the named Worker does
+not host is refused before anything is planned. `named`, `unique` and
+`with_id` give a stub whose `fetch` reaches the object.
+
+A deploy writes the classes as Cloudflare's
+[declarative exports](https://developers.cloudflare.com/durable-objects/reference/durable-objects-migrations/#the-declarative-exports-field),
+and the plan says what each change does to them: a class made, renamed or
+deleted. `.class_renamed_from("Room")` after the `.hosts()` of its new name
+renames a class, and its objects keep their storage. Removing a class
+deletes the storage of all its objects. When an object of it has stored
+data, the plan refuses without `.destroy()` on the Worker, and so does a
+deletion of the Worker, which takes its classes with it. Cloudflare lists a
+namespace's objects, and one counts unless it says it stored nothing.
+Moving a class from one Worker to another is not supported yet and is
+refused. After a deploy, an object that is being called can answer with
+the old code for up to a minute, on the same storage, while Cloudflare
+rolls the new code out.
+
+Local Wrangler gets the live classes and no renames or deletions, so a
+class renamed in local development starts empty.
+`Objects::answering` gives a native test objects that hand each request to
+a function with the object's ID; a named object's ID is its name.
+
 ## Variables and secrets
 
 Variables are public `plain_text`. Anyone with settings access can read
@@ -312,6 +347,8 @@ verification.
   delete responses and second consumers.
 - Deletion of Workers in use by domains or service bindings, forced
   deletion and old endpoint annotations.
+- Removing a Durable Object class that another Worker binds, `hasStoredData`
+  on SQLite objects, and alarms and hibernating WebSockets through Wasm.
 - Persisted application versus invocation logs, AI decisions, Search response
   shapes, Vectorize mutations and delayed metadata indexing.
 

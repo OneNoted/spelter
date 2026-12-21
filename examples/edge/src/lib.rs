@@ -1,4 +1,5 @@
 use spelter::prelude::*;
+use spelter_cloudflare::durable::{self, Objects, State};
 use spelter_cloudflare::worker::{Method, Request, Response, Service, Worker};
 use spelter_cloudflare::{cron, d1, kv, log, queues, r2};
 
@@ -26,7 +27,8 @@ spelter::declare! {
         .handler(consume)
         .max_retries(5)
         .handler(nightly)
-        .cron("0 3 * * *");
+        .cron("0 3 * * *")
+        .hosts::<Visits>();
 }
 
 #[derive(Bindings)]
@@ -38,6 +40,51 @@ pub struct ApiDeps {
     history: d1::Sql<History>,
     max_note_bytes: Var<MaxNoteBytes>,
     token: SecretValue<WriteToken>,
+    visits: Objects<Visits>,
+}
+
+#[derive(serde::Deserialize)]
+struct Count {
+    n: u64,
+}
+
+/// Counts the visits to one name in its own SQLite storage, and rings an
+/// alarm after each.
+pub struct Visits {
+    state: State,
+}
+
+impl durable::Object for Visits {
+    const CLASS: &'static str = "Visits";
+    type Given = ApiDeps;
+
+    async fn start(state: State, _: &ApiDeps) -> Result<Self> {
+        let sql = state.storage().sql();
+        sql.exec("CREATE TABLE IF NOT EXISTS visits (at INTEGER)", None)?;
+        sql.exec("CREATE TABLE IF NOT EXISTS rang (at INTEGER)", None)?;
+        Ok(Visits { state })
+    }
+
+    async fn fetch(&self, _: &ApiDeps, request: Request) -> Result<Response> {
+        let sql = self.state.storage().sql();
+        let table = if request.path().starts_with("/rang/") {
+            "rang"
+        } else {
+            sql.exec("INSERT INTO visits VALUES (1)", None)?;
+            self.state.storage().set_alarm(10).await?;
+            "visits"
+        };
+        let count: Count = sql
+            .exec(&format!("SELECT COUNT(*) AS n FROM {table}"), None)?
+            .one()?;
+        Ok(Response::ok(count.n.to_string()))
+    }
+
+    async fn alarm(&self, _: &ApiDeps) -> Result<()> {
+        let sql = self.state.storage().sql();
+        sql.exec("INSERT INTO rang VALUES (1)", None)?;
+        Ok(())
+    }
 }
 
 #[derive(Bindings)]
@@ -86,6 +133,12 @@ async fn fetch(deps: &ApiDeps, request: Request) -> Result<Response> {
         return Ok(Response::error("use GET or PUT", 405));
     }
     let read_only = request.method() == Method::GET;
+    let counted = key
+        .strip_prefix("visits/")
+        .or_else(|| key.strip_prefix("rang/"));
+    if let Some(name) = counted.filter(|_| read_only) {
+        return deps.visits.named(name)?.fetch(request).await;
+    }
     if let Some(name) = key.strip_prefix("processed/").filter(|_| read_only) {
         return Ok(match deps.receipts.get(name).await? {
             Some(receipt) => Response::ok(receipt),
@@ -187,6 +240,9 @@ mod tests {
             history: d1::Sql::memory(),
             max_note_bytes: Var::new(8),
             token: SecretValue::new("test-token"),
+            visits: Objects::answering(|id, request: Request| async move {
+                Ok(Response::ok(format!("{id} {}", request.path())))
+            }),
         }
     }
 
@@ -244,6 +300,15 @@ mod tests {
             .unwrap();
         let history = fetch(&deps, Request::get("/history")).await;
         assert_eq!(text(history).await, "1 changes, 1 nightly runs");
+    }
+
+    #[tokio::test]
+    async fn a_visit_reaches_the_object_named_for_it() {
+        let deps = api();
+        let visit = fetch(&deps, Request::get("/visits/shopping")).await;
+        assert_eq!(text(visit).await, "shopping /visits/shopping");
+        let rang = fetch(&deps, Request::get("/rang/other")).await;
+        assert_eq!(text(rang).await, "other /rang/other");
     }
 
     #[tokio::test]
