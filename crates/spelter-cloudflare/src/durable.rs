@@ -197,10 +197,51 @@ async fn namespace<C, H>(name: String, env: &Env) -> spelter::Result<Objects<C, 
     })
 }
 
+#[cfg(not(spelter_function))]
+thread_local! {
+    static CALLING: std::cell::RefCell<Option<Vec<(String, &'static str)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn calls<C: Object>(_binding: &str) {
+    #[cfg(not(spelter_function))]
+    if !C::CALLS.is_empty() {
+        CALLING.with_borrow_mut(|calling| {
+            if let Some(calling) = calling {
+                calling.push((_binding.to_owned(), C::CLASS));
+            }
+        });
+    }
+}
+
+#[cfg(not(spelter_function))]
+pub(crate) fn calling<T>(given: impl FnOnce() -> T) -> (T, Vec<(String, &'static str)>) {
+    CALLING.with_borrow_mut(|calling| *calling = Some(Vec::new()));
+    let given = given();
+    (
+        given,
+        CALLING.with_borrow_mut(Option::take).unwrap_or_default(),
+    )
+}
+
+// Durable Object stubs support RPC from this compatibility date, on the Worker that holds them.
+// https://developers.cloudflare.com/workers/configuration/compatibility-flags/
+#[cfg(not(spelter_function))]
+const RPC: &str = "2024-04-03";
+
+#[cfg(not(spelter_function))]
+pub(crate) fn too_early(calling: &[(String, &'static str)], date: &str) -> Option<String> {
+    let (binding, class) = calling.first().filter(|_| date < RPC)?;
+    Some(format!(
+        "the binding {binding} makes calls to the Durable Object class {class}, which need a compatibility date of {RPC} or later, and the Worker has {date}: write .compatibility_date(\"{RPC}\") or a later date"
+    ))
+}
+
 impl<C: Object> Bindings<Worker> for Objects<C> {
     type Wiring = String;
 
     fn grant(_: &Scope) -> spelter::Result<Grant<Worker, String>> {
+        calls::<C>(&binding_name(C::CLASS));
         Ok(reach(&binding_name(C::CLASS), C::CLASS))
     }
 
@@ -219,6 +260,7 @@ where
 
     fn grant(cx: &Scope) -> spelter::Result<Grant<Worker, String>> {
         let name = format!("{}_{}", binding_name_of::<W>(), binding_name(C::CLASS));
+        calls::<C>(&name);
         let target = cx.resolve::<W>();
         let binding = name.clone();
         cx.require(&target, "classes", move |id, classes| {
