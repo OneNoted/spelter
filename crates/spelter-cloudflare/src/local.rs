@@ -943,6 +943,30 @@ mod tests {
             document.to_string(),
             r#"{"compatibility_date":"2026-10-01","d1_databases":[],"kv_namespaces":[{"binding":"NOTES","id":"abc"}],"limits":{"cpu_ms":50,"subrequests":20},"main":null,"name":"web-api-prod-","queues":{"consumers":[{"max_batch_timeout":1,"queue":"jobs"}],"producers":[]},"r2_buckets":[],"services":[],"triggers":{"crons":["0 * * * *"]},"vars":{"MODE":"on","SPELTER_FUNCTION":"Api","SPELTER_QUEUES":"{\"jobs\":\"JOBS\"}","SPELTER_STAGE":"prod"}}"#
         );
+        let module = std::path::absolute(props.module.path.join("index.js")).unwrap();
+        let module = module.to_string_lossy().replace('\\', "/");
+        let entry = std::str::from_utf8(local.main.source().unwrap()).unwrap();
+        assert_eq!(
+            Artifact::content_digest(entry.replace(&module, "MODULE")),
+            "d4b3eb2645c2d7207b51ff727e0d26b14190ad9fc50a13e7560a0f8380f99162"
+        );
+        let props = serde_json::to_value(&props).unwrap();
+        let inspection = spelter::Inspection {
+            props: &props,
+            target: None,
+            destination: None,
+            private_wiring: false,
+        };
+        let cloud = crate::Cloudflare::local();
+        let described =
+            <crate::Cloudflare as spelter::Provider<crate::worker::Worker<()>>>::describe(
+                &cloud,
+                &inspection,
+            );
+        assert_eq!(
+            serde_json::to_string(&described).unwrap(),
+            r#"{"access":{"crons":["0 * * * *"],"events":["fetch","queue","scheduled"],"public":true},"artifacts":{"module":"b045c9c947c3cd0e33807766376f238490d8f6a5dfcbb3ddfb058f1c494b3230"}}"#
+        );
     }
 
     #[test]
