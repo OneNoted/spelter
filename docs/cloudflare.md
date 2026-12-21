@@ -254,6 +254,22 @@ which value goes in which column, as Cloudflare needs.
 - Local Wrangler drops every write. `Write::recording()` keeps them for a
   native test, and `written()` returns them in order.
 
+## Account configuration
+
+Some of what an account keeps is configuration with no binding:
+`secrets_store::Store`. Each is a typed resource like the others.
+
+- Spelter knows an object by the ID Cloudflare gave it. After a deploy that
+  lost Cloudflare's reply it knows one by the name it generated for the
+  instance. An object under a name fixed by hand, with no record, is
+  refused until `--adopt`, and an object in place of the recorded one is
+  never written or deleted as this stack's.
+- What Cloudflare cannot change in place, a plan replaces. A plan that
+  removes a store says it takes every secret in it.
+- A delete Cloudflare refuses counts as done only when a read then shows
+  the object gone.
+- Local development keeps a stand-in record, with an ID made locally.
+
 ## Variables and secrets
 
 Variables are public `plain_text`: anyone with settings access can read

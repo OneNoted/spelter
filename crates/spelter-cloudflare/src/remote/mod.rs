@@ -5,6 +5,7 @@ mod consumer;
 mod d1;
 mod domain;
 mod logs;
+pub(crate) mod plain;
 mod resources;
 mod website;
 pub(crate) mod worker;
@@ -24,14 +25,15 @@ use spelter::{
 };
 
 use crate::Binding;
-use api::Api;
+pub(crate) use api::Api;
 pub use api::Cloudflare;
 use assets::Assets;
 pub(crate) use build::check_assets;
 pub use build::{BrowserWasm, WorkerBuild};
 pub use d1::D1State;
 pub use domain::*;
-pub(crate) use resources::{Remote, find_search_instance, find_secret};
+
+pub(crate) use resources::{Accounted, Remote, find_search_instance, find_secret};
 use website::Permit;
 pub use website::{Release, Website};
 pub(crate) use worker::{owner_tag, script_name, service_name, tags};
@@ -867,6 +869,8 @@ mod binding_tests;
 mod conformance;
 #[cfg(test)]
 mod deploy_tests;
+#[cfg(test)]
+mod plain_tests;
 #[cfg(any(test, feature = "testing"))]
 pub mod simulator;
 #[cfg(test)]

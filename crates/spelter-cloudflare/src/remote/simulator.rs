@@ -112,6 +112,12 @@ impl Script {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum Deletion {
+    Refused,
+    GoneAlready,
+}
+
 #[derive(Default)]
 pub struct Account {
     pub scripts: BTreeMap<String, Script>,
@@ -141,6 +147,13 @@ pub struct Account {
     pub namespaces: BTreeMap<String, ObjectNamespace>,
     /// Another owner takes the Worker while its assets upload.
     pub taken_during_asset_upload: bool,
+    /// Objects of the kinds described by `plain::Plain`, by collection.
+    pub plain: BTreeMap<&'static str, Vec<Value>>,
+    /// Make the next plain object and lose the reply.
+    pub lose_next_create: bool,
+    /// Answer the next plain delete with a refusal, the object kept, or
+    /// gone already.
+    pub next_delete: Option<Deletion>,
     next: u64,
 }
 
@@ -285,6 +298,65 @@ impl Account {
         None
     }
 
+    fn plain(
+        &mut self,
+        method: &str,
+        path: &str,
+        req: &Request,
+        body: &Value,
+    ) -> Option<ResponseTemplate> {
+        let spec = super::plain::KINDS.iter().find(|spec| {
+            (path.strip_prefix(spec.path)).is_some_and(|rest| {
+                rest.is_empty() || rest.strip_prefix('/').is_some_and(|id| !id.contains('/'))
+            })
+        })?;
+        let one = path[spec.path.len()..].trim_start_matches('/').to_owned();
+        let id = (method == "POST").then(|| self.id(32));
+        let lose = method == "POST" && std::mem::take(&mut self.lose_next_create);
+        let deletion = if method == "DELETE" {
+            self.next_delete.take()
+        } else {
+            None
+        };
+        let items = self.plain.entry(spec.path).or_default();
+        let at = items.iter().position(|item| item[spec.id] == one.as_str());
+        Some(match (method, one.as_str(), at) {
+            ("GET", "", _) => {
+                let number = |key, default| {
+                    query(req, key)
+                        .and_then(|n| n.parse().ok())
+                        .unwrap_or(default)
+                };
+                let (page, per_page): (usize, usize) = (number("page", 1), number("per_page", 20));
+                let shown: Vec<Value> = items
+                    .iter()
+                    .skip((page - 1) * per_page)
+                    .take(per_page)
+                    .cloned()
+                    .collect();
+                let info = json!({"page": page, "per_page": per_page, "count": shown.len(), "total_count": items.len(), "total_pages": items.len().div_ceil(per_page).max(1)});
+                ResponseTemplate::new(200).set_body_json(json!({"success": true, "errors": [], "messages": [], "result": shown, "result_info": info}))
+            }
+            ("POST", "", _) => {
+                let mut item = body.clone();
+                item[spec.id] = json!(id);
+                items.push(item.clone());
+                if lose { fail(500, 10000) } else { ok(item) }
+            }
+            ("GET", _, Some(at)) => ok(items[at].clone()),
+            ("DELETE", _, Some(at)) => match deletion {
+                Some(Deletion::Refused) => fail(400, 1000),
+                Some(Deletion::GoneAlready) => {
+                    items.remove(at);
+                    fail(404, 1001)
+                }
+                None => ok(items.remove(at)),
+            },
+            (_, _, None) => fail(404, 1001),
+            _ => panic!("the simulator has no {method} for {path}"),
+        })
+    }
+
     fn id(&mut self, width: usize) -> String {
         self.next += 1;
         format!("{:0width$x}", self.next)
@@ -414,6 +486,9 @@ impl Account {
             self.reads.push(path.clone());
         }
         let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+        if let Some(answer) = self.plain(&method, &path, req, &body) {
+            return answer;
+        }
         let segments: Vec<&str> = path.split('/').collect();
         let refused = || fail(400, 10001);
         match (method.as_str(), segments.as_slice()) {

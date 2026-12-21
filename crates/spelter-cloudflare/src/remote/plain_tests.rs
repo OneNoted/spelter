@@ -1,0 +1,126 @@
+use serde_json::Value;
+use spelter::{Action, Declare, MemoryState, Options, Stack};
+
+use super::Cloudflare;
+use super::plain::Plain;
+use super::simulator::{self, ACCOUNT, Account, Deletion};
+
+type Shared = std::sync::Arc<std::sync::Mutex<Account>>;
+
+fn objects<K: Plain>(account: &Shared) -> Vec<Value> {
+    let account = account.lock().unwrap();
+    account.plain.get(K::PATH).cloned().unwrap_or_default()
+}
+
+/// Every plain kind's lifecycle on the simulator: a create whose reply is
+/// lost, a plan with no changes, a replacement, a hand-named object found
+/// with and without `--adopt`, a refused delete and one already done.
+pub(super) async fn lifecycle<K, D>(
+    id: &str,
+    [initial, replaced, by_hand]: [fn() -> D; 3],
+    name: &str,
+) where
+    K: Plain,
+    D: Declare<Resource = K> + Send + Sync + 'static,
+{
+    let (server, account) = simulator::account().await;
+    let state = MemoryState::new();
+    let app = |declare: fn() -> D| {
+        Stack::new("web")
+            .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+            .state(state.clone())
+            .program(move |cx| async move {
+                cx.add(declare());
+                Ok(())
+            })
+    };
+    let options = Options::stage("prod");
+    let action = async |declare, options: &Options| {
+        let plan = app(declare).plan(options).await.unwrap();
+        plan.change(id).map(|change| change.action)
+    };
+
+    assert_eq!(action(initial, &options).await, Some(Action::Create));
+    account.lock().unwrap().lose_next_create = true;
+    assert!(app(initial).deploy(&options).await.is_err());
+    app(initial).deploy(&options).await.unwrap();
+    let made = objects::<K>(&account);
+    assert_eq!(made.len(), 1, "{made:?}");
+    assert_eq!(action(initial, &options).await, Some(Action::Noop));
+
+    assert_eq!(action(replaced, &options).await, Some(Action::Replace));
+    app(replaced).deploy(&options).await.unwrap();
+    let now = objects::<K>(&account);
+    assert!(now.len() == 1 && now[0][K::ID] != made[0][K::ID], "{now:?}");
+
+    account.lock().unwrap().next_delete = Some(Deletion::Refused);
+    assert!(app(replaced).destroy(&options).await.is_err());
+    assert_eq!(objects::<K>(&account).len(), 1);
+    account.lock().unwrap().next_delete = Some(Deletion::GoneAlready);
+    app(replaced).destroy(&options).await.unwrap();
+    assert!(objects::<K>(&account).is_empty());
+
+    let theirs = serde_json::json!({"name": name, (K::ID): "theirs"});
+    account
+        .lock()
+        .unwrap()
+        .plain
+        .entry(K::PATH)
+        .or_default()
+        .push(theirs);
+    let refused = app(by_hand).plan(&options).await.unwrap_err().to_string();
+    assert!(refused.contains("--adopt"), "{refused}");
+    let adopting = Options {
+        adopt: true,
+        ..options.clone()
+    };
+    app(by_hand).deploy(&adopting).await.unwrap();
+    let kept = objects::<K>(&account);
+    assert!(kept.len() == 1 && kept[0][K::ID] == "theirs", "{kept:?}");
+    app(by_hand).destroy(&options).await.unwrap();
+    assert!(objects::<K>(&account).is_empty());
+}
+
+/// The attrs local development gives the kind, as a JSON object.
+pub(super) async fn local<K, D>(declare: fn() -> D) -> Value
+where
+    K: Plain,
+    D: Declare<Resource = K> + Send + Sync + 'static,
+{
+    let dir = tempfile::tempdir().unwrap();
+    let store = spelter::LocalState::new(dir.path().join("state"));
+    let app = Stack::new("web").program(move |cx| async move {
+        cx.add(declare());
+        Ok(())
+    });
+    let deploy = app.deploy_dev("dev", Cloudflare::local(), &store);
+    let deployment = crate::local::ROOT.scope(dir.path().to_path_buf(), deploy);
+    let deployment = deployment.await.unwrap();
+    let resources = deployment.resources_of::<K>().unwrap();
+    serde_json::to_value(resources.into_values().next().unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn a_secrets_store() {
+    use crate::secrets_store::Store;
+    lifecycle::<Store, Store>(
+        "Keys",
+        [
+            || Store::new("Keys"),
+            || Store::new("Keys").name("keys-renamed"),
+            || Store::new("Keys").name("keys"),
+        ],
+        "keys",
+    )
+    .await;
+    let local = local::<Store, Store>(|| Store::new("Keys")).await;
+    assert!(
+        local["name"]
+            .as_str()
+            .is_some_and(|name| name.starts_with("web-keys-dev"))
+    );
+    assert!(
+        local["id"].is_string() && local["account_id"].is_null(),
+        "{local}"
+    );
+}

@@ -17,116 +17,123 @@ use crate::worker::{Worker, WorkerAttrs};
 trait Standing: spelter::Resource {
     const KIND: &'static str;
     const LOOKUP: bool = false;
-    fn local_attrs(identity: spelter::Identity<'_>, props: &Self::Props) -> PublicAttrs<Self>;
+    fn local_attrs(identity: spelter::Identity<'_>, props: &Self::Props) -> Result<Self::Attrs>;
+}
+
+fn public<R: spelter::Resource>(attrs: &R::Attrs) -> Result<PublicAttrs<R>> {
+    Ok(serde_json::from_value(serde_json::to_value(attrs)?)?)
 }
 
 impl Standing for Namespace {
     const KIND: &'static str = "kv";
-    fn local_attrs(identity: spelter::Identity<'_>, props: &Self::Props) -> NamespaceAttrs {
+    fn local_attrs(identity: spelter::Identity<'_>, props: &Self::Props) -> Result<NamespaceAttrs> {
         let title = props.title.clone().unwrap_or_else(|| local::name(identity));
-        NamespaceAttrs {
+        Ok(NamespaceAttrs {
             id: local::id(&title),
             title,
             account_id: None,
             jurisdiction: props.jurisdiction.clone(),
-        }
+        })
     }
 }
 
 impl Standing for crate::worker::Domain {
     const KIND: &'static str = "domains";
-    fn local_attrs(_: spelter::Identity<'_>, props: &Self::Props) -> crate::worker::DomainAttrs {
-        crate::worker::DomainAttrs {
+    fn local_attrs(
+        _: spelter::Identity<'_>,
+        props: &Self::Props,
+    ) -> Result<crate::worker::DomainAttrs> {
+        Ok(crate::worker::DomainAttrs {
             id: local::id(&props.hostname),
             url: format!("https://{}", props.hostname),
             zone_id: None,
             account_id: None,
             worker: props.worker.clone(),
-        }
+        })
     }
 }
 
 impl<T: 'static> Standing for Queue<T> {
     const KIND: &'static str = "queues";
-    fn local_attrs(identity: spelter::Identity<'_>, props: &Self::Props) -> QueueAttrs {
-        QueueAttrs {
+    fn local_attrs(identity: spelter::Identity<'_>, props: &Self::Props) -> Result<QueueAttrs> {
+        Ok(QueueAttrs {
             name: props.name.clone().unwrap_or_else(|| local::name(identity)),
             id: None,
             account_id: None,
             delivery_delay: props.delivery_delay,
             message_retention_period: props.message_retention_period,
-        }
+        })
     }
 }
 
 impl Standing for Consumer {
     const KIND: &'static str = "consumers";
-    fn local_attrs(_: spelter::Identity<'_>, props: &Self::Props) -> ConsumerAttrs {
-        ConsumerAttrs {
+    fn local_attrs(_: spelter::Identity<'_>, props: &Self::Props) -> Result<ConsumerAttrs> {
+        Ok(ConsumerAttrs {
             queue: props.queue.clone(),
             script: props.script.clone(),
             consumer_id: None,
             queue_id: None,
             account_id: None,
-        }
+        })
     }
 }
 
 impl Standing for Bucket {
     const KIND: &'static str = "r2";
-    fn local_attrs(identity: spelter::Identity<'_>, props: &Self::Props) -> BucketAttrs {
-        BucketAttrs {
+    fn local_attrs(identity: spelter::Identity<'_>, props: &Self::Props) -> Result<BucketAttrs> {
+        Ok(BucketAttrs {
             name: props.name.clone().unwrap_or_else(|| local::name(identity)),
             account_id: None,
             storage_class: props.storage_class,
             created: None,
-        }
+        })
     }
 }
 
 impl Standing for Database {
     const KIND: &'static str = "d1";
-    fn local_attrs(identity: spelter::Identity<'_>, props: &Self::Props) -> DatabaseAttrs {
+    fn local_attrs(identity: spelter::Identity<'_>, props: &Self::Props) -> Result<DatabaseAttrs> {
         let name = props.name.clone().unwrap_or_else(|| local::name(identity));
-        DatabaseAttrs {
+        Ok(DatabaseAttrs {
             id: local::id(&name),
             name,
             account_id: None,
             read_replication: props.read_replication,
-        }
+        })
     }
 }
 
 impl Standing for Index {
     const KIND: &'static str = "vectorize";
-    fn local_attrs(identity: spelter::Identity<'_>, props: &Self::Props) -> IndexAttrs {
-        IndexAttrs {
+    fn local_attrs(identity: spelter::Identity<'_>, props: &Self::Props) -> Result<IndexAttrs> {
+        Ok(IndexAttrs {
             name: props.name.clone().unwrap_or_else(|| local::name(identity)),
             account_id: None,
             metadata_indexes: props.metadata_indexes.clone(),
             created: None,
-        }
+        })
     }
 }
 
 impl Standing for SearchInstance {
     const KIND: &'static str = "ai-search";
     const LOOKUP: bool = true;
-    fn local_attrs(_: spelter::Identity<'_>, props: &Self::Props) -> SearchInstanceAttrs {
-        SearchInstanceAttrs {
+    fn local_attrs(_: spelter::Identity<'_>, props: &Self::Props) -> Result<SearchInstanceAttrs> {
+        Ok(SearchInstanceAttrs {
             name: props.name.clone(),
-        }
+        })
     }
 }
 
 impl Standing for Secret {
     const KIND: &'static str = "secrets";
     const LOOKUP: bool = true;
-    fn local_attrs(_: spelter::Identity<'_>, props: &Self::Props) -> SecretAttrs {
-        SecretAttrs {
+    fn local_attrs(_: spelter::Identity<'_>, props: &Self::Props) -> Result<SecretAttrs> {
+        Ok(SecretAttrs {
             store_id: props.store_id.clone(),
             name: props.name.clone(),
-        }
+        })
     }
 }
 
@@ -140,27 +147,27 @@ fn manages(r: &spelter::Inspection<'_>) -> spelter::Description {
 async fn local_plan<R: Standing>(request: Planning<'_, R>) -> Result<Forecast<R>> {
     let forecast = request.forecast();
     Ok(match request.props {
-        Some(props) => forecast.attrs(&R::local_attrs(request.identity, props)),
+        Some(props) => forecast.attrs(&public::<R>(&R::local_attrs(request.identity, props)?)?),
         None => forecast,
     })
 }
 
 fn local_observe<R: Standing>(request: Observe<'_, R>) -> Result<Option<Found<PublicAttrs<R>>>> {
     if R::LOOKUP {
-        let attrs = R::local_attrs(request.identity, request.props);
+        let attrs = public::<R>(&R::local_attrs(request.identity, request.props)?)?;
         return Ok(Some(Found::new(attrs, spelter::Evidence::default())));
     }
     local::observe(R::KIND, request.identity)
 }
 
-fn local_apply<R: Standing>(request: Apply<'_, R>) -> Result<PublicAttrs<R>> {
+fn local_apply<R: Standing>(request: Apply<'_, R>) -> Result<R::Attrs> {
     if R::LOOKUP {
         return Err(Error::invalid(format!(
             "Spelter does not create {}; declare it with `cx.lookup`",
             R::TYPE
         )));
     }
-    let attrs = R::local_attrs(request.identity, request.props);
+    let attrs = R::local_attrs(request.identity, request.props)?;
     local::apply(R::KIND, request.identity, &attrs)?;
     Ok(attrs)
 }
@@ -209,7 +216,10 @@ macro_rules! managed_provider {
                 self.remote_observe(request).await
             }
 
-            async fn apply(&self, request: Apply<'_, $resource>) -> Result<PublicAttrs<$resource>> {
+            async fn apply(
+                &self,
+                request: Apply<'_, $resource>,
+            ) -> Result<<$resource as spelter::Resource>::Attrs> {
                 if self.is_local() {
                     return local_apply(request);
                 }
@@ -250,7 +260,10 @@ macro_rules! lookup_provider {
                 $find(self, request).await
             }
 
-            async fn apply(&self, _: Apply<'_, $resource>) -> Result<PublicAttrs<$resource>> {
+            async fn apply(
+                &self,
+                _: Apply<'_, $resource>,
+            ) -> Result<<$resource as spelter::Resource>::Attrs> {
                 Err(Error::invalid(format!(
                     "Spelter does not create {}; declare it with `cx.lookup`",
                     <$resource as spelter::Resource>::TYPE
@@ -268,6 +281,100 @@ macro_rules! lookup_provider {
 }
 
 lookup_provider!(SearchInstance, crate::remote::find_search_instance);
+
+macro_rules! plain_provider {
+    ($resource:ty, $attrs:ty, $id:ident) => {
+        impl crate::remote::Remote for $resource {
+            const KIND: &'static str = <$resource as crate::remote::plain::Plain>::KIND;
+
+            fn name(identity: spelter::Identity<'_>, props: &Self::Props) -> String {
+                crate::remote::plain::name::<Self>(identity, props)
+            }
+
+            fn generated(props: &Self::Props) -> bool {
+                crate::remote::plain::generated::<Self>(props)
+            }
+
+            fn same(found: &$attrs, recorded: &$attrs) -> bool {
+                found.$id == recorded.$id
+            }
+
+            fn address(identity: spelter::Identity<'_>, props: &Self::Props) -> String {
+                crate::remote::plain::address::<Self>(identity, props)
+            }
+
+            fn found_name(attrs: &$attrs) -> &str {
+                &attrs.name
+            }
+
+            async fn find(
+                api: &crate::remote::Api,
+                account: &str,
+                name: &str,
+                _: &Self::Props,
+                hint: Option<&$attrs>,
+            ) -> Result<Option<$attrs>> {
+                crate::remote::plain::find::<Self>(api, account, name, hint).await
+            }
+
+            async fn create(
+                api: &crate::remote::Api,
+                account: &str,
+                name: &str,
+                request: &Apply<'_, Self>,
+            ) -> Result<Self::Attrs> {
+                crate::remote::plain::create::<Self>(api, account, name, request).await
+            }
+
+            async fn update(
+                api: &crate::remote::Api,
+                account: &str,
+                name: &str,
+                request: &Apply<'_, Self>,
+                found: $attrs,
+            ) -> Result<Self::Attrs> {
+                crate::remote::plain::update::<Self>(api, account, name, request, found).await
+            }
+
+            async fn delete(api: &crate::remote::Api, account: &str, found: &$attrs) -> Result<()> {
+                crate::remote::plain::delete::<Self>(api, account, &found.$id).await
+            }
+
+            fn forecast(
+                request: &Planning<'_, Self>,
+                name: &str,
+                account: &str,
+                forecast: Forecast<Self>,
+            ) -> Forecast<Self> {
+                crate::remote::plain::forecast::<Self>(request, name, account, forecast)
+            }
+        }
+
+        impl crate::remote::Accounted for $attrs {
+            fn account(&self) -> Option<&String> {
+                self.account_id.as_ref()
+            }
+        }
+
+        impl Standing for $resource {
+            const KIND: &'static str = <$resource as crate::remote::plain::Plain>::KIND;
+            fn local_attrs(
+                identity: spelter::Identity<'_>,
+                props: &Self::Props,
+            ) -> Result<Self::Attrs> {
+                crate::remote::plain::local::<Self>(identity, props)
+            }
+        }
+
+        managed_provider!($resource; <$resource as crate::remote::plain::Plain>::HOLDS);
+    };
+}
+
+plain_provider!(
+    crate::secrets_store::Store,
+    crate::secrets_store::StoreAttrs,
+    id
+);
 
 impl Provider<Consumer> for Cloudflare {
     fn describe(&self, r: &spelter::Inspection<'_>) -> spelter::Description {

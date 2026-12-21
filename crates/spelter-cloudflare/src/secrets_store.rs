@@ -41,6 +41,48 @@ use spelter::{Bindings, Grant, Input};
 use crate::binding::{Allow, binding_name_of};
 use crate::worker::{Env, Worker};
 
+#[spelter::attrs]
+pub struct StoreAttrs {
+    /// What a secret names its store by.
+    pub id: String,
+    pub name: String,
+    /// `None` in local development.
+    pub account_id: Option<String>,
+}
+
+/// A Secrets Store, a place in the account for [secrets several services
+/// read](https://developers.cloudflare.com/secrets-store/).
+///
+/// ```
+/// spelter::declare! {
+///     pub Keys: spelter_cloudflare::secrets_store::Store = spelter_cloudflare::secrets_store::Store::new("Keys");
+/// }
+/// ```
+#[spelter::resource("Cloudflare.SecretsStore.Store", attrs = StoreAttrs, provider = crate::Cloudflare)]
+pub struct Store {
+    /// Generated from the stack, stage and ID if omitted. Changing it
+    /// replaces the store.
+    #[prop(immutable)]
+    pub name: Option<String>,
+}
+
+#[cfg(not(spelter_function))]
+impl crate::remote::plain::Plain for Store {
+    const KIND: &'static str = "secrets-stores";
+    const PATH: &'static str = "secrets_store/stores";
+    const ID: &'static str = "id";
+    const LONGEST: usize = 64;
+    const HOLDS: Option<&'static str> = Some("every secret in it");
+
+    fn named(props: &StoreProps) -> Option<&str> {
+        props.name.as_deref()
+    }
+
+    fn body(_: &StoreProps) -> serde_json::Value {
+        serde_json::json!({})
+    }
+}
+
 /// Never its value.
 #[spelter::attrs]
 pub struct SecretAttrs {

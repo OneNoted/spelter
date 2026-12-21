@@ -1,0 +1,226 @@
+use reqwest::Method;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Map, Value, json};
+use spelter::{Apply, Error, Forecast, Identity, Planning, PublicAttrs, Resource, Result};
+
+use super::api::Api;
+
+/// A kind the API reference describes as a collection under the account:
+/// list, create, read one, update and delete by an ID Cloudflare assigns.
+/// Its attrs hold `name`, `account_id`, the ID, and every field an update
+/// can change, under Cloudflare's names, so drift shows; never a field every
+/// write changes.
+pub(crate) trait Plain: Resource {
+    const KIND: &'static str;
+    const PATH: &'static str;
+    const ID: &'static str;
+    const LONGEST: usize;
+    const HOLDS: Option<&'static str> = None;
+
+    /// The name the program gives, if any.
+    fn named(props: &Self::Props) -> Option<&str>;
+
+    /// Every other field of the request body, under Cloudflare's names.
+    fn body(props: &Self::Props) -> Value;
+
+    fn local(_: &mut Value) {}
+}
+
+#[cfg(any(test, feature = "testing"))]
+pub(crate) struct Spec {
+    pub path: &'static str,
+    pub id: &'static str,
+}
+
+#[cfg(any(test, feature = "testing"))]
+const fn spec<R: Plain>() -> Spec {
+    Spec {
+        path: R::PATH,
+        id: R::ID,
+    }
+}
+
+#[cfg(any(test, feature = "testing"))]
+pub(crate) const KINDS: &[Spec] = &[spec::<crate::secrets_store::Store>()];
+
+fn json(value: &impl Serialize) -> Value {
+    serde_json::to_value(value).unwrap_or_default()
+}
+
+fn path<R: Plain>(account: &str) -> String {
+    format!("/accounts/{account}/{}", R::PATH)
+}
+
+pub(crate) fn name<R: Plain>(identity: Identity<'_>, props: &R::Props) -> String {
+    match R::named(props) {
+        Some(name) => name.to_owned(),
+        None => super::resources::generated(identity, R::LONGEST),
+    }
+}
+
+pub(crate) fn generated<R: Plain>(props: &R::Props) -> bool {
+    R::named(props).is_none()
+}
+
+/// A kind renamed in place keeps its address, so the engine sees an update.
+pub(crate) fn address<R: Plain>(identity: Identity<'_>, props: &R::Props) -> String {
+    if R::immutable_props().contains(&"name") {
+        name::<R>(identity, props)
+    } else {
+        identity.instance.to_owned()
+    }
+}
+
+fn read<T: DeserializeOwned>(mut record: Value, account: &str) -> Result<T> {
+    if let Some(fields) = record.as_object_mut() {
+        fields.insert("account_id".into(), json!(account));
+    }
+    serde_json::from_value(record)
+        .map_err(|error| Error::msg(format!("unexpected Cloudflare record: {error}")))
+}
+
+async fn records<R: Plain>(api: &Api, account: &str) -> Result<Vec<Value>> {
+    const PER_PAGE: usize = 100;
+    let path = path::<R>(account);
+    let mut all: Vec<Value> = Vec::new();
+    for page in 1usize.. {
+        let request = api
+            .request(Method::GET, &path)
+            .query(&[("page", page), ("per_page", PER_PAGE)]);
+        let (items, info): (Vec<Value>, Value) = api.send_listing(request).await?;
+        let full = items.len() >= PER_PAGE;
+        if items
+            .first()
+            .is_some_and(|first| all.iter().any(|seen| seen[R::ID] == first[R::ID]))
+        {
+            break;
+        }
+        all.extend(items);
+        let last = info["total_pages"].as_u64();
+        if !full || last.is_some_and(|last| page as u64 >= last) {
+            break;
+        }
+    }
+    Ok(all)
+}
+
+pub(crate) async fn find<R: Plain>(
+    api: &Api,
+    account: &str,
+    name: &str,
+    hint: Option<&PublicAttrs<R>>,
+) -> Result<Option<PublicAttrs<R>>> {
+    let recorded = hint.map(|hint| json(hint)[R::ID].clone());
+    let all = records::<R>(api, account).await?;
+    if let Some(found) = all.iter().find(|r| Some(&r[R::ID]) == recorded.as_ref()) {
+        return Ok(Some(read(found.clone(), account)?));
+    }
+    let named: Vec<&Value> = all.iter().filter(|r| r["name"] == name).collect();
+    match named.as_slice() {
+        [] => Ok(None),
+        [one] => Ok(Some(read((*one).clone(), account)?)),
+        several => Err(Error::conflict(format!(
+            "{} objects named {name} are on Cloudflare as {}, and none is the one this stack recorded, so Spelter cannot tell which is its own. Delete the others or choose another name",
+            several.len(),
+            R::TYPE
+        ))),
+    }
+}
+
+fn desired<R: Plain>(name: &str, props: &R::Props) -> Map<String, Value> {
+    let mut body: Map<String, Value> = match R::body(props) {
+        Value::Object(fields) => fields.into_iter().filter(|(_, v)| !v.is_null()).collect(),
+        _ => Map::new(),
+    };
+    body.insert("name".into(), json!(name));
+    body
+}
+
+pub(crate) async fn create<R: Plain>(
+    api: &Api,
+    account: &str,
+    name: &str,
+    request: &Apply<'_, R>,
+) -> Result<R::Attrs> {
+    let body = desired::<R>(name, request.props);
+    let path = path::<R>(account);
+    let record: Value = api
+        .send(api.request(Method::POST, &path).json(&body))
+        .await?;
+    read(record, account)
+}
+
+pub(crate) async fn update<R: Plain>(
+    _: &Api,
+    account: &str,
+    name: &str,
+    request: &Apply<'_, R>,
+    found: PublicAttrs<R>,
+) -> Result<R::Attrs> {
+    let current = json(&found);
+    let differs: Vec<String> = desired::<R>(name, request.props)
+        .into_iter()
+        .filter(|(field, value)| current.get(field).is_some_and(|now| now != value))
+        .map(|(field, _)| field)
+        .collect();
+    if !differs.is_empty() {
+        return Err(Error::conflict(format!(
+            "{} {name} cannot be changed in place, and its {} changed. Change something that replaces it as well",
+            R::TYPE,
+            differs.join(", ")
+        )));
+    }
+    read(current, account)
+}
+
+pub(crate) async fn delete<R: Plain>(api: &Api, account: &str, id: &str) -> Result<()> {
+    match api.delete(&format!("{}/{id}", path::<R>(account))).await {
+        Ok(()) => Ok(()),
+        Err(refused)
+            if records::<R>(api, account)
+                .await?
+                .iter()
+                .any(|r| r[R::ID] == id) =>
+        {
+            Err(refused)
+        }
+        Err(_) => Ok(()),
+    }
+}
+
+pub(crate) fn forecast<R: Plain>(
+    request: &Planning<'_, R>,
+    name: &str,
+    account: &str,
+    forecast: Forecast<R>,
+) -> Forecast<R> {
+    let (Some(prior), Some(props)) = (request.prior, request.props) else {
+        return forecast;
+    };
+    let changes = request.changes;
+    if (R::immutable_props().iter()).any(|prop| changes.prop(prop) || changes.unknown(prop)) {
+        return forecast;
+    }
+    let mut attrs = json(prior.attrs);
+    for (field, value) in desired::<R>(name, props) {
+        if let Some(known) = attrs.get_mut(&field) {
+            *known = value;
+        }
+    }
+    match read(attrs, account) {
+        Ok(attrs) => forecast.attrs(&attrs),
+        Err(_) => forecast,
+    }
+}
+
+pub(crate) fn local<R: Plain>(identity: Identity<'_>, props: &R::Props) -> Result<R::Attrs> {
+    let name = match R::named(props) {
+        Some(name) => name.to_owned(),
+        None => crate::local::name(identity),
+    };
+    let mut record = Value::Object(desired::<R>(&name, props));
+    record[R::ID] = json!(crate::local::id(&name));
+    R::local(&mut record);
+    Ok(serde_json::from_value(record)?)
+}
