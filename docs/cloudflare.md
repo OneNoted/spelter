@@ -330,12 +330,33 @@ which value goes in which column, as Cloudflare needs.
 - Local Wrangler drops every write. `Write::recording()` keeps them for a
   native test, and `written()` returns them in order.
 
+## Databases through Hyperdrive
+
+A `hyperdrive::Config` names a Postgres database by its origin and a
+password, which is a secret input: never in a plan or state, and never
+returned by Cloudflare. Cloudflare connects to the database when a
+configuration is made or changed, so the origin must be reachable from the
+internet then. A changed password, host, caching or name is sent in place.
+
+A Worker reaches the database through a `hyperdrive::Postgres<H>` field,
+with the crate's `postgres` feature. `connect()` returns a
+`tokio_postgres::Client` whose connection runs beside the handler; when it
+ends, the next query fails with why. `query` uses prepared statements,
+which Hyperdrive refuses when caching is disabled.
+
+In local development a Worker connects to the declared origin directly,
+without TLS, so a local stage declares its own database. Local Wrangler
+reads the connection only from the directory it serves from, so Spelter
+writes every Hyperdrive binding of the stack into each Worker's `.env`,
+which only its owner can read. Two Workers that use one binding name for
+different configurations are refused.
+
 ## Account configuration
 
 Some of what an account keeps is configuration with no binding:
 `secrets_store::Store`, `secrets_store::ManagedSecret`, `turnstile::Widget`,
-`mtls::Certificate`, `tunnel::Tunnel` and `tunnel::Ingress`. Each is a
-typed resource like the others.
+`mtls::Certificate`, `hyperdrive::Config`, `tunnel::Tunnel` and
+`tunnel::Ingress`. Each is a typed resource like the others.
 
 - Spelter knows an object by the ID Cloudflare gave it, read directly.
   After a deploy that lost Cloudflare's reply it knows one by the name it

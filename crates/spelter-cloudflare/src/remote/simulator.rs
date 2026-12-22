@@ -163,6 +163,9 @@ struct Service {
     soft: Option<&'static str>,
     /// The collection path is one object, this field of which is put whole.
     document: Option<&'static str>,
+    /// A write whose `origin.host` is not a public address is refused with
+    /// 400, code 2008.
+    public_origin: bool,
     put: bool,
     patch: bool,
     /// Creates take and give an array of one.
@@ -189,6 +192,31 @@ struct Service {
 
 const SERVICES: &[Service] = &[
     Service {
+        path: "hyperdrive/configs",
+        id: "id",
+        created: 200,
+        gone: (404, 1001),
+        missing: (404, 1001),
+        unique: None,
+        uuid: false,
+        soft: None,
+        document: None,
+        public_origin: true,
+        put: false,
+        patch: true,
+        many: false,
+        ready: None,
+        deleted: 200,
+        made: &[],
+        write_only: &["origin.password"],
+        defaults: &[],
+        holds_secrets: false,
+        one_per_account: false,
+        emptied: &[],
+        sorted: &[],
+        orphaned: (404, 1001),
+    },
+    Service {
         path: "cfd_tunnel",
         id: "id",
         created: 200,
@@ -198,6 +226,7 @@ const SERVICES: &[Service] = &[
         uuid: true,
         soft: Some("deleted_at"),
         document: None,
+        public_origin: false,
         put: false,
         patch: true,
         many: false,
@@ -222,6 +251,7 @@ const SERVICES: &[Service] = &[
         uuid: false,
         soft: None,
         document: Some("config"),
+        public_origin: false,
         put: true,
         patch: false,
         many: false,
@@ -246,6 +276,7 @@ const SERVICES: &[Service] = &[
         uuid: false,
         soft: None,
         document: None,
+        public_origin: false,
         put: false,
         patch: false,
         many: false,
@@ -270,6 +301,7 @@ const SERVICES: &[Service] = &[
         uuid: false,
         soft: None,
         document: None,
+        public_origin: false,
         put: false,
         patch: true,
         many: true,
@@ -294,6 +326,7 @@ const SERVICES: &[Service] = &[
         uuid: false,
         soft: None,
         document: None,
+        public_origin: false,
         put: true,
         patch: false,
         many: false,
@@ -318,6 +351,7 @@ const SERVICES: &[Service] = &[
         uuid: false,
         soft: None,
         document: None,
+        public_origin: false,
         put: false,
         patch: false,
         many: false,
@@ -596,7 +630,13 @@ impl Account {
                 .chain(if listed { service.made } else { &[] })
                 .chain(&["settling"]);
             for field in hidden {
-                item.as_object_mut().map(|fields| fields.remove(*field));
+                let (outer, inner) = field.split_once('.').unwrap_or(("", field));
+                let held = if outer.is_empty() {
+                    &mut item
+                } else {
+                    &mut item[outer]
+                };
+                held.as_object_mut().map(|fields| fields.remove(inner));
             }
             item
         };
@@ -632,6 +672,13 @@ impl Account {
             return Some(ok(answer));
         }
         let live = |item: &Value| service.soft.is_none_or(|field| item[field].is_null());
+        let host = body["origin"]["host"]
+            .as_str()
+            .unwrap_or("public.example.com");
+        let private = ["localhost", "127.", "10.", "192.168."];
+        if service.public_origin && private.iter().any(|p| host.starts_with(p)) {
+            return Some(fail(400, 2008));
+        }
         Some(match (method, one.as_str(), at) {
             ("GET", "", _) => {
                 let number = |key, default| {
@@ -737,9 +784,17 @@ impl Account {
             ("PATCH", _, Some(at)) if service.patch => {
                 let item = &mut items[at];
                 for (field, value) in body.as_object().into_iter().flatten() {
-                    item[field] = match service.emptied.contains(&field.as_str()) && value == "" {
-                        true => Value::Null,
-                        false => value.clone(),
+                    item[field] = match (
+                        service.emptied.contains(&field.as_str()) && value == "",
+                        value,
+                    ) {
+                        (true, _) => Value::Null,
+                        (false, Value::Object(fields)) if item[field].is_object() => {
+                            let mut merged = item[field].clone();
+                            merged.as_object_mut().unwrap().extend(fields.clone());
+                            merged
+                        }
+                        (false, value) => value.clone(),
                     };
                 }
                 sort(service, item, body);

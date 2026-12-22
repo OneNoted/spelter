@@ -8,6 +8,7 @@ license.workspace = true
 
 [features]
 testing = ["dep:wiremock", "dep:rusqlite"]
+postgres = ["worker/tokio-postgres", "dep:tokio-postgres"]
 
 [dependencies]
 bytes = "1"
@@ -22,6 +23,7 @@ spelter-cloudflare-macros.workspace = true
 # https://github.com/wasm-bindgen/wasm-bindgen/blob/0.2.130/crates/cli-support/src/wit/mod.rs
 wasm-bindgen = "=0.2.130"
 worker = { version = "0.9", features = ["d1", "queue", "http"] }
+tokio-postgres = { version = "0.7", default-features = false, features = ["js"], optional = true }
 
 [target.'cfg(not(spelter_function))'.dependencies]
 unicode-ident = "1"

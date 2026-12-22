@@ -63,6 +63,7 @@ mod binding;
 pub mod cron;
 pub mod d1;
 pub mod durable;
+pub mod hyperdrive;
 pub mod kv;
 pub mod mtls;
 pub mod queues;
@@ -160,6 +161,7 @@ spelter::manages!(
     secrets_store::ManagedSecret,
     turnstile::Widget,
     mtls::Certificate,
+    hyperdrive::Config,
     tunnel::Tunnel,
     tunnel::Ingress,
     worker::Domain,
