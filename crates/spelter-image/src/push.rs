@@ -46,6 +46,41 @@ impl Registry {
         Ok(())
     }
 
+    /// The tags of `repository`, none when it does not exist.
+    pub async fn tags(&self, repository: &str) -> Result<Vec<String>> {
+        let listed = self.request(Method::GET, self.at(repository, "tags/list")?);
+        let listed = self.answer(listed).await?;
+        if listed.status() == StatusCode::NOT_FOUND {
+            return Ok(Vec::new());
+        }
+        if !listed.status().is_success() {
+            return Err(self.refusal(listed, repository).await);
+        }
+        let unreadable = || {
+            Error::msg(format!(
+                "the registry {} gave no list of the tags of {repository}",
+                self.host()
+            ))
+        };
+        let body = listed.bytes().await.map_err(|_| unreadable())?;
+        let body: serde_json::Value = serde_json::from_slice(&body).map_err(|_| unreadable())?;
+        match &body["tags"] {
+            serde_json::Value::Null => Ok(Vec::new()),
+            tags => serde_json::from_value(tags.clone()).map_err(|_| unreadable()),
+        }
+    }
+
+    /// Deletes a manifest by its digest, or a tag. One that is gone already is
+    /// no error.
+    pub async fn delete(&self, repository: &str, reference: &str) -> Result<()> {
+        let at = self.at(repository, &format!("manifests/{reference}"))?;
+        let answer = self.answer(self.request(Method::DELETE, at)).await?;
+        if answer.status().is_success() || answer.status() == StatusCode::NOT_FOUND {
+            return Ok(());
+        }
+        Err(self.refusal(answer, repository).await)
+    }
+
     async fn upload(&self, repository: &str, blob: &Blob) -> Result<()> {
         let held = self.at(repository, &format!("blobs/{}", blob.digest))?;
         let held = self.answer(self.request(Method::HEAD, held)).await?;
@@ -151,7 +186,7 @@ impl Registry {
             .collect();
         let colon = if said.is_empty() { "" } else { ": " };
         Error::msg(format!(
-            "the registry {} refused a push to {repository}, {status}{colon}{said}",
+            "the registry {} refused a request for {repository}, {status}{colon}{said}",
             self.host()
         ))
     }
@@ -159,100 +194,16 @@ impl Registry {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
     use std::sync::{Arc, Mutex};
 
-    use base64::Engine;
-    use spelter::Artifact;
-    use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::any};
+    use wiremock::{Mock, MockServer, Request, matchers::any};
 
     use super::*;
-    use crate::Architecture;
+    use crate::{Architecture, testing::StandIn};
 
-    const MOST: usize = 50_000;
-    const PASSWORD: &str = "canary-registry-password";
-
-    #[derive(Default)]
-    struct Stored {
-        blobs: BTreeMap<String, Vec<u8>>,
-        uploads: Vec<Vec<u8>>,
-        tags: BTreeMap<String, Vec<u8>>,
-        patches: usize,
-    }
-
-    impl Stored {
-        fn answer(&mut self, request: &Request) -> ResponseTemplate {
-            let signed = base64::engine::general_purpose::STANDARD.encode(format!("v1:{PASSWORD}"));
-            if request.headers.get("authorization").unwrap() != &format!("Basic {signed}") {
-                return ResponseTemplate::new(401).set_body_string("who are you?");
-            }
-            let path = request.url.path().strip_prefix("/v2/team/echo/").unwrap();
-            let at = |upload: usize, step: usize| {
-                ResponseTemplate::new(202).insert_header(
-                    "location",
-                    format!("/v2/team/echo/blobs/uploads/{upload}?step={step}"),
-                )
-            };
-            let upload = || {
-                let upload = path.strip_prefix("blobs/uploads/").unwrap();
-                upload.parse::<usize>().unwrap()
-            };
-            let query: BTreeMap<_, _> = request.url.query_pairs().into_owned().collect();
-            match request.method.as_str() {
-                "HEAD" => {
-                    let held = self
-                        .blobs
-                        .contains_key(path.strip_prefix("blobs/").unwrap());
-                    ResponseTemplate::new(if held { 200 } else { 404 })
-                }
-                "POST" => {
-                    self.uploads.push(Vec::new());
-                    at(self.uploads.len() - 1, 0)
-                        .insert_header("oci-chunk-max-length", MOST.to_string())
-                }
-                "PATCH" => {
-                    let received = &mut self.uploads[upload()];
-                    let start = received.len();
-                    received.extend(&request.body);
-                    assert!(request.body.len() <= MOST);
-                    assert_eq!(
-                        request.headers["content-range"],
-                        format!("{start}-{}", received.len() - 1)
-                    );
-                    assert_eq!(query["step"], start.to_string());
-                    self.patches += 1;
-                    at(upload(), self.uploads[upload()].len())
-                }
-                "PUT" if path.starts_with("blobs/") => {
-                    let received = self.uploads[upload()].clone();
-                    assert_eq!(query["step"], received.len().to_string());
-                    let digest = format!("sha256:{}", Artifact::content_digest(&received));
-                    assert_eq!(query["digest"], digest);
-                    self.blobs.insert(digest, received);
-                    ResponseTemplate::new(201)
-                }
-                "PUT" => {
-                    let tag = path.strip_prefix("manifests/").unwrap();
-                    let manifest: serde_json::Value = request.body_json().unwrap();
-                    assert_eq!(
-                        request.headers["content-type"],
-                        manifest["mediaType"].as_str().unwrap()
-                    );
-                    let layers = manifest["layers"].as_array().unwrap();
-                    for blob in layers.iter().chain([&manifest["config"]]) {
-                        assert!(self.blobs.contains_key(blob["digest"].as_str().unwrap()));
-                    }
-                    self.tags.insert(tag.to_owned(), request.body.clone());
-                    ResponseTemplate::new(201)
-                }
-                method => panic!("unexpected {method} {path}"),
-            }
-        }
-    }
-
-    async fn stand_in() -> (MockServer, Arc<Mutex<Stored>>) {
+    async fn stand_in() -> (MockServer, Arc<Mutex<StandIn>>) {
         let server = MockServer::start().await;
-        let stored = Arc::new(Mutex::new(Stored::default()));
+        let stored = Arc::new(Mutex::new(StandIn::default()));
         let answering = stored.clone();
         Mock::given(any())
             .respond_with(move |request: &Request| answering.lock().unwrap().answer(request))
@@ -262,48 +213,73 @@ mod tests {
     }
 
     fn registry(url: &str, password: &str) -> Registry {
-        Registry::new(Client::new(), url, "v1", Secret::new(password.to_owned())).unwrap()
+        let (name, password) = (StandIn::USERNAME, Secret::new(password.to_owned()));
+        Registry::new(Client::new(), url, name, password).unwrap()
+    }
+
+    fn image(binary: &[u8]) -> Image {
+        Image::pack(binary, "/app", None, Architecture::Amd64, true).unwrap()
     }
 
     #[tokio::test]
     async fn an_image_arrives_whole_in_chunks_and_only_once() {
         let (server, stored) = stand_in().await;
-        let registry = registry(&server.uri(), PASSWORD);
-        let image = Image::pack(b"binary", "/app", None, Architecture::Amd64, true).unwrap();
+        let registry = registry(&server.uri(), StandIn::PASSWORD);
+        let image = image(b"binary");
         registry.push("team/echo", "one", &image).await.unwrap();
         {
             let stored = stored.lock().unwrap();
             for blob in &image.blobs {
                 assert_eq!(stored.blobs[&blob.digest], blob.bytes);
             }
-            assert_eq!(stored.tags["one"], image.manifest.bytes);
-            assert!(image.blobs[1].bytes.len() > MOST && stored.patches > 2);
+            assert_eq!(stored.tags["team/echo"]["one"], image.manifest.digest);
+            assert!(image.blobs[1].bytes.len() > StandIn::CHUNK && stored.patches > 2);
         }
         registry.push("team/echo", "two", &image).await.unwrap();
-        let stored = stored.lock().unwrap();
-        assert_eq!(stored.uploads.len(), image.blobs.len());
-        assert_eq!(stored.tags["two"], stored.tags["one"]);
+        assert_eq!(stored.lock().unwrap().uploads(), image.blobs.len());
+        assert_eq!(registry.tags("team/echo").await.unwrap(), ["one", "two"]);
+    }
+
+    #[tokio::test]
+    async fn a_deleted_image_and_its_tag_are_gone_and_others_stay() {
+        let (server, stored) = stand_in().await;
+        let registry = registry(&server.uri(), StandIn::PASSWORD);
+        assert!(registry.tags("team/echo").await.unwrap().is_empty());
+        let (old, new) = (image(b"old"), image(b"new"));
+        registry.push("team/echo", "old", &old).await.unwrap();
+        registry.push("team/echo", "new", &new).await.unwrap();
+        for reference in [old.manifest.digest.as_str(), "old", "old"] {
+            registry.delete("team/echo", reference).await.unwrap();
+        }
+        assert_eq!(registry.tags("team/echo").await.unwrap(), ["new"]);
+        assert!(
+            stored
+                .lock()
+                .unwrap()
+                .holds("team/echo", &new.manifest.digest)
+        );
+        assert!(
+            !stored
+                .lock()
+                .unwrap()
+                .holds("team/echo", &old.manifest.digest)
+        );
     }
 
     #[tokio::test]
     async fn a_refusal_says_what_the_registry_said_and_not_the_password() {
         let (server, _) = stand_in().await;
-        let mut image = Image::pack(b"binary", "/app", None, Architecture::Amd64, true).unwrap();
-        image.blobs.clear();
-        let refused = registry(&server.uri(), "canary-expired")
-            .push("team/echo", "one", &image)
-            .await
-            .unwrap_err()
-            .to_string();
+        let registry = registry(&server.uri(), "canary-expired");
+        let refused = registry.tags("team/echo").await.unwrap_err();
         assert_eq!(
-            refused,
-            "the registry 127.0.0.1 refused a push to team/echo, 401 Unauthorized: who are you?"
+            refused.to_string(),
+            "the registry 127.0.0.1 refused a request for team/echo, 401 Unauthorized: who are you?"
         );
     }
 
     #[test]
     fn an_upload_sent_to_another_host_gets_no_password() {
-        let registry = registry("https://registry.example.com", PASSWORD);
+        let registry = registry("https://registry.example.com", StandIn::PASSWORD);
         let signed = |url: &str| {
             let request = registry.request(Method::PATCH, registry.join(url).unwrap());
             let request = request.build().unwrap();

@@ -6,6 +6,9 @@ mod binary;
 mod image;
 #[cfg(feature = "push")]
 mod push;
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub mod testing;
 
 pub use binary::{Binary, UNFLAGGED, executable, inspect};
 pub use image::{Blob, Image};

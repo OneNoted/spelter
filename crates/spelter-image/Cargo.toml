@@ -16,9 +16,11 @@ spelter.workspace = true
 tar = { version = "0.4", default-features = false }
 tokio = { version = "1", features = ["io-util", "macros", "process"] }
 webpki-root-certs = "1"
+wiremock = { version = "0.6", optional = true }
 
 [features]
 push = ["dep:reqwest"]
+testing = ["dep:wiremock"]
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt"] }
