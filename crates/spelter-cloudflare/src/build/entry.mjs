@@ -22,11 +22,11 @@ function reset() {
   }
   return state.instanceId;
 }
-async function run(call, what) {
+async function run(call, what, then = "it starts again with its next event") {
   reset();
   let panicked;
   const aborted = new Promise((_, reject) => {
-    panicked = () => reject(new Error(`${what} stopped because the Worker's code panicked; it starts again with its next event`));
+    panicked = () => reject(new Error(`${what} stopped because the Worker's code panicked; ${then}`));
   });
   pending.add(panicked);
   try {
@@ -49,6 +49,16 @@ for (const name of ["fetch", "queue", "scheduled", "email"]) {
   };
 }
 export default Worker;
+
+export function workflow(name, WorkflowEntrypoint, NonRetryableError) {
+  return class extends WorkflowEntrypoint {
+    run(event, step) {
+      const what = `the run of the workflow ${name}`;
+      const then = "the instance fails and is not tried again, and the Worker's code starts again with its next event";
+      return run(() => bindings.spelter_workflow_run(name, this.env, event, step, NonRetryableError), what, then);
+    }
+  };
+}
 
 export function durable(name) {
   return class extends DurableObject {

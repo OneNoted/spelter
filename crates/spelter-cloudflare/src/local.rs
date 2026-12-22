@@ -359,6 +359,7 @@ impl LocalWorker {
         }
         let (mut kv, mut d1, mut r2, mut producers, mut services, mut objects) =
             (vec![], vec![], vec![], vec![], vec![], vec![]);
+        let mut flows: Vec<Value> = Vec::new();
         let mut stand_ins = StandIns::default();
         let mut optional = serde_json::Map::new();
         let mut files = None;
@@ -391,6 +392,20 @@ impl LocalWorker {
                         binding["script_name"] = json!(script);
                     }
                     objects.push(binding);
+                }
+                Binding::Workflow {
+                    workflow_name,
+                    class_name,
+                    script_name,
+                } => {
+                    let host = script_name.as_deref().unwrap_or(&worker);
+                    let named = crate::workflows::named(host, workflow_name);
+                    let mut flow =
+                        json!({"name": named, "binding": name, "class_name": class_name});
+                    if let Some(script) = script_name {
+                        flow["script_name"] = json!(script);
+                    }
+                    flows.push(flow);
                 }
                 Binding::Ratelimit {
                     namespace_id,
@@ -428,12 +443,12 @@ impl LocalWorker {
             .collect::<Result<_>>()?;
         let module = std::path::absolute(props.module.path.join("index.js"))?;
         let imported = module.to_string_lossy().replace('\\', "/");
-        let main = if stand_ins.is_empty() && props.classes.is_empty() {
+        let main = if stand_ins.is_empty() && !crate::durable::exports_classes(props) {
             Main::SelfContained(module)
         } else if stand_ins.is_empty() {
             Main::ImportsModule {
                 path: config.with_file_name("entry.js"),
-                source: crate::durable::main_module(&imported, &props.classes),
+                source: crate::durable::main_module(&imported, props),
             }
         } else {
             let path = fixtures_path()?;
@@ -456,7 +471,7 @@ impl LocalWorker {
                 include_str!("local/ai.mjs").replace("./handler.js", &imported)
             ) + &crate::durable::class_exports(
                 &serde_json::to_string(&imported)?,
-                &props.classes,
+                props,
             );
             Main::ImportsModule {
                 path: config.with_file_name("entry.js"),
@@ -476,6 +491,9 @@ impl LocalWorker {
         if !objects.is_empty() {
             document["durable_objects"] = json!({"bindings": objects});
         }
+        if !flows.is_empty() {
+            document["workflows"] = json!(flows);
+        }
         if let Some(assets) = &props.assets {
             let mut entry = json!(props.asset_handling.clone().unwrap_or_default());
             entry["directory"] = json!(assets.path);
@@ -489,6 +507,10 @@ impl LocalWorker {
         }
         if let Some(exports) = crate::durable::exports(props, None) {
             document["exports"] = exports;
+        }
+        for workflow in &props.workflows {
+            let named = crate::workflows::named(&worker, workflow);
+            document["exports"][workflow] = json!({"type": "workflow", "name": named});
         }
         main.configure(&mut document);
         if !props.crons.is_empty() {
@@ -788,6 +810,134 @@ mod tests {
         }
     }
 
+    mod flows {
+        use crate::worker::{Request, Response, Worker};
+        use crate::workflows::{Event, On, Step, Workflow, Workflows};
+
+        pub struct Checkout;
+
+        impl Workflow for Checkout {
+            const NAME: &'static str = "Checkout";
+            type Given = ShopDeps;
+            type Params = ();
+            type Output = ();
+            async fn run(_: &ShopDeps, _: Event<()>, _: &Step<Self>) -> spelter::Result<()> {
+                Ok(())
+            }
+        }
+
+        pub struct Refund;
+
+        impl Workflow for Refund {
+            const NAME: &'static str = "Refund";
+            type Given = ();
+            type Params = ();
+            type Output = ();
+            async fn run(_: &(), _: Event<()>, _: &Step<Self>) -> spelter::Result<()> {
+                Ok(())
+            }
+        }
+
+        #[allow(dead_code)]
+        #[derive(spelter::Bindings)]
+        pub struct ShopDeps {
+            checkouts: Workflows<Checkout>,
+        }
+
+        #[allow(dead_code)]
+        #[derive(spelter::Bindings)]
+        pub struct FrontDeps {
+            checkouts: Workflows<Checkout, On<Shop>>,
+        }
+
+        pub async fn shop(_: &ShopDeps, _: Request) -> spelter::Result<Response> {
+            Ok(Response::ok(""))
+        }
+
+        pub async fn front(_: &FrontDeps, _: Request) -> spelter::Result<Response> {
+            Ok(Response::ok(""))
+        }
+
+        spelter::declare! {
+            pub Shop: Worker<ShopDeps> = Worker::new("Shop").handler(shop).runs::<Checkout>();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_local_worker_runs_its_workflows_and_binds_another_workers() {
+        use spelter::Bindings;
+        let dir = tempfile::tempdir().unwrap();
+        let module = dir.path().join("module");
+        std::fs::create_dir(&module).unwrap();
+        std::fs::write(module.join("index.js"), "export default {}").unwrap();
+        let mut wasm = b"\0asm\x01\0\0\0".to_vec();
+        for contract in [
+            &<flows::ShopDeps as Bindings<Worker>>::CONTRACT,
+            &<flows::FrontDeps as Bindings<Worker>>::CONTRACT,
+        ] {
+            wasm.extend_from_slice(&crate::build::evidence(contract)[8..]);
+        }
+        std::fs::write(module.join("index_bg.wasm"), wasm).unwrap();
+        let imported = std::path::absolute(module.join("index.js")).unwrap();
+        let module = Artifact::from_path(&module).unwrap();
+        let store = LocalState::new(dir.path().join("state"));
+        let app = Stack::new("shop").program(move |cx| async move {
+            cx.add(Worker::new("Front").handler(flows::front));
+            let back = Worker::new("Back").handler(plain);
+            cx.add(back.runs::<flows::Refund>());
+            Ok(())
+        });
+        let deployment = super::ROOT
+            .scope(
+                dir.path().to_path_buf(),
+                crate::build::PREBUILT.scope(
+                    module,
+                    app.deploy_dev("dev", crate::Cloudflare::local(), &store),
+                ),
+            )
+            .await
+            .unwrap();
+        let workers = deployment.resources_of::<Worker<()>>().unwrap();
+        let config = |id: &str| -> serde_json::Value {
+            let path = workers[id].config.clone().unwrap();
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+        };
+        let host = &workers["Shop"].name;
+        let named = format!("{host}-checkout");
+        let shop = config("Shop");
+        assert_eq!(
+            shop["workflows"],
+            serde_json::json!([{"name": named, "binding": "CHECKOUT", "class_name": "Checkout"}])
+        );
+        assert_eq!(
+            shop["exports"],
+            serde_json::json!({"Checkout": {"type": "workflow", "name": named}})
+        );
+        assert!(shop.get("durable_objects").is_none());
+        let main = std::fs::read_to_string(shop["main"].as_str().unwrap()).unwrap();
+        let imported =
+            serde_json::to_string(&imported.to_string_lossy().replace('\\', "/")).unwrap();
+        assert_eq!(
+            main,
+            format!(
+                "export * from {imported};\nexport {{ default }} from {imported};\nimport {{ WorkflowEntrypoint }} from \"cloudflare:workers\";\nimport {{ NonRetryableError }} from \"cloudflare:workflows\";\nimport {{ workflow }} from {imported};\nexport const Checkout = workflow(\"Checkout\", WorkflowEntrypoint, NonRetryableError);\n"
+            )
+        );
+        let front = config("Front");
+        assert_eq!(
+            front["workflows"],
+            serde_json::json!([{"name": named, "binding": "SHOP_CHECKOUT", "class_name": "Checkout", "script_name": host}])
+        );
+        assert!(front.get("exports").is_none() && front["no_bundle"] == true);
+        let back = config("Back");
+        let named = format!("{}-refund", workers["Back"].name);
+        assert_eq!(
+            back["exports"],
+            serde_json::json!({"Refund": {"type": "workflow", "name": named}})
+        );
+        assert!(back.get("workflows").is_none());
+    }
+
     #[tokio::test]
     async fn a_local_worker_exports_its_classes_and_binds_another_workers() {
         use spelter::Bindings;
@@ -884,6 +1034,7 @@ mod tests {
             subrequests: Some(20),
             classes: Vec::new(),
             renamed_classes: Default::default(),
+            workflows: Vec::new(),
             assets: None,
             asset_handling: None,
         };

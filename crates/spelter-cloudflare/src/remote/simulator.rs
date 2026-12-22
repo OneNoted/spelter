@@ -17,6 +17,14 @@ use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::any};
 
 pub const ACCOUNT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
+/// A workflow and the states of its instances, by ID.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Workflow {
+    pub class_name: String,
+    pub script_name: String,
+    pub instances: BTreeMap<String, String>,
+}
+
 /// The objects of one class of one script.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ObjectNamespace {
@@ -223,6 +231,10 @@ pub struct Account {
     pub ignores_page: bool,
     /// Every read of one plain object gets this status and code.
     pub reads_answer: Option<(u16, u64)>,
+    /// Workflows by name. Deleting a script keeps its workflows, as seen on the live account.
+    pub workflows: BTreeMap<String, Workflow>,
+    /// The next request whose `METHOD path` starts with this fails with a 500.
+    pub fail_once: Option<String>,
     next: u64,
 }
 
@@ -614,6 +626,11 @@ impl Account {
             req.headers["authorization"].to_str().unwrap(),
             "Bearer test-credential"
         );
+        let failing = self.fail_once.as_deref();
+        if failing.is_some_and(|failing| format!("{method} {path}").starts_with(failing)) {
+            self.fail_once = None;
+            return fail(500, 10013);
+        }
         if method != "GET" {
             self.writes.push(format!("{method} {path}"));
         } else {
@@ -920,6 +937,56 @@ impl Account {
                 Some(_) => ok(Value::Null),
                 None => fail(404, 3000),
             },
+            ("GET", ["workflows"]) => {
+                let per_page: usize = query(req, "per_page").map_or(10, |n| n.parse().unwrap());
+                let page: usize = query(req, "page").map_or(1, |n| n.parse().unwrap());
+                if !(1..=100).contains(&per_page) || page == 0 {
+                    return refused();
+                }
+                let listed: Vec<Value> = (self.workflows.iter())
+                    .skip((page - 1) * per_page)
+                    .take(per_page)
+                    .map(|(name, w)| json!({"name": name, "class_name": w.class_name, "script_name": w.script_name}))
+                    .collect();
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "success": true, "errors": [], "messages": [], "result": listed,
+                    "result_info": {"count": listed.len(), "per_page": per_page, "page": page, "total_count": self.workflows.len()},
+                }))
+            }
+            ("PUT", ["workflows", name]) => {
+                let workflow = self.workflows.entry(name.to_string()).or_default();
+                workflow.class_name = body["class_name"].as_str().unwrap_or_default().to_owned();
+                workflow.script_name = body["script_name"].as_str().unwrap_or_default().to_owned();
+                ok(json!({"name": name, "class_name": workflow.class_name, "script_name": workflow.script_name}))
+            }
+            ("GET", ["workflows", name]) => match self.workflows.get(*name) {
+                Some(workflow) => ok(json!({"name": name, "class_name": workflow.class_name, "script_name": workflow.script_name})),
+                None => fail(404, 10200),
+            },
+            ("DELETE", ["workflows", name]) => match self.workflows.remove(*name) {
+                Some(_) => ok(json!({"status": "ok"})),
+                None => fail(404, 10200),
+            },
+            ("GET", ["workflows", name, "instances"]) => {
+                let Some(workflow) = self.workflows.get(*name) else {
+                    return fail(404, 10200);
+                };
+                let per_page: usize = query(req, "per_page").map_or(50, |n| n.parse().unwrap());
+                if !(1..=100).contains(&per_page) {
+                    return refused();
+                }
+                let after = query(req, "cursor").unwrap_or_default();
+                let page: Vec<(&String, &String)> = (workflow.instances.iter())
+                    .filter(|(id, _)| after.is_empty() || id.as_str() > after.as_str())
+                    .take(per_page)
+                    .collect();
+                let last = page.last().map(|(id, _)| id.as_str()).filter(|_| page.len() == per_page);
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "success": true, "errors": [], "messages": [],
+                    "result": page.iter().map(|(id, status)| json!({"id": id, "status": status})).collect::<Vec<_>>(),
+                    "result_info": {"count": page.len(), "cursor": last.unwrap_or_default()},
+                }))
+            }
             ("GET", ["workers", "subdomain"]) => match &self.subdomain {
                 Some(subdomain) => ok(json!({"subdomain": subdomain})),
                 None => fail(404, 10007),

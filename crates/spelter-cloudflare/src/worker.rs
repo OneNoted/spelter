@@ -84,6 +84,7 @@ pub struct Handlers<B> {
     pub(crate) queues: Vec<(String, Respond<B, Delivered, ()>)>,
     pub(crate) scheduled: Option<Respond<B, Tick, ()>>,
     pub(crate) classes: Vec<(String, crate::durable::Start<B>)>,
+    pub(crate) workflows: Vec<(String, crate::workflows::Run<B>)>,
 }
 
 impl<B> Default for Handlers<B> {
@@ -93,6 +94,7 @@ impl<B> Default for Handlers<B> {
             queues: Vec::new(),
             scheduled: None,
             classes: Vec::new(),
+            workflows: Vec::new(),
         }
     }
 }
@@ -104,6 +106,7 @@ impl<B> Clone for Handlers<B> {
             queues: self.queues.clone(),
             scheduled: self.scheduled.clone(),
             classes: self.classes.clone(),
+            workflows: self.workflows.clone(),
         }
     }
 }
@@ -415,6 +418,21 @@ impl<B: 'static, F, Q, S> Draft<B, F, Q, S> {
         self
     }
 
+    /// Run the workflow `W`: Spelter registers it with Cloudflare after each
+    /// upload, and Cloudflare runs its instances in this Worker, with what the
+    /// Worker is given. The plan shows the workflow; see
+    /// [`workflows`](crate::workflows).
+    pub fn runs<W: crate::workflows::Workflow<Given = B>>(mut self) -> Self {
+        let run = crate::workflows::run::<W>();
+        let workflows = &mut self.worker.handlers.workflows;
+        workflows.push((W::NAME.to_owned(), run));
+        let names: Vec<String> = workflows.iter().map(|(name, _)| name.clone()).collect();
+        self.worker
+            .declaration
+            .set::<Vec<String>>("workflows", names);
+        self
+    }
+
     /// The class hosted last was this Worker's class `previous`. Cloudflare
     /// renames it, and its objects keep their storage.
     pub fn class_renamed_from(mut self, previous: &str) -> Self {
@@ -560,6 +578,24 @@ impl<B: 'static, F, Q> Draft<B, F, Q, slot::Taken> {
     }
 }
 
+pub(crate) fn exports<R: spelter::Resource, S>(
+    cx: &Scope,
+    target: &spelter::Handle<R, S>,
+    [prop, noun, verb]: [&'static str; 3],
+    binding: &str,
+    name: &'static str,
+) {
+    let binding = binding.to_owned();
+    cx.require(target, prop, move |id, listed| {
+        let listed = listed.and_then(|listed| listed.as_array());
+        (!listed.is_some_and(|listed| listed.iter().any(|export| export == name))).then(|| {
+            format!(
+                "the binding {binding} reaches {noun} {name} of the Worker {id}, which does not {verb} it; {verb} it there with .{verb}s(), or bind the Worker that does"
+            )
+        })
+    });
+}
+
 impl<B> Worker<B> {
     fn crons_push(&mut self, schedule: &str) {
         self.crons.push(schedule.to_owned());
@@ -600,6 +636,12 @@ impl<B> Worker<B> {
     fn classes(&self) -> Vec<String> {
         let classes = self.handlers.classes.iter();
         classes.map(|(class, _)| class.clone()).collect()
+    }
+
+    #[cfg(not(spelter_function))]
+    fn workflows(&self) -> Vec<String> {
+        let workflows = self.handlers.workflows.iter();
+        workflows.map(|(name, _)| name.clone()).collect()
     }
 
     fn events(&self) -> Vec<String> {
@@ -667,6 +709,9 @@ pub struct WorkerProps {
     /// Each hosted class's earlier name, by current name.
     #[serde(default)]
     pub renamed_classes: std::collections::BTreeMap<String, String>,
+    /// The workflows it runs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workflows: Vec<String>,
     /// Its static assets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assets: Option<spelter::Artifact>,
@@ -729,14 +774,33 @@ where
                     files["name"].as_str().unwrap_or_default()
                 )));
             }
+            let workflows = self.workflows();
+            let binds = known.values().flatten().any(|s| s["type"] == "workflow");
+            let date = &self.compatibility_date;
+            if let Some(refusal) = crate::workflows::invalid(&workflows, &classes, binds, date) {
+                return Err(spelter::Error::invalid(refusal));
+            }
             for statement in known.values().flatten() {
-                let class = statement["class_name"].as_str();
-                if statement["type"] == "durable_object_namespace"
-                    && statement.get("script_name").is_none()
-                    && let Some(class) = class.filter(|class| !classes.iter().any(|c| c == class))
+                let (field, exported, [noun, verb, module]) = match statement["type"].as_str() {
+                    Some("durable_object_namespace") => (
+                        "class_name",
+                        &classes,
+                        ["the Durable Object class", "host", "durable"],
+                    ),
+                    Some("workflow") => (
+                        "workflow_name",
+                        &workflows,
+                        ["the workflow", "run", "workflows"],
+                    ),
+                    _ => continue,
+                };
+                let elsewhere = statement.get("script_name").is_some();
+                if let Some(name) = statement[field]
+                    .as_str()
+                    .filter(|name| !elsewhere && !exported.iter().any(|e| e == name))
                 {
                     return Err(spelter::Error::invalid(format!(
-                        "the binding {} reaches the Durable Object class {class}, which this Worker does not host; host it with .hosts(), or bind it with durable::On<W> from the Worker that does",
+                        "the binding {} reaches {noun} {name}, which this Worker does not {verb}; {verb} it with .{verb}s(), or bind it with {module}::On<W> from the Worker that does",
                         statement["name"].as_str().unwrap_or_default()
                     )));
                 }

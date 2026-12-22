@@ -5,6 +5,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
+use ::worker::js_sys::Function;
+use ::worker::wasm_bindgen::JsValue;
 use spelter::futures::future::LocalBoxFuture;
 use spelter::{App, Bindings, Error, Wired};
 
@@ -26,11 +28,22 @@ trait Dispatch {
         state: State,
         build: Option<String>,
     ) -> LocalBoxFuture<'static, spelter::Result<Rc<dyn Running>>>;
+    fn workflow(
+        &self,
+        name: &str,
+        event: JsValue,
+        step: JsValue,
+        non_retryable: Function,
+    ) -> LocalBoxFuture<'static, spelter::Result<JsValue>>;
 }
 
 struct Ready<B> {
     given: Rc<B>,
     handlers: Handlers<B>,
+}
+
+fn thrown(error: impl std::fmt::Display) -> JsValue {
+    ::worker::js_sys::Error::new(&error.to_string()).into()
 }
 
 fn missing<T>(kind: &str) -> LocalBoxFuture<'static, spelter::Result<T>> {
@@ -74,6 +87,19 @@ impl<B: 'static> Dispatch for Ready<B> {
             return missing(&format!("{class} Durable Object"));
         };
         start(self.given.clone(), state, build)
+    }
+
+    fn workflow(
+        &self,
+        name: &str,
+        event: JsValue,
+        step: JsValue,
+        non_retryable: Function,
+    ) -> LocalBoxFuture<'static, spelter::Result<JsValue>> {
+        let Some((_, run)) = self.handlers.workflows.iter().find(|(w, _)| w == name) else {
+            return missing(&format!("{name} workflow"));
+        };
+        run(self.given.clone(), event, step, non_retryable)
     }
 }
 
@@ -218,23 +244,19 @@ mod scheduled_export {
 mod durable_export {
     use std::rc::Rc;
 
-    use ::worker::js_sys::{Error as JsError, Promise, Uint8Array};
+    use ::worker::js_sys::{Promise, Uint8Array};
     use ::worker::wasm_bindgen::JsValue;
     use ::worker::wasm_bindgen::prelude::wasm_bindgen;
     use ::worker::wasm_bindgen_futures::future_to_promise;
     use ::worker::worker_sys::{DurableObjectState, web_sys};
     use ::worker::{FromRequest, HttpRequest, IntoResponse};
 
-    use super::{Body, Env, Request, Running, State, ready};
+    use super::{Body, Env, Request, Running, State, ready, thrown};
     use crate::durable::Message;
 
     /// One object of a class the Worker hosts, as JavaScript holds it.
     #[wasm_bindgen(wasm_bindgen = ::worker::wasm_bindgen)]
     pub struct SpelterObject(Rc<dyn Running>);
-
-    fn thrown(error: impl std::fmt::Display) -> JsValue {
-        JsError::new(&error.to_string()).into()
-    }
 
     fn promise(run: impl Future<Output = spelter::Result<JsValue>> + 'static) -> Promise {
         future_to_promise(async move { run.await.map_err(thrown) })
@@ -318,5 +340,30 @@ mod durable_export {
                 done.map(|()| JsValue::UNDEFINED)
             })
         }
+    }
+}
+
+mod workflow_export {
+    use ::worker::js_sys::Function;
+    use ::worker::wasm_bindgen::JsValue;
+    use ::worker::wasm_bindgen::prelude::wasm_bindgen;
+
+    use super::{Env, ready, thrown};
+
+    #[wasm_bindgen(
+        wasm_bindgen = ::worker::wasm_bindgen,
+        wasm_bindgen_futures = ::worker::wasm_bindgen_futures,
+        js_sys = ::worker::js_sys
+    )]
+    pub async fn spelter_workflow_run(
+        name: String,
+        env: Env,
+        event: JsValue,
+        step: JsValue,
+        non_retryable: Function,
+    ) -> Result<JsValue, JsValue> {
+        let ready = ready(&env).await.map_err(thrown)?;
+        let run = ready.workflow(&name, event, step, non_retryable);
+        run.await.map_err(thrown)
     }
 }

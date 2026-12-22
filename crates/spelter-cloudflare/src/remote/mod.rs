@@ -9,6 +9,7 @@ pub(crate) mod plain;
 mod resources;
 mod website;
 pub(crate) mod worker;
+mod workflows;
 mod zone;
 
 use std::collections::BTreeMap;

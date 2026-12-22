@@ -1,6 +1,9 @@
+use std::time::Duration;
+
 use spelter::prelude::*;
 use spelter_cloudflare::durable::{self, Objects, State};
 use spelter_cloudflare::worker::{Method, Request, Response, Service, Worker};
+use spelter_cloudflare::workflows::{self, Event, On, Status, Step, Workflows};
 use spelter_cloudflare::{cron, d1, kv, log, queues, r2};
 
 #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -29,6 +32,7 @@ spelter::declare! {
         .handler(nightly)
         .cron("0 3 * * *")
         .hosts::<Visits>()
+        .runs::<Publish>()
         .destroy();
 }
 
@@ -42,6 +46,7 @@ pub struct ApiDeps {
     max_note_bytes: Var<MaxNoteBytes>,
     token: SecretValue<WriteToken>,
     visits: Objects<Visits>,
+    publishing: Workflows<Publish>,
 }
 
 #[derive(serde::Deserialize)]
@@ -95,9 +100,59 @@ impl durable::Object for Visits {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct Proposal {
+    key: String,
+    text: String,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct Approval {
+    by: String,
+}
+
+impl workflows::Signal for Approval {
+    const TYPE: &'static str = "approval";
+}
+
+/// Saves a note anyone proposed once someone with the write token approves it.
+pub struct Publish;
+
+impl workflows::Accepts<Approval> for Publish {}
+
+impl workflows::Workflow for Publish {
+    const NAME: &'static str = "Publish";
+    type Given = ApiDeps;
+    type Params = Proposal;
+    type Output = String;
+
+    async fn run(deps: &ApiDeps, event: Event<Proposal>, step: &Step<Self>) -> Result<String> {
+        let Proposal { key, text } = &event.params;
+        step.run("check", || async {
+            match text.len() > *deps.max_note_bytes {
+                true => Err(spelter::Error::invalid(format!(
+                    "a note is at most {} bytes",
+                    *deps.max_note_bytes
+                ))),
+                false => Ok(()),
+            }
+        })
+        .await?;
+        step.sleep("settle", Duration::from_secs(1)).await?;
+        let approval: Approval = step.wait("approval", Duration::from_secs(3600)).await?;
+        step.run("save", || async {
+            deps.notes.put(key, text.clone()).await?;
+            deps.changes.send(&Change { key: key.clone() }).await
+        })
+        .await?;
+        Ok(format!("{key} published, approved by {}", approval.by))
+    }
+}
+
 #[derive(Bindings)]
 pub struct GatewayDeps {
     api: Service<Api>,
+    publishing: Workflows<Publish, On<Api>>,
 }
 
 spelter::declare! {
@@ -183,6 +238,11 @@ async fn fetch(deps: &ApiDeps, request: Request) -> Result<Response> {
         return Ok(Response::error("writing needs the write token", 401));
     }
     let text = request.text().await?;
+    if let Some(id) = key.strip_prefix("approve/") {
+        let approval = Approval { by: text };
+        deps.publishing.get(id).await?.send(&approval).await?;
+        return Ok(Response::ok("approved"));
+    }
     if text.len() > *deps.max_note_bytes {
         return Ok(Response::error(
             format!("a note is at most {} bytes", *deps.max_note_bytes),
@@ -228,6 +288,22 @@ async fn nightly(deps: &ApiDeps, tick: cron::Tick) -> Result<()> {
 }
 
 async fn gateway(deps: &GatewayDeps, request: Request) -> Result<Response> {
+    let path = request.path().to_owned();
+    if let Some(key) = path.strip_prefix("/propose/") {
+        if request.method() != Method::PUT {
+            return Ok(Response::error("use PUT", 405));
+        }
+        let key = key.to_owned();
+        let text = request.text().await?;
+        let proposed = deps.publishing.start(&Proposal { key, text }).await?;
+        return Ok(Response::ok(proposed.id().to_owned()));
+    }
+    if let Some(id) = path.strip_prefix("/proposal/") {
+        return Ok(match deps.publishing.get(id).await?.status().await? {
+            Status::Complete(said) => Response::ok(said),
+            status => Response::ok(status.to_string()),
+        });
+    }
     if request.path() == "/" && request.method() == Method::GET {
         return deps.api.fetch(Request::get("/history")).await;
     }
@@ -244,6 +320,10 @@ mod tests {
     use super::*;
 
     fn api() -> ApiDeps {
+        api_with(Workflows::running_with(api_with))
+    }
+
+    fn api_with(publishing: Workflows<Publish>) -> ApiDeps {
         ApiDeps {
             notes: kv::Store::memory(),
             receipts: kv::Store::memory(),
@@ -255,6 +335,7 @@ mod tests {
             visits: Objects::answering(|id, request: Request| async move {
                 Ok(Response::ok(format!("{id} {}", request.path())))
             }),
+            publishing,
         }
     }
 
@@ -331,6 +412,7 @@ mod tests {
                 let api = api.clone();
                 async move { fetch(&api, request).await }
             }),
+            publishing: Workflows::running_with(api_with),
         };
         let missing = gateway(&gateway_deps, Request::get("/nothing")).await;
         assert_eq!(missing.unwrap().into_inner().status(), 404);
@@ -340,5 +422,55 @@ mod tests {
         );
         let refused = gateway(&gateway_deps, Request::delete("/shopping")).await;
         assert_eq!(refused.unwrap().into_inner().status(), 405);
+    }
+
+    #[tokio::test]
+    async fn a_proposal_is_saved_once_approved_and_one_too_long_is_refused() {
+        let gateway_deps = GatewayDeps {
+            api: Service::answering(|_| async { Ok(Response::error("unused", 500)) }),
+            publishing: Workflows::running_with(api_with),
+        };
+        let proposal = |id: &str| gateway(&gateway_deps, Request::get(&format!("/proposal/{id}")));
+        let id = text(gateway(&gateway_deps, Request::put("/propose/tea", "green")).await).await;
+        assert_eq!(text(proposal(&id).await).await, "running");
+        let instance = gateway_deps.publishing.get(&id).await.unwrap();
+        let approval = Approval { by: "ana".into() };
+        instance.send(&approval).await.unwrap();
+        assert_eq!(
+            text(proposal(&id).await).await,
+            "tea published, approved by ana"
+        );
+        let long = gateway(
+            &gateway_deps,
+            Request::put("/propose/long", "milk and eggs"),
+        )
+        .await;
+        let long = text(long).await;
+        assert_eq!(
+            text(proposal(&long).await).await,
+            "errored: a note is at most 8 bytes"
+        );
+    }
+
+    #[tokio::test]
+    async fn approving_a_proposal_needs_the_token() {
+        let deps = api();
+        let proposal = Proposal {
+            key: "tea".into(),
+            text: "green".into(),
+        };
+        let proposed = deps.publishing.start(&proposal).await.unwrap();
+        let path = format!("/approve/{}", proposed.id());
+        let guessed = fetch(&deps, put(&path, "ana", "guess")).await;
+        assert_eq!(guessed.unwrap().status(), 401);
+        assert_eq!(proposed.status().await.unwrap(), Status::Running);
+        assert_eq!(
+            text(fetch(&deps, put(&path, "ana", "test-token")).await).await,
+            "approved"
+        );
+        assert_eq!(
+            proposed.status().await.unwrap(),
+            Status::Complete("tea published, approved by ana".into())
+        );
     }
 }
