@@ -162,18 +162,21 @@ impl Image {
     }
 }
 
+/// A host with a dot or a port, a path without an empty part, and a digest.
 const fn pinned(reference: &[u8]) -> bool {
     const MARK: &[u8] = b"@sha256:";
     let Some(name) = reference.len().checked_sub(MARK.len() + 64) else {
         return false;
     };
-    let (mut at, mut dots, mut slashes) = (0, 0, 0);
+    let (mut at, mut last, mut host, mut path) = (0, b'/', false, false);
     while at < reference.len() {
         let byte = reference[at];
         let fine = if at < name {
-            dots += (byte == b'.' && slashes == 0) as u32;
-            slashes += (byte == b'/') as u32;
-            byte.is_ascii_graphic() && byte != b'@' && (byte != b':' || slashes > 0)
+            let empty = last == b'/' && matches!(byte, b'/' | b':');
+            path |= byte == b'/';
+            host |= !path && matches!(byte, b'.' | b':');
+            last = byte;
+            byte.is_ascii_graphic() && byte != b'@' && !empty
         } else if at < name + MARK.len() {
             byte == MARK[at - name]
         } else {
@@ -184,7 +187,7 @@ const fn pinned(reference: &[u8]) -> bool {
         }
         at += 1;
     }
-    dots > 0 && slashes > 0
+    host && path && last != b'/'
 }
 
 /// What the containers of a class are and may do.
@@ -800,6 +803,33 @@ mod tests {
             port.ready().await.unwrap_err().to_string(),
             "the container of the class Answering ended before it answered on port 8080: it exited with code 0, which Cloudflare also says when its image has no such command"
         );
+    }
+
+    #[test]
+    fn an_image_is_named_by_its_registry_path_and_digest() {
+        let digest = format!("@sha256:{}", "0123456789abcdef".repeat(4));
+        for (name, fine) in [
+            ("docker.io/library/nginx", true),
+            ("docker.io/library/nginx:1.29", true),
+            ("registry.example.com:5000/team/app", true),
+            ("localhost:5000/app", true),
+            ("nginx", false),
+            ("library/nginx", false),
+            ("docker.io/", false),
+            ("docker.io//nginx", false),
+            ("docker.io/nginx/", false),
+            ("docker.io/:1", false),
+            (":5000/app", false),
+            ("", false),
+        ] {
+            assert_eq!(pinned(format!("{name}{digest}").as_bytes()), fine, "{name}");
+        }
+        for loose in [
+            "docker.io/library/nginx:1",
+            "docker.io/library/nginx@sha256:0",
+        ] {
+            assert!(!pinned(loose.as_bytes()), "{loose}");
+        }
     }
 
     #[tokio::test]
