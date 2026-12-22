@@ -64,11 +64,11 @@ impl crate::remote::plain::Plain for Tunnel {
     }
 }
 
-/// Where requests for a hostname go.
+/// Where requests for a hostname go. Where those for no other go is
+/// [`Ingress::otherwise`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rule {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hostname: Option<String>,
+    pub hostname: String,
     /// Such as `http://localhost:8080` or `http_status:404`.
     pub service: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -78,7 +78,7 @@ pub struct Rule {
 impl Rule {
     pub fn new(hostname: impl Into<String>, service: impl Into<String>) -> Self {
         Rule {
-            hostname: Some(hostname.into()),
+            hostname: hostname.into(),
             service: service.into(),
             path: None,
         }
@@ -96,8 +96,8 @@ pub struct IngressAttrs {
     pub tunnel_id: String,
     #[doc(hidden)]
     pub name: String,
-    /// The rules, the last of them the one a request no other matches.
-    pub ingress: Vec<Rule>,
+    /// The rules as Cloudflare keeps them, the last without a hostname.
+    pub ingress: Vec<serde_json::Value>,
     /// `None` in local development.
     pub account_id: Option<String>,
 }
@@ -343,8 +343,8 @@ mod tests {
             .await
             .unwrap();
         let tunnel = tunnels(&account)[0].clone();
-        let catch_all = json!({"service": "http_status:404", "originRequest": {}});
-        let rule = json!({"hostname": "wiki.example.com", "service": "http://localhost:8080", "originRequest": {}});
+        let catch_all = json!({"service": "http_status:404"});
+        let rule = json!({"hostname": "wiki.example.com", "service": "http://localhost:8080"});
         assert_eq!(
             config(&account, &tunnel),
             json!({"ingress": [rule, catch_all]})
@@ -401,6 +401,30 @@ mod tests {
                 format!("DELETE cfd_tunnel/{id}")
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn the_only_rule_without_a_hostname_is_the_last_one_otherwise_names() {
+        let (server, account) = simulator::account().await;
+        let state = MemoryState::new();
+        let routes: Routes = |tunnel| {
+            let rules = vec![
+                Rule::new("wiki.example.com", "http://localhost:8080"),
+                Rule::new("docs.example.com", "http://localhost:8081").path("^/v2"),
+            ];
+            Ingress::new("OfficeRoutes", tunnel.clone(), rules).otherwise("http_status:503")
+        };
+        app(&server, &state, Tunnel::new("Office"), Some(routes))
+            .deploy(&Options::stage("prod"))
+            .await
+            .unwrap();
+        let ingress = config(&account, &tunnels(&account)[0])["ingress"].clone();
+        let unnamed: Vec<usize> = (ingress.as_array().unwrap().iter().enumerate())
+            .filter(|(_, rule)| rule.get("hostname").is_none())
+            .map(|(at, _)| at)
+            .collect();
+        assert_eq!(unnamed, [2], "{ingress}");
+        assert_eq!(ingress[2], json!({"service": "http_status:503"}));
     }
 
     #[tokio::test]

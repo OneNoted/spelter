@@ -659,9 +659,10 @@ impl Account {
             }
             let held = &mut items[0];
             if method == "PUT" {
-                let mut document = body[field].clone();
-                for rule in document["ingress"].as_array_mut().into_iter().flatten() {
-                    rule["originRequest"] = json!({});
+                let document = body[field].clone();
+                let rules = document["ingress"].as_array().into_iter().flatten();
+                if rules.filter(|rule| rule.get("hostname").is_none()).count() > 1 {
+                    return Some(fail(400, 1000));
                 }
                 held[field] = document;
                 held["version"] = json!(held["version"].as_u64().unwrap_or_default() + 1);
