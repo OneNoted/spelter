@@ -83,6 +83,53 @@ impl crate::remote::plain::Plain for Certificate {
     }
 }
 
+const CLIENT: &str = "Cloudflare.MtlsCertificate.Client";
+
+#[cfg(not(spelter_function))]
+type Grants<L> = std::collections::BTreeMap<String, spelter_core::Given<L>>;
+
+#[cfg(not(spelter_function))]
+fn presented<L>(given: &Grants<L>) -> impl Iterator<Item = (&str, &spelter_core::Tree<L>, &str)> {
+    use spelter_core::Tree;
+    let allowed = given.values().filter(|entry| entry.capability == CLIENT);
+    let items = allowed.flat_map(|entry| match &entry.allow {
+        Tree::List(items) => items.as_slice(),
+        _ => &[],
+    });
+    items.filter_map(|item| {
+        let Tree::Map(binding) = item else {
+            return None;
+        };
+        let text = |field: &str| match binding.get(field) {
+            Some(Tree::String(text)) => Some(text.as_str()),
+            _ => None,
+        };
+        Some((
+            text("name")?,
+            binding.get("certificate_id")?,
+            text("certificate_name")?,
+        ))
+    })
+}
+
+/// A certificate named by hand is replaced by deleting it first, which
+/// Cloudflare refuses while a Worker presents it. The certificate a binding
+/// names becomes unknown when it is replaced.
+#[cfg(not(spelter_function))]
+pub(crate) fn replaced_in_use(
+    given: &Grants<spelter_core::Veil>,
+    prior: &Grants<spelter_core::Seal>,
+) -> Option<String> {
+    use spelter_core::{Tree, Veil};
+    presented(given).find_map(|(binding, id, named)| {
+        let replaced = matches!(id, Tree::Leaf(Veil::Unknown));
+        let before = presented(prior).any(|(was, _, before)| was == binding && before == named);
+        (replaced && before).then(|| format!(
+            "the binding {binding} presents the mTLS certificate {named}, which the changed certificate replaces under the same name, and Cloudflare keeps names unique and deletes no certificate a Worker uses, so the old one cannot go first: give the certificate another name in the same deploy, and the new one is made first and the binding moves to it"
+        ))
+    })
+}
+
 /// The capability to send requests that present the client certificate `C`
 /// to their origin, and nothing else. The binding is named after `C`, so
 /// `Client<Origin>` is `ORIGIN`. A certificate the program changes is
@@ -105,15 +152,13 @@ where
     fn grant(cx: &Scope) -> spelter::Result<Grant<Worker, String>> {
         let name = binding_name_of::<C>();
         let certificate = cx.resolve::<C>();
-        Ok(
-            Grant::new("Cloudflare.MtlsCertificate.Client", name.clone())
-                .may("present", &certificate)
-                .allow(Allow::binding(
-                    &name,
-                    "mtls_certificate",
-                    [("certificate_id", Input::from(&certificate.id).erase())],
-                )),
-        )
+        let fields = [
+            ("certificate_id", Input::from(&certificate.id).erase()),
+            ("certificate_name", Input::from(&certificate.name).erase()),
+        ];
+        Ok(Grant::new(CLIENT, name.clone())
+            .may("present", &certificate)
+            .allow(Allow::binding(&name, "mtls_certificate", fields)))
     }
 
     async fn connect(name: String, env: &Env) -> spelter::Result<Self> {

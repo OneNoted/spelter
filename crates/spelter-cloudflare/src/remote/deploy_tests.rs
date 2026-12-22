@@ -557,6 +557,84 @@ mod mtls_client {
         Ok(Response::ok(""))
     }
 
+    static NAMED_PEM: std::sync::Mutex<&'static str> = std::sync::Mutex::new("PEM-1");
+    static NAME: std::sync::Mutex<&'static str> = std::sync::Mutex::new("origin");
+
+    spelter::declare! {
+        pub Named: Certificate = Certificate::new("Named", *NAMED_PEM.lock().unwrap())
+            .name(*NAME.lock().unwrap());
+    }
+
+    #[allow(dead_code)]
+    #[derive(spelter::Bindings)]
+    pub struct PresenterDeps {
+        origin: Client<Named>,
+    }
+
+    async fn presenter(_: &PresenterDeps, _: Request) -> spelter::Result<Response> {
+        Ok(Response::ok(""))
+    }
+
+    #[tokio::test]
+    async fn a_certificate_named_by_hand_that_a_worker_presents_is_replaced_only_under_a_new_name()
+    {
+        use spelter::Bindings;
+        let (server, account) = simulator::account().await;
+        let dir = module();
+        let evidence = crate::build::evidence(&<PresenterDeps as Bindings<Worker>>::CONTRACT);
+        fs::write(dir.path().join("index_bg.wasm"), evidence).unwrap();
+        let prebuilt = Artifact::from_path(dir.path()).unwrap();
+        let state = MemoryState::new();
+        let app = || {
+            Stack::new("web")
+                .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+                .state(state.clone())
+                .program(|cx| {
+                    cx.add(Worker::new("Presenter").handler(presenter));
+                    async { Ok(()) }
+                })
+        };
+        let options = Options::stage("prod");
+        let deploy = async || {
+            let app = app();
+            crate::build::PREBUILT
+                .scope(prebuilt.clone(), app.deploy(&options))
+                .await
+        };
+        let certificates = || {
+            let account = account.lock().unwrap();
+            let all = account.plain["mtls_certificates"].iter();
+            let named = |c: &serde_json::Value| (c["id"].to_string(), c["name"].to_string());
+            all.map(named).collect::<Vec<_>>()
+        };
+        deploy().await.unwrap();
+        let first = certificates();
+        *NAMED_PEM.lock().unwrap() = "PEM-2";
+        let writes = account.lock().unwrap().writes.len();
+        let refused = deploy().await.unwrap_err().to_string();
+        assert!(
+            refused.contains("the binding NAMED presents the mTLS certificate origin, which the changed certificate replaces under the same name, and Cloudflare keeps names unique and deletes no certificate a Worker uses, so the old one cannot go first: give the certificate another name in the same deploy, and the new one is made first and the binding moves to it"),
+            "{refused}"
+        );
+        assert_eq!(account.lock().unwrap().writes.len(), writes);
+        assert_eq!(certificates(), first);
+        *NAME.lock().unwrap() = "origin-2";
+        let before = account.lock().unwrap().writes.len();
+        deploy().await.unwrap();
+        let now = certificates();
+        assert!(
+            now.len() == 1 && now[0].1 == "\"origin-2\"" && now[0].0 != first[0].0,
+            "{now:?}"
+        );
+        let writes = account.lock().unwrap().writes[before..].to_vec();
+        let at = |prefix: &str| writes.iter().position(|w| w.starts_with(prefix)).unwrap();
+        assert!(
+            at("POST mtls_certificates") < at("PUT workers/scripts/")
+                && at("PUT workers/scripts/") < at("DELETE mtls_certificates"),
+            "{writes:?}"
+        );
+    }
+
     #[tokio::test]
     async fn a_changed_certificate_moves_the_binding_in_the_same_deploy() {
         use spelter::Bindings;

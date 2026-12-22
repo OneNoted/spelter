@@ -31,6 +31,8 @@ pub enum Binding {
     },
     MtlsCertificate {
         certificate_id: String,
+        #[serde(default, skip_serializing)]
+        certificate_name: Option<String>,
     },
     Service {
         service: String,

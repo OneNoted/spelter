@@ -399,7 +399,8 @@ macro_rules! plain_provider {
                 account: &str,
                 forecast: Forecast<Self>,
             ) -> Forecast<Self> {
-                crate::remote::plain::forecast::<Self>(request, name, account, forecast)
+                let forecast = crate::remote::plain::forecast::<Self>(request, name, account, forecast);
+                forecast.know(|attrs| &attrs.name, &name.to_owned())
             }
         }
 
@@ -581,6 +582,11 @@ impl<B: Bindings<Worker>> Provider<Worker<B>> for Cloudflare {
                 .know(|w| &w.fixtures, &None)
                 .unknown(|w| &w.digest)
                 .unknown(|w| &w.version);
+            if let Some(prior) = request.prior
+                && let Some(refusal) = crate::mtls::replaced_in_use(request.given(), prior.given)
+            {
+                return Err(Error::invalid(refusal));
+            }
             if let Some(props) = request.props {
                 let prior = request.prior.map(|prior| prior.props);
                 if let Some(occupied) = crate::durable::occupied(props, prior) {

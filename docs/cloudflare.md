@@ -446,7 +446,10 @@ Some of what an account keeps is configuration:
 - A Worker presents a certificate through an `mtls::Client<Origin>` field,
   bound as `ORIGIN`, whose `fetch` sends a request with a full URL. A
   changed certificate is replaced under a new ID, and the same deploy moves
-  the binding to it. Local Wrangler cannot present a certificate, so
+  the binding to it. Under a name fixed by hand it cannot be: Cloudflare
+  keeps names unique and deletes no certificate a Worker uses, so the plan
+  refuses before any write, and a new name in the same deploy makes the new
+  certificate first. Local Wrangler cannot present a certificate, so
   `cargo spelter dev` names each such binding, and a request through one
   fails there and says why.
 - A delete Cloudflare refuses counts as done only when a read of the

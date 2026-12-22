@@ -575,7 +575,7 @@ impl LocalWorker {
                     "ratelimits",
                     json!({"name": name, "namespace_id": namespace_id, "simple": simple}),
                 ),
-                Binding::MtlsCertificate { certificate_id } => listed(
+                Binding::MtlsCertificate { certificate_id, .. } => listed(
                     &mut optional,
                     "mtls_certificates",
                     json!({"binding": name, "certificate_id": certificate_id}),

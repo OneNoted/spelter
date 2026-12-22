@@ -1014,6 +1014,15 @@ impl Account {
             req.headers["authorization"].to_str().unwrap(),
             "Bearer test-credential"
         );
+        if method == "DELETE"
+            && let Some(id) = path.strip_prefix("mtls_certificates/")
+            && self
+                .scripts
+                .values()
+                .any(|s| s.metadata.to_string().contains(id))
+        {
+            return fail(400, 1476);
+        }
         let failing = self.fail_once.as_deref();
         if failing.is_some_and(|failing| format!("{method} {path}").starts_with(failing)) {
             self.fail_once = None;
