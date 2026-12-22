@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use spelter::prelude::*;
 use spelter_cloudflare::browser::{self, Page, Screenshot};
-use spelter_cloudflare::durable::{self, Objects, On, State};
+use spelter_cloudflare::durable::{self, Message, Objects, On, State, WebSocket};
 use spelter_cloudflare::images::{self, Draw, Format, Image, Output, Resize, Turn};
 use spelter_cloudflare::loader::{self, Code};
 use spelter_cloudflare::media;
@@ -24,7 +24,10 @@ spelter::declare! {
     pub Files: r2::Bucket = r2::Bucket::new("Files");
     pub Rows: d1::Database = d1::Database::new("Rows");
     pub Letters: queues::Queue<Letter> = queues::Queue::new("Letters");
-    pub Echo: Worker<()> = Worker::new("Echo").handler(echo).hosts::<Fault>().tailed_by::<Watch>();
+    pub Echo: Worker<()> = Worker::new("Echo").handler(echo)
+        .hosts::<Fault>()
+        .hosts::<Room>()
+        .tailed_by::<Watch>();
     pub Heard: kv::Namespace = kv::Namespace::new("Heard");
     pub Watch: Worker<WatchDeps> = Worker::new("Watch").handler(watch);
     pub Calls: Worker<CallsDeps> = Worker::new("Calls")
@@ -69,6 +72,100 @@ impl durable::Object for Fault {
     #[call]
     pub async fn alive(&self, _: &()) -> Result<String> {
         Ok("alive".into())
+    }
+}
+
+fn join(state: &State, request: &Request) -> Result<Response> {
+    let pair = worker::WebSocketPair::new()?;
+    state.accept_web_socket(&pair.server);
+    let name = request.path().rsplit('/').next().unwrap_or_default();
+    pair.server.serialize_attachment(name)?;
+    let mut response = Response::new(StatusCode::SWITCHING_PROTOCOLS, "");
+    response.extensions_mut().insert(pair.client);
+    Ok(response)
+}
+
+/// Tells everyone in it what each says, and who left.
+pub struct Room {
+    state: State,
+    heard: std::cell::Cell<u32>,
+}
+
+#[derive(Deserialize)]
+struct Count {
+    n: u32,
+}
+
+impl Room {
+    fn tell(&self, line: &str) {
+        for socket in self.state.get_websockets() {
+            let _ = socket.send_with_str(line);
+        }
+    }
+
+    fn starts(&self) -> Result<u32> {
+        let starts = "SELECT COUNT(*) AS n FROM starts";
+        let count: Count = self.state.storage().sql().exec(starts, None)?.one()?;
+        Ok(count.n)
+    }
+}
+
+impl durable::Object for Room {
+    const CLASS: &'static str = "Room";
+    type Given = ();
+
+    async fn start(state: State, _: &()) -> Result<Self> {
+        let sql = state.storage().sql();
+        sql.exec("CREATE TABLE IF NOT EXISTS starts (at INTEGER)", None)?;
+        sql.exec("INSERT INTO starts VALUES (1)", None)?;
+        let heard = std::cell::Cell::new(0);
+        Ok(Room { state, heard })
+    }
+
+    async fn fetch(&self, _: &(), request: Request) -> Result<Response> {
+        if request.path().ends_with("/here") {
+            let here = self.state.get_websockets().len();
+            return Ok(Response::ok(here.to_string()));
+        }
+        join(&self.state, &request)
+    }
+
+    async fn websocket_message(&self, _: &(), socket: WebSocket, message: Message) -> Result<()> {
+        self.heard.set(self.heard.get() + 1);
+        let name: Option<String> = socket.deserialize_attachment()?;
+        let name = name.unwrap_or_default();
+        match message {
+            Message::Binary(mut bytes) => {
+                bytes.reverse();
+                socket.send_with_bytes(bytes)?;
+            }
+            Message::String(text) if text == "leave" => socket.close(Some(4002), Some("bye"))?,
+            Message::String(text) => {
+                let (heard, starts) = (self.heard.get(), self.starts()?);
+                self.tell(&format!("{name}: {text} (heard {heard}, starts {starts})"));
+            }
+        }
+        Ok(())
+    }
+
+    async fn websocket_close(
+        &self,
+        _: &(),
+        socket: WebSocket,
+        code: usize,
+        reason: String,
+        clean: bool,
+    ) -> Result<()> {
+        let name: Option<String> = socket.deserialize_attachment()?;
+        let name = name.unwrap_or_default();
+        // A code that says there was none cannot be sent.
+        // https://www.rfc-editor.org/rfc/rfc6455#section-7.4.1
+        match code {
+            1005 | 1006 => socket.close(None, None::<&str>)?,
+            code => socket.close(Some(code as u16), Some(&reason))?,
+        }
+        self.tell(&format!("{name} left ({code} {reason:?} {clean})"));
+        Ok(())
     }
 }
 
@@ -123,6 +220,7 @@ pub struct CallsDeps {
     pub letters: queues::Send<Letters>,
     pub echo: Service<Echo>,
     pub faults: Objects<Fault, On<Echo>>,
+    pub rooms: Objects<Room, On<Echo>>,
     pub images: images::Edit,
     pub loader: loader::Load,
     pub media: media::Convert,
@@ -841,6 +939,10 @@ async fn calls(deps: &CallsDeps, request: Request) -> Result<Response> {
         "/panic/fetch" => {
             let fetched = fault()?.fetch(Request::get("/")).await;
             return Ok(Response::ok(format!("{:?}", fetched.map(|r| r.status()))));
+        }
+        path if path.starts_with("/room/") => {
+            let room = path.split('/').nth(2).unwrap_or_default();
+            return deps.rooms.named(room)?.fetch(request).await;
         }
         "/panic/alive" => return Ok(Response::ok(fault()?.alive().await?)),
         "/images" => return Ok(Response::ok(draw(deps).await?)),

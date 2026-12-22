@@ -18,6 +18,7 @@ fn memory() -> CallsDeps {
         letters: queues::Send::memory(),
         echo: Service::answering(|request| echo(&(), request)),
         faults: durable::Objects::answering(|_, _| async { Ok(Response::ok("")) }),
+        rooms: durable::Objects::answering(|_, _| async { Ok(Response::ok("")) }),
         loader: loader::Load::answering(|_, _| async { Ok(Response::ok("")) }),
         media: media::Convert::answering(|_, _| unreachable!()),
         images: images::Edit::answering(|_| unreachable!(), |_, _| unreachable!()),
@@ -162,6 +163,146 @@ fn a_panic_comes_back_as_an_error_and_its_object_starts_again() {
     let (status, _) = text("/panic/handler");
     assert!(status.starts_with("http/1.1 500"), "{status}");
     assert_eq!(text("/panic/alive").1, "alive");
+}
+
+/// The client's side of a WebSocket, as [RFC 6455](https://www.rfc-editor.org/rfc/rfc6455#section-5.2)
+/// frames it, for messages under 126 bytes.
+struct Client(TcpStream);
+
+#[derive(Debug, PartialEq)]
+enum Got {
+    Text(String),
+    Binary(Vec<u8>),
+    Close(Option<u16>, String),
+    /// The connection ended without a close.
+    End,
+    Nothing,
+}
+
+const TEXT: u8 = 1;
+const BINARY: u8 = 2;
+const CLOSE: u8 = 8;
+
+impl Client {
+    fn open(path: &str) -> Client {
+        let url = std::env::var("SPELTER_URL").unwrap();
+        let address = url.strip_prefix("http://").unwrap().trim_end_matches('/');
+        let mut stream = TcpStream::connect(address).unwrap();
+        (stream.set_read_timeout(Some(Duration::from_secs(4)))).unwrap();
+        write!(
+            stream,
+            "GET {path} HTTP/1.1\r\nHost: {address}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        )
+        .unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            stream.read_exact(&mut byte).unwrap();
+            head.push(byte[0]);
+        }
+        let head = String::from_utf8(head).unwrap();
+        assert!(head.starts_with("HTTP/1.1 101"), "{path}: {head}");
+        Client(stream)
+    }
+
+    fn send(&mut self, kind: u8, payload: &[u8]) {
+        assert!(payload.len() < 126);
+        let no_mask = [0; 4];
+        let mut frame = vec![0x80 | kind, 0x80 | payload.len() as u8];
+        frame.extend(no_mask);
+        frame.extend(payload);
+        self.0.write_all(&frame).unwrap();
+    }
+
+    fn close(&mut self, code: u16, reason: &str) {
+        self.send(CLOSE, &[&code.to_be_bytes(), reason.as_bytes()].concat());
+    }
+
+    fn next(&mut self) -> Got {
+        let mut head = [0; 2];
+        if let Err(error) = self.0.read_exact(&mut head) {
+            return match error.kind() {
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => Got::Nothing,
+                _ => Got::End,
+            };
+        }
+        assert!(head[1] < 126, "a message of 126 bytes or more");
+        let mut payload = vec![0; head[1].into()];
+        self.0.read_exact(&mut payload).unwrap();
+        let text = |bytes: &[u8]| String::from_utf8(bytes.to_vec()).unwrap();
+        match head[0] & 0x0f {
+            TEXT => Got::Text(text(&payload)),
+            BINARY => Got::Binary(payload),
+            CLOSE => match payload.split_first_chunk() {
+                Some((code, reason)) => Got::Close(Some(u16::from_be_bytes(*code)), text(reason)),
+                None => Got::Close(None, String::new()),
+            },
+            other => panic!("a frame of kind {other}"),
+        }
+    }
+}
+
+fn agree(all: Vec<(&str, Got, Got)>) {
+    let wrong: Vec<String> = (all.into_iter())
+        .inspect(|(what, got, _)| println!("{what}: {got:?}"))
+        .filter(|(_, got, expected)| got != expected)
+        .map(|(what, got, expected)| format!("{what}: {got:?}, expected {expected:?}"))
+        .collect();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+fn said(line: &str) -> Got {
+    Got::Text(line.to_owned())
+}
+
+#[test]
+#[ignore = "scripts/check edge runs it inside local Wrangler"]
+fn two_clients_talk_through_an_object_that_hibernates_and_each_side_closes() {
+    let mut ada = Client::open("/room/one/ada");
+    let mut bob = Client::open("/room/one/bob");
+    let mut all = Vec::new();
+    ada.send(TEXT, b"hi");
+    let hi = || said("ada: hi (heard 1, starts 1)");
+    all.push(("ada hears herself", ada.next(), hi()));
+    all.push(("bob hears ada", bob.next(), hi()));
+    bob.send(BINARY, &[0, 1, 255]);
+    all.push(("bytes come back", bob.next(), Got::Binary(vec![255, 1, 0])));
+
+    // Local workerd puts an object to sleep after ten seconds without an event.
+    // https://github.com/cloudflare/workerd/blob/main/src/workerd/server/server/actor.rs
+    std::thread::sleep(Duration::from_secs(12));
+    bob.send(TEXT, b"back");
+    let back = || said("bob: back (heard 1, starts 2)");
+    all.push(("ada hears bob after the sleep", ada.next(), back()));
+    all.push(("bob hears himself after it", bob.next(), back()));
+
+    ada.close(4001, "done");
+    let done = Got::Close(Some(4001), "done".to_owned());
+    all.push(("ada's close is answered", ada.next(), done));
+    let left = said(r#"ada left (4001 "done" true)"#);
+    all.push(("bob hears that ada left", bob.next(), left));
+
+    let mut eve = Client::open("/room/one/eve");
+    eve.send(CLOSE, &[]);
+    all.push((
+        "eve's close without a code is answered",
+        eve.next(),
+        Got::Close(None, String::new()),
+    ));
+    all.push((
+        "bob hears that eve left",
+        bob.next(),
+        said(r#"eve left (1005 "" true)"#),
+    ));
+
+    bob.send(TEXT, b"leave");
+    let bye = Got::Close(Some(4002), "bye".to_owned());
+    all.push(("the object closes bob", bob.next(), bye));
+    bob.close(4002, "bye");
+    std::thread::sleep(Duration::from_millis(500));
+    let here = String::from_utf8(answer("/room/one/here", Duration::from_secs(30)).1).unwrap();
+    all.push(("nobody is left", Got::Text(here), said("0")));
+    agree(all);
 }
 
 #[test]

@@ -5304,6 +5304,7 @@ dependencies = [
  "spelter",
  "spelter-cloudflare",
  "tokio",
+ "worker",
 ]
 
 [[package]]
