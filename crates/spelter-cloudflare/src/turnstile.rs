@@ -85,6 +85,13 @@ impl crate::remote::plain::Plain for Widget {
     const PUT: bool = true;
     const ONE_ONLY: &'static [&'static str] = &["secret"];
 
+    fn absent() -> serde_json::Map<String, serde_json::Value> {
+        serde_json::Map::from_iter([
+            ("clearance_level".to_owned(), "no_clearance".into()),
+            ("region".to_owned(), "world".into()),
+        ])
+    }
+
     fn local(record: &mut serde_json::Value) {
         record["sitekey"] = "1x00000000000000000000AA".into();
         record["secret"] = "1x0000000000000000000000000000000AA".into();

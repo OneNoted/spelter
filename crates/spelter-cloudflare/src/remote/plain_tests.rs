@@ -611,3 +611,59 @@ async fn adopting_an_object_whose_fixed_fields_differ_is_refused() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn unsetting_a_field_sends_what_cloudflare_gives_it() {
+    use crate::turnstile::{Clearance, Mode, Widget};
+    let (server, account) = simulator::account().await;
+    let state = MemoryState::new();
+    let app = |clearance: Option<Clearance>| {
+        Stack::new("web")
+            .state_key(spelter::Secret::new([7; 32]))
+            .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+            .state(state.clone())
+            .program(move |cx| async move {
+                let widget =
+                    Widget::new("Signup", vec!["app.example.com".to_owned()], Mode::Managed);
+                cx.add(match clearance {
+                    Some(clearance) => widget.clearance_level(clearance),
+                    None => widget,
+                });
+                Ok(())
+            })
+    };
+    let options = Options::stage("prod");
+    let clearance = || objects::<Widget>(&account)[0]["clearance_level"].clone();
+    app(Some(Clearance::Managed))
+        .deploy(&options)
+        .await
+        .unwrap();
+    assert_eq!(clearance(), "managed");
+    let plan = app(None).plan(&options).await.unwrap();
+    assert_eq!(plan.change("Signup").unwrap().action, Action::Update);
+    app(None).deploy(&options).await.unwrap();
+    assert_eq!(clearance(), "no_clearance");
+    assert_eq!(
+        app(None)
+            .plan(&options)
+            .await
+            .unwrap()
+            .change("Signup")
+            .unwrap()
+            .action,
+        Action::Noop
+    );
+
+    account
+        .lock()
+        .unwrap()
+        .plain
+        .get_mut("challenges/widgets")
+        .unwrap()[0]["clearance_level"] = "interactive".into();
+    let forced = Options {
+        force: true,
+        ..options.clone()
+    };
+    app(None).deploy(&forced).await.unwrap();
+    assert_eq!(clearance(), "no_clearance");
+}
