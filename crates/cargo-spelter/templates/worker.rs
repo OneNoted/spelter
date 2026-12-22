@@ -14,7 +14,7 @@ async fn hello(_deps: &SiteDeps, _: Request) -> Result<Response> {
 
 pub async fn stack(cx: Scope) -> Result<Outputs> {
     let site = cx.add(Site);
-    Ok(outputs! { worker: site.name })
+    Ok(outputs! { worker: site.name, url: site.url })
 }
 
 #[cfg(test)]

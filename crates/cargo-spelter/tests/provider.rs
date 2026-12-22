@@ -76,6 +76,21 @@ fn new_projects_are_formatted_and_locked_after_name_substitution() {
             String::from_utf8_lossy(&output.stderr)
         );
         let path = dir.path().join(package);
+        if kind == "worker" {
+            let printed = String::from_utf8_lossy(&output.stdout);
+            let steps = "  cd hello-world
+  cargo spelter dev      # serves http://localhost:8787
+  wrangler login         # or set CLOUDFLARE_API_TOKEN, and CLOUDFLARE_ACCOUNT_ID when it reaches several accounts
+  cargo spelter deploy   # prints the url once the Worker in src/lib.rs has .public()
+  cargo spelter destroy
+";
+            assert!(printed.ends_with(steps), "{printed}");
+            let site = std::fs::read_to_string(path.join("src/lib.rs")).unwrap();
+            assert!(
+                site.contains("outputs! { worker: site.name, url: site.url }"),
+                "{site}"
+            );
+        }
         let workspace: toml::Table = include_str!("../../../Cargo.toml").parse().unwrap();
         let rust = workspace["workspace"]["package"]["rust-version"]
             .as_str()

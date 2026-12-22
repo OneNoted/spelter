@@ -124,7 +124,10 @@ pub fn new(template: Template) -> io::Result<ExitCode> {
     fs::write(root.join("rust-toolchain.toml"), toolchain)?;
     let commands = if let Template::Worker { ai, .. } = template {
         new_worker(root, &package, &sdk, ai)?;
-        "cargo spelter permissions --json\n  cargo spelter dev"
+        "cargo spelter dev      # serves http://localhost:8787
+  wrangler login         # or set CLOUDFLARE_API_TOKEN, and CLOUDFLARE_ACCOUNT_ID when it reaches several accounts
+  cargo spelter deploy   # prints the url once the Worker in src/lib.rs has .public()
+  cargo spelter destroy"
     } else if matches!(template, Template::Kubernetes(_)) {
         new_kubernetes(
             root,
