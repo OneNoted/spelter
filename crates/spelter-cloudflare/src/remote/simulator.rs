@@ -177,6 +177,8 @@ struct Service {
     emptied: &'static [&'static str],
     /// Read back sorted when written.
     sorted: &'static [&'static str],
+    /// Anything under a parent that does not exist.
+    orphaned: (u16, u64),
 }
 
 const SERVICES: &[Service] = &[
@@ -199,6 +201,7 @@ const SERVICES: &[Service] = &[
         one_per_account: true,
         emptied: &[],
         sorted: &[],
+        orphaned: (404, 1001),
     },
     Service {
         path: "secrets_store/stores/{store_id}/secrets",
@@ -219,6 +222,7 @@ const SERVICES: &[Service] = &[
         one_per_account: false,
         emptied: &["comment"],
         sorted: &["scopes"],
+        orphaned: (404, 1001),
     },
     Service {
         path: "challenges/widgets",
@@ -239,6 +243,7 @@ const SERVICES: &[Service] = &[
         one_per_account: false,
         emptied: &[],
         sorted: &[],
+        orphaned: (404, 1001),
     },
     Service {
         path: "mtls_certificates",
@@ -259,6 +264,7 @@ const SERVICES: &[Service] = &[
         one_per_account: false,
         emptied: &[],
         sorted: &[],
+        orphaned: (404, 1001),
     },
 ];
 
@@ -476,6 +482,26 @@ impl Account {
                 Some((hole.to_owned(), json!(value)))
             })
             .collect();
+        let orphan = service
+            .path
+            .split('/')
+            .zip(collection.split('/'))
+            .enumerate()
+            .find_map(|(at, (hole, value))| {
+                hole.starts_with('{').then(|| {
+                    let parent = collection.split('/').take(at).collect::<Vec<_>>().join("/");
+                    let key = SERVICES
+                        .iter()
+                        .find(|s| s.path == parent)
+                        .map_or("id", |s| s.id);
+                    let items = self.plain.get(&parent).into_iter().flatten();
+                    !items.into_iter().any(|item| item[key] == value)
+                })
+            });
+        if orphan == Some(true) {
+            let (status, code) = service.orphaned;
+            return Some(fail(status, code));
+        }
         let id = (method == "POST").then(|| self.id(32));
         let lose = method == "POST" && std::mem::take(&mut self.lose_next_create);
         let deletion = (method == "DELETE")
@@ -640,8 +666,12 @@ impl Account {
         })
     }
 
-    /// One made by hand in a Secrets Store.
+    /// One made by hand in a Secrets Store, which is made if missing.
     pub fn keep_secret(&mut self, store: &str, name: &str) {
+        let stores = self.plain.entry("secrets_store/stores".to_owned()).or_default();
+        if !stores.iter().any(|made| made["id"] == store) {
+            stores.push(json!({"id": store, "name": "default_secrets_store"}));
+        }
         let id = self.id(32);
         let secret = json!({"id": id, "name": name, "store_id": store, "status": "active", "scopes": ["workers"]});
         let secrets = format!("secrets_store/stores/{store}/secrets");

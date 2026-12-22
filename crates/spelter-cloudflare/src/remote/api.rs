@@ -334,19 +334,30 @@ impl Api {
         Ok(Ok(interpret(&path, status, envelope)?.0))
     }
 
-    pub(super) async fn found(
-        &self,
-        path: &str,
-        missing: Option<(u16, u64)>,
-    ) -> Result<Option<Value>> {
+    pub(super) async fn found(&self, path: &str, missing: &[(u16, u64)]) -> Result<Option<Value>> {
         let (status, envelope) = self
             .answer(self.request(Method::GET, path).build()?)
             .await?;
         let code = envelope["errors"][0]["code"].as_u64().unwrap_or_default();
-        if status == StatusCode::NOT_FOUND || missing == Some((status.as_u16(), code)) {
+        if status == StatusCode::NOT_FOUND || missing.contains(&(status.as_u16(), code)) {
             return Ok(None);
         }
         Ok(Some(interpret(path, status, envelope)?.0))
+    }
+
+    pub(super) async fn listing_unless(
+        &self,
+        request: RequestBuilder,
+        gone: &[(u16, u64)],
+    ) -> Result<Option<(Value, Value)>> {
+        let request = request.build()?;
+        let path = request.url().path().to_owned();
+        let (status, envelope) = self.answer(request).await?;
+        let code = envelope["errors"][0]["code"].as_u64().unwrap_or_default();
+        if gone.contains(&(status.as_u16(), code)) {
+            return Ok(None);
+        }
+        interpret(&path, status, envelope).map(Some)
     }
 
     async fn answer(&self, request: reqwest::Request) -> Result<(StatusCode, Value)> {

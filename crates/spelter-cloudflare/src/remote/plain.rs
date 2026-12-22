@@ -28,6 +28,7 @@ pub(crate) trait Plain: Resource<Props: Serialize> {
     const MISSING: Option<(u16, u64)> = None;
     const ONE_PER_ACCOUNT: bool = false;
     const SETS: &'static [&'static str] = &[];
+    const PARENT_GONE: Option<(u16, u64)> = None;
 
     fn absent() -> Map<String, Value> {
         Map::new()
@@ -188,7 +189,8 @@ fn shown(value: &Value) -> String {
 }
 
 async fn read_one<R: Plain>(api: &Api, at: &Place, id: &str) -> Result<Option<Value>> {
-    let read = api.found(&at.one(id), R::MISSING).await;
+    let missing: Vec<(u16, u64)> = R::MISSING.into_iter().chain(R::PARENT_GONE).collect();
+    let read = api.found(&at.one(id), &missing).await;
     read.map_err(|error| match error.kind() {
         spelter::ErrorKind::NotReady => error,
         _ => Error::conflict(format!(
@@ -199,17 +201,23 @@ async fn read_one<R: Plain>(api: &Api, at: &Place, id: &str) -> Result<Option<Va
 }
 
 async fn records<R: Plain>(api: &Api, at: &Place) -> Result<Vec<Value>> {
-    listed(api, &at.path, R::ID).await
+    listed(api, &at.path, R::ID, R::PARENT_GONE.as_slice()).await
 }
 
-async fn listed(api: &Api, path: &str, id: &str) -> Result<Vec<Value>> {
+async fn listed(api: &Api, path: &str, id: &str, gone: &[(u16, u64)]) -> Result<Vec<Value>> {
     const PER_PAGE: usize = 100;
     let mut all: Vec<Value> = Vec::new();
     for page in 1usize.. {
         let request = api
             .request(Method::GET, path)
             .query(&[("page", page), ("per_page", PER_PAGE)]);
-        let (items, info): (Vec<Value>, Value) = api.send_listing(request).await?;
+        let (items, info): (Vec<Value>, Value) = match gone {
+            [] => api.send_listing(request).await?,
+            gone => match api.listing_unless(request, gone).await? {
+                Some((items, info)) => (serde_json::from_value(items)?, info),
+                None => return Ok(Vec::new()),
+            },
+        };
         if items.is_empty() {
             break;
         }
@@ -456,7 +464,8 @@ pub(crate) async fn contents<R: Plain>(
         return Ok(contents);
     };
     let (at, id) = (place::<R>(account, &json(found))?, id::<R>(found));
-    for item in listed(api, &format!("{}/{below}", at.one(&id)), "id").await? {
+    let below = format!("{}/{below}", at.one(&id));
+    for item in listed(api, &below, "id", R::MISSING.as_slice()).await? {
         let name = item["name"].as_str().unwrap_or_default();
         contents.waits.push(spelter::Inside {
             kind: Some(noun.to_owned()),

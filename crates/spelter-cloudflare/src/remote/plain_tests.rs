@@ -17,6 +17,25 @@ fn collection<K: Plain>() -> String {
     super::plain::fill(K::PATH, &parents.into()).unwrap()
 }
 
+/// With [`STORE`] made, as every parent a kind's path names.
+async fn with_parents<K: Plain>() -> (wiremock::MockServer, Shared) {
+    let (server, account) = simulator::account().await;
+    let parents: Vec<String> = super::plain::holes_in(K::PATH)
+        .map(|hole| K::PATH[..K::PATH.find(&format!("/{{{hole}}}")).unwrap()].to_owned())
+        .collect();
+    for parent in parents {
+        let made = serde_json::json!({"id": STORE, "name": "default_secrets_store"});
+        account
+            .lock()
+            .unwrap()
+            .plain
+            .entry(parent)
+            .or_default()
+            .push(made);
+    }
+    (server, account)
+}
+
 fn objects<K: Plain>(account: &Shared) -> Vec<Value> {
     let account = account.lock().unwrap();
     account
@@ -40,7 +59,7 @@ pub(super) async fn lifecycle<K, D>(
     K: Plain,
     D: Declare<Resource = K> + Send + Sync + 'static,
 {
-    let (server, account) = simulator::account().await;
+    let (server, account) = with_parents::<K>().await;
     let state = MemoryState::new();
     let app = |declare: fn() -> D| {
         Stack::new("web")
@@ -870,7 +889,7 @@ async fn a_managed_secret() {
 async fn a_managed_secrets_new_value_is_sent_alone_and_waited_on() {
     use crate::secrets_store::ManagedSecret;
     use spelter::testing::{Canary, SECRET_CANARY};
-    let (server, account) = simulator::account().await;
+    let (server, account) = with_parents::<crate::secrets_store::ManagedSecret>().await;
     let state = MemoryState::new();
     let app = |canary: bool, comment: &'static str| {
         Stack::new("web")
@@ -946,7 +965,7 @@ async fn a_managed_secrets_new_value_is_sent_alone_and_waited_on() {
 async fn a_managed_secret_whose_name_is_taken_in_its_store_is_found_not_made_twice() {
     use crate::secrets_store::ManagedSecret;
     use spelter::testing::Canary;
-    let (server, account) = simulator::account().await;
+    let (server, account) = with_parents::<crate::secrets_store::ManagedSecret>().await;
     account.lock().unwrap().keep_secret(STORE, "KEY");
     let app = Stack::new("web")
         .state_key(spelter::Secret::new([7; 32]))
@@ -1207,7 +1226,7 @@ async fn a_parent_id_that_is_not_one_is_refused_before_any_request() {
 async fn a_managed_secret_taken_over_without_a_record_is_given_the_declared_value() {
     use crate::secrets_store::ManagedSecret;
     use spelter::testing::{Canary, SECRET_CANARY};
-    let (server, account) = simulator::account().await;
+    let (server, account) = with_parents::<crate::secrets_store::ManagedSecret>().await;
     let state = MemoryState::new();
     let app = |canary: bool, name: Option<&'static str>| {
         Stack::new("web")
@@ -1262,7 +1281,7 @@ async fn a_managed_secret_taken_over_without_a_record_is_given_the_declared_valu
 async fn a_comment_left_out_is_cleared_and_an_empty_one_is_no_drift() {
     use crate::secrets_store::ManagedSecret;
     use spelter::testing::Canary;
-    let (server, account) = simulator::account().await;
+    let (server, account) = with_parents::<crate::secrets_store::ManagedSecret>().await;
     let state = MemoryState::new();
     let app = |comment: Option<&'static str>| {
         Stack::new("web")
@@ -1310,7 +1329,7 @@ async fn a_comment_left_out_is_cleared_and_an_empty_one_is_no_drift() {
 async fn scopes_are_a_set_sent_sorted_and_compared_in_any_order() {
     use crate::secrets_store::{ManagedSecret, SecretScope};
     use spelter::testing::Canary;
-    let (server, account) = simulator::account().await;
+    let (server, account) = with_parents::<crate::secrets_store::ManagedSecret>().await;
     let state = MemoryState::new();
     let app = |comment: &'static str| {
         Stack::new("web")
@@ -1340,4 +1359,46 @@ async fn scopes_are_a_set_sent_sorted_and_compared_in_any_order() {
     assert!(!plan.contains("scopes is"), "{plan}");
     app("second").deploy(&options).await.unwrap();
     assert_eq!(scopes(), serde_json::json!(["workers", "ai_gateway"]));
+}
+
+#[tokio::test]
+async fn a_secret_whose_store_was_made_again_is_gone_and_made_in_the_new_store() {
+    use crate::secrets_store::{ManagedSecret, Store};
+    use spelter::testing::Canary;
+    let (server, account) = with_parents::<ManagedSecret>().await;
+    let state = MemoryState::new();
+    let app = || {
+        Stack::new("web")
+            .state_key(spelter::Secret::new([7; 32]))
+            .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+            .state(state.clone())
+            .program(|cx| async move {
+                let keys = cx.lookup(Store::new("Keys").name("default_secrets_store"));
+                cx.add(ManagedSecret::new("Key", keys.id.clone(), Canary));
+                Ok(())
+            })
+    };
+    let options = Options::stage("prod");
+    app().deploy(&options).await.unwrap();
+    assert_eq!(objects::<ManagedSecret>(&account).len(), 1);
+
+    let again = "0000000000000000000000000000beef";
+    {
+        let mut account = account.lock().unwrap();
+        account.plain.clear();
+        let store = serde_json::json!({"id": again, "name": "default_secrets_store"});
+        account
+            .plain
+            .insert("secrets_store/stores".to_owned(), vec![store]);
+    }
+    let plan = app().plan(&options).await.unwrap();
+    assert!(plan.change("Key").is_some(), "{}", plan.render(false));
+    app().deploy(&options).await.unwrap();
+    let secrets = format!("secrets_store/stores/{again}/secrets");
+    assert_eq!(account.lock().unwrap().plain[&secrets].len(), 1);
+    app().destroy(&options).await.unwrap();
+    assert!(account.lock().unwrap().plain[&secrets].is_empty());
+    app().deploy(&options).await.unwrap();
+    account.lock().unwrap().plain.clear();
+    app().destroy(&options).await.unwrap();
 }

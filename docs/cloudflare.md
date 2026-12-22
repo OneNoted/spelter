@@ -389,7 +389,8 @@ A Secrets Store secret is either kept by the program or looked up.
   program declares, never in a plan or state. A new value updates it in
   place, and so does adopting one made by hand. Its name is generated per stage unless fixed by hand, and is
   unique in its store. It is readable by Workers unless `scopes` says
-  otherwise. Each create or update waits, for up to about ten seconds, for
+  otherwise. When its store is gone, so is the secret: a store deleted and
+  made again by its owner gets the secret anew. Each create or update waits, for up to about ten seconds, for
   Cloudflare to report it active.
 - A `secrets_store::Secret` made outside Spelter is declared with
   `cx.lookup`.
