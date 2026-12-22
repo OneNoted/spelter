@@ -490,14 +490,30 @@ fn interpret(
         return Ok((result, info));
     }
     let code = envelope["errors"][0]["code"].as_u64().unwrap_or_default();
-    let refused = format!("Cloudflare refused {path} ({status}, code {code})");
-    let message = match (code, by) {
-        (10042, _) => "R2 is not enabled for this Cloudflare account. Enable R2 in the Cloudflare dashboard, then run this again".to_owned(),
-        (10000 | 7028, Signer::Wrangler) if status == StatusCode::FORBIDDEN => format!(
-            "{refused}: the Wrangler login does not cover this. Set CLOUDFLARE_API_TOKEN to an API token with the permission it needs"
-        ),
-        (10000 | 7028, Signer::Token(variable)) if status == StatusCode::FORBIDDEN => {
-            format!("{refused}: the API token in {variable} lacks the permission it needs")
+    let account = (path
+        .split('/')
+        .skip_while(|part| *part != "accounts")
+        .nth(1))
+    .filter(|id| super::validate_id(id).is_ok());
+    let [fix, alone] = match by {
+        Signer::Wrangler => [
+            "set CLOUDFLARE_API_TOKEN to an API token with the permission",
+            "Set CLOUDFLARE_API_TOKEN to an API token with the permission",
+        ],
+        Signer::Token(_) => [
+            "give the token the permission",
+            "Give the token the permission",
+        ],
+    };
+    let message = match code {
+        10042 => "R2 is not enabled for this Cloudflare account. Enable R2 in the Cloudflare dashboard, then run this again".to_owned(),
+        10000 | 7028 if status == StatusCode::FORBIDDEN => {
+            let who = by.who();
+            let refused = format!("Cloudflare refused {path} ({status}, code {code}): {who} may lack the permission");
+            match account {
+                Some(id) => format!("{refused}, or may not reach the account {id}. Check the account, or {fix}"),
+                None => format!("{refused}. {alone}"),
+            }
         }
         _ => format!("Cloudflare {path} returned {status} (code {code})"),
     };
@@ -557,12 +573,9 @@ fn a_write_to_anything_under_a_cached_list_evicts_the_list() {
 }
 
 #[tokio::test]
-async fn a_refusal_under_the_wrangler_login_says_an_api_token_is_needed() {
+async fn a_refusal_says_the_sign_in_may_lack_the_permission_or_not_reach_the_account() {
     let server = wiremock::MockServer::start().await;
-    for (code, prefix) in [
-        (10000, "/accounts/a/ai-gateway"),
-        (7028, "/accounts/a/rules"),
-    ] {
+    for (code, prefix) in [(10000, "/accounts/a"), (7028, "/user")] {
         wiremock::Mock::given(wiremock::matchers::path_regex(format!("^{prefix}")))
             .respond_with(
                 wiremock::ResponseTemplate::new(403).set_body_json(
@@ -580,17 +593,27 @@ async fn a_refusal_under_the_wrangler_login_says_an_api_token_is_needed() {
         let api = Api::signed(server.uri(), signed).unwrap();
         api.get::<Value>(path).await.unwrap_err().to_string()
     };
-    assert_eq!(
-        refused("/accounts/a/ai-gateway/gateways", Signer::Wrangler).await,
-        "Cloudflare refused /accounts/a/ai-gateway/gateways (403 Forbidden, code 10000): the Wrangler login does not cover this. Set CLOUDFLARE_API_TOKEN to an API token with the permission it needs"
-    );
+    let a = "a".repeat(32);
     assert_eq!(
         refused(
-            "/accounts/a/rules/lists",
-            Signer::Token("SITE_TOKEN".into())
+            &format!("/accounts/{a}/ai-gateway/gateways"),
+            Signer::Wrangler
         )
         .await,
-        "Cloudflare refused /accounts/a/rules/lists (403 Forbidden, code 7028): the API token in SITE_TOKEN lacks the permission it needs"
+        format!(
+            "Cloudflare refused /accounts/{a}/ai-gateway/gateways (403 Forbidden, code 10000): the Wrangler login may lack the permission, or may not reach the account {a}. Check the account, or set CLOUDFLARE_API_TOKEN to an API token with the permission"
+        )
+    );
+    let token = Signer::Token("SITE_TOKEN".into());
+    assert_eq!(
+        refused(&format!("/accounts/{a}/rules/lists"), token.clone()).await,
+        format!(
+            "Cloudflare refused /accounts/{a}/rules/lists (403 Forbidden, code 10000): the API token in SITE_TOKEN may lack the permission, or may not reach the account {a}. Check the account, or give the token the permission"
+        )
+    );
+    assert_eq!(
+        refused("/user/tokens", token).await,
+        "Cloudflare refused /user/tokens (403 Forbidden, code 7028): the API token in SITE_TOKEN may lack the permission. Give the token the permission"
     );
 }
 
@@ -671,7 +694,7 @@ async fn several_accounts_or_none_are_refused_with_how_to_choose() {
                 .set_body_json(serde_json::json!({"success": false, "errors": [{"code": 10000}]})),
             token,
             format!(
-                "the Cloudflare account is not set, and the accounts the API token in CLOUDFLARE_API_TOKEN reaches could not be listed (Cloudflare refused /accounts (403 Forbidden, code 10000): the API token in CLOUDFLARE_API_TOKEN lacks the permission it needs). {set}"
+                "the Cloudflare account is not set, and the accounts the API token in CLOUDFLARE_API_TOKEN reaches could not be listed (Cloudflare refused /accounts (403 Forbidden, code 10000): the API token in CLOUDFLARE_API_TOKEN may lack the permission. Give the token the permission). {set}"
             ),
         ),
     ];

@@ -104,7 +104,7 @@ fn ask(command: &mut Command, within: Duration) -> std::io::Result<Option<Output
 }
 
 impl Signer {
-    fn who(&self) -> String {
+    pub(crate) fn who(&self) -> String {
         match self {
             Signer::Token(variable) => format!("the API token in {variable}"),
             Signer::Wrangler => "the Wrangler login".to_owned(),

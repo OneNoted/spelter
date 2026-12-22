@@ -599,8 +599,9 @@ or 403 with code 10000, Spelter asks once more and tries that call again.
 Spelter keeps the token only in memory. A token in the
 environment always wins, and `Cloudflare::with_token_env` never uses the
 login. A Wrangler login does not cover every product: a call Cloudflare
-refuses under it with 403 says so, and that an API token with the
-permission is needed. The provider, a `Website` and its D1 state share this
+refuses with 403 says that the sign-in may lack the permission, or may not
+reach the account the call names, and that an API token with the
+permission is the way on. The provider, a `Website` and its D1 state share this
 sign-in. The GitHub publisher reads only `CLOUDFLARE_API_TOKEN`, and the
 state Worker is deployed with Wrangler's own sign-in. Pass each permission
 with `--scope` to `cargo spelter auth login cloudflare`. Spelter refuses an empty list
