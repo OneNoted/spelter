@@ -397,7 +397,8 @@ Some of what an account keeps is configuration with no binding:
   A deleted tunnel, which Cloudflare still reads with `deleted_at` set,
   counts as gone. Its `Ingress` is put whole, ends with a rule for any
   request no other matches, and when removed is put back to that rule
-  alone. A published hostname also needs a CNAME to the tunnel in a zone
+  alone. Routes someone else put on a tunnel are taken only with
+  `--adopt`. A published hostname also needs a CNAME to the tunnel in a zone
   on the same account, which Spelter does not declare. In local
   development a tunnel is a stand-in whose token `cloudflared` cannot run
   with.

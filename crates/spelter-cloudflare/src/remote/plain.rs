@@ -157,7 +157,7 @@ pub(crate) fn name<R: Plain>(identity: Identity<'_>, props: &R::Props) -> String
 }
 
 pub(crate) fn generated<R: Plain>(props: &R::Props) -> bool {
-    named::<R>(props).is_none()
+    R::DOCUMENT.is_none() && named::<R>(props).is_none()
 }
 
 pub(crate) fn same<R: Plain>(found: &PublicAttrs<R>, recorded: &PublicAttrs<R>) -> bool {

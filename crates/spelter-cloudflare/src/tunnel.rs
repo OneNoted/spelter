@@ -477,6 +477,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn routes_made_by_hand_are_taken_only_with_adopt_and_cleared_ones_freely() {
+        let (server, account) = simulator::account().await;
+        let id = "c0ffee00-0000-4000-8000-0000000000bb";
+        let theirs =
+            json!({"id": id, "name": "office", "deleted_at": null, "config_src": "cloudflare"});
+        let routes = |ingress: Value| json!({"version": 3, "config": {"ingress": ingress}});
+        let hand = json!([{"hostname": "prod.example.com", "service": "http://prod:8080"}, {"service": "http_status:404"}]);
+        {
+            let mut account = account.lock().unwrap();
+            account.plain.insert("cfd_tunnel".to_owned(), vec![theirs]);
+            let path = format!("cfd_tunnel/{id}/configurations");
+            account.plain.insert(path, vec![routes(hand.clone())]);
+        }
+        let state = MemoryState::new();
+        let office = || Tunnel::new("Office").name("office");
+        let adopting = Options {
+            adopt: true,
+            ..Options::stage("prod")
+        };
+        app(&server, &state, office(), None)
+            .deploy(&adopting)
+            .await
+            .unwrap();
+        let options = Options::stage("prod");
+        let refused = app(&server, &state, office(), Some(wiki))
+            .plan(&options)
+            .await
+            .unwrap_err();
+        assert!(refused.to_string().contains("--adopt"), "{refused}");
+        let tunnel = tunnels(&account)[0].clone();
+        assert_eq!(config(&account, &tunnel)["ingress"], hand);
+        app(&server, &state, office(), Some(wiki))
+            .deploy(&adopting)
+            .await
+            .unwrap();
+        assert_eq!(
+            config(&account, &tunnel)["ingress"][0]["hostname"],
+            "wiki.example.com"
+        );
+
+        app(&server, &state, office(), None)
+            .deploy(&options)
+            .await
+            .unwrap();
+        assert_eq!(
+            config(&account, &tunnel)["ingress"],
+            json!([{"service": "http_status:404"}])
+        );
+        app(&server, &state, office(), Some(wiki))
+            .deploy(&options)
+            .await
+            .unwrap();
+        assert_eq!(
+            config(&account, &tunnel)["ingress"][0]["hostname"],
+            "wiki.example.com"
+        );
+    }
+
+    #[tokio::test]
     async fn in_local_development_a_tunnel_is_a_stand_in() {
         let dir = tempfile::tempdir().unwrap();
         let store = spelter::LocalState::new(dir.path().join("state"));
