@@ -333,8 +333,9 @@ which value goes in which column, as Cloudflare needs.
 ## Account configuration
 
 Some of what an account keeps is configuration with no binding:
-`secrets_store::Store`, `secrets_store::ManagedSecret`, `turnstile::Widget`
-and `mtls::Certificate`. Each is a typed resource like the others.
+`secrets_store::Store`, `secrets_store::ManagedSecret`, `turnstile::Widget`,
+`mtls::Certificate`, `tunnel::Tunnel` and `tunnel::Ingress`. Each is a
+typed resource like the others.
 
 - Spelter knows an object by the ID Cloudflare gave it, read directly.
   After a deploy that lost Cloudflare's reply it knows one by the name it
@@ -370,6 +371,15 @@ and `mtls::Certificate`. Each is a typed resource like the others.
   forgets nothing. To let the stage move on, declare the object with
   `.retain()` and deploy: Spelter forgets it without deleting it.
 - Local development keeps a stand-in record, with an ID made locally.
+- A tunnel's token is read from Cloudflare and kept as private state,
+  never in a plan; it is a secret output for whatever runs `cloudflared`.
+  A deleted tunnel, which Cloudflare still reads with `deleted_at` set,
+  counts as gone. Its `Ingress` is put whole, ends with a rule for any
+  request no other matches, and when removed is put back to that rule
+  alone. A published hostname also needs a CNAME to the tunnel in a zone
+  on the same account, which Spelter does not declare. In local
+  development a tunnel is a stand-in whose token `cloudflared` cannot run
+  with.
 - A Turnstile widget's secret is kept as private state, never in a plan.
   Drift on it is repaired with `deploy --force`. In local development the
   widget is Cloudflare's [test widget that always passes](https://developers.cloudflare.com/turnstile/troubleshooting/testing/).

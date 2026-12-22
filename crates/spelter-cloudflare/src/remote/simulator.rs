@@ -155,8 +155,14 @@ struct Service {
     gone: (u16, u64),
     /// A read of what is not there.
     missing: (u16, u64),
-    /// Names are unique, a second refused with 400 and this code.
-    unique: Option<u64>,
+    /// Names are unique, a second refused with this status and code.
+    unique: Option<(u16, u64)>,
+    /// IDs are UUIDs.
+    uuid: bool,
+    /// A delete sets this field, and the object is still read.
+    soft: Option<&'static str>,
+    /// The collection path is one object, this field of which is put whole.
+    document: Option<&'static str>,
     put: bool,
     patch: bool,
     /// Creates take and give an array of one.
@@ -183,12 +189,63 @@ struct Service {
 
 const SERVICES: &[Service] = &[
     Service {
+        path: "cfd_tunnel",
+        id: "id",
+        created: 200,
+        gone: (404, 1003),
+        missing: (404, 1003),
+        unique: Some((409, 1013)),
+        uuid: true,
+        soft: Some("deleted_at"),
+        document: None,
+        put: false,
+        patch: true,
+        many: false,
+        ready: None,
+        deleted: 200,
+        made: &[],
+        write_only: &[],
+        defaults: &[],
+        holds_secrets: false,
+        one_per_account: false,
+        emptied: &[],
+        sorted: &[],
+        orphaned: (404, 1003),
+    },
+    Service {
+        path: "cfd_tunnel/{tunnel_id}/configurations",
+        id: "tunnel_id",
+        created: 200,
+        gone: (404, 1003),
+        missing: (404, 1003),
+        unique: None,
+        uuid: false,
+        soft: None,
+        document: Some("config"),
+        put: true,
+        patch: false,
+        many: false,
+        ready: None,
+        deleted: 200,
+        made: &[],
+        write_only: &[],
+        defaults: &[],
+        holds_secrets: false,
+        one_per_account: false,
+        emptied: &[],
+        sorted: &[],
+        orphaned: (404, 1003),
+    },
+    Service {
         path: "secrets_store/stores",
         id: "id",
         created: 200,
         gone: (404, 1001),
         missing: (404, 1001),
         unique: None,
+        uuid: false,
+        soft: None,
+        document: None,
         put: false,
         patch: false,
         many: false,
@@ -209,7 +266,10 @@ const SERVICES: &[Service] = &[
         created: 200,
         gone: (404, 1001),
         missing: (404, 1001),
-        unique: Some(1003),
+        unique: Some((400, 1003)),
+        uuid: false,
+        soft: None,
+        document: None,
         put: false,
         patch: true,
         many: true,
@@ -231,6 +291,9 @@ const SERVICES: &[Service] = &[
         gone: (404, 10407),
         missing: (404, 10407),
         unique: None,
+        uuid: false,
+        soft: None,
+        document: None,
         put: true,
         patch: false,
         many: false,
@@ -251,7 +314,10 @@ const SERVICES: &[Service] = &[
         created: 201,
         gone: (400, 1407),
         missing: (400, 1472),
-        unique: Some(1481),
+        unique: Some((400, 1481)),
+        uuid: false,
+        soft: None,
+        document: None,
         put: false,
         patch: false,
         many: false,
@@ -504,7 +570,14 @@ impl Account {
             let (status, code) = service.orphaned;
             return Some(fail(status, code));
         }
-        let id = (method == "POST").then(|| self.id(32));
+        let id = (method == "POST").then(|| match service.uuid {
+            true => {
+                let n = self.id(12);
+                format!("c0ffee00-0000-4000-8000-{n}")
+            }
+            false => self.id(32),
+        });
+        let now = (method == "DELETE" && service.soft.is_some()).then(|| self.now());
         let lose = method == "POST" && std::mem::take(&mut self.lose_next_create);
         let deletion = (method == "DELETE")
             .then(|| self.next_delete.take())
@@ -536,6 +609,29 @@ impl Account {
         if let (Some((status, code)), "GET", false) = (reads_answer, method, one.is_empty()) {
             return Some(fail(status, code));
         }
+        if let Some(field) = service.document {
+            let parent = parents
+                .first()
+                .map(|(_, id)| id.clone())
+                .unwrap_or_default();
+            if items.is_empty() {
+                items.push(json!({"version": 0, field: null}));
+            }
+            let held = &mut items[0];
+            if method == "PUT" {
+                let mut document = body[field].clone();
+                for rule in document["ingress"].as_array_mut().into_iter().flatten() {
+                    rule["originRequest"] = json!({});
+                }
+                held[field] = document;
+                held["version"] = json!(held["version"].as_u64().unwrap_or_default() + 1);
+            }
+            let mut answer = held.clone();
+            answer[service.id] = parent;
+            answer["source"] = json!("cloudflare");
+            return Some(ok(answer));
+        }
+        let live = |item: &Value| service.soft.is_none_or(|field| item[field].is_null());
         Some(match (method, one.as_str(), at) {
             ("GET", "", _) => {
                 let number = |key, default| {
@@ -565,12 +661,12 @@ impl Account {
             }
             ("POST", "", _) if service.one_per_account && !items.is_empty() => fail(400, 1003),
             ("POST", "", _)
-                if let Some(code) = service.unique
-                    && items.iter().any(|item| {
+                if let Some((status, code)) = service.unique
+                    && items.iter().filter(|item| live(item)).any(|item| {
                         item["name"] == if service.many { &body[0] } else { body }["name"]
                     }) =>
             {
-                fail(400, code)
+                fail(status, code)
             }
             ("POST", "", _) => {
                 let mut item = if service.many { &body[0] } else { body }.clone();
@@ -654,6 +750,12 @@ impl Account {
                 ok(shown(item.clone(), false))
             }
             ("DELETE", _, Some(_)) if holding => fail(409, 1005),
+            ("DELETE", _, Some(at)) if let Some(field) = service.soft => {
+                if items[at][field].is_null() {
+                    items[at][field] = json!(now.clone());
+                }
+                ok(items[at].clone())
+            }
             ("DELETE", _, Some(at)) => match deletion {
                 Some(Deletion::Refused) => fail(400, 1000),
                 Some(Deletion::Accepted(lingering)) => {
@@ -1389,6 +1491,13 @@ impl Account {
                 Some(_) => done(),
                 None => fail(404, 100116),
             },
+            ("GET", ["cfd_tunnel", tunnel, "token"]) => {
+                let tunnels = self.plain.get("cfd_tunnel").into_iter().flatten();
+                match tunnels.into_iter().find(|t| t["id"] == *tunnel) {
+                    Some(_) => ok(json!(format!("tunnel-token-{tunnel}"))),
+                    None => fail(404, 1003),
+                }
+            }
             ("GET", ["ai-search", "namespaces", "default", "instances"]) => {
                 let items = self.search_instances.iter().map(|id| json!({"id": id})).collect();
                 page(req, items, 20, (1, 100)).unwrap_or_else(refused)
