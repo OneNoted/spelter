@@ -1574,3 +1574,54 @@ async fn a_parents_rename_follows_through_to_the_reference_that_names_it() {
     app().deploy(&options()).await.unwrap();
     assert_eq!(cloud.names().len(), 2);
 }
+
+#[tokio::test]
+async fn a_parent_settled_through_a_declaration_comes_from_the_line_that_added_it() {
+    let cloud = Cloud::default();
+    let app = stack(&cloud, &MemoryState::new()).program(|cx| async move {
+        cx.add(Labelled);
+        Ok(())
+    });
+    let (_, saved) = app.save_plan(&options()).await.unwrap();
+    let saved = serde_json::to_value(&saved).unwrap();
+    for id in ["Pantry", "Labelled"] {
+        let file = saved["review"]["sources"][id][0]["file"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(file.ends_with("tests/functions.rs"), "{id}: {file}");
+    }
+}
+
+spelter::declare! {
+    HookOuter: Widget = |cx: &Scope| {
+        cx.add(Widget::new("Loose"));
+        Widget::new("HookOuter")
+    };
+}
+
+struct Assembling;
+
+impl Event for Assembling {
+    fn companions<B: Bindings<Func>>(cx: &Scope, _: &Handle<Func<B, Self>>) {
+        cx.add(HookOuter);
+    }
+
+    fn deliver() -> Self {
+        Assembling
+    }
+}
+
+async fn assemble(_: &(), _: Assembling) -> String {
+    "built".into()
+}
+
+#[tokio::test]
+async fn what_a_declaration_adds_while_building_a_companion_is_not_a_companion() {
+    let app = Stack::new("test").program(|cx| async move {
+        cx.add(Func::new("Hook").handler(assemble).retain());
+        Ok(())
+    });
+    let doc = app.document(&options()).await.unwrap();
+    assert!(doc.resource("HookOuter").unwrap().on_removal.retains());
+    assert!(!doc.resource("Loose").unwrap().on_removal.retains());
+}
