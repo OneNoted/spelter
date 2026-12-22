@@ -212,7 +212,13 @@ impl crate::remote::plain::Plain for Config {
 
     fn kept_locally(request: &spelter::Apply<'_, Self>, attrs: &ConfigAttrs) -> Result<()> {
         let password = request.secrets.password.expose();
-        crate::local::keep_connection(&attrs.id, &connection(&attrs.origin, password))
+        if let Some(prior) = &request.prior {
+            let before = crate::remote::plain::local::<Self>(request.identity, prior.props)?;
+            if before.id != attrs.id {
+                crate::local::forget_connection(&before.id)?;
+            }
+        }
+        crate::local::keep_connection(&attrs.id, &connection(&attrs.origin, password)?)
     }
 
     fn forgotten_locally(attrs: &ConfigAttrs) -> Result<()> {
@@ -221,7 +227,18 @@ impl crate::remote::plain::Plain for Config {
 }
 
 #[cfg(not(spelter_function))]
-fn connection(origin: &Origin, password: &str) -> String {
+fn connection(origin: &Origin, password: &str) -> Result<String> {
+    let host = &origin.host;
+    let odd = |c: char| c.is_control() || c.is_whitespace() || "/?#@[]".contains(c);
+    if host.is_empty() || host.chars().any(odd) {
+        return Err(spelter::Error::invalid(format!(
+            "the Hyperdrive origin's host {host:?} is not a host name or address"
+        )));
+    }
+    let host = match host.contains(':') {
+        true => format!("[{host}]"),
+        false => host.clone(),
+    };
     let escaped = |text: &str| -> String {
         text.bytes()
             .map(|b| match b {
@@ -232,14 +249,13 @@ fn connection(origin: &Origin, password: &str) -> String {
             })
             .collect()
     };
-    format!(
-        "postgres://{}:{}@{}:{}/{}",
+    Ok(format!(
+        "postgres://{}:{}@{host}:{}/{}",
         escaped(&origin.user),
         escaped(password),
-        origin.host,
         origin.port,
         escaped(&origin.database)
-    )
+    ))
 }
 
 /// The capability to reach the database of the Hyperdrive configuration
@@ -630,6 +646,73 @@ mod tests {
         assert_eq!(configs(&account)[0]["origin"]["password"], SECRET_CANARY);
     }
 
+    #[test]
+    fn a_local_connection_brackets_an_address_and_refuses_a_host_that_is_not_one() {
+        let at = |host: &str| super::connection(&notes(host), "p@ss word");
+        assert_eq!(
+            at("::1").unwrap(),
+            "postgres://app:p%40ss%20word@[::1]:5432/notes"
+        );
+        assert_eq!(
+            at("db.example.com").unwrap(),
+            "postgres://app:p%40ss%20word@db.example.com:5432/notes"
+        );
+        for bad in [
+            "db.example.com\nEVIL=1",
+            "db example.com",
+            "db/x",
+            "",
+            "evil@db",
+        ] {
+            let refused = at(bad).unwrap_err().to_string();
+            assert!(
+                refused.contains("is not a host name or address") && !refused.contains("p@ss"),
+                "{refused}"
+            );
+        }
+    }
+
+    async fn locally_alone(
+        root: &std::path::Path,
+        config: fn() -> Config,
+    ) -> spelter::Result<spelter::Deployment> {
+        let store = spelter::LocalState::new(root.join("state"));
+        let app = Stack::new("web").program(move |cx| async move {
+            cx.add(config());
+            Ok(())
+        });
+        let deploy = app.deploy_dev("dev", Cloudflare::local(), &store);
+        crate::local::ROOT.scope(root.to_path_buf(), deploy).await
+    }
+
+    #[tokio::test]
+    async fn locally_a_renamed_configuration_leaves_no_password_behind() {
+        let root = tempfile::tempdir().unwrap();
+        let kept = root.path().join("local").join("hyperdrive-connections");
+        let notes_named = || Config::new("Notes", notes("localhost"), Canary).name("notes");
+        let archive_named = || Config::new("Notes", notes("localhost"), Canary).name("archive");
+        locally_alone(root.path(), notes_named).await.unwrap();
+        locally_alone(root.path(), archive_named).await.unwrap();
+        assert_eq!(std::fs::read_dir(&kept).unwrap().count(), 1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&kept).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
+        let odd = || Config::new("Notes", notes("db\nEVIL=1"), Canary).name("archive");
+        let refused = locally_alone(root.path(), odd)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains("is not a host name or address"),
+            "{refused}"
+        );
+    }
+
     #[cfg(feature = "postgres")]
     mod tls {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -785,6 +868,15 @@ mod tests {
             both: bool,
             clash: bool,
         ) -> spelter::Result<spelter::Deployment> {
+            locally_as(root, "dev", both, clash).await
+        }
+
+        async fn locally_as(
+            root: &std::path::Path,
+            stage: &str,
+            both: bool,
+            clash: bool,
+        ) -> spelter::Result<spelter::Deployment> {
             let dir = root.join("module");
             std::fs::create_dir_all(&dir).unwrap();
             let module = module(&dir);
@@ -799,13 +891,40 @@ mod tests {
                 }
                 Ok(())
             });
-            let deploy = app.deploy_dev("dev", Cloudflare::local(), &store);
+            let deploy = app.deploy_dev(stage, Cloudflare::local(), &store);
             crate::local::ROOT
                 .scope(
                     root.to_path_buf(),
                     crate::build::PREBUILT.scope(module, deploy),
                 )
                 .await
+        }
+
+        #[tokio::test]
+        async fn locally_two_stages_keep_apart_and_a_users_own_env_is_left_alone() {
+            let root = tempfile::tempdir().unwrap();
+            let dev = locally_as(root.path(), "dev", false, false).await.unwrap();
+            locally_as(root.path(), "qa", false, false).await.unwrap();
+            let workers = dev.resources_of::<Worker<()>>().unwrap();
+            let config = std::path::PathBuf::from(workers["Api"].config.clone().unwrap());
+            let env = config.with_file_name(".env");
+            let held = std::fs::read_to_string(&env).unwrap();
+            assert!(
+                held.starts_with("CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_NOTES="),
+                "{held}"
+            );
+            assert_eq!(held.lines().count(), 1, "{held}");
+
+            std::fs::write(&env, "MY_VAR=1\n").unwrap();
+            let refused = locally_as(root.path(), "dev", true, false)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                refused.contains("holds lines Spelter did not write"),
+                "{refused}"
+            );
+            assert_eq!(std::fs::read_to_string(&env).unwrap(), "MY_VAR=1\n");
         }
 
         #[tokio::test]

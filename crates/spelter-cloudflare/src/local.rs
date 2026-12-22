@@ -142,11 +142,11 @@ fn kept_secret_in(root: &Path, store: &str, name: &str) -> Result<PathBuf> {
             )));
         }
     }
-    Ok(std::path::absolute(root)?
+    let kept = std::path::absolute(root)?
         .join("local")
-        .join("secrets-store")
-        .join(store)
-        .join(name))
+        .join("secrets-store");
+    owner_only(&kept)?;
+    Ok(kept.join(store).join(name))
 }
 
 pub(crate) fn keep_secret(store: &str, name: &str, value: &str) -> Result<()> {
@@ -168,10 +168,11 @@ fn connection_in(root: &Path, id: &str) -> Result<PathBuf> {
             "{id:?} cannot name a Hyperdrive configuration in local development"
         )));
     }
-    Ok(std::path::absolute(root)?
+    let kept = std::path::absolute(root)?
         .join("local")
-        .join("hyperdrive")
-        .join(id))
+        .join("hyperdrive-connections");
+    owner_only(&kept)?;
+    Ok(kept.join(id))
 }
 
 pub(crate) fn keep_connection(id: &str, connection: &str) -> Result<()> {
@@ -196,12 +197,29 @@ fn connect_workers(root: &Path) -> Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e.into()),
     };
-    let mut bound: BTreeMap<String, (String, String)> = BTreeMap::new();
-    for dir in &dirs {
+    let mut stages: BTreeMap<String, Vec<(PathBuf, Value)>> = BTreeMap::new();
+    for dir in dirs {
         let Some(bytes) = read_if_present(&dir.join("wrangler.json"))? else {
             continue;
         };
         let config: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+        let stage = config["vars"]["SPELTER_STAGE"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        stages.entry(stage).or_default().push((dir, config));
+    }
+    for workers in stages.values() {
+        connect_stage(root, workers)?;
+    }
+    Ok(())
+}
+
+const CONNECTION: &str = "CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_";
+
+fn connect_stage(root: &Path, workers: &[(PathBuf, Value)]) -> Result<()> {
+    let mut bound: BTreeMap<String, (String, String)> = BTreeMap::new();
+    for (_, config) in workers {
         let worker = config["name"].as_str().unwrap_or_default().to_owned();
         for binding in config["hyperdrive"].as_array().into_iter().flatten() {
             let name = binding["binding"].as_str().unwrap_or_default().to_owned();
@@ -220,16 +238,39 @@ fn connect_workers(root: &Path) -> Result<()> {
     for (name, (id, _)) in &bound {
         if let Some(connection) = read_if_present(&connection_in(root, id)?)? {
             let connection = String::from_utf8_lossy(&connection);
-            env.push_str(&format!(
-                "CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_{name}={connection}\n"
-            ));
+            env.push_str(&format!("{CONNECTION}{name}={connection}\n"));
         }
     }
-    for dir in &dirs {
-        match env.is_empty() {
-            true => remove(&dir.join(".env"))?,
-            false => write_private(&dir.join(".env"), env.as_bytes())?,
+    for (dir, _) in workers {
+        let path = dir.join(".env");
+        let theirs = read_if_present(&path)?.filter(|held| !spelters_env(held));
+        match (theirs, env.is_empty()) {
+            (Some(_), true) => {}
+            (Some(_), false) => {
+                return Err(Error::invalid(format!(
+                    "{} holds lines Spelter did not write, and local Wrangler would read them for every Worker of the dev session; move them elsewhere so Spelter can write the Hyperdrive connections there",
+                    path.display()
+                )));
+            }
+            (None, true) => remove(&path)?,
+            (None, false) => write_private(&path, env.as_bytes())?,
         }
+    }
+    Ok(())
+}
+
+fn spelters_env(held: &[u8]) -> bool {
+    String::from_utf8_lossy(held)
+        .lines()
+        .all(|line| line.is_empty() || line.starts_with(CONNECTION))
+}
+
+fn owner_only(dir: &Path) -> Result<()> {
+    fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
     }
     Ok(())
 }
@@ -708,7 +749,10 @@ impl LocalWorker {
         remove(&config.with_file_name("entry.js"))?;
         remove(&dev_vars_temp(&config))?;
         remove(&dev_vars(&config))?;
-        remove(&config.with_file_name(".env"))?;
+        let env = config.with_file_name(".env");
+        if read_if_present(&env)?.is_some_and(|held| spelters_env(&held)) {
+            remove(&env)?;
+        }
         remove(&config)?;
         connect_workers(&root())
     }

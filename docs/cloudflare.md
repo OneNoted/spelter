@@ -352,9 +352,12 @@ Worker's log.
 In local development a Worker connects to the declared origin directly,
 without TLS, so a local stage declares its own database. Local Wrangler
 reads the connection only from the directory it serves from, so Spelter
-writes every Hyperdrive binding of the stack into each Worker's `.env`,
-which only its owner can read. Two Workers that use one binding name for
-different configurations are refused.
+writes every Hyperdrive binding of the stage into each of its Workers'
+`.env`, which only its owner can read, as it can the directory Spelter
+keeps the connections in. Two Workers that use one binding name for
+different configurations are refused, and so is a host that is not a host
+name or address. A `.env` holding lines Spelter did not write is left as
+it is, and Spelter says it is in the way.
 
 ## Account configuration
 
