@@ -205,6 +205,35 @@ one object per ID, with calls going through the same JSON as on Cloudflare.
 A class that holds its `State` cannot be made outside Cloudflare yet, so
 test it in local Wrangler.
 
+## Calls between Workers
+
+A Worker can answer calls from another Worker, with types the compiler
+checks on both sides. An entrypoint is a type that implements
+`worker::Entrypoint`, and its Worker answers it with
+`.answers::<Accounts>()`. `#[worker::entrypoint]` on its
+`impl worker::Entrypoint` block makes each method marked `#[call]` a call.
+A Worker that binds it with `Calls<Accounts, On<Api>>`, bound as
+`API_ACCOUNTS`, makes the calls as methods from the trait `AccountsCalls`:
+`deps.accounts.balance(name).await?`.
+
+- A call is an `async fn` that takes what its Worker is given, then its
+  arguments, and answers a `Result`. It takes no `self`, since an entrypoint
+  keeps nothing between calls.
+- The binding reaches that entrypoint's calls and nothing else, neither the
+  Worker's HTTP handler nor its other entrypoints, which is least privilege
+  by construction and narrower than a `Service<Api>`, which reaches the
+  Worker's whole HTTP handler.
+- A Worker that only answers calls needs no handler. Binding an entrypoint
+  the named Worker does not answer is refused before anything is planned.
+- Calls travel as the calls of a Durable Object class do: arguments and
+  answer as JSON over Workers RPC, an error with its kind and message, a
+  panic as an error that names the entrypoint and the call, and during a
+  rollout a call one side cannot follow as `ErrorKind::NotReady`. A Worker
+  that binds an entrypoint needs a compatibility date of 2024-04-03 or
+  later.
+- With the `testing` feature, `Calls::answering(given)` runs the
+  entrypoint's own calls in a native test, through the same encoding.
+
 ## Workflows
 
 A [workflow](https://developers.cloudflare.com/workflows/) is a Rust type

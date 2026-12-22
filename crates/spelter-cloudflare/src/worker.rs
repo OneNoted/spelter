@@ -62,7 +62,7 @@ pub use ::worker::Env;
 pub use ::worker::js_sys;
 #[doc(hidden)]
 pub use rpc::__private;
-pub use rpc::{AnsweredBy, Calls, Entrypoint, entrypoint};
+pub use rpc::{Calls, Entrypoint, entrypoint};
 pub(crate) use service::Target;
 pub use service::{SERVICE_ORIGIN, Service};
 
@@ -565,9 +565,9 @@ impl<B: 'static, F: slot::Answering, Q, S> Draft<B, F, Q, S> {
     /// Worker that binds it with [`Calls`] reaches its calls and nothing else
     /// of this Worker. A Worker that answers calls needs no other handler.
     /// See [`Entrypoint`].
-    pub fn answers<E: Entrypoint + AnsweredBy<B>>(mut self) -> Draft<B, F::Then, Q, S> {
+    pub fn answers<E: Entrypoint<Given = B>>(mut self) -> Draft<B, F::Then, Q, S> {
         let entrypoints = &mut self.worker.handlers.entrypoints;
-        entrypoints.push((E::NAME.to_owned(), E::answer()));
+        entrypoints.push((E::NAME.to_owned(), rpc::answer::<E>()));
         let names: Vec<String> = entrypoints.iter().map(|(name, _)| name.clone()).collect();
         self.worker
             .declaration

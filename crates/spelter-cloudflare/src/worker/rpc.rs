@@ -90,22 +90,8 @@ fn answered<'a, E: Entrypoint>(
     Box::pin(E::__call(given, name, arguments))
 }
 
-#[doc(hidden)]
-#[diagnostic::on_unimplemented(
-    message = "this Worker is given `{B}`, and the entrypoint `{Self}` takes something else",
-    label = "answered here",
-    note = "an entrypoint is given what its Worker is given: write `type Given = {B};` in its `impl worker::Entrypoint`, or answer it from the Worker that gives what it takes"
-)]
-pub trait AnsweredBy<B> {
-    #[doc(hidden)]
-    fn answer() -> Answer<B>;
-}
-
-#[diagnostic::do_not_recommend]
-impl<E: Entrypoint> AnsweredBy<E::Given> for E {
-    fn answer() -> Answer<E::Given> {
-        answered::<E>
-    }
+pub(crate) fn answer<E: Entrypoint>() -> Answer<E::Given> {
+    answered::<E>
 }
 
 #[cfg(not(spelter_function))]
@@ -187,6 +173,29 @@ where
     }
 }
 
+impl<E: Entrypoint, H> Calls<E, H> {
+    /// Calls answered by the entrypoint's own code, given `given`, for a
+    /// native test. Each call and its answer go through the same encoding as
+    /// on Cloudflare, so an error reaches the caller with its kind and
+    /// message.
+    #[cfg(all(feature = "testing", not(spelter_function)))]
+    pub fn answering(given: E::Given) -> Self {
+        let given = std::rc::Rc::new(given);
+        let answer: crate::calls::Answer = std::sync::Arc::new(move |name, arguments| {
+            let given = given.clone();
+            Box::pin(async move {
+                let outcome = E::__call(&given, name, &arguments).await;
+                let subject = subject(E::NAME);
+                Ok(crate::calls::reply(&subject, name, (None, None), outcome))
+            })
+        });
+        Calls {
+            wire: Wire::Answering(answer),
+            entrypoint: PhantomData,
+        }
+    }
+}
+
 #[doc(hidden)]
 pub mod __private {
     pub use crate::calls::{Outcome, answer, arguments};
@@ -204,5 +213,64 @@ pub mod __private {
         arguments: A,
     ) -> impl Future<Output = Result<T>> + use<'a, E, H, A, T> {
         crate::calls::send(&calls.wire, super::subject(E::NAME), name, arguments)
+    }
+}
+
+#[cfg(all(test, feature = "testing"))]
+mod tests {
+    use super::*;
+
+    pub struct Ledger;
+
+    #[crate::worker::entrypoint]
+    impl Entrypoint for Ledger {
+        const NAME: &'static str = "Ledger";
+        type Given = ();
+
+        #[call]
+        async fn balance(_: &(), account: String) -> spelter::Result<u64> {
+            match account.as_str() {
+                "gone" => Err(spelter::Error::not_found("there is no account gone")),
+                _ => Ok(account.len() as u64),
+            }
+        }
+
+        #[call]
+        async fn echo(_: &(), value: Option<f64>) -> spelter::Result<Option<f64>> {
+            Ok(value)
+        }
+
+        #[call]
+        async fn big(_: &(), n: u128) -> spelter::Result<u128> {
+            Ok(n)
+        }
+    }
+
+    #[tokio::test]
+    async fn answering_calls_run_the_entrypoints_own_code_through_the_same_encoding() {
+        let ledger = Calls::<Ledger, On<()>>::answering(());
+        assert_eq!(ledger.balance("ada".to_owned()).await.unwrap(), 3);
+        assert_eq!(ledger.big(u128::MAX).await.unwrap(), u128::MAX);
+        let gone = ledger.balance("gone".to_owned()).await.unwrap_err();
+        assert_eq!(gone.kind(), spelter::ErrorKind::NotFound);
+        assert_eq!(gone.to_string(), "there is no account gone");
+        let sent = ledger.echo(Some(f64::NAN)).await.unwrap_err();
+        assert_eq!(sent.kind(), spelter::ErrorKind::Invalid);
+        assert_eq!(
+            sent.to_string(),
+            "the call echo of the Worker entrypoint Ledger cannot send its arguments: they hold a number that is not finite, which JSON cannot carry"
+        );
+        assert_eq!(ledger.echo(None).await.unwrap(), None);
+        let shout: spelter::Result<()> = __private::call(&ledger, "shout", ()).await;
+        let shout = shout.unwrap_err();
+        assert_eq!(shout.kind(), spelter::ErrorKind::Other);
+        assert_eq!(
+            shout.to_string(),
+            "the Worker entrypoint Ledger answers no call shout, though the caller runs the same build, so this is a defect and not a rollout"
+        );
+        let unread: spelter::Result<u64> = __private::call(&ledger, "balance", (3,)).await;
+        let unread = unread.unwrap_err().to_string();
+        let said = "the Worker entrypoint Ledger cannot read the arguments of the call balance (";
+        assert!(unread.starts_with(said), "{unread}");
     }
 }
