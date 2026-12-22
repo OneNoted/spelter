@@ -6,36 +6,21 @@ use spelter::{Apply, Error, Forecast, Identity, Planning, PublicAttrs, Resource,
 
 use super::api::Api;
 
-/// A kind the API reference describes as a collection under the account:
-/// list, create, read one, update and delete by an ID Cloudflare assigns.
-/// Its props are the request body, so a prop has Cloudflare's name. Its
-/// attrs hold `name`, `account_id`, the ID, and every field an update can
-/// change, under the same names, so drift shows; never a field every write
-/// changes.
 pub(crate) trait Plain: Resource<Props: Serialize> {
     const KIND: &'static str;
     const PATH: &'static str;
     const ID: &'static str;
     const LONGEST: usize;
     const HOLDS: Option<&'static str> = None;
-    /// Cloudflare changes it in place with a PUT of every field a create
-    /// takes, but those that replace it.
     const PUT: bool = false;
-    /// Fields Cloudflare makes, which a list leaves out and a read of the
-    /// one object carries.
     const ONE_ONLY: &'static [&'static str] = &[];
-    /// Secret inputs Cloudflare never returns.
     const WRITE_ONLY: &'static [&'static str] = &[];
-    /// What Cloudflare keeps under one object and will not delete with it,
-    /// by the path below the object and a noun for one of them.
     const INSIDE: Option<(&'static str, &'static str)> = None;
 
-    /// What Cloudflare gives a field the request leaves out.
     fn absent() -> Map<String, Value> {
         Map::new()
     }
 
-    /// The secret inputs of the request body, under Cloudflare's names.
     fn secret_body(_: &Self::Secrets) -> Map<String, Value> {
         Map::new()
     }
@@ -72,9 +57,6 @@ pub(crate) fn id<R: Plain>(found: &PublicAttrs<R>) -> String {
     json(found)[R::ID].as_str().unwrap_or_default().to_owned()
 }
 
-/// A replacement under a name fixed by hand has the address of what it
-/// replaces, so the engine deletes that first instead of taking it for
-/// someone else's.
 pub(crate) fn address<R: Plain>(identity: Identity<'_>, props: &R::Props) -> String {
     name::<R>(identity, props)
 }
@@ -125,9 +107,6 @@ fn one<R: Plain>(account: &str, id: &str) -> String {
     format!("{}/{id}", path::<R>(account))
 }
 
-/// Every object, page by page until Cloudflare says there are no more. Only
-/// for finding a name with no record: whether one object is there is a read
-/// of that object.
 async fn records<R: Plain>(api: &Api, account: &str) -> Result<Vec<Value>> {
     listed(api, &path::<R>(account), R::ID).await
 }
@@ -295,7 +274,6 @@ pub(crate) async fn delete<R: Plain>(api: &Api, account: &str, id: &str) -> Resu
     )))
 }
 
-/// What a deletion would leave behind and so waits for.
 pub(crate) async fn contents<R: Plain>(
     api: &Api,
     account: &str,
@@ -344,8 +322,6 @@ pub(crate) fn forecast<R: Plain>(
     }
 }
 
-/// What an update sets that Cloudflare holds differently while the program
-/// did not change it: drift the deploy repairs.
 pub(crate) async fn drifted<R: Plain>(
     api: &Api,
     account: &str,

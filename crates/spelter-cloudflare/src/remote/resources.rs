@@ -60,7 +60,6 @@ pub(super) async fn pages<T: serde::de::DeserializeOwned>(
 
 pub(crate) trait Remote: Resource {
     const KIND: &'static str;
-    /// It reports what an update repairs.
     const DRIFTS: bool = false;
 
     fn name(identity: Identity<'_>, props: &Self::Props) -> String;
@@ -128,7 +127,6 @@ pub(crate) trait Remote: Resource {
         forecast: Forecast<Self>,
     ) -> Forecast<Self>;
 
-    /// While a prop is not known yet.
     fn unsettled(_: &Planning<'_, Self>, forecast: Forecast<Self>) -> Forecast<Self> {
         forecast
     }
