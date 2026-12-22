@@ -317,6 +317,8 @@ pub struct Account {
     pub ignores_page: bool,
     /// Every read of one plain object gets this status and code.
     pub reads_answer: Option<(u16, u64)>,
+    /// How many reads of a plain object show it still pending after a write.
+    pub pending_reads: u64,
     /// Workflows by name. Deleting a script keeps its workflows, as seen on the live account.
     pub workflows: BTreeMap<String, Workflow>,
     /// The next request whose `METHOD path` starts with this fails with a 500.
@@ -512,12 +514,14 @@ impl Account {
                 .is_some_and(|s| !s.is_empty());
         let cap = self.per_page_cap;
         let reads_answer = self.reads_answer;
+        let pending_reads = self.pending_reads;
         let ignores_page = self.ignores_page;
         let shown = |mut item: Value, listed: bool| {
             let hidden = service
                 .write_only
                 .iter()
-                .chain(if listed { service.made } else { &[] });
+                .chain(if listed { service.made } else { &[] })
+                .chain(&["settling"]);
             for field in hidden {
                 item.as_object_mut().map(|fields| fields.remove(*field));
             }
@@ -572,6 +576,7 @@ impl Account {
                 let mut item = if service.many { &body[0] } else { body }.clone();
                 if let Some(field) = service.ready {
                     item[field] = json!("pending");
+                    item["settling"] = json!(pending_reads);
                 }
                 for field in service.emptied {
                     if item[*field] == "" {
@@ -618,7 +623,10 @@ impl Account {
             ("GET", _, Some(at)) => {
                 let item = shown(items[at].clone(), false);
                 if let Some(field) = service.ready {
-                    items[at][field] = json!("active");
+                    match items[at]["settling"].as_u64().unwrap_or_default() {
+                        0 => items[at][field] = json!("active"),
+                        left => items[at]["settling"] = json!(left - 1),
+                    }
                 }
                 ok(item)
             }
@@ -641,6 +649,7 @@ impl Account {
                 sort(service, item, body);
                 if let Some(field) = service.ready {
                     item[field] = json!("pending");
+                    item["settling"] = json!(pending_reads);
                 }
                 ok(shown(item.clone(), false))
             }
@@ -668,7 +677,10 @@ impl Account {
 
     /// One made by hand in a Secrets Store, which is made if missing.
     pub fn keep_secret(&mut self, store: &str, name: &str) {
-        let stores = self.plain.entry("secrets_store/stores".to_owned()).or_default();
+        let stores = self
+            .plain
+            .entry("secrets_store/stores".to_owned())
+            .or_default();
         if !stores.iter().any(|made| made["id"] == store) {
             stores.push(json!({"id": store, "name": "default_secrets_store"}));
         }

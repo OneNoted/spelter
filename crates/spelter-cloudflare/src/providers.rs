@@ -333,6 +333,10 @@ macro_rules! plain_provider {
                 &attrs.name
             }
 
+            fn object_id(attrs: &$attrs) -> String {
+                crate::remote::plain::id::<Self>(attrs)
+            }
+
             async fn find(
                 api: &crate::remote::Api,
                 account: &str,

@@ -1402,3 +1402,126 @@ async fn a_secret_whose_store_was_made_again_is_gone_and_made_in_the_new_store()
     account.lock().unwrap().plain.clear();
     app().destroy(&options).await.unwrap();
 }
+
+fn managed(
+    server: &wiremock::MockServer,
+    state: &MemoryState,
+    name: Option<&'static str>,
+    canary: bool,
+) -> spelter::App {
+    use crate::secrets_store::ManagedSecret;
+    use spelter::testing::Canary;
+    Stack::new("web")
+        .state_key(spelter::Secret::new([7; 32]))
+        .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+        .state(state.clone())
+        .program(move |cx| async move {
+            let secret = if canary {
+                ManagedSecret::new("Key", STORE, Canary)
+            } else {
+                ManagedSecret::new("Key", STORE, OtherKey)
+            };
+            cx.add(match name {
+                Some(name) => secret.name(name),
+                None => secret,
+            });
+            Ok(())
+        })
+}
+
+#[tokio::test]
+async fn a_write_still_pending_after_the_wait_is_finished_by_the_retry_and_sent_once() {
+    use crate::secrets_store::ManagedSecret;
+    for name in [None, Some("MY_SECRET")] {
+        let (server, account) = with_parents::<ManagedSecret>().await;
+        account.lock().unwrap().pending_reads = 150;
+        let state = MemoryState::new();
+        let options = Options::stage("prod");
+        managed(&server, &state, name, true)
+            .deploy(&options)
+            .await
+            .unwrap();
+        let made = objects::<ManagedSecret>(&account);
+        assert_eq!(
+            (made.len(), &made[0]["status"]),
+            (1, &"active".into()),
+            "{name:?}"
+        );
+        let writes: Vec<String> = account.lock().unwrap().writes.clone();
+        assert!(
+            writes.len() == 1 && writes[0].starts_with("POST "),
+            "{writes:?}"
+        );
+        let one = format!(
+            "{}/{}",
+            collection::<ManagedSecret>(),
+            made[0]["id"].as_str().unwrap()
+        );
+        let read = account
+            .lock()
+            .unwrap()
+            .reads
+            .iter()
+            .filter(|r| **r == one)
+            .count();
+        assert!(read > 150, "{read}");
+
+        managed(&server, &state, name, false)
+            .deploy(&options)
+            .await
+            .unwrap();
+        let now = objects::<ManagedSecret>(&account);
+        assert_eq!(
+            (&now[0]["value"], &now[0]["status"]),
+            (&"another key".into(), &"active".into())
+        );
+        let writes = account.lock().unwrap().writes[1..].to_vec();
+        assert!(
+            writes.len() == 1 && writes[0].starts_with("PATCH "),
+            "{writes:?}"
+        );
+        let plan = managed(&server, &state, name, false)
+            .plan(&options)
+            .await
+            .unwrap();
+        assert_eq!(plan.change("Key").unwrap().action, Action::Noop);
+    }
+}
+
+#[tokio::test]
+async fn a_deploy_stopped_while_a_write_is_pending_is_waited_for_by_the_next() {
+    use crate::secrets_store::ManagedSecret;
+    let (server, account) = with_parents::<ManagedSecret>().await;
+    account.lock().unwrap().pending_reads = 1_000_000;
+    let state = MemoryState::new();
+    let options = Options::stage("prod");
+    let first = managed(&server, &state, None, true);
+    let stopped = tokio::time::timeout(
+        std::time::Duration::from_millis(300),
+        first.deploy(&options),
+    );
+    assert!(stopped.await.is_err());
+    {
+        let mut account = account.lock().unwrap();
+        account.pending_reads = 3;
+        let secrets = collection::<ManagedSecret>();
+        account.plain.get_mut(&secrets).unwrap()[0]["settling"] = 3.into();
+    }
+    let reads = account.lock().unwrap().reads.len();
+    managed(&server, &state, None, true)
+        .deploy(&options)
+        .await
+        .unwrap();
+    let made = objects::<ManagedSecret>(&account);
+    assert_eq!((made.len(), &made[0]["status"]), (1, &"active".into()));
+    let one = format!(
+        "{}/{}",
+        collection::<ManagedSecret>(),
+        made[0]["id"].as_str().unwrap()
+    );
+    let read = account.lock().unwrap().reads[reads..]
+        .iter()
+        .filter(|r| **r == one)
+        .count();
+    assert!(read >= 4, "{read}");
+}

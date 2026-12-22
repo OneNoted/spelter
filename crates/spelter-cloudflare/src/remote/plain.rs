@@ -299,9 +299,12 @@ async fn settled<R: Plain>(api: &Api, at: &Place, record: Value) -> Result<Value
     };
     let id = record[R::ID].as_str().unwrap_or_default().to_owned();
     let mut record = record;
-    for _ in 0..READS {
+    for read in 0..=READS {
         if record[field] == ready {
             return complete::<R>(api, at, record).await;
+        }
+        if read == READS {
+            break;
         }
         tokio::time::sleep(pause()).await;
         record = read_one::<R>(api, at, &id).await?.ok_or_else(|| {
@@ -312,12 +315,17 @@ async fn settled<R: Plain>(api: &Api, at: &Place, record: Value) -> Result<Value
         })?;
     }
     Err(Error::not_ready(format!(
-        "{} {id} is not {ready} yet. Deploy again in a moment",
+        "{} {id} is not {ready} a minute after it was written. Cloudflare is still making it; deploy again to wait for it",
         R::TYPE
     )))
 }
 
-const READS: u32 = 20;
+fn written<R: Plain>(request: &Apply<'_, R>) -> String {
+    let address = address::<R>(request.identity, request.props);
+    super::api::written_key(R::KIND, &address, request.identity.instance)
+}
+
+const READS: u32 = 120;
 
 const MAXIMUM_EXCEEDED: u64 = 1003;
 
@@ -348,9 +356,9 @@ pub(crate) async fn create<R: Plain>(
     } else {
         Value::Object(body)
     };
-    let request = api.request(Method::POST, &at.path).json(&body);
+    let post = api.request(Method::POST, &at.path).json(&body);
     let record = if R::ONE_PER_ACCOUNT {
-        match api.send_or_refused(request, MAXIMUM_EXCEEDED).await? {
+        match api.send_or_refused(post, MAXIMUM_EXCEEDED).await? {
             Ok(record) => record,
             Err(errors) => {
                 return Err(match records::<R>(api, &at).await?.first() {
@@ -363,9 +371,11 @@ pub(crate) async fn create<R: Plain>(
             }
         }
     } else {
-        api.send(request).await?
+        api.send(post).await?
     };
-    read(settled::<R>(api, &at, single(record)).await?, &at.account)
+    let record = single(record);
+    api.wrote(written(request), record[R::ID].as_str().unwrap_or_default());
+    read(settled::<R>(api, &at, record).await?, &at.account)
 }
 
 pub(crate) async fn update<R: Plain>(
@@ -377,6 +387,17 @@ pub(crate) async fn update<R: Plain>(
 ) -> Result<R::Attrs> {
     let at = place::<R>(account, &json(request.props))?;
     let current = json(&found);
+    let id = current[R::ID].as_str().unwrap_or_default().to_owned();
+    if api
+        .written(&written(request))
+        .is_some_and(|wrote| wrote == id)
+    {
+        return read(settled::<R>(api, &at, current).await?, account);
+    }
+    let current = match R::READY {
+        Some(_) => settled::<R>(api, &at, current).await?,
+        None => current,
+    };
     let wanted = desired::<R>(name, request.props);
     let differs: Vec<String> = (wanted.iter())
         .filter(|(field, value)| {
@@ -426,8 +447,10 @@ pub(crate) async fn update<R: Plain>(
     let differing = |field: &String| differs.contains(field) || R::UPDATE == Update::Put;
     body.retain(|field, _| differing(field) && !R::immutable_props().contains(&field.as_str()));
     body.extend(sent);
-    let one = at.one(current[R::ID].as_str().unwrap_or_default());
-    let record: Value = api.send(api.request(method, &one).json(&body)).await?;
+    let record: Value = api
+        .send(api.request(method, &at.one(&id)).json(&body))
+        .await?;
+    api.wrote(written(request), &id);
     read(settled::<R>(api, &at, single(record)).await?, account)
 }
 

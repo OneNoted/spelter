@@ -345,7 +345,7 @@ and `mtls::Certificate`. Each is a typed resource like the others.
   object then finds it gone: a 404, or what that kind answers instead, such
   as 400 with code 1472 for an mTLS certificate. After a delete it accepts,
   Spelter reads the object until it is gone and reports it not ready after
-  ten seconds.
+  a minute.
 - A read Cloudflare answers in a way Spelter does not know changes and
   forgets nothing. To let the stage move on, declare the object with
   `.retain()` and deploy: Spelter forgets it without deleting it.
@@ -387,11 +387,16 @@ A Secrets Store secret is either kept by the program or looked up.
 
 - A `secrets_store::ManagedSecret` takes its value from a secret the
   program declares, never in a plan or state. A new value updates it in
-  place, and so does adopting one made by hand. Its name is generated per stage unless fixed by hand, and is
-  unique in its store. It is readable by Workers unless `scopes` says
-  otherwise. When its store is gone, so is the secret: a store deleted and
-  made again by its owner gets the secret anew. Each create or update waits, for up to about ten seconds, for
-  Cloudflare to report it active.
+  place, and so does adopting one made by hand. Its name is generated per
+  stage unless fixed by hand, and is unique in its store. It is readable
+  by Workers unless `scopes` says otherwise. When its store is gone, so is
+  the secret: a store deleted and made again by its owner gets the secret
+  anew.
+- Each create or update waits up to a minute for Cloudflare to report the
+  secret active, which takes it about ten seconds. When the deploy tries
+  again, it waits for the secret it wrote and sends nothing twice. A
+  deploy that starts after one stopped waits for it too, and sends its
+  value again, having no record that it was sent.
 - A `secrets_store::Secret` made outside Spelter is declared with
   `cx.lookup`.
 

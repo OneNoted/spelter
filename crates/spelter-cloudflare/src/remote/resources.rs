@@ -92,6 +92,10 @@ pub(crate) trait Remote: Resource {
 
     fn found_name(attrs: &PublicAttrs<Self>) -> &str;
 
+    fn object_id(attrs: &PublicAttrs<Self>) -> String {
+        Self::found_name(attrs).to_owned()
+    }
+
     fn find(
         api: &Api,
         account: &str,
@@ -224,10 +228,15 @@ impl Cloudflare {
             AsRecorded::Same => (None, None),
             _ => R::held(api, account, identity, props, found).await?,
         };
+        let address = R::address(identity, props);
+        let written = super::api::written_key(R::KIND, &address, identity.instance);
+        let ours = api
+            .written(&written)
+            .is_some_and(|id| id == R::object_id(found));
         Ok(Evidence {
             recorded,
-            named_for_instance: R::generated(props)
-                && R::found_name(found) == R::name(identity, props),
+            named_for_instance: ours
+                || R::generated(props) && R::found_name(found) == R::name(identity, props),
             parent,
             never_taken,
             ..Evidence::default()

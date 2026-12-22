@@ -226,6 +226,12 @@ pub(crate) struct Api {
     pub(super) base: String,
     token: String,
     cache: PassCache,
+    /// What this deploy wrote, by kind, address and instance, to the ID.
+    wrote: Mutex<BTreeMap<String, String>>,
+}
+
+pub(crate) fn written_key(kind: &str, address: &str, instance: &str) -> String {
+    format!("{kind}/{address}/{instance}")
 }
 
 impl Api {
@@ -240,7 +246,18 @@ impl Api {
             base,
             token,
             cache: Mutex::default(),
+            wrote: Mutex::default(),
         })
+    }
+
+    pub(super) fn wrote(&self, key: String, id: &str) {
+        let mut wrote = self.wrote.lock().unwrap_or_else(|e| e.into_inner());
+        wrote.insert(key, id.to_owned());
+    }
+
+    pub(super) fn written(&self, key: &str) -> Option<String> {
+        let wrote = self.wrote.lock().unwrap_or_else(|e| e.into_inner());
+        wrote.get(key).cloned()
     }
 
     pub(super) fn request(&self, method: Method, path: &str) -> RequestBuilder {
