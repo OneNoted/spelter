@@ -4,6 +4,26 @@
 `EDGE_WRITE_TOKEN`. [Lambda Notes](aws.md#notes) uses Lambda HTTP types
 and `NOTES_WRITE_TOKEN`. Both bind storage, a size limit and a secret.
 
+## A first Worker
+
+```sh
+cargo spelter new worker my-app
+cd my-app
+cargo spelter dev
+```
+
+The project pins the Rust it needs in `rust-toolchain.toml`, which rustup
+fetches on the first build, and `cargo spelter doctor` checks the other
+tools. `dev` serves the Worker at <http://localhost:8787>, which answers
+"Hello from Rust".
+
+To deploy, sign in with `wrangler login`, or set `CLOUDFLARE_API_TOKEN` to
+an API token. When the sign-in reaches several accounts, set
+`CLOUDFLARE_ACCOUNT_ID` to one of them. Then run `cargo spelter deploy` and
+confirm the plan it shows. The Worker is private, so its `url` is `null`
+until `.public()` is added to it in `src/lib.rs` and it is deployed again.
+`cargo spelter destroy` deletes what the deploy made.
+
 ## Handlers and triggers
 
 Use one handler per event, including one per consumed queue. See the

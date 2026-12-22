@@ -80,7 +80,7 @@ plan. For a separate review step, see the [saved plan guide](docs/approvals.md).
 | Review a deployment | [Plans, policies and receipts](docs/approvals.md) |
 | Run a service on Kubernetes | [Kubernetes](docs/kubernetes.md) and [Links](examples/links/README.md) with disposable storage |
 | Run Lambda with S3 or SQS | [Notes and Jobs](docs/aws.md) |
-| Publish a Worker | [Edge Notes and Sharing](docs/cloudflare.md) |
+| Publish a Worker | [A first Worker](docs/cloudflare.md#a-first-worker), then [Edge Notes and Sharing](docs/cloudflare.md) |
 | Route support requests locally | [Workers AI with fixtures](docs/workers-ai.md) |
 | Share a stage | [State migration](docs/stacks.md#moving-state) and [D1](state-worker) |
 | Check the implementation | [Suites and limits](docs/testing.md) |
