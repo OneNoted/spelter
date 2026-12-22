@@ -279,7 +279,7 @@ impl Engine<'_> {
             rows.claims.borrow_mut().claim(
                 &resource.kind,
                 &resource.provider,
-                provider.physical_key(identity(&target.instance), &sealed.props)?,
+                provider.claim(identity(&target.instance), &sealed.props)?,
                 &resource.id,
             )?;
             let found = target.observed();

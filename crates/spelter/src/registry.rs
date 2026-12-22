@@ -243,6 +243,11 @@ impl<R: Resource> spelter_core::Provider for Typed<R> {
         self.provider.physical_key(identity, &props)
     }
 
+    fn claim(&self, identity: Identity<'_>, inputs: &Sealed) -> Result<String> {
+        let props = props::<R, _>(&identity, inputs)?;
+        self.provider.claim(identity, &props)
+    }
+
     fn holds(&self, identity: Identity<'_>, inputs: &Sealed) -> Result<Option<String>> {
         let props = props::<R, _>(&identity, inputs)?;
         Ok(self.provider.holds(&props))

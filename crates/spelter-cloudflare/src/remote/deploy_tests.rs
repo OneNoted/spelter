@@ -447,6 +447,39 @@ mod consumers {
     }
 
     #[tokio::test]
+    async fn two_namespaces_of_a_program_never_own_one_even_with_adopt() {
+        let (server, account) = simulator::account().await;
+        let state = MemoryState::new();
+        let options = Options::stage("prod");
+        let program = |notes: &'static str, shadow: Option<&'static str>| {
+            app(&server, &state, move |cx| {
+                cx.add(kv::Namespace::new("Notes").title(notes));
+                if let Some(title) = shadow {
+                    cx.add(kv::Namespace::new("Shadow").title(title).adopt());
+                }
+            })
+        };
+        let refused = async |app: spelter::App| app.deploy(&options).await.unwrap_err().to_string();
+        let both =
+            "Notes and Shadow claim the same physical object of type Cloudflare.KV.Namespace";
+        let error = refused(program("shared", Some("shared"))).await;
+        assert!(error.contains(both), "{error}");
+        assert!(account.lock().unwrap().kv.is_empty());
+        program("shared", None).deploy(&options).await.unwrap();
+        for notes in ["shared", "moved"] {
+            let error = refused(program(notes, Some("shared"))).await;
+            assert!(error.contains(both), "{error}");
+        }
+        assert_eq!(account.lock().unwrap().kv.len(), 1);
+        program("moved", None).deploy(&options).await.unwrap();
+        program("moved", Some("shared"))
+            .deploy(&options)
+            .await
+            .unwrap();
+        assert_eq!(account.lock().unwrap().kv.len(), 2);
+    }
+
+    #[tokio::test]
     async fn adoption_refuses_a_namespace_replaced_after_review() {
         use spelter::futures::future::BoxFuture;
         struct Swap(std::sync::Arc<std::sync::Mutex<simulator::Account>>);
