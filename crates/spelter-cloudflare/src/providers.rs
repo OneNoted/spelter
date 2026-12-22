@@ -293,6 +293,16 @@ macro_rules! plain_provider {
     ($resource:ty, $attrs:ty) => {
         impl crate::remote::Remote for $resource {
             const KIND: &'static str = <$resource as crate::remote::plain::Plain>::KIND;
+            const DRIFTS: bool = true;
+
+            async fn drifted(
+                api: &crate::remote::Api,
+                account: &str,
+                request: &Planning<'_, Self>,
+                name: &str,
+            ) -> Result<Vec<String>> {
+                crate::remote::plain::drifted::<Self>(api, account, request, name).await
+            }
 
             fn name(identity: spelter::Identity<'_>, props: &Self::Props) -> String {
                 crate::remote::plain::name::<Self>(identity, props)

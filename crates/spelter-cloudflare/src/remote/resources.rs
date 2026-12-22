@@ -60,6 +60,8 @@ pub(super) async fn pages<T: serde::de::DeserializeOwned>(
 
 pub(crate) trait Remote: Resource {
     const KIND: &'static str;
+    /// It reports what an update repairs.
+    const DRIFTS: bool = false;
 
     fn name(identity: Identity<'_>, props: &Self::Props) -> String;
 
@@ -131,6 +133,15 @@ pub(crate) trait Remote: Resource {
         forecast
     }
 
+    fn drifted(
+        _: &Api,
+        _: &str,
+        _: &Planning<'_, Self>,
+        _: &str,
+    ) -> impl Future<Output = Result<Vec<String>>> + Send {
+        async { Ok(Vec::new()) }
+    }
+
     fn contents(
         _: &Api,
         _: &str,
@@ -183,7 +194,13 @@ impl Cloudflare {
         };
         let account = self.account_id()?;
         let name = R::name(request.identity, props);
-        Ok(R::forecast(&request, &name, &account, forecast))
+        let mut forecast = R::forecast(&request, &name, &account, forecast);
+        if R::DRIFTS {
+            for note in R::drifted(self.api().await?, &account, &request, &name).await? {
+                forecast = forecast.note(note);
+            }
+        }
+        Ok(forecast)
     }
 
     async fn evidence<R: Remote>(

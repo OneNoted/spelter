@@ -715,3 +715,43 @@ async fn a_store_that_holds_secrets_is_never_removed_and_nothing_else_goes_first
     app(false).deploy(&options).await.unwrap();
     assert!(objects::<Store>(&account).is_empty());
 }
+
+#[tokio::test]
+async fn a_plan_that_repairs_drift_says_what_differs_and_what_it_sets() {
+    use crate::turnstile::{Mode, Widget};
+    let (server, account) = simulator::account().await;
+    let state = MemoryState::new();
+    let app = || {
+        Stack::new("web")
+            .state_key(spelter::Secret::new([7; 32]))
+            .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+            .state(state.clone())
+            .program(|cx| async move {
+                cx.add(Widget::new(
+                    "Signup",
+                    vec!["app.example.com".to_owned()],
+                    Mode::Managed,
+                ));
+                Ok(())
+            })
+    };
+    let options = Options::stage("prod");
+    app().deploy(&options).await.unwrap();
+    account
+        .lock()
+        .unwrap()
+        .plain
+        .get_mut("challenges/widgets")
+        .unwrap()[0]["mode"] = "invisible".into();
+    let forced = Options {
+        force: true,
+        ..options.clone()
+    };
+    let plan = app().plan(&forced).await.unwrap();
+    assert_eq!(plan.change("Signup").unwrap().action, Action::Update);
+    let text = plan.render(false);
+    assert!(
+        text.contains("mode is \"invisible\" on Cloudflare; this deploy sets it to \"managed\""),
+        "{text}"
+    );
+}

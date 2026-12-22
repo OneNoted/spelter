@@ -344,6 +344,39 @@ pub(crate) fn forecast<R: Plain>(
     }
 }
 
+/// What an update sets that Cloudflare holds differently while the program
+/// did not change it: drift the deploy repairs.
+pub(crate) async fn drifted<R: Plain>(
+    api: &Api,
+    account: &str,
+    request: &Planning<'_, R>,
+    name: &str,
+) -> Result<Vec<String>> {
+    let (Some(prior), Some(props)) = (request.prior, request.props) else {
+        return Ok(Vec::new());
+    };
+    let changes = request.changes;
+    if (R::immutable_props().iter()).any(|prop| changes.prop(prop)) {
+        return Ok(Vec::new());
+    }
+    let Some(found) = api.found(&one::<R>(account, &id::<R>(prior.attrs))).await? else {
+        return Ok(Vec::new());
+    };
+    let notes = desired::<R>(name, props)
+        .into_iter()
+        .filter_map(|(field, value)| {
+            let held = found
+                .get(&field)
+                .filter(|held| !alike(held, &value) && !changes.prop(&field))?;
+            Some(format!(
+                "{field} is {} on Cloudflare; this deploy sets it to {}",
+                shown(held),
+                shown(&value)
+            ))
+        });
+    Ok(notes.collect())
+}
+
 pub(crate) fn local<R: Plain>(identity: Identity<'_>, props: &R::Props) -> Result<R::Attrs> {
     let name = named::<R>(props).unwrap_or_else(|| crate::local::name(identity));
     let mut record = Value::Object(desired::<R>(&name, props));
