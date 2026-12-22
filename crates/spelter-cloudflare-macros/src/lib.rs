@@ -490,7 +490,8 @@ fn call(mode: Mode, method: ImplItemFn) -> syn::Result<Call> {
 }
 
 fn shown(ty: &Type) -> String {
-    let mut text = ty.to_token_stream().to_string();
+    let text = ty.to_token_stream().to_string();
+    let mut text = text.split_whitespace().collect::<Vec<_>>().join(" ");
     for (spaced, tight) in [
         (" < ", "<"),
         (" >", ">"),

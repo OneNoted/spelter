@@ -164,7 +164,7 @@ mod tests {
 
     async fn reply(entrypoint: &str, call: (&str, &str, &str), theirs: &str) -> String {
         let (name, shape, arguments) = call;
-        let sent = format!(r#"{{"shape": "{shape}", "arguments": {arguments}}}"#);
+        let sent = format!("{shape}\n{arguments}");
         let builds = (Some("ours".to_owned()), Some(theirs.to_owned()));
         let ready = calls_only();
         ready.call(entrypoint, name.to_owned(), sent, builds).await
