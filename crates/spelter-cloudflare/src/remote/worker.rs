@@ -147,6 +147,15 @@ pub(crate) fn metadata(
     for (name, binding) in bindings {
         let mut value = json!(binding);
         value["name"] = json!(name);
+        if let Binding::Workflow {
+            workflow_name,
+            script_name: host,
+            ..
+        } = &binding
+        {
+            let host = host.clone().unwrap_or_else(|| script_name(identity));
+            value["workflow_name"] = json!(crate::workflows::named(&host, workflow_name));
+        }
         all.insert(name, value);
     }
     for name in secrets.keys() {
@@ -187,13 +196,13 @@ pub(crate) fn metadata(
     if let Some(exports) = crate::durable::exports(props, prior) {
         metadata["exports"] = exports;
     }
-    if !props.classes.is_empty() {
+    if crate::durable::exports_classes(props) {
         metadata["main_module"] = json!(crate::durable::MAIN);
     }
     Ok(metadata)
 }
 
-fn modules(module: &Artifact, classes: &[String]) -> Result<Form> {
+fn modules(module: &Artifact, props: &WorkerProps) -> Result<Form> {
     let mut form = Form::new();
     for (path, bytes) in module.read_dir()? {
         let name = path
@@ -214,8 +223,8 @@ fn modules(module: &Artifact, classes: &[String]) -> Result<Form> {
             Part::bytes(bytes).file_name(name).mime_str(mime)?,
         );
     }
-    if !classes.is_empty() {
-        let main = crate::durable::main_module("./index.js", classes);
+    if crate::durable::exports_classes(props) {
+        let main = crate::durable::main_module("./index.js", props);
         let part = Part::text(main).file_name(crate::durable::MAIN);
         form = form.part(
             crate::durable::MAIN,
@@ -232,6 +241,7 @@ pub(crate) fn digest(metadata: &Value, props: &WorkerProps) -> String {
         json!(props.crons),
     ];
     parts.extend(props.assets.as_ref().map(|assets| json!(assets.digest)));
+    parts.extend((!props.workflows.is_empty()).then(|| json!(props.workflows)));
     Artifact::content_digest(Value::Array(parts).to_string())
 }
 
@@ -314,7 +324,7 @@ impl Cloudflare {
         metadata["annotations"] = json!({"workers/message": format!("spelter:{digest}")});
         let upload = async |create: bool| {
             let mut metadata = with_secrets(metadata.clone(), secrets);
-            let form = modules(&props.module, &props.classes)?;
+            let form = modules(&props.module, props)?;
             let assets = props.assets.as_ref().map(super::assets::Assets::read);
             if let Some(assets) = assets.transpose()? {
                 if create {
@@ -340,9 +350,13 @@ impl Cloudflare {
             .as_ref()
             .is_none_or(|a| a.digest.as_ref() != Some(&digest))
             || (given_changed && !secrets.is_empty());
+        let removed = crate::workflows::removed(props, prior);
+        self.delete_workflows(&service.name, &removed).await?;
         if stale {
             upload(current.is_none()).await?;
         }
+        self.register_workflows(&service.name, &props.workflows)
+            .await?;
         let forgot = service.forget_secrets(api, &metadata["bindings"]).await?;
         if forgot {
             upload(false).await?;

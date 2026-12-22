@@ -32,6 +32,10 @@ function hang() {
 export async function fetch(event) {
   return event === "panic" ? hang() : "fetched";
 }
+export async function spelter_workflow_run(name, env, event, step, NonRetryable) {
+  if (event.payload === "panic") return hang();
+  return name + " ran " + event.payload + " in " + env.SPELTER_FUNCTION + " with " + step + " and " + NonRetryable.name;
+}
 export async function spelter_durable_start() {
   calls.starts++;
   if (globalThis.startFails) throw new Error("the start failed");
@@ -104,4 +108,20 @@ test("a panic settles every event waiting on the code with an error that names i
     message: "the fetch handler of the Worker Api stopped because the Worker's code panicked; it starts again with its next event",
   });
   assert.equal(await worker.fetch("hello"), "fetched");
+});
+
+test("a workflow's run reaches the code with its name, its Worker's env, the event, the step and the error that stops retries", async () => {
+  const { workflow } = await import(pathToFileURL(join(dir, "entry.mjs")));
+  class WorkflowEntrypoint {
+    constructor(ctx, env) { this.ctx = ctx; this.env = env; }
+  }
+  class NonRetryableError extends Error {}
+  const Checkout = workflow("Checkout", WorkflowEntrypoint, NonRetryableError);
+  const flow = new Checkout({}, { SPELTER_FUNCTION: "Shop" });
+  assert.ok(flow instanceof WorkflowEntrypoint);
+  assert.equal(await flow.run({ payload: "o-1" }, "step"), "Checkout ran o-1 in Shop with step and NonRetryableError");
+  await assert.rejects(flow.run({ payload: "panic" }, "step"), {
+    message: "the run of the workflow Checkout stopped because the Worker's code panicked; it starts again with its next event",
+  });
+  assert.equal(await flow.run({ payload: "o-2" }, "step"), "Checkout ran o-2 in Shop with step and NonRetryableError");
 });

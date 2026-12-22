@@ -547,13 +547,20 @@ impl<B: Bindings<Worker>> Provider<Worker<B>> for Cloudflare {
                 if let Some(occupied) = crate::durable::occupied(props, prior) {
                     return Err(Error::invalid(occupied));
                 }
-                for note in crate::durable::notes(props, prior) {
+                if let Some(long) = crate::workflows::too_long(&name, props) {
+                    return Err(Error::invalid(long));
+                }
+                let notes = crate::durable::notes(props, prior).into_iter();
+                for note in notes.chain(crate::workflows::notes(props, prior)) {
                     forecast = forecast.note(note);
                 }
                 let removed = crate::durable::removed(props, prior);
-                if !removed.is_empty() {
+                let instances = crate::workflows::removed(props, prior);
+                let objects = self.instances(&name, &instances).await?;
+                if !removed.is_empty() || !objects.is_empty() {
                     forecast = forecast.takes(spelter::Contents {
                         unseen: crate::durable::storage(&name, removed),
+                        objects,
                         ..Default::default()
                     });
                 }
@@ -595,6 +602,10 @@ impl<B: Bindings<Worker>> Provider<Worker<B>> for Cloudflare {
         let script = crate::remote::script_name(request.identity);
         let mut contents = self.worker_contents(Some(&script)).await?;
         (contents.unseen).extend(crate::durable::storage(&script, &request.props.classes));
+        let workflows: Vec<&String> = request.props.workflows.iter().collect();
+        contents
+            .objects
+            .extend(self.instances(&script, &workflows).await?);
         Ok(contents)
     }
 
@@ -658,6 +669,9 @@ impl<B: Bindings<Worker>> Provider<Worker<B>> for Cloudflare {
 
     async fn delete(&self, request: Delete<'_, Worker<B>>) -> Result<()> {
         if !self.is_local() {
+            let script = crate::remote::script_name(request.identity);
+            let workflows: Vec<&String> = request.props.workflows.iter().collect();
+            self.delete_workflows(&script, &workflows).await?;
             let may_write = |evidence: &spelter::Evidence| request.may_write(evidence);
             return self.worker_delete(request.identity, may_write).await;
         }

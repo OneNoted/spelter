@@ -73,7 +73,7 @@ use wasm_bindgen::{JsCast, JsValue};
 use crate::binding::{Allow, binding_name, binding_name_of};
 use crate::worker::{Env, Request, Response, Target, Worker};
 
-mod finite;
+pub(crate) mod finite;
 
 /// A Durable Object class in Rust: what one object keeps and how it answers.
 /// Cloudflare makes an object on first use and runs one call of it at a time.
@@ -801,19 +801,33 @@ mod deploy {
     /// module, and each class as a [named export](https://developers.cloudflare.com/durable-objects/reference/durable-objects-migrations/#omitting-a-class-from-exports).
     pub(crate) const MAIN: &str = "spelter.mjs";
 
-    pub(crate) fn main_module(module: &str, classes: &[String]) -> String {
-        let module = serde_json::to_string(module).unwrap_or_default();
-        let all = format!("export * from {module};\nexport {{ default }} from {module};\n");
-        all + &class_exports(&module, classes)
+    pub(crate) fn exports_classes(props: &WorkerProps) -> bool {
+        !props.classes.is_empty() || !props.workflows.is_empty()
     }
 
-    pub(crate) fn class_exports(module: &str, classes: &[String]) -> String {
-        if classes.is_empty() {
-            return String::new();
+    pub(crate) fn main_module(module: &str, props: &WorkerProps) -> String {
+        let module = serde_json::to_string(module).unwrap_or_default();
+        let all = format!("export * from {module};\nexport {{ default }} from {module};\n");
+        all + &class_exports(&module, props)
+    }
+
+    pub(crate) fn class_exports(module: &str, props: &WorkerProps) -> String {
+        let mut source = String::new();
+        if !props.classes.is_empty() {
+            source.push_str(&format!("import {{ durable }} from {module};\n"));
         }
-        let mut source = format!("import {{ durable }} from {module};\n");
-        for class in classes {
+        for class in &props.classes {
             source.push_str(&format!("export const {class} = durable({class:?});\n"));
+        }
+        if !props.workflows.is_empty() {
+            source.push_str(&format!(
+                "import {{ WorkflowEntrypoint }} from \"cloudflare:workers\";\nimport {{ NonRetryableError }} from \"cloudflare:workflows\";\nimport {{ workflow }} from {module};\n"
+            ));
+        }
+        for workflow in &props.workflows {
+            source.push_str(&format!(
+                "export const {workflow} = workflow({workflow:?}, WorkflowEntrypoint, NonRetryableError);\n"
+            ));
         }
         source
     }

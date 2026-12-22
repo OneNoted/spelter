@@ -185,6 +185,62 @@ one object per ID, with calls going through the same JSON as on Cloudflare.
 A class that holds its `State` cannot be made outside Cloudflare yet, so
 test it in local Wrangler.
 
+## Workflows
+
+A [workflow](https://developers.cloudflare.com/workflows/) is a Rust type
+that implements `workflows::Workflow`, run by one Worker with
+`.runs::<Publish>()` and given what that Worker is given. Its `run` gets
+the instance's params and a `Step`:
+
+- `step.run(name, || ...)` runs once and keeps its value, which a run that
+  resumes gets without running it again. Code between steps runs again, so
+  a step's name must come out the same each time. A step that fails is
+  [tried again](https://developers.cloudflare.com/workflows/build/sleeping-and-retrying/),
+  five times by default or as `run_with(name, Retries::new(..), ..)` says,
+  and one that fails with `ErrorKind::Invalid` is not.
+- `step.sleep` and `step.sleep_until` sleep without holding the instance.
+- `step.wait::<Approval>(name, timeout)` waits for an event, which can
+  arrive before the wait does.
+
+A Worker reaches a workflow only through a field: `Workflows<Publish>` for
+one it runs, bound as `PUBLISH`, and `Workflows<Publish, On<Api>>` for one
+the Worker `Api` runs, bound as `API_PUBLISH`. `start`, `start_with_id` and
+`get` give an `Instance` with `status`, `send`, `pause`, `resume`,
+`terminate` and `restart`. An event is a type that implements
+`workflows::Signal`, and sending or waiting for one compiles only when the
+workflow implements `Accepts<Approval>`. Params, events, step values and
+output travel as JSON, and one that holds a number that is not finite is
+refused where it is written. [Edge Notes](../examples/edge/src/lib.rs)
+saves a proposed note once someone with its token approves it.
+
+- Cloudflare knows the workflow as the Worker's script name, `-` and the
+  workflow's name in lower case, at most 64 characters. The workflow's
+  name is letters, digits and `_`, not starting with a digit, and is not
+  also a Durable Object class of the Worker. A Worker that runs or binds a
+  workflow needs a compatibility date of 2024-10-22 or later. Each of these
+  is refused before anything is planned.
+- A deploy uploads the Worker, then registers each workflow it runs. The
+  plan says when it makes one.
+- Removing a workflow, renaming it, moving it to another Worker or
+  deleting its Worker deletes the workflow and its instances. When
+  Cloudflare lists any, the plan says how many and in which states,
+  finished ones kept until their retention ends included, and it needs
+  `.destroy()` on the Worker, also to destroy a stage. A workflow without
+  instances goes without it.
+- Cloudflare keeps a workflow whose Worker is deleted, so Spelter deletes
+  the workflows first. A deletion cut short after that finishes on the
+  next destroy. A Worker deleted outside Spelter leaves its workflows and
+  their instances: `drift` reports it missing, `deploy --force` uploads it
+  again and they run on, and a destroy deletes them.
+- A workflow removed and added back soon after can list its old instances
+  for a few seconds.
+
+In a native test, `Workflows::running(given)` runs the workflow in the test
+itself: a step that fails is tried again at once, a sleep returns at once,
+a wait takes an event sent with `send` and has no timeout, and a step's
+timeout is not kept to. `Workflows::running_with(|own| given)` gives a
+Worker that binds its own workflow that binding.
+
 ## Static assets
 
 `.assets("public")` on a Worker uploads that directory, relative to the
@@ -337,6 +393,8 @@ value at run time. Local development cannot read it.
   port. The others are reached through their service bindings.
 - No credentials, account, application `wrangler.toml` or `.dev.vars` are
   needed.
+- Wrangler runs workflows itself. It reports an instance that waits for
+  an event as running.
 
 Wrangler reloads once the native and Wasm builds succeed and the source
 still matches. Fixture-only edits reuse the last successful builds when
@@ -574,6 +632,11 @@ still need checking on Cloudflare:
   16,000 or 16,384 bytes. Spelter refuses more than 16,000.
 - Local Wrangler gives version metadata an empty tag. Check what Cloudflare
   gives a version uploaded without one.
+- Workflows from Wasm: steps, retries, a step refused with
+  `NonRetryableError`, sleeps and events, the status an instance that
+  sleeps or waits reports, and the refusal of a step value over 1 MiB.
+  Which code an instance that sleeps through a deploy resumes with, and
+  the instance counts a removal reads past 100 instances.
 
 ## Website compatibility
 

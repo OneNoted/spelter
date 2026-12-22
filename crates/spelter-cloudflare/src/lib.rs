@@ -78,6 +78,7 @@ mod values;
 pub mod vectorize;
 pub mod version;
 pub mod worker;
+pub mod workflows;
 
 pub use binding::{Allow, Allowed, Binding, Delivery, RateLimit};
 

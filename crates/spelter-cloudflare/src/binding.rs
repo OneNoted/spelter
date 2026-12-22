@@ -50,6 +50,12 @@ pub enum Binding {
     AnalyticsEngine {
         dataset: String,
     },
+    Workflow {
+        workflow_name: String,
+        class_name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        script_name: Option<String>,
+    },
 }
 
 /// A rate limiter's limit, as its binding gives it.

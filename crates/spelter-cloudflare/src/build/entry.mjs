@@ -50,6 +50,15 @@ for (const name of ["fetch", "queue", "scheduled", "email"]) {
 }
 export default Worker;
 
+export function workflow(name, WorkflowEntrypoint, NonRetryableError) {
+  return class extends WorkflowEntrypoint {
+    run(event, step) {
+      const what = `the run of the workflow ${name}`;
+      return run(() => bindings.spelter_workflow_run(name, this.env, event, step, NonRetryableError), what);
+    }
+  };
+}
+
 export function durable(name) {
   return class extends DurableObject {
     #instance;

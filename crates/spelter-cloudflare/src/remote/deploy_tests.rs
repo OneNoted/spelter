@@ -121,7 +121,24 @@ mod every_binding {
     use super::*;
     use crate::{
         ai, analytics, assets, d1, kv, queues, r2, ratelimit, secrets_store, vectorize, version,
+        workflows,
     };
+
+    pub struct Refund;
+
+    impl workflows::Workflow for Refund {
+        const NAME: &'static str = "Refund";
+        type Given = ();
+        type Params = ();
+        type Output = ();
+        async fn run(
+            _: &(),
+            _: workflows::Event<()>,
+            _: &workflows::Step<Self>,
+        ) -> spelter::Result<()> {
+            Ok(())
+        }
+    }
 
     pub struct Visits;
 
@@ -164,7 +181,7 @@ mod every_binding {
         pub Docs: vectorize::Index = vectorize::Index::new("Docs", 2u32, vectorize::Metric::Cosine);
         pub Help: ai::SearchInstance = ai::SearchInstance::new("Help", "help-center");
         pub Key: secrets_store::Secret = secrets_store::Secret::new("Key", "b".repeat(32), "stripe-key");
-        pub Backend: Worker<()> = Worker::new("Backend").handler(serve);
+        pub Backend: Worker<()> = Worker::new("Backend").handler(serve).runs::<Refund>();
     }
 
     #[allow(dead_code)]
@@ -185,6 +202,7 @@ mod every_binding {
         signups: ratelimit::Limiter<Signups>,
         visits: analytics::Write<Visits>,
         site: assets::Files,
+        refunds: workflows::Workflows<Refund, workflows::On<Backend>>,
     }
 
     async fn front(_: &Everything, _: Request) -> spelter::Result<Response> {
@@ -274,6 +292,12 @@ mod every_binding {
             "r2_buckets": [{"binding": "FILES", "bucket_name": values["files"]}],
             "d1_databases": [{"binding": "ORDERS", "database_id": values["orders"], "database_name": "orders"}],
             "services": [{"binding": "BACKEND", "service": values["backend"]}],
+            "workflows": [{
+                "binding": "BACKEND_REFUND",
+                "name": format!("{}-refund", values["backend"].as_str().unwrap()),
+                "class_name": "Refund",
+                "script_name": values["backend"],
+            }],
             "secrets_store_secrets": [{"binding": "KEY", "store_id": "b".repeat(32), "secret_name": "stripe-key"}],
             "ai": {"binding": "AI"},
             "ai_search": [{"binding": "HELP", "instance_name": "help-center"}],
@@ -3872,5 +3896,542 @@ mod durable_objects {
             let refused = built(app.plan(&options)).await.unwrap_err().to_string();
             assert!(refused.contains(says), "{refused}");
         }
+    }
+}
+
+mod workflows {
+    use super::*;
+    use crate::durable::{self, Object};
+    use crate::workflows::{Event, On, Step, Workflow, Workflows};
+    use std::future::Future;
+    use std::sync::Mutex;
+
+    pub struct Checkout;
+    pub struct Refund;
+    pub struct Odd;
+    pub struct Gate;
+    pub struct Lengthy;
+
+    impl Workflow for Checkout {
+        const NAME: &'static str = "Checkout";
+        type Given = ShopDeps;
+        type Params = String;
+        type Output = String;
+        async fn run(_: &ShopDeps, event: Event<String>, _: &Step<Self>) -> Result<String> {
+            Ok(event.params)
+        }
+    }
+
+    impl Workflow for Refund {
+        const NAME: &'static str = "Refund";
+        type Given = ();
+        type Params = String;
+        type Output = String;
+        async fn run(_: &(), event: Event<String>, _: &Step<Self>) -> Result<String> {
+            Ok(event.params)
+        }
+    }
+
+    impl Workflow for Odd {
+        const NAME: &'static str = "Check-out";
+        type Given = ();
+        type Params = ();
+        type Output = ();
+        async fn run(_: &(), _: Event<()>, _: &Step<Self>) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Workflow for Gate {
+        const NAME: &'static str = "Gate";
+        type Given = ();
+        type Params = ();
+        type Output = ();
+        async fn run(_: &(), _: Event<()>, _: &Step<Self>) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Workflow for Lengthy {
+        const NAME: &'static str = "AWorkflowWhoseNameRunsOnForFarTooLongForCloudflare";
+        type Given = ();
+        type Params = ();
+        type Output = ();
+        async fn run(_: &(), _: Event<()>, _: &Step<Self>) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    pub struct Turnstile;
+
+    impl Object for Turnstile {
+        const CLASS: &'static str = "Gate";
+        type Given = ();
+        async fn start(_: durable::State, _: &()) -> Result<Self> {
+            Ok(Turnstile)
+        }
+        async fn fetch(&self, _: &(), _: Request) -> Result<Response> {
+            Ok(Response::ok("gate"))
+        }
+    }
+
+    #[allow(dead_code)]
+    #[derive(spelter::Bindings)]
+    pub struct ShopDeps {
+        checkouts: Workflows<Checkout>,
+    }
+
+    #[allow(dead_code)]
+    #[derive(spelter::Bindings)]
+    pub struct FrontDeps {
+        checkouts: Workflows<Checkout, On<Shop>>,
+    }
+
+    async fn shop(_: &ShopDeps, _: Request) -> Result<Response> {
+        Ok(Response::ok(""))
+    }
+
+    async fn front(_: &FrontDeps, _: Request) -> Result<Response> {
+        Ok(Response::ok(""))
+    }
+
+    spelter::declare! {
+        pub Shop: Worker<ShopDeps> = Worker::new("Shop").handler(shop).runs::<Checkout>();
+    }
+
+    fn app(
+        server: &wiremock::MockServer,
+        state: &MemoryState,
+        program: impl Fn(Scope) + Send + Sync + 'static,
+    ) -> spelter::App {
+        let program = std::sync::Arc::new(program);
+        Stack::new("web")
+            .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+            .state(state.clone())
+            .program(move |cx| {
+                program(cx);
+                async { Ok(()) }
+            })
+    }
+
+    async fn built<T>(future: impl Future<Output = T>) -> T {
+        use spelter::Bindings;
+        static MODULE: std::sync::OnceLock<(tempfile::TempDir, Artifact)> =
+            std::sync::OnceLock::new();
+        let (_, module) = MODULE.get_or_init(|| {
+            let dir = module();
+            let mut wasm = b"\0asm\x01\0\0\0".to_vec();
+            for contract in [
+                &<ShopDeps as Bindings<Worker>>::CONTRACT,
+                &<FrontDeps as Bindings<Worker>>::CONTRACT,
+            ] {
+                wasm.extend_from_slice(&crate::build::evidence(contract)[8..]);
+            }
+            fs::write(dir.path().join("index_bg.wasm"), wasm).unwrap();
+            let artifact = Artifact::from_path(dir.path()).unwrap();
+            (dir, artifact)
+        });
+        crate::build::PREBUILT.scope(module.clone(), future).await
+    }
+
+    fn script(account: &Mutex<simulator::Account>, prefix: &str) -> String {
+        let account = account.lock().unwrap();
+        let mut names = account.scripts.keys();
+        names.find(|name| name.starts_with(prefix)).unwrap().clone()
+    }
+
+    fn metadata(account: &Mutex<simulator::Account>, script: &str) -> serde_json::Value {
+        account.lock().unwrap().scripts[script].metadata.clone()
+    }
+
+    fn bound(metadata: &serde_json::Value, name: &str) -> serde_json::Value {
+        let mut bindings = metadata["bindings"].as_array().unwrap().iter();
+        bindings.find(|b| b["name"] == name).unwrap().clone()
+    }
+
+    fn workflows(account: &Mutex<simulator::Account>) -> Vec<(String, String, String)> {
+        let account = account.lock().unwrap();
+        let workflows = account.workflows.iter();
+        workflows
+            .map(|(name, w)| (name.clone(), w.class_name.clone(), w.script_name.clone()))
+            .collect()
+    }
+
+    fn writes(account: &Mutex<simulator::Account>) -> Vec<String> {
+        account.lock().unwrap().writes.clone()
+    }
+
+    fn at(writes: &[String], write: &str) -> usize {
+        let found = writes.iter().position(|w| w == write);
+        found.unwrap_or_else(|| panic!("no {write} in {writes:?}"))
+    }
+
+    fn instances(account: &Mutex<simulator::Account>, workflow: &str, states: &[(&str, usize)]) {
+        let mut account = account.lock().unwrap();
+        let workflow = account.workflows.get_mut(workflow).unwrap();
+        for (state, count) in states {
+            for n in 0..*count {
+                let id = format!("{state}-{n:03}");
+                workflow.instances.insert(id, state.to_string());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_workflow_is_registered_after_its_worker_is_uploaded_and_bound_from_another() {
+        let (server, account) = simulator::account().await;
+        let state = MemoryState::new();
+        let program = || {
+            app(&server, &state, |cx| {
+                cx.add(Worker::new("Front").handler(front));
+            })
+        };
+        let options = Options::stage("prod");
+        let plan = built(program().plan(&options)).await.unwrap();
+        assert!(
+            plan.to_string()
+                .contains("\n    makes the workflow Checkout\n"),
+            "{plan}"
+        );
+        built(program().deploy(&options)).await.unwrap();
+        let shop = script(&account, "web-shop-prod-");
+        let named = format!("{shop}-checkout");
+        let metadata_of_shop = metadata(&account, &shop);
+        assert_eq!(metadata_of_shop["main_module"], "spelter.mjs");
+        assert!(metadata_of_shop.get("exports").is_none());
+        assert_eq!(
+            bound(&metadata_of_shop, "CHECKOUT"),
+            serde_json::json!({"name": "CHECKOUT", "type": "workflow", "workflow_name": named, "class_name": "Checkout"})
+        );
+        let front = metadata(&account, &script(&account, "web-front-prod-"));
+        assert_eq!(front["main_module"], "index.js");
+        assert_eq!(
+            bound(&front, "SHOP_CHECKOUT"),
+            serde_json::json!({"name": "SHOP_CHECKOUT", "type": "workflow", "workflow_name": named, "class_name": "Checkout", "script_name": shop})
+        );
+        assert_eq!(
+            workflows(&account),
+            [(named.clone(), "Checkout".to_owned(), shop.clone())]
+        );
+        let writes = writes(&account);
+        assert!(
+            at(&writes, &format!("PUT workers/scripts/{shop}"))
+                < at(&writes, &format!("PUT workflows/{named}")),
+            "{writes:?}"
+        );
+        let modules = account.lock().unwrap().scripts[&shop].modules.clone();
+        assert!(modules.contains(&"spelter.mjs".to_owned()), "{modules:?}");
+        assert!(built(program().plan(&options)).await.unwrap().is_noop());
+    }
+
+    #[tokio::test]
+    async fn a_worker_that_runs_one_more_workflow_uploads_its_code_again() {
+        let (server, account) = simulator::account().await;
+        let state = MemoryState::new();
+        let options = Options::stage("prod");
+        let program = move |gate: bool| {
+            app(&server, &state, move |cx| {
+                let plain = Worker::new("Plain").handler(super::serve).runs::<Refund>();
+                cx.add(if gate { plain.runs::<Gate>() } else { plain });
+            })
+        };
+        built(program(false).deploy(&options)).await.unwrap();
+        let plain = script(&account, "web-plain-prod-");
+        let before = writes(&account).len();
+        built(program(true).deploy(&options)).await.unwrap();
+        let writes = writes(&account)[before..].to_vec();
+        assert!(
+            at(&writes, &format!("PUT workers/scripts/{plain}"))
+                < at(&writes, &format!("PUT workflows/{plain}-gate")),
+            "{writes:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_workflow_goes_with_its_instances_only_on_the_programs_word() {
+        let taken = "its 105 instances: 2 running, 1 waiting, 102 finished and kept until their retention ends";
+        for whole in [false, true] {
+            let (server, account) = simulator::account().await;
+            let state = MemoryState::new();
+            let options = Options::stage("prod");
+            let program = move |runs: bool, destroy: bool| {
+                app(&server, &state, move |cx| {
+                    if runs {
+                        let worker = Worker::new("Shop").handler(shop).runs::<Checkout>();
+                        cx.add(if destroy { worker.destroy() } else { worker });
+                    } else if !whole {
+                        let worker = Worker::new("Shop").handler(super::serve).runs::<Refund>();
+                        cx.add(if destroy { worker.destroy() } else { worker });
+                    }
+                })
+            };
+            built(program(true, false).deploy(&options)).await.unwrap();
+            let hosted = script(&account, "web-shop-prod-");
+            let named = format!("{hosted}-checkout");
+            instances(
+                &account,
+                &named,
+                &[
+                    ("running", 2),
+                    ("waiting", 1),
+                    ("complete", 101),
+                    ("errored", 1),
+                ],
+            );
+            let before = writes(&account).len();
+            let refused = built(program(false, false).deploy(&options)).await;
+            let refused = refused.unwrap_err().to_string();
+            assert!(
+                refused.contains(taken) && refused.contains(".destroy()"),
+                "{refused}"
+            );
+            assert_eq!(writes(&account).len(), before);
+            assert_eq!(workflows(&account).len(), 1);
+            if whole {
+                built(program(true, true).deploy(&options)).await.unwrap();
+            }
+            let plan = built(program(false, true).plan(&options)).await.unwrap();
+            let text = plan.to_string();
+            assert!(text.contains(taken), "{plan}");
+            if !whole {
+                assert!(
+                    text.contains("\n    makes the workflow Refund\n")
+                        && text.contains("\n    deletes the workflow Checkout and its instances\n"),
+                    "{plan}"
+                );
+            }
+            built(program(false, true).deploy(&options)).await.unwrap();
+            let writes = writes(&account);
+            let deleted = at(&writes, &format!("DELETE workflows/{named}"));
+            let script_write = match whole {
+                false => format!("PUT workers/scripts/{hosted}"),
+                true => format!("DELETE workers/workers/{hosted}"),
+            };
+            let last = writes.iter().rposition(|w| *w == script_write).unwrap();
+            assert!(deleted < last, "{writes:?}");
+            let left: Vec<String> = workflows(&account).into_iter().map(|w| w.0).collect();
+            match whole {
+                false => assert_eq!(left, [format!("{hosted}-refund")]),
+                true => assert!(left.is_empty() && account.lock().unwrap().scripts.is_empty()),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_workflow_without_instances_goes_without_a_word() {
+        let (server, account) = simulator::account().await;
+        let state = MemoryState::new();
+        let options = Options::stage("prod");
+        built(
+            app(&server, &state, |cx| {
+                cx.resolve::<Shop>();
+            })
+            .deploy(&options),
+        )
+        .await
+        .unwrap();
+        built(
+            app(&server, &state, |cx| {
+                cx.add(Worker::new("Shop").handler(super::serve));
+            })
+            .deploy(&options),
+        )
+        .await
+        .unwrap();
+        assert!(workflows(&account).is_empty());
+        built(
+            app(&server, &state, |cx| {
+                cx.resolve::<Shop>();
+            })
+            .deploy(&options),
+        )
+        .await
+        .unwrap();
+        built(app(&server, &state, |_| {}).destroy(&options))
+            .await
+            .unwrap();
+        assert!(account.lock().unwrap().scripts.is_empty() && workflows(&account).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_deploy_cut_short_around_its_workflows_finishes_on_the_next_deploy() {
+        let (server, account) = simulator::account().await;
+        let state = MemoryState::new();
+        let options = Options::stage("prod");
+        let program = move |runs: bool| {
+            app(&server, &state, move |cx| match runs {
+                true => {
+                    cx.resolve::<Shop>();
+                }
+                false => {
+                    let shop = Worker::new("Shop").handler(super::serve).runs::<Refund>();
+                    cx.add(shop.destroy());
+                }
+            })
+        };
+        account.lock().unwrap().fail_once = Some("PUT workflows/".to_owned());
+        built(program(true).deploy(&options)).await.unwrap_err();
+        let hosted = script(&account, "web-shop-prod-");
+        assert!(workflows(&account).is_empty());
+        built(program(true).deploy(&options)).await.unwrap();
+        let named = format!("{hosted}-checkout");
+        assert_eq!(
+            workflows(&account),
+            [(named.clone(), "Checkout".to_owned(), hosted.clone())]
+        );
+        instances(&account, &named, &[("waiting", 1)]);
+        account.lock().unwrap().fail_once = Some(format!("PUT workers/scripts/{hosted}"));
+        built(program(false).deploy(&options)).await.unwrap_err();
+        assert!(workflows(&account).is_empty());
+        let plan = built(program(false).plan(&options)).await.unwrap();
+        let text = plan.to_string();
+        assert!(
+            text.contains("deletes the workflow Checkout") && !text.contains("instance:"),
+            "{plan}"
+        );
+        built(program(false).deploy(&options)).await.unwrap();
+        assert_eq!(
+            workflows(&account),
+            [(format!("{hosted}-refund"), "Refund".to_owned(), hosted)]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_worker_deletion_cut_short_after_its_workflows_went_finishes_on_the_next_destroy() {
+        let (server, account) = simulator::account().await;
+        let state = MemoryState::new();
+        let options = Options::stage("prod");
+        let program = || {
+            app(&server, &state, |cx| {
+                cx.add(
+                    Worker::new("Shop")
+                        .handler(shop)
+                        .runs::<Checkout>()
+                        .destroy(),
+                );
+            })
+        };
+        built(program().deploy(&options)).await.unwrap();
+        let hosted = script(&account, "web-shop-prod-");
+        instances(&account, &format!("{hosted}-checkout"), &[("running", 1)]);
+        account.lock().unwrap().fail_once = Some(format!("DELETE workers/workers/{hosted}"));
+        let empty = || app(&server, &state, |_| {});
+        built(empty().destroy(&options)).await.unwrap_err();
+        assert!(workflows(&account).is_empty());
+        assert!(account.lock().unwrap().scripts.contains_key(&hosted));
+        let plan = built(empty().plan_destroy(&options)).await.unwrap();
+        assert!(!plan.to_string().contains("instance"), "{plan}");
+        built(empty().destroy(&options)).await.unwrap();
+        assert!(account.lock().unwrap().scripts.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_workflow_whose_worker_was_deleted_elsewhere_keeps_its_instances_until_a_destroy() {
+        let (server, account) = simulator::account().await;
+        let state = MemoryState::new();
+        let (server, state) = (&server, &state);
+        let mut options = Options::stage("prod");
+        let program = move |destroy: bool| {
+            app(server, state, move |cx| {
+                let worker = Worker::new("Shop").handler(shop).runs::<Checkout>();
+                cx.add(if destroy { worker.destroy() } else { worker });
+            })
+        };
+        built(program(false).deploy(&options)).await.unwrap();
+        let hosted = script(&account, "web-shop-prod-");
+        let named = format!("{hosted}-checkout");
+        instances(&account, &named, &[("waiting", 1)]);
+        account.lock().unwrap().scripts.remove(&hosted);
+        let drift = built(program(false).drift(&options)).await.unwrap();
+        assert_eq!(drift.resources["Shop"], spelter::Drift::Missing);
+        let refused = built(program(false).plan_destroy(&options))
+            .await
+            .unwrap_err();
+        assert!(
+            refused.to_string().contains("its 1 instance: 1 waiting"),
+            "{refused}"
+        );
+        options.force = true;
+        built(program(true).deploy(&options)).await.unwrap();
+        options.force = false;
+        assert!(account.lock().unwrap().scripts.contains_key(&hosted));
+        let kept = account.lock().unwrap().workflows[&named].instances.len();
+        assert_eq!(kept, 1);
+        account.lock().unwrap().scripts.remove(&hosted);
+        built(app(server, state, |_| {}).destroy(&options))
+            .await
+            .unwrap();
+        assert!(workflows(&account).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_worker_runs_and_reaches_only_workflows_it_can() {
+        let (server, _account) = simulator::account().await;
+        let options = Options::stage("prod");
+        let refusals = [
+            (
+                app(&server, &MemoryState::new(), |cx| {
+                    cx.add(Worker::new("Shop").handler(shop));
+                }),
+                "the binding CHECKOUT reaches the workflow Checkout, which this Worker does not run; run it with .runs(), or bind it with workflows::On<W> from the Worker that does",
+            ),
+            (
+                app(&server, &MemoryState::new(), |cx| {
+                    cx.add(Worker::new("Shop").handler(super::serve));
+                    cx.add(Worker::new("Front").handler(front));
+                }),
+                "the binding SHOP_CHECKOUT reaches the workflow Checkout of the Worker Shop, which does not run it; run it there with .runs(), or bind the Worker that does",
+            ),
+            (
+                app(&server, &MemoryState::new(), |cx| {
+                    cx.add(Worker::new("Odd").handler(super::serve).runs::<Odd>());
+                }),
+                "the workflow \"Check-out\" needs a name of letters, digits and '_', not starting with a digit",
+            ),
+            (
+                app(&server, &MemoryState::new(), |cx| {
+                    let twice = Worker::new("Twice").handler(super::serve).runs::<Refund>();
+                    cx.add(twice.runs::<Refund>());
+                }),
+                "the Worker runs two workflows named Refund",
+            ),
+            (
+                app(&server, &MemoryState::new(), |cx| {
+                    let gate = Worker::new("Gate").handler(super::serve).runs::<Gate>();
+                    cx.add(gate.hosts::<Turnstile>());
+                }),
+                "the Worker exports Gate both as a Durable Object class and as a workflow; rename one of them",
+            ),
+            (
+                app(&server, &MemoryState::new(), |cx| {
+                    let shop = Worker::new("Shop").handler(shop).runs::<Checkout>();
+                    cx.add(shop.compatibility_date("2024-10-21"));
+                }),
+                "the Worker runs or binds a workflow, which needs a compatibility date of 2024-10-22 or later, and it has 2024-10-21: write .compatibility_date(\"2024-10-22\") or a later date",
+            ),
+            (
+                app(&server, &MemoryState::new(), |cx| {
+                    cx.resolve::<Shop>();
+                    let front = Worker::new("Front").handler(front);
+                    cx.add(front.compatibility_date("2024-10-21"));
+                }),
+                "the Worker runs or binds a workflow, which needs a compatibility date of 2024-10-22 or later, and it has 2024-10-21",
+            ),
+            (
+                app(&server, &MemoryState::new(), |cx| {
+                    cx.add(Worker::new("Long").handler(super::serve).runs::<Lengthy>());
+                }),
+                "-aworkflowwhosenamerunsonforfartoolongforcloudflare, 77 characters, and Cloudflare allows 64: give the workflow, the stack or the Worker a shorter name",
+            ),
+        ];
+        for (app, says) in refusals {
+            let refused = built(app.plan(&options)).await.unwrap_err().to_string();
+            assert!(refused.contains(says), "{refused}");
+        }
+        let fine = app(&server, &MemoryState::new(), |cx| {
+            let shop = Worker::new("Shop").handler(shop).runs::<Checkout>();
+            cx.add(shop.compatibility_date("2024-10-22"));
+        });
+        built(fine.plan(&options)).await.unwrap();
     }
 }

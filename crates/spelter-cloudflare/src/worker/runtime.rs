@@ -5,6 +5,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
+use ::worker::js_sys::Function;
+use ::worker::wasm_bindgen::JsValue;
 use spelter::futures::future::LocalBoxFuture;
 use spelter::{App, Bindings, Error, Wired};
 
@@ -26,6 +28,13 @@ trait Dispatch {
         state: State,
         build: Option<String>,
     ) -> LocalBoxFuture<'static, spelter::Result<Rc<dyn Running>>>;
+    fn workflow(
+        &self,
+        name: &str,
+        event: JsValue,
+        step: JsValue,
+        non_retryable: Function,
+    ) -> LocalBoxFuture<'static, spelter::Result<JsValue>>;
 }
 
 struct Ready<B> {
@@ -74,6 +83,19 @@ impl<B: 'static> Dispatch for Ready<B> {
             return missing(&format!("{class} Durable Object"));
         };
         start(self.given.clone(), state, build)
+    }
+
+    fn workflow(
+        &self,
+        name: &str,
+        event: JsValue,
+        step: JsValue,
+        non_retryable: Function,
+    ) -> LocalBoxFuture<'static, spelter::Result<JsValue>> {
+        let Some((_, run)) = self.handlers.workflows.iter().find(|(w, _)| w == name) else {
+            return missing(&format!("{name} workflow"));
+        };
+        run(self.given.clone(), event, step, non_retryable)
     }
 }
 
@@ -318,5 +340,31 @@ mod durable_export {
                 done.map(|()| JsValue::UNDEFINED)
             })
         }
+    }
+}
+
+mod workflow_export {
+    use ::worker::js_sys::{Error as JsError, Function};
+    use ::worker::wasm_bindgen::JsValue;
+    use ::worker::wasm_bindgen::prelude::wasm_bindgen;
+
+    use super::{Env, ready};
+
+    #[wasm_bindgen(
+        wasm_bindgen = ::worker::wasm_bindgen,
+        wasm_bindgen_futures = ::worker::wasm_bindgen_futures,
+        js_sys = ::worker::js_sys
+    )]
+    pub async fn spelter_workflow_run(
+        name: String,
+        env: Env,
+        event: JsValue,
+        step: JsValue,
+        non_retryable: Function,
+    ) -> Result<JsValue, JsValue> {
+        let thrown = |error: spelter::Error| JsValue::from(JsError::new(&error.to_string()));
+        let ready = ready(&env).await.map_err(thrown)?;
+        let run = ready.workflow(&name, event, step, non_retryable);
+        run.await.map_err(thrown)
     }
 }
