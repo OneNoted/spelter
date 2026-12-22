@@ -687,3 +687,64 @@ mod certificates {
         );
     }
 }
+
+mod without_a_resource {
+    use super::*;
+    use crate::{browser, images, loader, media, tail};
+
+    spelter::declare! {
+        pub Watch: Worker<()> = Worker::new("Watch").handler(watch);
+    }
+
+    #[allow(dead_code)]
+    #[derive(spelter::Bindings)]
+    pub struct ApiDeps {
+        browser: browser::Run,
+        images: images::Edit,
+        loader: loader::Load,
+        media: media::Convert,
+    }
+
+    async fn api(_: &ApiDeps, _: Request) -> spelter::Result<Response> {
+        Ok(Response::ok(""))
+    }
+
+    async fn other(_: &(), _: Request) -> spelter::Result<Response> {
+        Ok(Response::ok(""))
+    }
+
+    async fn watch(_: &(), _: tail::Events) -> spelter::Result<()> {
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "runs Lean. Use scripts/check proof"]
+    async fn a_worker_holds_what_it_binds_and_its_watcher_sees_its_events() {
+        let app = Stack::new("edge").program(|cx| async move {
+            cx.add(Worker::new("Api").handler(api).tailed_by::<Watch>());
+            cx.add(Worker::new("Other").handler(other));
+            Ok(())
+        });
+        let permissions = report(app, "prod").await;
+        proves(
+            &permissions,
+            "each_is_held_or_seen_by_one",
+            r#"stack.binders .browser = ["Api"] ∧ stack.binders .images = ["Api"] ∧
+    stack.binders .loader = ["Api"] ∧ stack.binders .media = ["Api"] ∧
+    stack.watchers "Api" = ["Watch"] ∧ stack.watchers "Other" = []"#,
+        );
+        let false_ones = [
+            ("nobody_browses", "stack.binders .browser = []"),
+            ("nobody_edits", "stack.binders .images = []"),
+            ("nobody_loads", "stack.binders .loader = []"),
+            ("nobody_converts", "stack.binders .media = []"),
+            ("nobody_sees", r#"stack.watchers "Api" = []"#),
+            ("a_typo_sees", r#"stack.watchers "Appi" = []"#),
+        ];
+        std::thread::scope(|all| {
+            for (name, claim) in false_ones {
+                all.spawn(|| refuses(&permissions, name, claim));
+            }
+        });
+    }
+}

@@ -15,8 +15,8 @@ use crate::tunnel::{Ingress, Rule, Tunnel};
 use crate::worker::{Calls, Entrypoint, Placement, Request, Response, Service, Worker};
 use crate::workflows::{Event, Step, Workflow, Workflows};
 use crate::{
-    ai, analytics, assets, d1, kv, mtls, queues, r2, ratelimit, secrets_store, turnstile,
-    vectorize, version,
+    ai, analytics, assets, browser, d1, images, kv, loader, media, mtls, queues, r2, ratelimit,
+    secrets_store, tail, turnstile, vectorize, version,
 };
 
 const ZONE: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -127,9 +127,11 @@ spelter::declare! {
         .domain("api.example.com")
         .hosts::<Room>()
         .runs::<Refund>()
+        .tailed_by::<Watch>()
         .answers::<Ledger>()
         .compatibility_flags(["nodejs_compat"])
         .placement(Placement::Smart);
+    pub Watch: Worker<()> = Worker::new("Watch").handler(watch);
     pub Signing: mtls::Certificate = mtls::Certificate::new("Signing", "PEM")
         .private_key(Token)
         .name("signing");
@@ -154,6 +156,10 @@ pub struct ApiDeps {
     visits: analytics::Write<Visits>,
     rooms: Objects<Room>,
     refunds: Workflows<Refund>,
+    browser: browser::Run,
+    images: images::Edit,
+    loader: loader::Load,
+    media: media::Convert,
 }
 
 #[allow(dead_code)]
@@ -187,6 +193,10 @@ async fn jobs(_: &ApiDeps, _: queues::Batch<Jobs>) -> spelter::Result<()> {
 }
 
 async fn mail(_: &ApiDeps, _: queues::Batch<Mail>) -> spelter::Result<()> {
+    Ok(())
+}
+
+async fn watch(_: &(), _: tail::Events) -> spelter::Result<()> {
     Ok(())
 }
 
@@ -245,6 +255,7 @@ async fn everything() -> spelter::Permissions {
                     .otherwise("http_status:404"),
                 );
                 cx.add(Signing);
+                cx.add(Watch);
                 cx.add(Api);
                 cx.add(Worker::new("Gateway").assets(directory).handler(front));
                 let script = cx.add(
@@ -274,6 +285,10 @@ async fn everything() -> spelter::Permissions {
 fn script_bindings() -> BTreeMap<String, Binding> {
     BTreeMap::from([
         ("AI".into(), Binding::Ai {}),
+        ("BROWSER".into(), Binding::Browser {}),
+        ("IMAGES".into(), Binding::Images {}),
+        ("LOADER".into(), Binding::WorkerLoader {}),
+        ("MEDIA".into(), Binding::Media {}),
         (
             "HELP".into(),
             Binding::AiSearch {

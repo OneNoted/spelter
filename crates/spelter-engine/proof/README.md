@@ -93,15 +93,16 @@ false. `stack.confined p a none` is the same with no log group allowed.
 
 Name a target by the ID the program gives it: `.d1 "History"`, `.kv`,
 `.r2`, `.queue`, `.hyperdrive`, `.vectorize`, `.search`, `.secret
-"StripeKey"`, `.certificate "Origin"` for a client certificate, `.ai` for
-Workers AI, `.service "Api"` for the HTTP handler of the Worker `Api`, and
+"StripeKey"`, `.certificate "Origin"` for a client certificate, `.ai`,
+`.browser`, `.images`, `.loader` and `.media` for the bindings that name no
+resource, `.service "Api"` for the HTTP handler of the Worker `Api`, and
 `.calls "Api" "Notebook"`, `.durable "Api" "Visits"` or
 `.workflow "Api" "Publish"` for an entrypoint it answers or a class or
 workflow it hosts. A binding to the entrypoint `default` reaches the HTTP
 handler. From [Edge](../../../examples/edge/spelter.lean):
 
 ```lean
-theorem only_the_api_holds_history : stack.binders (.d1 "History") = ["Api"] := by decide
+theorem only_the_gateway_calls_the_api : stack.binders (.service "Api") = ["Gateway"] := by decide
 ```
 
 `.d1 "History"` names a declaration. A resource the program looks up may
@@ -128,6 +129,12 @@ one names nothing.
   of one entrypoint.
 * `stack.callers "Api"` lists every Worker that may reach `Api` in any
   form: its HTTP handler, an entrypoint, or a class or workflow it hosts.
+* `stack.watchers "Api"` lists every Worker that may be handed the events of
+  `Api`. A watcher sees the requests, with their headers when it asks for
+  them, and the logs of the Worker it watches, so a secret in a request
+  reaches it, and `stack.readersOfSecret` does not follow that. Code that a
+  Worker with `.loader` runs gets only what the Worker gives it, which the
+  report cannot see.
 * `stack.bindsExactly "Gateway" [...]` holds when the Worker may bind those
   targets and no others, in any order. It is false when a grant of the
   Worker is unknown or names a literal ID, and for a resolved report.

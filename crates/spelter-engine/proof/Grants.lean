@@ -17,7 +17,7 @@ inductive Action where
   | sendMessage | receiveMessage | deleteMessage | getQueueAttributes
   | invokeFunction | invokeFunctionUrl | getParameter
   | createLogGroup | createLogStream | putLogEvents
-  | deliver | mountSecret | mountConfig | verb (name : String) | bind
+  | deliver | mountSecret | mountConfig | verb (name : String) | bind | watchedBy
   deriving BEq, Lean.ToExpr
 
 inductive Target where
@@ -285,7 +285,8 @@ def boundKinds : List (String × List String) := [
   ("ai_search", ["Cloudflare.AiSearch.Instance"]),
   ("secrets_store_secret", ["Cloudflare.SecretsStore.Secret", "Cloudflare.SecretsStore.ManagedSecret"]),
   ("mtls_certificate", ["Cloudflare.MtlsCertificate"]),
-  ("service", workers), ("calls", workers), ("durable_object_namespace", workers), ("workflow", workers)]
+  ("service", workers), ("calls", workers), ("durable_object_namespace", workers), ("workflow", workers),
+  ("tail_consumer", workers)]
 
 private def Target.claims : Target → List (List String × String)
   | .bound kind (id :: _) => ((boundKinds.find? (·.1 == kind)).map fun (_, kinds) => (kinds, id)).toList
@@ -334,7 +335,7 @@ def mayBe (gs : List Grant) (family id : String) : List String :=
     then some j.id else none
 
 private def family (kind : String) : String :=
-  if ["durable_object_namespace", "workflow", "calls"].contains kind then "service" else kind
+  if ["durable_object_namespace", "workflow", "calls", "tail_consumer"].contains kind then "service" else kind
 
 private def pairs (gs : List Grant) (f a g b : String) : List (String × String) :=
   (mayBe gs g b).map (a, ·) ++ (mayBe gs f a).flatMap fun x => (b :: mayBe gs g b).map (x, ·)
@@ -606,6 +607,11 @@ def vectorize (id : String) : Target := .bound "vectorize" [id]
 def search (id : String) : Target := .bound "ai_search" [id]
 def calls (worker entrypoint : String) : Target := .bound "calls" [worker, entrypoint]
 def ai : Target := .bound "ai" []
+def browser : Target := .bound "browser" []
+def images : Target := .bound "images" []
+def loader : Target := .bound "worker_loader" []
+def media : Target := .bound "media" []
+def watcher (worker : String) : Target := .bound "tail_consumer" [worker]
 def certificate (id : String) : Target := .bound "mtls_certificate" [id]
 
 end Target
@@ -709,6 +715,20 @@ def Stack.consumers (s : Stack) (queue : String) : List String :=
   if !["Cloudflare.Queue", "AWS.SQS.Queue"].contains (s.kind queue) then s.principals else
   s.principals.filter fun w => (s.forwarded queue).any fun q =>
     s.principals.any fun p => s.mayDo p .deliver (.delivery q w)
+
+/-- The principals that may be handed the events of the Worker `w`. Every principal when
+`w` is not a Worker. -/
+def Stack.watchers (s : Stack) (w : String) : List String :=
+  if !workers.contains (s.kind w) then s.principals else
+  s.principals.filter fun p => s.mayDo w .watchedBy (.watcher p)
+
+/-- Every principal that a Worker's events may go to is among its watchers. -/
+theorem watchersComplete {s : Stack} {p w : String} (member : p ∈ s.principals)
+    (may : s.mayDo w .watchedBy (.watcher p)) : p ∈ s.watchers w := by
+  unfold Stack.watchers
+  split
+  · exact member
+  · exact List.mem_filter.mpr ⟨member, may⟩
 
 private theorem reachKeeps {x : String} :
     ∀ {n : Nat} {edges : List (String × String)} {seen : List String}, x ∈ seen → x ∈ reach n edges seen
