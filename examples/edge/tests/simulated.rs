@@ -100,6 +100,7 @@ async fn the_edge_stack_deploys_both_workers_and_what_they_are_given() {
                 ("HISTORY", "d1"),
                 ("MAX_NOTE_BYTES", "plain_text"),
                 ("NOTES", "kv_namespace"),
+                ("PUBLISH", "workflow"),
                 ("RECEIPTS", "kv_namespace"),
                 ("SPELTER_BUILD", "plain_text"),
                 ("SPELTER_FUNCTION", "plain_text"),
@@ -146,6 +147,22 @@ async fn the_edge_stack_deploys_both_workers_and_what_they_are_given() {
             .unwrap();
         assert_eq!(service["type"], "service");
         assert_eq!(service["service"], json!(api));
+        let publish = format!("{api}-publish");
+        let reached = gateway.metadata["bindings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["name"] == "API_PUBLISH")
+            .unwrap();
+        assert_eq!(
+            reached,
+            &json!({"name": "API_PUBLISH", "type": "workflow", "workflow_name": publish, "class_name": "Publish", "script_name": api})
+        );
+        let registered = &account.workflows[&publish];
+        assert_eq!(
+            (&registered.class_name, &registered.script_name),
+            (&"Publish".to_owned(), api)
+        );
     }
     let recorded = everything_recorded(&app(), &options).await;
     assert!(
@@ -211,5 +228,5 @@ async fn the_edge_stack_deploys_both_workers_and_what_they_are_given() {
     let account = account.lock().unwrap();
     assert!(account.scripts.is_empty() && account.kv.is_empty() && account.queues.is_empty());
     assert!(account.consumers.is_empty() && account.buckets.is_empty());
-    assert!(account.databases.is_empty());
+    assert!(account.databases.is_empty() && account.workflows.is_empty());
 }
