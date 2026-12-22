@@ -61,6 +61,18 @@ in place, so the queue always delivers. A deploy that finds the queue
 delivering to another Worker of the stack says which, and which of the two
 to write.
 
+## Compatibility and placement
+
+- `.compatibility_date("2026-10-01")` pins the runtime's behavior. The
+  default is the date this version of Spelter was checked against.
+- `.placement(Placement::Smart)` runs the HTTP handler near what it reaches
+  most, which Cloudflare learns from traffic for up to 15 minutes after a
+  deploy. `Placement::Region("aws:us-east-1")`, `Hostname` and `Host` name
+  the place instead. [Placement](https://developers.cloudflare.com/workers/configuration/placement/)
+  moves only the HTTP handler, so only a Worker with one takes it. A region
+  without its cloud, or a host without its port, is refused before
+  anything is planned.
+
 ## Testing handlers
 
 Use the `testing` feature from the same SDK source as the application.

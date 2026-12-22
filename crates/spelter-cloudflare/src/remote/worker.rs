@@ -197,6 +197,9 @@ pub(crate) fn metadata(
     if props.assets.is_some() {
         metadata["assets"] = json!({"config": props.asset_handling.clone().unwrap_or_default()});
     }
+    if let Some(placement) = &props.placement {
+        metadata["placement"] = placement.upload();
+    }
     if let Some(exports) = crate::durable::exports(props, prior) {
         metadata["exports"] = exports;
     }

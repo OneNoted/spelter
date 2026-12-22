@@ -1311,6 +1311,7 @@ mod tests {
             entrypoints: Vec::new(),
             assets: None,
             asset_handling: None,
+            placement: None,
         };
         let binding = |name: &str, binding| {
             Allow::Binding(Allowed {

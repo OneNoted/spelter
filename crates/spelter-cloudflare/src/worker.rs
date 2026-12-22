@@ -137,6 +137,8 @@ pub struct Worker<B = NoHandler> {
     #[cfg_attr(spelter_function, allow(dead_code))]
     compatibility_date: String,
     assets: Option<crate::assets::Handling>,
+    #[cfg_attr(spelter_function, allow(dead_code))]
+    placement: Option<Placement>,
     #[cfg_attr(not(all(target_arch = "wasm32", spelter_function)), allow(dead_code))]
     wiring: Arc<std::sync::OnceLock<spelter::Result<spelter::Wired>>>,
 }
@@ -213,6 +215,7 @@ impl Worker {
                 renamed: Vec::new(),
                 compatibility_date: COMPATIBILITY_DATE.to_owned(),
                 assets: None,
+                placement: None,
                 wiring: Arc::default(),
             },
             slots: PhantomData,
@@ -587,6 +590,14 @@ impl<B: 'static, Q, S> Draft<B, slot::Taken, Q, S> {
         self
     }
 
+    /// Run the HTTP handler where [`Placement`] says, rather than near each
+    /// request. It places nothing else: no queue, scheduled or call handler.
+    pub fn placement(mut self, placement: Placement) -> Self {
+        (self.worker.declaration).set::<Placement>("placement", placement.clone());
+        self.worker.placement = Some(placement);
+        self
+    }
+
     /// Serve the Worker at this hostname, in a zone of the account: the
     /// apex of the zone or any name below it, such as `api.example.com`.
     /// Cloudflare manages the [DNS record and the certificate](https://developers.cloudflare.com/workers/configuration/routing/custom-domains/#background). The plan
@@ -594,6 +605,61 @@ impl<B: 'static, Q, S> Draft<B, slot::Taken, Q, S> {
     pub fn domain(mut self, hostname: &str) -> Self {
         self.worker.domains.push(hostname.to_owned());
         self
+    }
+}
+
+/// Where Cloudflare runs a Worker's HTTP handler, as [placement](https://developers.cloudflare.com/workers/configuration/placement/)
+/// chooses. Without it, the handler runs near each request.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Placement {
+    /// Near what the handler reaches most, which Cloudflare learns from the
+    /// Worker's traffic for up to 15 minutes after a deploy.
+    Smart,
+    /// In a cloud region: `aws:us-east-1`, `gcp:us-east4` or `azure:eastus`.
+    Region(String),
+    /// Near the server that answers HTTP at this hostname.
+    Hostname(String),
+    /// Near the server that answers TCP at this host and port, such as
+    /// `db.example.com:5432`.
+    Host(String),
+}
+
+impl Placement {
+    #[cfg(not(spelter_function))]
+    pub(crate) fn upload(&self) -> serde_json::Value {
+        let (key, value) = match self {
+            Placement::Smart => return serde_json::json!({"mode": "smart"}),
+            Placement::Region(region) => ("region", region),
+            Placement::Hostname(hostname) => ("hostname", hostname),
+            Placement::Host(host) => ("host", host),
+        };
+        serde_json::json!({"mode": "targeted", key: value})
+    }
+
+    #[cfg(not(spelter_function))]
+    fn refusal(&self) -> Option<String> {
+        match self {
+            Placement::Region(region)
+                if !region.split_once(':').is_some_and(|(cloud, place)| {
+                    ["aws", "gcp", "azure"].contains(&cloud) && !place.is_empty()
+                }) =>
+            {
+                Some(format!(
+                    "the placement region {region:?} needs a cloud and a region: write aws:us-east-1, gcp:us-east4 or azure:eastus"
+                ))
+            }
+            Placement::Host(host)
+                if !host
+                    .rsplit_once(':')
+                    .is_some_and(|(_, port)| port.parse::<u16>().is_ok()) =>
+            {
+                Some(format!(
+                    "the placement host {host:?} needs a port: write db.example.com:5432"
+                ))
+            }
+            _ => None,
+        }
     }
 }
 
@@ -785,6 +851,9 @@ pub struct WorkerProps {
     pub assets: Option<spelter::Artifact>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asset_handling: Option<crate::assets::Handling>,
+    /// Where Cloudflare runs its HTTP handler.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement: Option<Placement>,
 }
 
 pub(crate) const TYPE: &str = "Cloudflare.Worker";
@@ -832,6 +901,9 @@ where
                 return Err(spelter::Error::invalid(refusal));
             }
             if let Some(refusal) = self.assets.as_ref().and_then(|a| a.refusal()) {
+                return Err(spelter::Error::invalid(refusal));
+            }
+            if let Some(refusal) = self.placement.as_ref().and_then(Placement::refusal) {
                 return Err(spelter::Error::invalid(refusal));
             }
             if self.assets.is_none()
@@ -958,6 +1030,7 @@ impl<B> Clone for Worker<B> {
             consumes: self.consumes.clone(),
             renamed: self.renamed.clone(),
             compatibility_date: self.compatibility_date.clone(),
+            placement: self.placement.clone(),
             assets: self.assets.clone(),
             wiring: self.wiring.clone(),
         }

@@ -261,7 +261,10 @@ mod every_binding {
                 async move {
                     cx.lookup(Help);
                     cx.lookup(Key);
-                    cx.add(Worker::new("Front").assets(directory).handler(front));
+                    let front = Worker::new("Front").assets(directory).handler(front);
+                    cx.add(
+                        front.placement(crate::worker::Placement::Region("aws:us-east-1".into())),
+                    );
                     Ok(())
                 }
             });
@@ -299,6 +302,7 @@ mod every_binding {
         fs::write(path.join("index.js"), "export default {};").unwrap();
         let config = json!({
             "name": front, "main": "index.js", "compatibility_date": crate::worker::COMPATIBILITY_DATE,
+            "placement": {"region": "aws:us-east-1"},
             "vars": {"GREETING": "hello", "SPELTER_BUILD": build, "SPELTER_FUNCTION": "Front", "SPELTER_STAGE": "prod"},
             "kv_namespaces": [{"binding": "NOTES", "id": values["notes"]}],
             "queues": {"producers": [{"binding": "JOBS", "queue": values["jobs"]}]},
@@ -349,7 +353,7 @@ mod every_binding {
             }
         }
         assert_eq!(bindings(&ours), expected_bindings);
-        for field in ["main_module", "compatibility_date"] {
+        for field in ["main_module", "compatibility_date", "placement"] {
             assert_eq!(ours[field], expected[field], "{field}");
         }
         // Wrangler keeps the secrets an upload leaves out.
@@ -359,6 +363,102 @@ mod every_binding {
             json!(["secret_text", "secret_key"])
         );
         assert!(ours.get("keep_bindings").is_none());
+    }
+}
+
+mod placement {
+    use super::*;
+    use crate::worker::Placement;
+
+    fn app(
+        server: &wiremock::MockServer,
+        state: &MemoryState,
+        placement: Option<Placement>,
+    ) -> spelter::App {
+        Stack::new("web")
+            .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+            .state(state.clone())
+            .program(move |cx| {
+                let api = Worker::new("Api").handler(serve);
+                cx.add(match placement.clone() {
+                    Some(placement) => api.placement(placement),
+                    None => api,
+                });
+                async { Ok(()) }
+            })
+    }
+
+    async fn prebuilt<T>(future: impl std::future::Future<Output = T>) -> T {
+        static MODULE: std::sync::OnceLock<(tempfile::TempDir, Artifact)> =
+            std::sync::OnceLock::new();
+        let (_, module) = MODULE.get_or_init(|| {
+            let dir = module();
+            let artifact = Artifact::from_path(dir.path()).unwrap();
+            (dir, artifact)
+        });
+        crate::build::PREBUILT.scope(module.clone(), future).await
+    }
+
+    #[tokio::test]
+    async fn a_placement_is_planned_uploaded_and_taken_away_again() {
+        let (server, account) = simulator::account().await;
+        let state = MemoryState::new();
+        let options = Options::stage("prod");
+        let uploaded = || {
+            let account = account.lock().unwrap();
+            account.scripts.values().next().unwrap().metadata["placement"].clone()
+        };
+        let cases = [
+            (
+                Some(Placement::Smart),
+                "+ placement: \"smart\"",
+                serde_json::json!({"mode": "smart"}),
+            ),
+            (
+                Some(Placement::Hostname("api.example.com".into())),
+                "placement: \"smart\" → {\"hostname\":\"api.example.com\"}",
+                serde_json::json!({"mode": "targeted", "hostname": "api.example.com"}),
+            ),
+            (
+                Some(Placement::Host("db.example.com:5432".into())),
+                "+ placement.host: \"db.example.com:5432\"",
+                serde_json::json!({"mode": "targeted", "host": "db.example.com:5432"}),
+            ),
+            (
+                None,
+                "- placement: {\"host\":\"db.example.com:5432\"}",
+                serde_json::Value::Null,
+            ),
+        ];
+        for (placement, planned, sent) in cases {
+            let app = || app(&server, &state, placement.clone());
+            let plan = prebuilt(app().plan(&options)).await.unwrap().to_string();
+            assert!(plan.contains(planned), "{plan}");
+            prebuilt(app().deploy(&options)).await.unwrap();
+            assert_eq!(uploaded(), sent);
+            assert!(prebuilt(app().plan(&options)).await.unwrap().is_noop());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_region_names_its_cloud_and_a_host_its_port() {
+        let (server, _account) = simulator::account().await;
+        let options = Options::stage("prod");
+        let refusals = [
+            (
+                Placement::Region("us-east-1".into()),
+                "the placement region \"us-east-1\" needs a cloud and a region: write aws:us-east-1, gcp:us-east4 or azure:eastus",
+            ),
+            (
+                Placement::Host("db.example.com".into()),
+                "the placement host \"db.example.com\" needs a port: write db.example.com:5432",
+            ),
+        ];
+        for (placement, says) in refusals {
+            let app = app(&server, &MemoryState::new(), Some(placement));
+            let refused = prebuilt(app.plan(&options)).await.unwrap_err().to_string();
+            assert!(refused.contains(says), "{refused}");
+        }
     }
 }
 
