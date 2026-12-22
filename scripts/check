@@ -90,12 +90,19 @@ def readme_samples():
             raise SystemExit(f"README.md shows Rust that examples/links/src does not have:\n{sample}")
 
 
-def core():
+def docs():
     guide_links()
     readme_samples()
     key_policies()
     if os.name == "posix":
         first_use()
+
+
+def core():
+    docs()
+    run("python3", "scripts/test_selection.py")
+    if os.name == "posix":
+        run("bash", "scripts/test_ci_base")
         run("python3", "scripts/test_cancellation.py")
     run("cargo", "fmt", "--all", "--", "--check")
     run("rustfmt", "--edition", "2024", "--check",
@@ -106,8 +113,7 @@ def core():
         env=dict(os.environ, RUSTDOCFLAGS="-Dwarnings"))
     run("cargo", "test", "--locked", "--workspace", "--all-features")
     if os.name == "posix":
-        run("cargo", "build", "--locked", "--all-features", "-p", "notes", "-p", "triage",
-            "-p", "links", "--bin", "notes", "--bin", "triage", "--bin", "links")
+        run("cargo", "build", "--locked", "--workspace", "--all-features", "--bins", "--tests")
         run("python3", "scripts/test_auth.py")
     runtime = dict(os.environ, RUSTFLAGS="--cfg spelter_function")
     run("cargo", "check", "--locked", "-p", "spelter", "--target", "wasm32-unknown-unknown", env=runtime)
@@ -353,15 +359,69 @@ def parity():
             "--ignored", "--nocapture", "--test-threads=1", env=env)
 
 
+USES = {
+    "postgres": (["spelter-postgres", "files"], []),
+    "aws": (["notes", "jobs", "cargo-spelter"],
+            ["scripts/aws-local", "scripts/verify-aws", "scripts/test_aws_reload.py"]),
+    "edge": (["edge-notes", "triage", "worker-parity", "cargo-spelter"],
+             ["state-worker/", "scripts/edge-local", "scripts/test_worker_reload.py", "scripts/test_worker_ai.py",
+              "scripts/verify-worker", "scripts/test_verify_worker.py"]),
+    "proof": (["cargo-spelter", "files", "links", "notes", "jobs", "spelter-cloudflare"], ["scripts/test_prove.py"]),
+    "kubernetes": (["links", "cargo-spelter"],
+                   ["docs/kubernetes.md", "scripts/test_kubernetes.py", "scripts/test_links.py",
+                    "scripts/test_links_reload.py"]),
+}
+
+
+def needed(changed):
+    metadata = json.loads(subprocess.check_output(
+        ["cargo", "metadata", "--locked", "--no-deps", "--format-version=1"], cwd=ROOT))
+    links = {package["name"]: {d["name"] for d in package["dependencies"] if d.get("path")}
+             for package in metadata["packages"]}
+    homes = {Path(package["manifest_path"]).parent.relative_to(ROOT): package["name"]
+             for package in metadata["packages"]}
+
+    def builds(names):
+        found = set(names)
+        while more := {link for name in found for link in links[name]} - found:
+            found |= more
+        return found
+
+    builders = {suite: builds(names) for suite, (names, _) in USES.items()}
+    suites = set()
+    for file in changed:
+        readers = {suite for suite, (_, files) in USES.items() if file.startswith(tuple(files))}
+        home = next((homes[folder] for folder in Path(file).parents if folder in homes), None)
+        if file.endswith(".md"):
+            suites |= {"docs"} | {suite for suite, (_, files) in USES.items() if file in files}
+        elif home:
+            suites |= {"core"} | readers | {suite for suite, names in builders.items() if home in names}
+        elif readers:
+            suites |= readers
+        else:
+            return ["core", *USES]
+    return [suite for suite in ("docs", "core", *USES)
+            if suite in suites and not (suite == "docs" and "core" in suites)]
+
+
+def changed_since(base):
+    names = subprocess.check_output(["git", "diff", "--name-only", "--no-renames", base, "HEAD"], cwd=ROOT, text=True)
+    return names.splitlines()
+
+
 if __name__ == "__main__":
     handle_cancellation()
-    suites = {"core": core, "postgres": postgres, "aws": aws, "edge": edge, "proof": proof, "lambda": packages, "kubernetes": kubernetes}
+    suites = {"docs": docs, "core": core, "postgres": postgres, "aws": aws, "edge": edge, "proof": proof, "lambda": packages, "kubernetes": kubernetes}
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("suite", nargs="?", choices=[*suites, "all"], default="all")
+    parser.add_argument("--changed-since", metavar="COMMIT", help="print the suites that changes since COMMIT can affect")
     args = parser.parse_args()
+    if args.changed_since:
+        print(json.dumps(needed(changed_since(args.changed_since))))
+        raise SystemExit
     try:
         for name, check in suites.items():
-            if args.suite in ("all", name):
+            if args.suite == name or args.suite == "all" and name != "docs":
                 check()
     except subprocess.CalledProcessError as error:
         raise SystemExit(error.returncode) from None
