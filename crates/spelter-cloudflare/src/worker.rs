@@ -136,6 +136,8 @@ pub struct Worker<B = NoHandler> {
     renamed: Vec<(Option<String>, String)>,
     #[cfg_attr(spelter_function, allow(dead_code))]
     compatibility_date: String,
+    #[cfg_attr(spelter_function, allow(dead_code))]
+    compatibility_flags: Vec<String>,
     assets: Option<crate::assets::Handling>,
     #[cfg_attr(spelter_function, allow(dead_code))]
     placement: Option<Placement>,
@@ -214,6 +216,7 @@ impl Worker {
                 consumes: Vec::new(),
                 renamed: Vec::new(),
                 compatibility_date: COMPATIBILITY_DATE.to_owned(),
+                compatibility_flags: Vec::new(),
                 assets: None,
                 placement: None,
                 wiring: Arc::default(),
@@ -420,7 +423,8 @@ impl<B: 'static, F, Q, S> Draft<B, F, Q, S> {
         flags: impl IntoIterator<Item = T>,
     ) -> Self {
         let flags: Vec<String> = flags.into_iter().map(Into::into).collect();
-        (self.worker.declaration).set::<Vec<String>>("compatibility_flags", flags);
+        (self.worker.declaration).set::<Vec<String>>("compatibility_flags", flags.clone());
+        self.worker.compatibility_flags = flags;
         self
     }
 
@@ -905,7 +909,8 @@ where
         let handler = handler?;
         #[cfg(not(spelter_function))]
         {
-            if let Some(refusal) = crate::calls::too_early(&calling, &self.compatibility_date) {
+            let (date, flags) = (&self.compatibility_date, &self.compatibility_flags);
+            if let Some(refusal) = crate::calls::too_early(&calling, date, flags) {
                 return Err(spelter::Error::invalid(refusal));
             }
             let known = handler.known_allow();
@@ -1044,6 +1049,7 @@ impl<B> Clone for Worker<B> {
             consumes: self.consumes.clone(),
             renamed: self.renamed.clone(),
             compatibility_date: self.compatibility_date.clone(),
+            compatibility_flags: self.compatibility_flags.clone(),
             placement: self.placement.clone(),
             assets: self.assets.clone(),
             wiring: self.wiring.clone(),

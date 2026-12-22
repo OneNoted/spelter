@@ -285,10 +285,20 @@ pub(crate) fn calling<T>(given: impl FnOnce() -> T) -> (T, Vec<(String, String)>
 const RPC: &str = "2024-04-03";
 
 #[cfg(not(spelter_function))]
-pub(crate) fn too_early(calling: &[(String, String)], date: &str) -> Option<String> {
-    let (binding, subject) = calling.first().filter(|_| date < RPC)?;
-    Some(format!(
-        "the binding {binding} makes calls to {subject}, which need a compatibility date of {RPC} or later, and the Worker has {date}: write .compatibility_date(\"{RPC}\") or a later date"
+pub(crate) fn too_early(
+    calling: &[(String, String)],
+    date: &str,
+    flags: &[String],
+) -> Option<String> {
+    let (binding, subject) = calling.first()?;
+    let flag = |name: &str| flags.iter().any(|flag| flag == name);
+    if flag("no_rpc") {
+        return Some(format!(
+            "the binding {binding} makes calls to {subject}, which need RPC, and the Worker turns it off with the compatibility flag no_rpc: remove that flag"
+        ));
+    }
+    (date < RPC && !flag("rpc")).then(|| format!(
+        "the binding {binding} makes calls to {subject}, which need a compatibility date of {RPC} or later, and the Worker has {date}: write .compatibility_date(\"{RPC}\") or a later date, or turn RPC on with .compatibility_flags([\"rpc\"])"
     ))
 }
 
@@ -414,16 +424,30 @@ mod tests {
     }
 
     #[test]
-    fn a_binding_that_makes_calls_names_its_subject_when_the_date_is_too_early() {
+    fn a_binding_that_makes_calls_needs_rpc_from_its_date_or_its_flags() {
+        let flags = |flags: &[&str]| {
+            flags
+                .iter()
+                .map(|flag| flag.to_string())
+                .collect::<Vec<_>>()
+        };
         for subject in SUBJECTS {
             let calling = [("API_ACCOUNTS".to_owned(), subject.to_owned())];
-            assert_eq!(too_early(&calling, "2024-04-03"), None);
+            assert_eq!(too_early(&calling, "2024-04-03", &[]), None);
             assert_eq!(
-                too_early(&calling, "2024-04-02").unwrap(),
+                too_early(&calling, "2024-04-02", &[]).unwrap(),
                 format!(
-                    "the binding API_ACCOUNTS makes calls to {subject}, which need a compatibility date of 2024-04-03 or later, and the Worker has 2024-04-02: write .compatibility_date(\"2024-04-03\") or a later date"
+                    "the binding API_ACCOUNTS makes calls to {subject}, which need a compatibility date of 2024-04-03 or later, and the Worker has 2024-04-02: write .compatibility_date(\"2024-04-03\") or a later date, or turn RPC on with .compatibility_flags([\"rpc\"])"
                 )
             );
+            assert_eq!(too_early(&calling, "2024-04-02", &flags(&["rpc"])), None);
+            assert_eq!(
+                too_early(&calling, "2026-10-01", &flags(&["nodejs_compat", "no_rpc"])).unwrap(),
+                format!(
+                    "the binding API_ACCOUNTS makes calls to {subject}, which need RPC, and the Worker turns it off with the compatibility flag no_rpc: remove that flag"
+                )
+            );
+            assert_eq!(too_early(&[], "2024-04-02", &flags(&["no_rpc"])), None);
         }
     }
 }

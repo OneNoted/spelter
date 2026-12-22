@@ -189,8 +189,9 @@ method, its arguments and its answer where the call is made.
   `ErrorKind::Other`.
 - A Worker that binds a class with calls needs a compatibility date of
   2024-04-03 or later, when [stubs gained RPC](https://developers.cloudflare.com/workers/configuration/compatibility-flags/).
-  The default is later, and an earlier one is refused before anything is
-  planned.
+  The default is later. An earlier one is refused before anything is
+  planned unless the Worker turns on the compatibility flag `rpc`, and a
+  Worker that turns on `no_rpc` is refused.
 - A class with calls needs no `fetch`.
 
 A deploy writes the classes as Cloudflare's
@@ -250,8 +251,7 @@ A Worker that binds it with `Calls<Accounts, On<Api>>`, bound as
   answer as JSON over Workers RPC, an error with its kind and message, a
   panic as an error that names the entrypoint and the call, and during a
   rollout a call one side cannot follow as `ErrorKind::NotReady`. A Worker
-  that binds an entrypoint needs a compatibility date of 2024-04-03 or
-  later.
+  that binds an entrypoint needs RPC as a Worker that binds a class does.
 - With the `testing` feature, `Calls::answering(given)` runs the
   entrypoint's own calls in a native test, through the same encoding.
 - Local development runs both Workers in local Wrangler, where the binding
