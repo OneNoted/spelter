@@ -201,6 +201,8 @@ the instance's params and a `Step`:
 - `step.sleep` and `step.sleep_until` sleep without holding the instance.
 - `step.wait::<Approval>(name, timeout)` waits for an event, which can
   arrive before the wait does.
+- A panic during a run fails the instance without trying it again, as
+  local Wrangler shows.
 
 A Worker reaches a workflow only through a field: `Workflows<Publish>` for
 one it runs, bound as `PUBLISH`, and `Workflows<Publish, On<Api>>` for one

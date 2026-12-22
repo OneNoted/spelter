@@ -121,7 +121,7 @@ test("a workflow's run reaches the code with its name, its Worker's env, the eve
   assert.ok(flow instanceof WorkflowEntrypoint);
   assert.equal(await flow.run({ payload: "o-1" }, "step"), "Checkout ran o-1 in Shop with step and NonRetryableError");
   await assert.rejects(flow.run({ payload: "panic" }, "step"), {
-    message: "the run of the workflow Checkout stopped because the Worker's code panicked; it starts again with its next event",
+    message: "the run of the workflow Checkout stopped because the Worker's code panicked; the instance fails and is not tried again, and the Worker's code starts again with its next event",
   });
   assert.equal(await flow.run({ payload: "o-2" }, "step"), "Checkout ran o-2 in Shop with step and NonRetryableError");
 });
