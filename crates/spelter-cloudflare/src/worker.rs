@@ -47,6 +47,8 @@ use spelter::key::{False, Holds, Keyed};
 use spelter::prelude::*;
 use spelter::{Bindings, Data, Declaration, Given, Host, Run};
 
+#[cfg(any(test, all(target_arch = "wasm32", spelter_function)))]
+mod dispatch;
 mod http;
 pub(crate) mod rpc;
 #[cfg(all(target_arch = "wasm32", spelter_function))]

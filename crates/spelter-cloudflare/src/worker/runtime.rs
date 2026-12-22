@@ -5,12 +5,11 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
-use ::worker::js_sys::Function;
 use ::worker::wasm_bindgen::JsValue;
-use spelter::futures::future::LocalBoxFuture;
 use spelter::{App, Bindings, Error, Wired};
 
-use super::{Body, Env, Handlers, Request, Response, Worker};
+use super::dispatch::{Dispatch, Ready};
+use super::{Body, Env, Handlers, Request, Worker};
 use crate::cron::Tick;
 use crate::durable::{Running, State};
 use crate::queues::Delivered;
@@ -18,117 +17,8 @@ use crate::queues::Delivered;
 const FUNCTION: &str = "SPELTER_FUNCTION";
 const STAGE: &str = "SPELTER_STAGE";
 
-trait Dispatch {
-    fn fetch(&self, request: Request) -> LocalBoxFuture<'static, spelter::Result<Response>>;
-    fn queue(&self, key: &str, batch: Delivered) -> LocalBoxFuture<'static, spelter::Result<()>>;
-    fn scheduled(&self, tick: Tick) -> LocalBoxFuture<'static, spelter::Result<()>>;
-    fn start(
-        &self,
-        class: &str,
-        state: State,
-        build: Option<String>,
-    ) -> LocalBoxFuture<'static, spelter::Result<Rc<dyn Running>>>;
-    fn workflow(
-        &self,
-        name: &str,
-        event: JsValue,
-        step: JsValue,
-        non_retryable: Function,
-    ) -> LocalBoxFuture<'static, spelter::Result<JsValue>>;
-    fn call(
-        &self,
-        entrypoint: &str,
-        name: String,
-        arguments: String,
-        builds: (Option<String>, Option<String>),
-    ) -> LocalBoxFuture<'static, String>;
-}
-
-struct Ready<B> {
-    given: Rc<B>,
-    handlers: Handlers<B>,
-}
-
 fn thrown(error: impl std::fmt::Display) -> JsValue {
     ::worker::js_sys::Error::new(&error.to_string()).into()
-}
-
-fn missing<T>(kind: &str) -> LocalBoxFuture<'static, spelter::Result<T>> {
-    let message = format!("this Worker has no {kind} handler");
-    Box::pin(async move { Err(Error::msg(message)) })
-}
-
-impl<B: 'static> Dispatch for Ready<B> {
-    fn fetch(&self, request: Request) -> LocalBoxFuture<'static, spelter::Result<Response>> {
-        let Some(respond) = self.handlers.fetch.clone() else {
-            return missing("HTTP");
-        };
-        let given = self.given.clone();
-        Box::pin(async move { respond(&given, request).await })
-    }
-
-    fn queue(&self, key: &str, batch: Delivered) -> LocalBoxFuture<'static, spelter::Result<()>> {
-        let Some((_, respond)) = self.handlers.queues.iter().find(|(k, _)| k == key).cloned()
-        else {
-            return missing(&format!("{key} queue"));
-        };
-        let given = self.given.clone();
-        Box::pin(async move { respond(&given, batch).await })
-    }
-
-    fn scheduled(&self, tick: Tick) -> LocalBoxFuture<'static, spelter::Result<()>> {
-        let Some(respond) = self.handlers.scheduled.clone() else {
-            return missing("scheduled");
-        };
-        let given = self.given.clone();
-        Box::pin(async move { respond(&given, tick).await })
-    }
-
-    fn start(
-        &self,
-        class: &str,
-        state: State,
-        build: Option<String>,
-    ) -> LocalBoxFuture<'static, spelter::Result<Rc<dyn Running>>> {
-        let Some((_, start)) = self.handlers.classes.iter().find(|(c, _)| c == class) else {
-            return missing(&format!("{class} Durable Object"));
-        };
-        start(self.given.clone(), state, build)
-    }
-
-    fn workflow(
-        &self,
-        name: &str,
-        event: JsValue,
-        step: JsValue,
-        non_retryable: Function,
-    ) -> LocalBoxFuture<'static, spelter::Result<JsValue>> {
-        let Some((_, run)) = self.handlers.workflows.iter().find(|(w, _)| w == name) else {
-            return missing(&format!("{name} workflow"));
-        };
-        run(self.given.clone(), event, step, non_retryable)
-    }
-
-    fn call(
-        &self,
-        entrypoint: &str,
-        name: String,
-        arguments: String,
-        (ours, theirs): (Option<String>, Option<String>),
-    ) -> LocalBoxFuture<'static, String> {
-        let mut entrypoints = self.handlers.entrypoints.iter();
-        let answer = entrypoints.find(|(e, _)| e == entrypoint).map(|(_, a)| *a);
-        let subject = super::rpc::subject(entrypoint);
-        let given = self.given.clone();
-        Box::pin(async move {
-            let outcome = match answer {
-                Some(answer) => answer(given.as_ref(), &name, &arguments).await,
-                None => crate::calls::Outcome::Unknown,
-            };
-            let builds = (ours.as_deref(), theirs.as_deref());
-            crate::calls::reply(&subject, &name, builds, outcome)
-        })
-    }
 }
 
 thread_local! {

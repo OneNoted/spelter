@@ -117,6 +117,16 @@ async fn several_workers_a_schedule_and_a_domain_below_the_apex() {
     assert!(account.databases.is_empty() && account.kv.is_empty());
 }
 
+async fn prebuilt<T>(future: impl std::future::Future<Output = T>) -> T {
+    static MODULE: std::sync::OnceLock<(tempfile::TempDir, Artifact)> = std::sync::OnceLock::new();
+    let (_, module) = MODULE.get_or_init(|| {
+        let dir = module();
+        let artifact = Artifact::from_path(dir.path()).unwrap();
+        (dir, artifact)
+    });
+    crate::build::PREBUILT.scope(module.clone(), future).await
+}
+
 mod every_binding {
     use super::*;
     use crate::{
@@ -399,17 +409,6 @@ mod placement {
             })
     }
 
-    async fn prebuilt<T>(future: impl std::future::Future<Output = T>) -> T {
-        static MODULE: std::sync::OnceLock<(tempfile::TempDir, Artifact)> =
-            std::sync::OnceLock::new();
-        let (_, module) = MODULE.get_or_init(|| {
-            let dir = module();
-            let artifact = Artifact::from_path(dir.path()).unwrap();
-            (dir, artifact)
-        });
-        crate::build::PREBUILT.scope(module.clone(), future).await
-    }
-
     #[tokio::test]
     async fn a_placement_is_planned_uploaded_and_taken_away_again() {
         let (server, account) = simulator::account().await;
@@ -489,17 +488,6 @@ mod compatibility_flags {
                 cx.add(api.compatibility_flags(flags.iter().copied()));
                 async { Ok(()) }
             })
-    }
-
-    async fn prebuilt<T>(future: impl std::future::Future<Output = T>) -> T {
-        static MODULE: std::sync::OnceLock<(tempfile::TempDir, Artifact)> =
-            std::sync::OnceLock::new();
-        let (_, module) = MODULE.get_or_init(|| {
-            let dir = module();
-            let artifact = Artifact::from_path(dir.path()).unwrap();
-            (dir, artifact)
-        });
-        crate::build::PREBUILT.scope(module.clone(), future).await
     }
 
     #[tokio::test]
@@ -877,19 +865,6 @@ mod consumers {
                 async { Ok(()) }
             })
     }
-
-    async fn prebuilt<T>(future: impl Future<Output = T>) -> T {
-        static MODULE: std::sync::OnceLock<(tempfile::TempDir, Artifact)> =
-            std::sync::OnceLock::new();
-        let (_, module) = MODULE.get_or_init(|| {
-            let dir = module();
-            let artifact = Artifact::from_path(dir.path()).unwrap();
-            (dir, artifact)
-        });
-        crate::build::PREBUILT.scope(module.clone(), future).await
-    }
-
-    use std::future::Future;
 
     #[tokio::test]
     async fn a_worker_is_uploaded_with_its_four_marks() {
@@ -4586,7 +4561,7 @@ mod entrypoints {
     }
 
     #[tokio::test]
-    async fn a_binding_to_an_entrypoint_its_worker_does_not_answer_or_too_early_is_refused() {
+    async fn a_binding_to_an_entrypoint_its_worker_does_not_answer_is_refused() {
         let (server, _account) = simulator::account().await;
         let options = Options::stage("prod");
         let lost = app(&server, &MemoryState::new(), |cx| {
@@ -4597,17 +4572,6 @@ mod entrypoints {
             refused.contains("the binding BARE_ACCOUNTS reaches the Worker entrypoint Accounts of the Worker Bare, which does not answer it; answer it there with .answers(), or bind the Worker that does"),
             "{refused}"
         );
-        let early = |date: &'static str| {
-            app(&server, &MemoryState::new(), move |cx| {
-                cx.add(Worker::new("Front").handler(front).compatibility_date(date));
-            })
-        };
-        let refused = built(early("2024-04-02").plan(&options)).await.unwrap_err();
-        assert!(
-            refused.to_string().contains("the binding API_ACCOUNTS makes calls to the Worker entrypoint Accounts, which need a compatibility date of 2024-04-03 or later, and the Worker has 2024-04-02: write .compatibility_date(\"2024-04-03\") or a later date"),
-            "{refused}"
-        );
-        built(early("2024-04-03").plan(&options)).await.unwrap();
     }
 
     #[tokio::test]

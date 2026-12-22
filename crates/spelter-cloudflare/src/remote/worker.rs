@@ -473,3 +473,23 @@ impl Cloudflare {
         service.delete(api).await
     }
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_refused_flag_is_named_only_by_its_whole_name() {
+        let flags = ["nodejs_compat".to_owned()];
+        let refused = |message: &str| {
+            let errors = serde_json::json!([{"code": 10021, "message": message}]);
+            super::refused_flags(&errors, &flags).map(|error| error.to_string())
+        };
+        assert_eq!(
+            refused("No such compatibility flag: nodejs_compat_v2"),
+            None
+        );
+        assert_eq!(
+            refused("No such compatibility flag: nodejs_compat").unwrap(),
+            "Cloudflare refused the compatibility flag nodejs_compat of this Worker (code 10021): No such compatibility flag: nodejs_compat"
+        );
+    }
+}

@@ -57,13 +57,10 @@ impl Wire {
         match self {
             Wire::Live(rpc, build) => {
                 let thrown = |error: JsValue| {
-                    let error = crate::refusal::worker(::worker::Error::from(error));
-                    match error.to_string().contains("spelterCall") {
-                        true => {
-                            spelter::Error::not_ready(format!("{subject} answers no calls: {SKEW}"))
-                        }
-                        false => error,
-                    }
+                    unanswered(
+                        subject,
+                        crate::refusal::worker(::worker::Error::from(error)),
+                    )
                 };
                 let promise = rpc.spelter_call(name, &arguments, build.clone());
                 let promise = promise.map_err(thrown)?;
@@ -77,6 +74,13 @@ impl Wire {
             #[cfg(all(feature = "testing", not(spelter_function)))]
             Wire::Answering(answer) => answer(name, arguments).await,
         }
+    }
+}
+
+fn unanswered(subject: &str, error: spelter::Error) -> spelter::Error {
+    match error.to_string().contains("spelterCall") {
+        true => spelter::Error::not_ready(format!("{subject} answers no calls: {SKEW}")),
+        false => error,
     }
 }
 
@@ -186,7 +190,7 @@ pub(crate) fn reply(
     )
 }
 
-fn read<T: DeserializeOwned>(
+pub(crate) fn read<T: DeserializeOwned>(
     subject: &str,
     name: &str,
     ours: Option<&str>,
@@ -368,6 +372,32 @@ mod tests {
     }
 
     #[test]
+    fn a_callee_without_the_call_method_runs_another_deploy() {
+        let missing = "The RPC receiver does not implement the method \"spelterCall\".";
+        for subject in SUBJECTS {
+            let read = unanswered(subject, spelter::Error::msg(missing));
+            assert_eq!(read.kind(), spelter::ErrorKind::NotReady);
+            assert_eq!(
+                read.to_string(),
+                format!(
+                    "{subject} answers no calls: it can run the code of another deploy for a short while after a deploy"
+                )
+            );
+        }
+        let other = unanswered(
+            SUBJECTS[1],
+            spelter::Error::msg("internal error; reference = 1"),
+        );
+        assert_eq!(
+            (other.kind(), other.to_string()),
+            (
+                spelter::ErrorKind::Other,
+                "internal error; reference = 1".to_owned()
+            )
+        );
+    }
+
+    #[test]
     fn a_call_whose_shape_changed_is_a_rollout_only_between_two_builds() {
         let ours = "move(from: String, to: String) -> ()";
         let sent = r#"{"shape": "move(to: String, from: String) -> ()", "arguments": ["a", "b"]}"#;
@@ -396,26 +426,6 @@ mod tests {
         let refused = read::<Vec<String>>(subject, "said", None, &refused).unwrap_err();
         assert_eq!(refused.kind(), spelter::ErrorKind::Conflict);
         assert_eq!(refused.to_string(), "the room is closed");
-        let unknown = reply(subject, "shout", (Some("two"), None), Outcome::Unknown);
-        let unknown = read::<()>(subject, "shout", None, &unknown).unwrap_err();
-        assert_eq!(unknown.kind(), spelter::ErrorKind::NotReady);
-    }
-
-    #[test]
-    fn an_answer_is_read_as_its_type_and_an_error_keeps_its_kind() {
-        let subject = SUBJECTS[1];
-        let heard: u64 = read(
-            subject,
-            "say",
-            None,
-            r#"{"build": null, "reply": {"ok": 3}}"#,
-        )
-        .unwrap();
-        assert_eq!(heard, 3);
-        let refused = r#"{"build": null, "reply": {"error": {"kind": "not_found", "message": "no such account"}}}"#;
-        let refused = read::<u64>(subject, "say", None, refused).unwrap_err();
-        assert_eq!(refused.kind(), spelter::ErrorKind::NotFound);
-        assert_eq!(refused.to_string(), "no such account");
         let older = r#"{"build": "one", "reply": {"ok": "three"}}"#;
         let older = read::<u64>(subject, "say", Some("two"), older).unwrap_err();
         assert_eq!(older.kind(), spelter::ErrorKind::NotReady);
