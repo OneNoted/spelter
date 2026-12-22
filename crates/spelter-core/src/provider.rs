@@ -461,6 +461,13 @@ pub trait Provider: Send + Sync + 'static {
         Ok(identity.instance.to_owned())
     }
 
+    /// What no two resources of a program may both hold. Override it where an
+    /// update changes a name that stays unique, so [`Provider::physical_key`]
+    /// leaves it out.
+    fn claim(&self, identity: Identity<'_>, props: &Sealed) -> Result<String> {
+        self.physical_key(identity, props)
+    }
+
     /// What deleting this generation destroys of its own, in words that finish
     /// "this also deletes ...": "every message in it not yet delivered". Answer
     /// from the props alone.

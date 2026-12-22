@@ -181,6 +181,15 @@ fn local_apply<R: Standing>(request: Apply<'_, R>) -> Result<R::Attrs> {
     Ok(attrs)
 }
 
+impl Cloudflare {
+    fn placed<R: crate::remote::Remote>(&self, name: String) -> Result<String> {
+        if self.is_local() {
+            return Ok(name);
+        }
+        Ok(format!("{}/{}/{name}", self.account_id()?, R::KIND))
+    }
+}
+
 macro_rules! managed_provider {
     ($resource:ty $(, $generic:ident)?; $holds:expr) => {
         impl$(<$generic: 'static>)? Provider<$resource> for Cloudflare {
@@ -198,14 +207,16 @@ macro_rules! managed_provider {
                 props: &<$resource as spelter::Resource>::Props,
             ) -> Result<String> {
                 let address = <$resource as crate::remote::Remote>::address(identity, props);
-                if self.is_local() {
-                    return Ok(address);
-                }
-                Ok(format!(
-                    "{}/{}/{address}",
-                    self.account_id()?,
-                    <$resource as crate::remote::Remote>::KIND
-                ))
+                self.placed::<$resource>(address)
+            }
+
+            fn claim(
+                &self,
+                identity: spelter::Identity<'_>,
+                props: &<$resource as spelter::Resource>::Props,
+            ) -> Result<String> {
+                let claim = <$resource as crate::remote::Remote>::claim(identity, props);
+                self.placed::<$resource>(claim)
             }
 
             async fn plan(&self, request: Planning<'_, $resource>) -> Result<Forecast<$resource>> {

@@ -90,6 +90,10 @@ pub(crate) trait Remote: Resource {
         Self::name(identity, props)
     }
 
+    fn claim(identity: Identity<'_>, props: &Self::Props) -> String {
+        Self::address(identity, props)
+    }
+
     fn found_name(attrs: &PublicAttrs<Self>) -> &str;
 
     fn object_id(attrs: &PublicAttrs<Self>) -> String {
@@ -437,6 +441,10 @@ impl Remote for Namespace {
     /// A namespace [keeps its ID](https://developers.cloudflare.com/api/kv/namespaces/methods/update/) when its title changes.
     fn address(identity: Identity<'_>, _: &Self::Props) -> String {
         identity.instance.to_owned()
+    }
+
+    fn claim(identity: Identity<'_>, props: &Self::Props) -> String {
+        Self::name(identity, props)
     }
 
     async fn find(

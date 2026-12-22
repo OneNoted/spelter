@@ -135,7 +135,9 @@ jobs:
       - run: test "${{ needs.select.result }}" = success && [[ "${{ needs.check.result }}" =~ ^(success|skipped)$ ]]
   passed-as-committed:
     needs: [select, passed]
-    if: needs.select.outputs.as-committed == 'true'
+    # A job this one waits for only through another counts too, and `check` is skipped when no suite is needed.
+    # https://docs.github.com/en/actions/reference/workflows-and-actions/expressions#status-check-functions
+    if: always() && needs.passed.result == 'success' && needs.select.outputs.as-committed == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

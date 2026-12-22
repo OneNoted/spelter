@@ -168,7 +168,8 @@ impl Claims {
                         .insert((row.id().to_owned(), instance.to_owned()), key.clone());
                 }
                 if !other {
-                    claims.claim(row.kind(), config, key, row.id())?;
+                    let claimed = provider.claim(identity, props)?;
+                    claims.claim(row.kind(), config, claimed, row.id())?;
                 }
             }
         }
@@ -195,7 +196,8 @@ impl Claims {
                 claims.planned.insert(resource.id.clone(), key.clone());
             }
             if !resource.lookup {
-                claims.claim(&resource.kind, &resource.provider, key, &resource.id)?;
+                let claimed = provider.claim(identity, &inputs.props)?;
+                claims.claim(&resource.kind, &resource.provider, claimed, &resource.id)?;
             }
         }
         Ok(claims)

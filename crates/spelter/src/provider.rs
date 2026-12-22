@@ -413,6 +413,13 @@ pub trait Provider<R: Resource>: Send + Sync + 'static {
         Ok(identity.instance.to_owned())
     }
 
+    /// What no two resources of a program may both hold, even with adoption.
+    /// The default is the address. Override it where an update changes a name
+    /// that stays unique, so the address leaves it out.
+    fn claim(&self, identity: Identity<'_>, props: &R::Props) -> Result<String> {
+        self.physical_key(identity, props)
+    }
+
     /// What deleting this object destroys of its own, in words that finish
     /// "this also deletes ...": "its log history". Answer from the props alone.
     /// The plan shows it wherever it deletes or replaces the object.
