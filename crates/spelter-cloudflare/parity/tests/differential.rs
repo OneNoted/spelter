@@ -3,7 +3,7 @@ use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
 use spelter_cloudflare::worker::{Response, Service};
-use spelter_cloudflare::{browser, d1, durable, kv, queues, r2};
+use spelter_cloudflare::{browser, d1, durable, images, kv, queues, r2};
 use worker_parity::{Answer, Call, CallsDeps, Delivery, Letters, echo};
 
 fn memory() -> CallsDeps {
@@ -18,6 +18,7 @@ fn memory() -> CallsDeps {
         letters: queues::Send::memory(),
         echo: Service::answering(|request| echo(&(), request)),
         faults: durable::Objects::answering(|_, _| async { Ok(Response::ok("")) }),
+        images: images::Edit::answering(|_| unreachable!(), |_, _| unreachable!()),
     }
 }
 
@@ -159,6 +160,15 @@ fn a_panic_comes_back_as_an_error_and_its_object_starts_again() {
     let (status, _) = text("/panic/handler");
     assert!(status.starts_with("http/1.1 500"), "{status}");
     assert_eq!(text("/panic/alive").1, "alive");
+}
+
+#[test]
+#[ignore = "scripts/check edge runs it inside local Wrangler"]
+fn an_image_is_made_and_one_that_is_none_is_an_error_without_a_stack() {
+    let said = String::from_utf8(answer("/images", Duration::from_secs(30)).1).unwrap();
+    assert!(said.starts_with("image/webp Some(4)xSome(8); "), "{said}");
+    assert!(said.contains("unsupported image format"), "{said}");
+    assert!(!said.contains("\n    at "), "{said}");
 }
 
 #[test]

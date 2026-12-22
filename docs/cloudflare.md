@@ -168,6 +168,7 @@ it does counts against the account:
 |---|---|---|
 | `ai::Run` | `AI` | [runs models](workers-ai.md) |
 | `browser::Run` | `BROWSER` | [renders web pages](#browser) |
+| `images::Edit` | `IMAGES` | [transforms images](#images) it is handed |
 
 A service binding names the script of the Worker its type settles on, which
 the permission report shows as `<Api.name>`. That Worker must have an HTTP
@@ -451,6 +452,24 @@ example.
 - Local Wrangler answers `json` with a placeholder in the shape of the
   schema.
 - `Run::answering` answers each action in a native test.
+
+## Images
+
+An `images::Edit` field tells what an image is with `info`, and makes a new
+one with `render`: an `Image` holds bytes and what to do to them in order,
+which is to resize, rotate or draw another `Image` on top, and an `Output`
+holds the format and quality. The answer is bytes and their content type,
+and converts into a `Response`. The
+[`images` module](../crates/spelter-cloudflare/src/images.rs) has an
+example.
+
+- `with` sets any other [parameter](https://developers.cloudflare.com/images/transform-images/transform-via-workers/#fetch-options)
+  of Cloudflare's by name, such as `blur`.
+- Bytes that are no image are an error. Cloudflare takes [up to 20 MB](https://developers.cloudflare.com/images/optimization/binding/),
+  and the Worker holds an image in its 128 MB of memory.
+- It reaches no image kept in Cloudflare Images.
+- Local Wrangler uses a library of its own, so the bytes differ from
+  Cloudflare's. `Edit::answering` answers in a native test.
 
 ## Databases through Hyperdrive
 

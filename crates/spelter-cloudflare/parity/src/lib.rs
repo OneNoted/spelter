@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use spelter::prelude::*;
 use spelter_cloudflare::browser::{self, Page, Screenshot};
 use spelter_cloudflare::durable::{self, Objects, On, State};
+use spelter_cloudflare::images::{self, Draw, Format, Image, Output, Resize, Turn};
 use spelter_cloudflare::worker::{Method, Request, Response, Service, StatusCode, Worker};
 use spelter_cloudflare::{d1, kv, queues, r2, tail};
 
@@ -120,6 +121,7 @@ pub struct CallsDeps {
     pub letters: queues::Send<Letters>,
     pub echo: Service<Echo>,
     pub faults: Objects<Fault, On<Echo>>,
+    pub images: images::Edit,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -713,6 +715,24 @@ pub async fn run(deps: &CallsDeps, calls: &[Call]) -> Vec<(String, Answer)> {
 // https://developers.cloudflare.com/kv/platform/limits/ caps operations per invocation.
 pub const CHUNK: usize = 200;
 
+const DOT: &[u8] = include_bytes!("dot.png");
+
+async fn draw(deps: &CallsDeps) -> Result<String> {
+    let dot = || Image::new(DOT);
+    let photo = dot()
+        .resize(Resize::to(8, 4).fit(images::Fit::Squeeze))
+        .rotate(Turn::Quarter)
+        .draw(dot(), Draw::at_top_left(1));
+    let output = Output::new(Format::Webp).quality(80);
+    let made = deps.images.render(photo, output).await?;
+    let info = deps.images.info(made.bytes).await?;
+    let not_one = deps.images.info("text").await.unwrap_err();
+    Ok(format!(
+        "{} {:?}x{:?}; {not_one}",
+        info.format, info.width, info.height
+    ))
+}
+
 async fn watch(deps: &WatchDeps, events: tail::Events) -> Result<()> {
     for run in events {
         match &run.cause {
@@ -772,6 +792,7 @@ async fn calls(deps: &CallsDeps, request: Request) -> Result<Response> {
             return Ok(Response::ok(format!("{:?}", fetched.map(|r| r.status()))));
         }
         "/panic/alive" => return Ok(Response::ok(fault()?.alive().await?)),
+        "/images" => return Ok(Response::ok(draw(deps).await?)),
         "/page" => {
             let mut page = Response::ok("<link rel=icon href=data:,><h1>A page of its own</h1>");
             let html = "text/html".parse().unwrap();

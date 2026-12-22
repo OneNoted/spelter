@@ -228,6 +228,7 @@ mod every_binding {
         site: assets::Files,
         refunds: workflows::Workflows<Refund, workflows::On<Backend>>,
         ledger: worker::Calls<Ledger, worker::On<Backend>>,
+        images: crate::images::Edit,
         browser: crate::browser::Run,
         origin: mtls::Client<Origin>,
     }
@@ -340,6 +341,7 @@ mod every_binding {
             "ai_search": [{"binding": "HELP", "instance_name": "help-center"}],
             "vectorize": [{"binding": "DOCS", "index_name": values["docs"]}],
             "version_metadata": {"binding": "VERSION"},
+            "images": {"binding": "IMAGES"},
             "browser": {"binding": "BROWSER"},
             "assets": {"directory": public.path(), "binding": "ASSETS"},
             "analytics_engine_datasets": [{

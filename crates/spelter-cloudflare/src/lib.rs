@@ -66,6 +66,7 @@ pub mod cron;
 pub mod d1;
 pub mod durable;
 pub mod hyperdrive;
+pub mod images;
 pub mod kv;
 pub mod mtls;
 pub mod queues;

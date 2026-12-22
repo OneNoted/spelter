@@ -590,6 +590,9 @@ impl LocalWorker {
                 Binding::Browser {} => {
                     optional.insert("browser".into(), json!({"binding": name}));
                 }
+                Binding::Images {} => {
+                    optional.insert("images".into(), json!({"binding": name}));
+                }
                 Binding::VersionMetadata {} => {
                     optional.insert("version_metadata".into(), json!({"binding": name}));
                 }
