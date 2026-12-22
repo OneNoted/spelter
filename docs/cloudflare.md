@@ -380,8 +380,9 @@ Some of what an account keeps is configuration with no binding:
   and what the deploy sets, and every difference counts, down to a space;
   only a certificate's PEM and a secret's comment are compared without
   their surrounding whitespace. A field the program stops declaring is set
-  to what Cloudflare gives it when left out, or cleared. A field it never
-  declared is Cloudflare's to choose.
+  to what Cloudflare gives it when left out, or cleared; where Cloudflare
+  can do neither, as with a Hyperdrive connection limit, the plan refuses
+  and asks for a value. A field it never declared is Cloudflare's to choose.
 - An account has one Secrets Store, shared by every stack and stage.
   Look it up by name with `cx.lookup`; one stack may declare and own it.
   Looking one up by another name is refused at plan, and declaring one
@@ -409,10 +410,11 @@ Some of what an account keeps is configuration with no binding:
   counts as gone. Its `Ingress` is put whole, ends with a rule for any
   request no other matches, and when removed is put back to that rule
   alone. Routes someone else put on a tunnel are taken only with
-  `--adopt`. A published hostname also needs a CNAME to the tunnel in a zone
-  on the same account, which Spelter does not declare. In local
-  development a tunnel is a stand-in whose token `cloudflared` cannot run
-  with.
+  `--adopt`. A tunnel that reads its routes from a file beside
+  `cloudflared` is not adopted: Cloudflare cannot change where they are
+  kept. A published hostname also needs a CNAME to the tunnel in a zone on
+  the same account, which Spelter does not declare. In local development a
+  tunnel is a stand-in whose token `cloudflared` cannot run with.
 - A Turnstile widget's secret is kept as private state, never in a plan.
   Drift on it is repaired with `deploy --force`. In local development the
   widget is Cloudflare's [test widget that always passes](https://developers.cloudflare.com/turnstile/troubleshooting/testing/).

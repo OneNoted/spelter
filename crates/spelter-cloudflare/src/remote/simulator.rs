@@ -812,9 +812,17 @@ impl Account {
                 }
                 ok(shown(item.clone(), false))
             }
+            ("PATCH", _, Some(_)) if service.path == "cfd_tunnel" && body["name"].is_null() => {
+                fail(404, 1002)
+            }
             ("PATCH", _, Some(at)) if service.patch => {
                 let item = &mut items[at];
                 for (field, value) in body.as_object().into_iter().flatten() {
+                    if service.path == "cfd_tunnel" && field == "config_src"
+                        || field == "origin_connection_limit" && value.is_null()
+                    {
+                        continue;
+                    }
                     item[field] = match (
                         service.emptied.contains(&field.as_str()) && value == "",
                         value,

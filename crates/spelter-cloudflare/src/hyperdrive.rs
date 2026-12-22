@@ -145,7 +145,9 @@ pub struct Config {
     pub name: Option<String>,
     /// Results for 60 seconds if omitted.
     pub caching: Option<Caching>,
-    /// At least 5; Cloudflare's default for the account's plan if omitted.
+    /// From 5 to 1500; Cloudflare's default for the account's plan if never
+    /// set. Cloudflare keeps the last one it was given, so once set it can be
+    /// changed but not left out.
     pub origin_connection_limit: Option<u32>,
 }
 
@@ -158,6 +160,7 @@ impl crate::remote::plain::Plain for Config {
     const UPDATE: crate::remote::plain::Update = crate::remote::plain::Update::Patch;
     const WRITE_ONLY: &'static [&'static str] = &["password"];
     const MISSING: Option<(u16, u64)> = Some((404, 2006));
+    const KEPT: &'static [&'static str] = &["origin_connection_limit"];
 
     fn absent() -> serde_json::Map<String, serde_json::Value> {
         let caching = serde_json::to_value(Caching::max_age(60)).unwrap_or_default();
@@ -524,18 +527,17 @@ mod tests {
             .unwrap();
         assert_eq!(configs(&account)[0]["origin_connection_limit"], json!(10));
         let writes = account.lock().unwrap().writes.len();
-        let plan = app(&server, &state, plain).plan(&options).await.unwrap();
-        assert_eq!(plan.change("Notes").unwrap().action, Action::Update);
-        app(&server, &state, plain).deploy(&options).await.unwrap();
-        assert_eq!(account.lock().unwrap().writes.len(), writes + 1);
-        assert_eq!(configs(&account)[0]["origin_connection_limit"], json!(60));
-        let plan = app(&server, &state, plain).plan(&options).await.unwrap();
-        assert_eq!(
-            plan.change("Notes").unwrap().action,
-            Action::Noop,
-            "{}",
-            plan.render(false)
+        let refused = app(&server, &state, plain).plan(&options).await;
+        let refused = refused.unwrap_err().to_string();
+        assert!(
+            refused.contains("no longer declares origin_connection_limit, and Cloudflare keeps the last one it was given, 10. Declare the origin_connection_limit you want"),
+            "{refused}"
         );
+        assert_eq!(account.lock().unwrap().writes.len(), writes);
+        let raised =
+            || Config::new("Notes", notes("db.example.com"), Canary).origin_connection_limit(60u32);
+        app(&server, &state, raised).deploy(&options).await.unwrap();
+        assert_eq!(configs(&account)[0]["origin_connection_limit"], json!(60));
     }
 
     struct Wrong;

@@ -31,6 +31,9 @@ pub struct TunnelAttrs {
     /// A UUID.
     pub id: String,
     pub name: String,
+    /// `cloudflare`, since a tunnel that reads its routes from a file beside
+    /// `cloudflared` is not adopted.
+    pub config_src: String,
     /// `None` in local development.
     pub account_id: Option<String>,
     /// What `cloudflared` runs with.
@@ -55,6 +58,7 @@ impl crate::remote::plain::Plain for Tunnel {
     const GONE_WHEN: Option<&'static str> = Some("deleted_at");
     const LISTED: &'static [(&'static str, &'static str)] = &[("is_deleted", "false")];
     const SECRET_FROM: Option<(&'static str, &'static str)> = Some(("token", "token"));
+    const FIXED: &'static [&'static str] = &["config_src"];
 
     fn absent() -> serde_json::Map<String, serde_json::Value> {
         serde_json::Map::from_iter([("config_src".to_owned(), "cloudflare".into())])
@@ -331,6 +335,47 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(tunnels(&account).len(), 2);
+        let writes = account.lock().unwrap().writes.len();
+        let forced = Options {
+            force: true,
+            ..Options::stage("prod")
+        };
+        app(&server, &state, named(), None)
+            .deploy(&forced)
+            .await
+            .unwrap();
+        assert_eq!(account.lock().unwrap().writes.len(), writes);
+    }
+
+    #[tokio::test]
+    async fn a_tunnel_whose_routes_live_on_its_own_machine_is_not_adopted() {
+        let (server, account) = simulator::account().await;
+        let theirs = json!({"id": "c0ffee00-0000-4000-8000-0000000000cc", "name": "office", "deleted_at": null, "config_src": "local"});
+        account
+            .lock()
+            .unwrap()
+            .plain
+            .insert("cfd_tunnel".to_owned(), vec![theirs.clone()]);
+        let adopting = Options {
+            adopt: true,
+            ..Options::stage("prod")
+        };
+        let refused = app(
+            &server,
+            &MemoryState::new(),
+            Tunnel::new("Office").name("office"),
+            None,
+        )
+        .deploy(&adopting)
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            refused.contains(r#"has config_src "local" on Cloudflare"#),
+            "{refused}"
+        );
+        assert_eq!(tunnels(&account), [theirs]);
+        assert!(account.lock().unwrap().writes.is_empty());
     }
 
     #[tokio::test]

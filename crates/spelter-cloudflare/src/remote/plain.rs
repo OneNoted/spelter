@@ -34,6 +34,8 @@ pub(crate) trait Plain: Resource<Props: Serialize> {
     const DOCUMENT: Option<(&'static str, &'static str)> = None;
     const LOOSE: &'static [&'static str] = &[];
     const LISTED: &'static [(&'static str, &'static str)] = &[];
+    const FIXED: &'static [&'static str] = &[];
+    const KEPT: &'static [&'static str] = &[];
 
     fn absent() -> Map<String, Value> {
         Map::new()
@@ -268,6 +270,10 @@ fn compared<R: Plain>(mut fields: Map<String, Value>) -> Map<String, Value> {
     fields
 }
 
+fn fixed<R: Plain>(field: &str) -> bool {
+    R::immutable_props().contains(&field) || R::FIXED.contains(&field)
+}
+
 fn cleared_props<R: Plain>(prior: &R::Props, props: &R::Props) -> Vec<String> {
     let (before, now) = (json(prior), json(props));
     let before = before.as_object().cloned().unwrap_or_default();
@@ -275,6 +281,18 @@ fn cleared_props<R: Plain>(prior: &R::Props, props: &R::Props) -> Vec<String> {
         .filter(|(field, value)| !value.is_null() && now[field].is_null())
         .map(|(field, _)| field)
         .collect()
+}
+
+fn refuse_dropping_kept<R: Plain>(name: &str, prior: &R::Props, props: &R::Props) -> Result<()> {
+    let dropped = cleared_props::<R>(prior, props);
+    let Some(field) = (dropped.iter()).find(|field| R::KEPT.contains(&field.as_str())) else {
+        return Ok(());
+    };
+    Err(Error::invalid(format!(
+        "{} {name} no longer declares {field}, and Cloudflare keeps the last one it was given, {}. Declare the {field} you want",
+        R::TYPE,
+        json(prior)[field]
+    )))
 }
 
 fn shown(value: &Value) -> String {
@@ -571,6 +589,7 @@ pub(crate) async fn update<R: Plain>(
     };
     let mut wanted = desired::<R>(name, request.props);
     if let Some(prior) = &request.prior {
+        refuse_dropping_kept::<R>(name, prior.props, request.props)?;
         for field in cleared_props::<R>(prior.props, request.props) {
             wanted.entry(field).or_insert(Value::Null);
         }
@@ -583,10 +602,7 @@ pub(crate) async fn update<R: Plain>(
         })
         .map(|(field, _)| field.clone())
         .collect();
-    if let Some(field) = differs
-        .iter()
-        .find(|f| R::immutable_props().contains(&f.as_str()))
-    {
+    if let Some(field) = differs.iter().find(|field| fixed::<R>(field)) {
         return Err(Error::conflict(format!(
             "{} {name} has {field} {} on Cloudflare, and the program declares {}. Cloudflare cannot change it in place: declare what is there, or remove the object and deploy again",
             R::TYPE,
@@ -621,7 +637,7 @@ pub(crate) async fn update<R: Plain>(
         _ => (Method::PUT, wanted),
     };
     let differing = |field: &String| differs.contains(field) || R::UPDATE == Update::Put;
-    body.retain(|field, _| differing(field) && !R::immutable_props().contains(&field.as_str()));
+    body.retain(|field, _| differing(field) && !fixed::<R>(field));
     body.extend(sent);
     let record = written_back::<R>(api, &at, method, &id, name, wrapped::<R>(body, false)).await?;
     api.wrote(written(request), &id);
@@ -738,6 +754,7 @@ pub(crate) async fn drifted<R: Plain>(
     if (R::immutable_props().iter()).any(|prop| changes.prop(prop)) {
         return Ok(Vec::new());
     }
+    refuse_dropping_kept::<R>(name, prior.props, props)?;
     let at = place::<R>(account, &json(prior.props))?;
     let Some(found) = read_one::<R>(api, &at, &id::<R>(prior.attrs)).await? else {
         return Ok(Vec::new());
