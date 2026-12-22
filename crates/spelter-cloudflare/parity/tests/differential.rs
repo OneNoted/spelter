@@ -19,6 +19,7 @@ fn memory() -> CallsDeps {
         echo: Service::answering(|request| echo(&(), request)),
         faults: durable::Objects::answering(|_, _| async { Ok(Response::ok("")) }),
         rooms: durable::Objects::answering(|_, _| async { Ok(Response::ok("")) }),
+        bares: durable::Objects::answering(|_, _| async { Ok(Response::ok("")) }),
         loader: loader::Load::answering(|_, _| async { Ok(Response::ok("")) }),
         media: media::Convert::answering(|_, _| unreachable!()),
         images: images::Edit::answering(|_| unreachable!(), |_, _| unreachable!()),
@@ -255,6 +256,10 @@ fn said(line: &str) -> Got {
     Got::Text(line.to_owned())
 }
 
+fn closed(code: u16, reason: &str) -> Got {
+    Got::Close(Some(code), reason.to_owned())
+}
+
 #[test]
 #[ignore = "scripts/check edge runs it inside local Wrangler"]
 fn two_clients_talk_through_an_object_that_hibernates_and_each_side_closes() {
@@ -271,37 +276,81 @@ fn two_clients_talk_through_an_object_that_hibernates_and_each_side_closes() {
     // Local workerd puts an object to sleep after ten seconds without an event.
     // https://github.com/cloudflare/workerd/blob/main/src/workerd/server/server/actor.rs
     std::thread::sleep(Duration::from_secs(12));
+    ada.send(TEXT, b"ping");
+    all.push(("a ping is answered", ada.next(), said("pong")));
     bob.send(TEXT, b"back");
     let back = || said("bob: back (heard 1, starts 2)");
     all.push(("ada hears bob after the sleep", ada.next(), back()));
     all.push(("bob hears himself after it", bob.next(), back()));
+    bob.send(TEXT, b"tags");
+    let tags = said(r#"["all", "bob"], 1 with mine"#);
+    all.push(("tags survive the sleep", bob.next(), tags));
 
     ada.close(4001, "done");
-    let done = Got::Close(Some(4001), "done".to_owned());
-    all.push(("ada's close is answered", ada.next(), done));
-    let left = said(r#"ada left (4001 "done" true)"#);
+    all.push(("ada's close is answered", ada.next(), closed(4001, "done")));
+    let left = said("ada left: closed with 4001: done");
     all.push(("bob hears that ada left", bob.next(), left));
 
     let mut eve = Client::open("/room/one/eve");
     eve.send(CLOSE, &[]);
+    let answered = Got::Close(None, String::new());
     all.push((
         "eve's close without a code is answered",
         eve.next(),
-        Got::Close(None, String::new()),
+        answered,
     ));
     all.push((
         "bob hears that eve left",
         bob.next(),
-        said(r#"eve left (1005 "" true)"#),
+        said("eve left: closed"),
     ));
 
+    drop(Client::open("/room/one/fay"));
+    let lost = said("fay left: the connection was lost");
+    all.push(("bob hears that fay is gone", bob.next(), lost));
+
+    let mut gil = Client::open("/room/one/gil");
+    let unknown_kind = 3;
+    gil.send(unknown_kind, b"hi");
+    let failed = bob.next();
+    let named = matches!(&failed, Got::Text(line) if line.starts_with("gil failed: ") && line.contains("Unknown opcode 3"));
+    assert!(named, "{failed:?}");
+
     bob.send(TEXT, b"leave");
-    let bye = Got::Close(Some(4002), "bye".to_owned());
-    all.push(("the object closes bob", bob.next(), bye));
+    all.push(("the object closes bob", bob.next(), closed(4002, "bye")));
     bob.close(4002, "bye");
     std::thread::sleep(Duration::from_millis(500));
     let here = String::from_utf8(answer("/room/one/here", Duration::from_secs(30)).1).unwrap();
-    all.push(("nobody is left", Got::Text(here), said("0")));
+    all.push(("nobody is left", said(&here), said("0 here, starts 2")));
+    agree(all);
+}
+
+#[test]
+#[ignore = "scripts/check edge runs it inside local Wrangler"]
+fn a_class_without_handlers_answers_a_close_and_refuses_a_message() {
+    let mut all = Vec::new();
+    let mut dan = Client::open("/bare/dan");
+    dan.close(4001, "done");
+    all.push(("a close is answered", dan.next(), closed(4001, "done")));
+    let mut fay = Client::open("/bare/fay");
+    fay.send(TEXT, b"hi");
+    let refused = closed(1003, "the class Bare takes no messages");
+    all.push(("a message is refused", fay.next(), refused));
+    agree(all);
+}
+
+#[test]
+#[ignore = "scripts/check edge runs it inside local Wrangler"]
+fn a_socket_cloudflare_does_not_take_is_an_error_that_ends_no_other() {
+    let mut all = Vec::new();
+    let mut gil = Client::open("/room/two/gil");
+    let mut hal = Client::open("/room/two/hal");
+    gil.send(TEXT, b"too many tags");
+    let words = said("a Hibernatable WebSocket cannot have more than 10 tags");
+    all.push(("eleven tags are refused", gil.next(), words));
+    hal.send(TEXT, b"hi");
+    let hi = said("hal: hi (heard 2, starts 1)");
+    all.push(("the object goes on", hal.next(), hi));
     agree(all);
 }
 

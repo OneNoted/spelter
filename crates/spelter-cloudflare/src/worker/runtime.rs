@@ -222,7 +222,7 @@ mod durable_export {
     use ::worker::{FromRequest, HttpRequest, IntoResponse};
 
     use super::{Body, Env, Request, Running, State, ready, thrown};
-    use crate::durable::Message;
+    use crate::durable::{Close, Message, Socket};
 
     /// One object of a class the Worker hosts, as JavaScript holds it.
     #[wasm_bindgen(wasm_bindgen = ::worker::wasm_bindgen)]
@@ -289,8 +289,15 @@ mod durable_export {
             clean: bool,
         ) -> Promise {
             let running = self.0.clone();
+            let socket = Socket::from(socket);
+            let close = Close::received(code, reason, clean);
+            // A client waits for the answer to its close, and Cloudflare gives none here.
+            // https://developers.cloudflare.com/durable-objects/best-practices/websockets/#durable-objects-hibernation-websocket-api
+            if socket.close(&close).is_err() {
+                let _ = socket.close(&Close::default());
+            }
             promise(async move {
-                let done = running.close(socket.into(), code, reason, clean).await;
+                let done = running.close(socket, close).await;
                 done.map(|()| JsValue::UNDEFINED)
             })
         }

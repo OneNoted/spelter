@@ -62,8 +62,9 @@ use spelter::futures::future::LocalBoxFuture;
 use spelter::prelude::*;
 use spelter::{Bindings, Grant, Input};
 
-pub use ::worker::durable::{State, Storage};
-pub use ::worker::{SqlStorage, WebSocket, WebSocketIncomingMessage as Message};
+pub use ::worker::durable::Storage;
+pub use ::worker::{SqlStorage, WebSocketIncomingMessage as Message};
+pub use socket::{Close, Socket, State};
 pub use spelter_cloudflare_macros::object;
 
 use wasm_bindgen::JsCast;
@@ -71,6 +72,8 @@ use wasm_bindgen::JsCast;
 use crate::binding::{Allow, binding_name, binding_name_of};
 use crate::calls::{Rpc, Wire, reply};
 use crate::worker::{Env, Request, Response, Target, Worker};
+
+mod socket;
 
 /// A Durable Object class in Rust: what one object keeps and how it answers.
 /// Cloudflare makes an object on first use and runs one call of it at a time.
@@ -98,34 +101,42 @@ pub trait Object: Sized + 'static {
         async { Err(missing::<Self>("alarm")) }
     }
 
-    /// A message on a WebSocket the object accepted with
-    /// [`State::accept_web_socket`], which Cloudflare may [hibernate](https://developers.cloudflare.com/durable-objects/best-practices/websockets/#websocket-hibernation-api) in between.
+    /// A message on a WebSocket the object accepted with [`State::accept`].
+    /// Without this, the first message closes the WebSocket with the code 1003
+    /// and a reason that names the class. An error is logged, and the
+    /// WebSocket stays open.
     fn websocket_message(
         &self,
         _given: &Self::Given,
-        _socket: WebSocket,
+        socket: Socket,
         _message: Message,
     ) -> impl Future<Output = spelter::Result<()>> {
-        async { Err(missing::<Self>("WebSocket message")) }
+        async move {
+            let reason = format!("the class {} takes no messages", Self::CLASS);
+            socket.close(&Close::unsupported(reason))?;
+            Err(missing::<Self>("WebSocket message"))
+        }
     }
 
-    /// The peer closed an accepted WebSocket.
+    /// The client closed a WebSocket, or is gone. Its close is already
+    /// answered, so nothing can be sent to it, and [`State::sockets`] leaves it
+    /// out.
     fn websocket_close(
         &self,
         _given: &Self::Given,
-        _socket: WebSocket,
-        _code: usize,
-        _reason: String,
-        _clean: bool,
+        _socket: Socket,
+        _close: Close,
     ) -> impl Future<Output = spelter::Result<()>> {
         async { Ok(()) }
     }
 
-    /// An accepted WebSocket failed. Cloudflare closes it after this.
+    /// The client broke the protocol, such as with a message over 32 MiB.
+    /// Cloudflare closes the WebSocket, and [`Object::websocket_close`] does
+    /// not run for it.
     fn websocket_error(
         &self,
         _given: &Self::Given,
-        _socket: WebSocket,
+        _socket: Socket,
         _error: spelter::Error,
     ) -> impl Future<Output = spelter::Result<()>> {
         async { Ok(()) }
@@ -434,21 +445,11 @@ impl<C> Stub<C> {
 pub(crate) trait Running {
     fn fetch(&self, request: Request) -> LocalBoxFuture<'_, spelter::Result<Response>>;
     fn alarm(&self) -> LocalBoxFuture<'_, spelter::Result<()>>;
-    fn message(
-        &self,
-        socket: WebSocket,
-        message: Message,
-    ) -> LocalBoxFuture<'_, spelter::Result<()>>;
-    fn close(
-        &self,
-        socket: WebSocket,
-        code: usize,
-        reason: String,
-        clean: bool,
-    ) -> LocalBoxFuture<'_, spelter::Result<()>>;
+    fn message(&self, socket: Socket, message: Message) -> LocalBoxFuture<'_, spelter::Result<()>>;
+    fn close(&self, socket: Socket, close: Close) -> LocalBoxFuture<'_, spelter::Result<()>>;
     fn error(
         &self,
-        socket: WebSocket,
+        socket: Socket,
         error: spelter::Error,
     ) -> LocalBoxFuture<'_, spelter::Result<()>>;
     fn call(
@@ -473,28 +474,15 @@ impl<C: Object> Running for Live<C> {
     fn alarm(&self) -> LocalBoxFuture<'_, spelter::Result<()>> {
         Box::pin(self.object.alarm(&self.given))
     }
-    fn message(
-        &self,
-        socket: WebSocket,
-        message: Message,
-    ) -> LocalBoxFuture<'_, spelter::Result<()>> {
+    fn message(&self, socket: Socket, message: Message) -> LocalBoxFuture<'_, spelter::Result<()>> {
         Box::pin(self.object.websocket_message(&self.given, socket, message))
     }
-    fn close(
-        &self,
-        socket: WebSocket,
-        code: usize,
-        reason: String,
-        clean: bool,
-    ) -> LocalBoxFuture<'_, spelter::Result<()>> {
-        let closed = self
-            .object
-            .websocket_close(&self.given, socket, code, reason, clean);
-        Box::pin(closed)
+    fn close(&self, socket: Socket, close: Close) -> LocalBoxFuture<'_, spelter::Result<()>> {
+        Box::pin(self.object.websocket_close(&self.given, socket, close))
     }
     fn error(
         &self,
-        socket: WebSocket,
+        socket: Socket,
         error: spelter::Error,
     ) -> LocalBoxFuture<'_, spelter::Result<()>> {
         Box::pin(self.object.websocket_error(&self.given, socket, error))

@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use spelter::prelude::*;
 use spelter_cloudflare::browser::{self, Page, Screenshot};
-use spelter_cloudflare::durable::{self, Message, Objects, On, State, WebSocket};
+use spelter_cloudflare::durable::{self, Close, Message, Objects, On, Socket, State};
 use spelter_cloudflare::images::{self, Draw, Format, Image, Output, Resize, Turn};
 use spelter_cloudflare::loader::{self, Code};
 use spelter_cloudflare::media;
@@ -27,6 +27,7 @@ spelter::declare! {
     pub Echo: Worker<()> = Worker::new("Echo").handler(echo)
         .hosts::<Fault>()
         .hosts::<Room>()
+        .hosts::<Bare>()
         .tailed_by::<Watch>();
     pub Heard: kv::Namespace = kv::Namespace::new("Heard");
     pub Watch: Worker<WatchDeps> = Worker::new("Watch").handler(watch);
@@ -75,16 +76,6 @@ impl durable::Object for Fault {
     }
 }
 
-fn join(state: &State, request: &Request) -> Result<Response> {
-    let pair = worker::WebSocketPair::new()?;
-    state.accept_web_socket(&pair.server);
-    let name = request.path().rsplit('/').next().unwrap_or_default();
-    pair.server.serialize_attachment(name)?;
-    let mut response = Response::new(StatusCode::SWITCHING_PROTOCOLS, "");
-    response.extensions_mut().insert(pair.client);
-    Ok(response)
-}
-
 /// Tells everyone in it what each says, and who left.
 pub struct Room {
     state: State,
@@ -97,10 +88,9 @@ struct Count {
 }
 
 impl Room {
-    fn tell(&self, line: &str) {
-        for socket in self.state.get_websockets() {
-            let _ = socket.send_with_str(line);
-        }
+    fn tell(&self, line: &str) -> Result<()> {
+        let sockets = self.state.sockets()?;
+        sockets.iter().try_for_each(|socket| socket.send(line))
     }
 
     fn starts(&self) -> Result<u32> {
@@ -108,6 +98,14 @@ impl Room {
         let count: Count = self.state.storage().sql().exec(starts, None)?.one()?;
         Ok(count.n)
     }
+}
+
+fn name(socket: &Socket) -> Result<String> {
+    Ok(socket.attached()?.unwrap_or_default())
+}
+
+fn last(request: &Request) -> &str {
+    request.path().rsplit('/').next().unwrap_or_default()
 }
 
 impl durable::Object for Room {
@@ -118,54 +116,73 @@ impl durable::Object for Room {
         let sql = state.storage().sql();
         sql.exec("CREATE TABLE IF NOT EXISTS starts (at INTEGER)", None)?;
         sql.exec("INSERT INTO starts VALUES (1)", None)?;
+        state.auto_reply("ping", "pong")?;
         let heard = std::cell::Cell::new(0);
         Ok(Room { state, heard })
     }
 
     async fn fetch(&self, _: &(), request: Request) -> Result<Response> {
-        if request.path().ends_with("/here") {
-            let here = self.state.get_websockets().len();
-            return Ok(Response::ok(here.to_string()));
+        if !request.wants_websocket() {
+            let (here, starts) = (self.state.sockets()?.len(), self.starts()?);
+            return Ok(Response::ok(format!("{here} here, starts {starts}")));
         }
-        join(&self.state, &request)
+        let name = last(&request);
+        let (socket, response) = self.state.accept(&[name, "all"])?;
+        socket.attach(&name)?;
+        Ok(response)
     }
 
-    async fn websocket_message(&self, _: &(), socket: WebSocket, message: Message) -> Result<()> {
+    async fn websocket_message(&self, _: &(), socket: Socket, message: Message) -> Result<()> {
         self.heard.set(self.heard.get() + 1);
-        let name: Option<String> = socket.deserialize_attachment()?;
-        let name = name.unwrap_or_default();
+        let name = name(&socket)?;
         match message {
             Message::Binary(mut bytes) => {
                 bytes.reverse();
-                socket.send_with_bytes(bytes)?;
+                socket.send_bytes(bytes)
             }
-            Message::String(text) if text == "leave" => socket.close(Some(4002), Some("bye"))?,
+            Message::String(text) if text == "leave" => socket.close(&Close::new(4002, "bye")?),
+            Message::String(text) if text == "too many tags" => {
+                let tags: Vec<String> = (0..11).map(|tag| tag.to_string()).collect();
+                let tags: Vec<&str> = tags.iter().map(String::as_str).collect();
+                let refused = self.state.accept(&tags).err();
+                socket.send(refused.map(|error| error.to_string()).unwrap_or_default())
+            }
+            Message::String(text) if text == "tags" => {
+                let mut tags = self.state.tags(&socket)?;
+                tags.sort_unstable();
+                let mine = self.state.sockets_tagged(&name)?.len();
+                socket.send(format!("{tags:?}, {mine} with mine"))
+            }
             Message::String(text) => {
                 let (heard, starts) = (self.heard.get(), self.starts()?);
-                self.tell(&format!("{name}: {text} (heard {heard}, starts {starts})"));
+                self.tell(&format!("{name}: {text} (heard {heard}, starts {starts})"))
             }
         }
-        Ok(())
     }
 
-    async fn websocket_close(
-        &self,
-        _: &(),
-        socket: WebSocket,
-        code: usize,
-        reason: String,
-        clean: bool,
-    ) -> Result<()> {
-        let name: Option<String> = socket.deserialize_attachment()?;
-        let name = name.unwrap_or_default();
-        // A code that says there was none cannot be sent.
-        // https://www.rfc-editor.org/rfc/rfc6455#section-7.4.1
-        match code {
-            1005 | 1006 => socket.close(None, None::<&str>)?,
-            code => socket.close(Some(code as u16), Some(&reason))?,
-        }
-        self.tell(&format!("{name} left ({code} {reason:?} {clean})"));
-        Ok(())
+    async fn websocket_close(&self, _: &(), socket: Socket, close: Close) -> Result<()> {
+        self.tell(&format!("{} left: {close}", name(&socket)?))
+    }
+
+    async fn websocket_error(&self, _: &(), socket: Socket, error: spelter::Error) -> Result<()> {
+        self.tell(&format!("{} failed: {error}", name(&socket)?))
+    }
+}
+
+/// Accepts sockets and has no handler for what comes over them.
+pub struct Bare(State);
+
+impl durable::Object for Bare {
+    const CLASS: &'static str = "Bare";
+    type Given = ();
+
+    async fn start(state: State, _: &()) -> Result<Self> {
+        Ok(Bare(state))
+    }
+
+    async fn fetch(&self, _: &(), _: Request) -> Result<Response> {
+        let (_, response) = self.0.accept(&[])?;
+        Ok(response)
     }
 }
 
@@ -221,6 +238,7 @@ pub struct CallsDeps {
     pub echo: Service<Echo>,
     pub faults: Objects<Fault, On<Echo>>,
     pub rooms: Objects<Room, On<Echo>>,
+    pub bares: Objects<Bare, On<Echo>>,
     pub images: images::Edit,
     pub loader: loader::Load,
     pub media: media::Convert,
@@ -943,6 +961,9 @@ async fn calls(deps: &CallsDeps, request: Request) -> Result<Response> {
         path if path.starts_with("/room/") => {
             let room = path.split('/').nth(2).unwrap_or_default();
             return deps.rooms.named(room)?.fetch(request).await;
+        }
+        path if path.starts_with("/bare/") => {
+            return deps.bares.named("bare")?.fetch(request).await;
         }
         "/panic/alive" => return Ok(Response::ok(fault()?.alive().await?)),
         "/images" => return Ok(Response::ok(draw(deps).await?)),
