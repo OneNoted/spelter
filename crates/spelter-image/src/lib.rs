@@ -1,11 +1,16 @@
 //! Builds a binary of a Cargo workspace for Linux and packs it into an OCI
-//! image: the executable alone, with the system roots and users it needs.
+//! image: the executable alone, with the system roots and users it needs. The
+//! feature `push` uploads an image to a registry.
 
 mod binary;
 mod image;
+#[cfg(feature = "push")]
+mod push;
 
 pub use binary::{Binary, UNFLAGGED, executable, inspect};
 pub use image::{Blob, Image};
+#[cfg(feature = "push")]
+pub use push::Registry;
 
 /// A processor an image can be built for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

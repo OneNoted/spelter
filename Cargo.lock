@@ -4136,11 +4136,13 @@ dependencies = [
  "base64 0.22.1",
  "flate2",
  "memchr",
+ "reqwest",
  "serde_json",
  "spelter",
  "tar",
  "tokio",
  "webpki-root-certs",
+ "wiremock",
 ]
 
 [[package]]
