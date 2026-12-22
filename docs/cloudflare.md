@@ -340,9 +340,10 @@ internet then. A changed password, host, caching or name is sent in place.
 
 A Worker reaches the database through a `hyperdrive::Postgres<H>` field,
 with the crate's `postgres` feature. `connect()` returns a
-`tokio_postgres::Client` whose connection runs beside the handler; when it
-ends, the next query fails with why. `query` uses prepared statements,
-which Hyperdrive refuses when caching is disabled.
+`tokio_postgres::Client` over TLS whose connection runs beside the
+handler; a database that declines TLS is refused. When the connection
+ends, the next query fails with "connection closed", and why is in the
+Worker's log.
 
 In local development a Worker connects to the declared origin directly,
 without TLS, so a local stage declares its own database. Local Wrangler

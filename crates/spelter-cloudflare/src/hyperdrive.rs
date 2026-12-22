@@ -36,8 +36,6 @@
 //! The password is a secret input: never in a plan, state or what
 //! Cloudflare answers. Cloudflare connects to the database when a
 //! configuration is made or changed, so the origin must be reachable then.
-//! `query` uses prepared statements, which Hyperdrive [refuses with caching
-//! disabled](https://github.com/cloudflare/workers-rs/tree/main/examples/tokio-postgres).
 //!
 //! In local development a Worker connects to the declared origin directly,
 //! without TLS, as [local Wrangler does](https://developers.cloudflare.com/hyperdrive/configuration/local-development/).
@@ -266,39 +264,56 @@ where
 
 #[cfg(feature = "postgres")]
 impl<H> Postgres<H> {
-    /// A client whose connection runs beside the Worker's handler; when it
-    /// ends, the client's next query fails with why.
+    /// A client over TLS, unless the binding's address says
+    /// `sslmode=disable`, as local Wrangler's does; a server that declines
+    /// TLS is refused. When its connection ends, its next query fails with
+    /// "connection closed", and why is in the Worker's log.
     pub async fn connect(&self) -> spelter::Result<tokio_postgres::Client> {
         use ::worker::{SecureTransport, Socket, postgres_tls::PassthroughTls};
-        let failed =
-            |error: tokio_postgres::Error| spelter::Error::msg(format!("Postgres: {error}"));
-        let address = self.hyperdrive.connection_string();
-        let config: tokio_postgres::Config = address.parse().map_err(failed)?;
-        let plain = address.contains("sslmode=disable");
+        let (config, tls) = transport(&self.hyperdrive.connection_string())?;
         let socket = Socket::builder()
-            .secure_transport(match plain {
-                true => SecureTransport::Off,
-                false => SecureTransport::StartTls,
+            .secure_transport(match tls {
+                true => SecureTransport::StartTls,
+                false => SecureTransport::Off,
             })
             .connect(self.hyperdrive.host(), self.hyperdrive.port())?;
-        Ok(match plain {
+        let client = match tls {
             true => {
-                let (client, connection) = (config.connect_raw(socket, tokio_postgres::NoTls))
+                let (client, connection) = (config.connect_raw(socket, PassthroughTls))
                     .await
-                    .map_err(failed)?;
+                    .map_err(postgres)?;
                 drive(connection);
                 client
             }
             false => {
-                let (client, connection) = config
-                    .connect_raw(socket, PassthroughTls)
+                let (client, connection) = (config.connect_raw(socket, tokio_postgres::NoTls))
                     .await
-                    .map_err(failed)?;
+                    .map_err(postgres)?;
                 drive(connection);
                 client
             }
-        })
+        };
+        Ok(client)
     }
+}
+
+#[cfg(feature = "postgres")]
+fn postgres(error: tokio_postgres::Error) -> spelter::Error {
+    match std::error::Error::source(&error) {
+        Some(cause) => spelter::Error::msg(format!("Postgres: {error}: {cause}")),
+        None => spelter::Error::msg(format!("Postgres: {error}")),
+    }
+}
+
+#[cfg(feature = "postgres")]
+fn transport(address: &str) -> spelter::Result<(tokio_postgres::Config, bool)> {
+    use tokio_postgres::config::SslMode;
+    let mut config: tokio_postgres::Config = address.parse().map_err(postgres)?;
+    if config.get_ssl_mode() == SslMode::Disable {
+        return Ok((config, false));
+    }
+    config.ssl_mode(SslMode::Require);
+    Ok((config, true))
 }
 
 #[cfg(feature = "postgres")]
@@ -527,6 +542,72 @@ mod tests {
         };
         app(&server, &state, named).deploy(&adopting).await.unwrap();
         assert_eq!(configs(&account)[0]["origin"]["password"], SECRET_CANARY);
+    }
+
+    #[cfg(feature = "postgres")]
+    mod tls {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const SSL_REQUEST: [u8; 8] = [0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f];
+
+        async fn declining_server() -> (u16, tokio::task::JoinHandle<Vec<u8>>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let seen = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut first = [0u8; 8];
+                stream.read_exact(&mut first).await.unwrap();
+                if first == SSL_REQUEST {
+                    stream.write_all(b"N").await.unwrap();
+                }
+                let mut rest = Vec::new();
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_millis(300),
+                    stream.read_to_end(&mut rest),
+                )
+                .await;
+                [first.to_vec(), rest].concat()
+            });
+            (port, seen)
+        }
+
+        #[tokio::test]
+        async fn only_disable_connects_without_tls_and_a_server_that_declines_it_is_refused() {
+            for mode in ["", "?sslmode=prefer", "?sslmode=require"] {
+                let (port, seen) = declining_server().await;
+                let address = format!("postgres://app:s3cret-pw@127.0.0.1:{port}/notes{mode}");
+                let (config, tls) = super::super::transport(&address).unwrap();
+                assert!(tls, "{mode}");
+                let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                    .await
+                    .unwrap();
+                let refused = config
+                    .connect_raw(stream, tokio_postgres::NoTls)
+                    .await
+                    .err()
+                    .unwrap();
+                assert!(
+                    format!("{refused:?}").contains("does not support TLS"),
+                    "{mode}: {refused}"
+                );
+                let seen = seen.await.unwrap();
+                assert_eq!(seen, SSL_REQUEST, "{mode}");
+            }
+            let (port, seen) = declining_server().await;
+            let address =
+                format!("postgres://app:s3cret-pw@127.0.0.1:{port}/notes?sslmode=disable");
+            let (config, tls) = super::super::transport(&address).unwrap();
+            assert!(!tls);
+            let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .unwrap();
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_millis(500),
+                config.connect_raw(stream, tokio_postgres::NoTls),
+            )
+            .await;
+            assert_ne!(seen.await.unwrap()[..8], SSL_REQUEST);
+        }
     }
 
     #[cfg(feature = "postgres")]
