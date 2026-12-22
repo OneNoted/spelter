@@ -535,6 +535,103 @@ mod tests {
         );
     }
 
+    fn rule(path: Option<&str>) -> Rule {
+        let rule = Rule::new("wiki.example.com", "http://localhost:8080");
+        match path {
+            Some(path) => rule.path(path),
+            None => rule,
+        }
+    }
+
+    #[tokio::test]
+    async fn every_change_to_a_rule_is_written_and_a_field_set_by_hand_is_drift() {
+        let (server, account) = simulator::account().await;
+        let state = MemoryState::new();
+        let options = Options::stage("prod");
+        let office = || Tunnel::new("Office");
+        let spaced: Routes =
+            |t| Ingress::new("OfficeRoutes", t.clone(), vec![rule(Some("^/docs "))]);
+        let trimmed: Routes =
+            |t| Ingress::new("OfficeRoutes", t.clone(), vec![rule(Some("^/docs"))]);
+        let empty: Routes = |t| Ingress::new("OfficeRoutes", t.clone(), vec![rule(Some(""))]);
+        let bare: Routes = |t| Ingress::new("OfficeRoutes", t.clone(), vec![rule(None)]);
+        app(&server, &state, office(), Some(spaced))
+            .deploy(&options)
+            .await
+            .unwrap();
+        let tunnel = tunnels(&account)[0].clone();
+        let put = format!(
+            "PUT cfd_tunnel/{}/configurations",
+            tunnel["id"].as_str().unwrap()
+        );
+        for (routes, path) in [
+            (trimmed, json!("^/docs")),
+            (empty, json!("")),
+            (bare, Value::Null),
+        ] {
+            let plan = app(&server, &state, office(), Some(routes))
+                .plan(&options)
+                .await
+                .unwrap();
+            assert_eq!(plan.change("OfficeRoutes").unwrap().action, Action::Update);
+            let writes = account.lock().unwrap().writes.len();
+            app(&server, &state, office(), Some(routes))
+                .deploy(&options)
+                .await
+                .unwrap();
+            assert_eq!(
+                &account.lock().unwrap().writes[writes..],
+                std::slice::from_ref(&put)
+            );
+            assert_eq!(
+                config(&account, &tunnel)["ingress"][0]
+                    .get("path")
+                    .cloned()
+                    .unwrap_or_default(),
+                path
+            );
+        }
+
+        {
+            let mut account = account.lock().unwrap();
+            let path = format!(
+                "cfd_tunnel/{}/configurations",
+                tunnel["id"].as_str().unwrap()
+            );
+            account.plain.get_mut(&path).unwrap()[0]["config"]["ingress"][0]["originRequest"] =
+                json!({"noTLSVerify": true});
+        }
+        let drift = app(&server, &state, office(), Some(bare))
+            .drift(&options)
+            .await
+            .unwrap();
+        assert_eq!(
+            drift.resources.get("OfficeRoutes"),
+            Some(&spelter::Drift::Changed)
+        );
+        let forced = Options {
+            force: true,
+            ..options.clone()
+        };
+        app(&server, &state, office(), Some(bare))
+            .deploy(&forced)
+            .await
+            .unwrap();
+        assert!(
+            config(&account, &tunnel)["ingress"][0]
+                .get("originRequest")
+                .is_none()
+        );
+        let drift = app(&server, &state, office(), Some(bare))
+            .drift(&options)
+            .await
+            .unwrap();
+        assert_eq!(
+            drift.resources.get("OfficeRoutes"),
+            Some(&spelter::Drift::Unchanged)
+        );
+    }
+
     #[tokio::test]
     async fn in_local_development_a_tunnel_is_a_stand_in() {
         let dir = tempfile::tempdir().unwrap();

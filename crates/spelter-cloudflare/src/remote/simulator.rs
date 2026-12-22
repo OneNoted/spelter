@@ -134,6 +134,22 @@ fn collection(template: &str, path: &str) -> Option<(String, String)> {
     Some((got[..want.len()].join("/"), one))
 }
 
+fn as_hyperdrive_keeps(item: &mut Value) {
+    let caching = &mut item["caching"];
+    caching["max_age"] = caching["max_age"].as_u64().unwrap_or(60).into();
+    caching["stale_while_revalidate"] = caching["stale_while_revalidate"]
+        .as_u64()
+        .unwrap_or(15)
+        .into();
+    let defaults = caching["max_age"] == 60 && caching["stale_while_revalidate"] == 15;
+    if caching["disabled"] == true || defaults {
+        *caching = json!({"disabled": caching["disabled"] == true});
+    }
+    if item["origin_connection_limit"].is_null() {
+        item["origin_connection_limit"] = json!(60);
+    }
+}
+
 fn sort(service: &Service, item: &mut Value, written: &Value) {
     for field in service
         .sorted
@@ -729,6 +745,9 @@ impl Account {
                 }
                 let written = item.clone();
                 sort(service, &mut item, &written);
+                if service.public_origin {
+                    as_hyperdrive_keeps(&mut item);
+                }
                 for (field, value) in service.defaults {
                     if item.get(*field).is_none_or(Value::is_null) {
                         item[*field] = json!(value);
@@ -790,7 +809,9 @@ impl Account {
                         value,
                     ) {
                         (true, _) => Value::Null,
-                        (false, Value::Object(fields)) if item[field].is_object() => {
+                        (false, Value::Object(fields))
+                            if field == "origin" && item[field].is_object() =>
+                        {
                             let mut merged = item[field].clone();
                             merged.as_object_mut().unwrap().extend(fields.clone());
                             merged
@@ -799,6 +820,9 @@ impl Account {
                     };
                 }
                 sort(service, item, body);
+                if service.public_origin {
+                    as_hyperdrive_keeps(item);
+                }
                 if let Some(field) = service.ready {
                     item[field] = json!("pending");
                     item["settling"] = json!(pending_reads);

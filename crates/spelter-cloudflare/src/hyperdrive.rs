@@ -170,6 +170,20 @@ impl crate::remote::plain::Plain for Config {
         serde_json::Map::from_iter([("password".to_owned(), password.into())])
     }
 
+    fn read_back(body: &mut serde_json::Map<String, serde_json::Value>) {
+        let Some(caching) = body.get_mut("caching").and_then(|c| c.as_object_mut()) else {
+            return;
+        };
+        if caching.get("disabled") == Some(&true.into()) {
+            caching.retain(|field, _| field == "disabled");
+        }
+        caching.retain(|field, value| match field.as_str() {
+            "max_age" => *value != 60,
+            "stale_while_revalidate" => *value != 15,
+            _ => true,
+        });
+    }
+
     fn shaped(body: &mut serde_json::Map<String, serde_json::Value>) {
         if let Some(password) = body.remove("password") {
             let origin = body
@@ -355,10 +369,7 @@ mod tests {
         assert_eq!(made[0]["origin"]["password"], SECRET_CANARY);
         assert_eq!(made[0]["origin"]["host"], "db.example.com");
         assert_eq!(made[0]["origin"]["scheme"], "postgres");
-        assert_eq!(
-            made[0]["caching"],
-            json!({"disabled": false, "max_age": 60, "stale_while_revalidate": 15})
-        );
+        assert_eq!(made[0]["caching"], json!({"disabled": false}));
         let plan = app(&server, &state, first).plan(&options).await.unwrap();
         assert_eq!(
             plan.change("Notes").unwrap().action,
@@ -405,6 +416,70 @@ mod tests {
             (&json!("db2.example.com"), &json!(true))
         );
         let plan = app(&server, &state, cached).plan(&options).await.unwrap();
+        assert_eq!(
+            plan.change("Notes").unwrap().action,
+            Action::Noop,
+            "{}",
+            plan.render(false)
+        );
+    }
+
+    #[tokio::test]
+    async fn caching_at_its_defaults_is_no_drift_and_a_cleared_limit_is_sent() {
+        let (server, account) = simulator::account().await;
+        let state = MemoryState::new();
+        let options = Options::stage("prod");
+        let plain = || Config::new("Notes", notes("db.example.com"), Canary);
+        app(&server, &state, plain).deploy(&options).await.unwrap();
+        assert_eq!(configs(&account)[0]["caching"], json!({"disabled": false}));
+        let plan = app(&server, &state, plain).plan(&options).await.unwrap();
+        assert_eq!(
+            plan.change("Notes").unwrap().action,
+            Action::Noop,
+            "{}",
+            plan.render(false)
+        );
+        let drift = app(&server, &state, plain).drift(&options).await.unwrap();
+        assert_eq!(
+            drift.resources.get("Notes"),
+            Some(&spelter::Drift::Unchanged)
+        );
+
+        let longer = || {
+            Config::new("Notes", notes("db.example.com"), Canary)
+                .caching(Caching::max_age(120).stale_while_revalidate(30))
+        };
+        app(&server, &state, longer).deploy(&options).await.unwrap();
+        let held = json!({"disabled": false, "max_age": 120, "stale_while_revalidate": 30});
+        assert_eq!(configs(&account)[0]["caching"], held);
+        let drift = app(&server, &state, longer).drift(&options).await.unwrap();
+        assert_eq!(
+            drift.resources.get("Notes"),
+            Some(&spelter::Drift::Unchanged)
+        );
+        account
+            .lock()
+            .unwrap()
+            .plain
+            .get_mut("hyperdrive/configs")
+            .unwrap()[0]["caching"]["max_age"] = json!(300);
+        let drift = app(&server, &state, longer).drift(&options).await.unwrap();
+        assert_eq!(drift.resources.get("Notes"), Some(&spelter::Drift::Changed));
+
+        let limited =
+            || Config::new("Notes", notes("db.example.com"), Canary).origin_connection_limit(10u32);
+        app(&server, &state, limited)
+            .deploy(&options)
+            .await
+            .unwrap();
+        assert_eq!(configs(&account)[0]["origin_connection_limit"], json!(10));
+        let writes = account.lock().unwrap().writes.len();
+        let plan = app(&server, &state, plain).plan(&options).await.unwrap();
+        assert_eq!(plan.change("Notes").unwrap().action, Action::Update);
+        app(&server, &state, plain).deploy(&options).await.unwrap();
+        assert_eq!(account.lock().unwrap().writes.len(), writes + 1);
+        assert_eq!(configs(&account)[0]["origin_connection_limit"], json!(60));
+        let plan = app(&server, &state, plain).plan(&options).await.unwrap();
         assert_eq!(
             plan.change("Notes").unwrap().action,
             Action::Noop,

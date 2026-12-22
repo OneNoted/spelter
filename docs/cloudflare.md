@@ -369,8 +369,11 @@ Some of what an account keeps is configuration with no binding:
   fixed by hand the old object is deleted before the new one is made, and
   the plan says so.
 - A plan that repairs drift says which fields Cloudflare holds differently
-  and what the deploy sets. A field the program leaves out is set to what
-  Cloudflare gives it when left out.
+  and what the deploy sets, and every difference counts, down to a space;
+  only a certificate's PEM and a secret's comment are compared without
+  their surrounding whitespace. A field the program stops declaring is set
+  to what Cloudflare gives it when left out, or cleared. A field it never
+  declared is Cloudflare's to choose.
 - An account has one Secrets Store, shared by every stack and stage.
   Look it up by name with `cx.lookup`; one stack may declare and own it.
   Looking one up by another name is refused at plan, and declaring one

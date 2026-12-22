@@ -32,6 +32,7 @@ pub(crate) trait Plain: Resource<Props: Serialize> {
     const GONE_WHEN: Option<&'static str> = None;
     const SECRET_FROM: Option<(&'static str, &'static str)> = None;
     const DOCUMENT: Option<(&'static str, &'static str)> = None;
+    const LOOSE: &'static [&'static str] = &[];
 
     fn absent() -> Map<String, Value> {
         Map::new()
@@ -42,6 +43,8 @@ pub(crate) trait Plain: Resource<Props: Serialize> {
     }
 
     fn shaped(_: &mut Map<String, Value>) {}
+
+    fn read_back(_: &mut Map<String, Value>) {}
 
     fn local(_: &mut Value) {}
 
@@ -223,35 +226,28 @@ fn alike<R: Plain>(field: &str, found: &Value, declared: &Value) -> bool {
     if R::SETS.contains(&field) && found.is_array() {
         return sorted(found) == sorted(declared);
     }
+    if R::LOOSE.contains(&field) {
+        let text = |value: &Value| match value {
+            Value::Null => Some(String::new()),
+            Value::String(text) => Some(text.replace("\r\n", "\n").trim().to_owned()),
+            _ => None,
+        };
+        if let (Some(found), Some(declared)) = (text(found), text(declared)) {
+            return found == declared;
+        }
+    }
     alike_value(found, declared)
 }
 
-fn empty(value: &Value) -> bool {
-    match value {
-        Value::Null => true,
-        Value::String(text) => text.is_empty(),
-        Value::Array(items) => items.is_empty(),
-        Value::Object(fields) => fields.values().all(empty),
-        _ => false,
-    }
-}
-
 fn alike_value(found: &Value, declared: &Value) -> bool {
-    if empty(found) && empty(declared) {
-        return true;
-    }
     match (found, declared) {
-        (Value::String(found), Value::String(declared)) => {
-            found.replace("\r\n", "\n").trim() == declared.replace("\r\n", "\n").trim()
-        }
         (Value::Array(found), Value::Array(declared)) => {
             found.len() == declared.len()
                 && found.iter().zip(declared).all(|(f, d)| alike_value(f, d))
         }
         (Value::Object(found), Value::Object(declared)) => {
-            let keys = found.keys().chain(declared.keys());
-            keys.into_iter().all(|key| {
-                let none = Value::Null;
+            let none = Value::Null;
+            (found.keys().chain(declared.keys())).all(|key| {
                 alike_value(
                     found.get(key).unwrap_or(&none),
                     declared.get(key).unwrap_or(&none),
@@ -260,6 +256,20 @@ fn alike_value(found: &Value, declared: &Value) -> bool {
         }
         _ => found == declared,
     }
+}
+
+fn compared<R: Plain>(mut fields: Map<String, Value>) -> Map<String, Value> {
+    R::read_back(&mut fields);
+    fields
+}
+
+fn cleared_props<R: Plain>(prior: &R::Props, props: &R::Props) -> Vec<String> {
+    let (before, now) = (json(prior), json(props));
+    let before = before.as_object().cloned().unwrap_or_default();
+    (before.into_iter())
+        .filter(|(field, value)| !value.is_null() && now[field].is_null())
+        .map(|(field, _)| field)
+        .collect()
 }
 
 fn shown(value: &Value) -> String {
@@ -382,6 +392,9 @@ fn desired<R: Plain>(name: &str, props: &R::Props) -> Map<String, Value> {
 }
 
 fn wrapped<R: Plain>(mut body: Map<String, Value>, create: bool) -> Value {
+    if create {
+        body.retain(|_, value| !value.is_null());
+    }
     R::shaped(&mut body);
     match (R::DOCUMENT, R::MANY && create) {
         (Some((field, _)), _) => json!({ field: body }),
@@ -529,12 +542,17 @@ pub(crate) async fn update<R: Plain>(
         Some(_) => settled::<R>(api, &at, current).await?,
         None => current,
     };
-    let wanted = desired::<R>(name, request.props);
-    let differs: Vec<String> = (wanted.iter())
+    let mut wanted = desired::<R>(name, request.props);
+    if let Some(prior) = &request.prior {
+        for field in cleared_props::<R>(prior.props, request.props) {
+            wanted.entry(field).or_insert(Value::Null);
+        }
+    }
+    let held = compared::<R>(current.as_object().cloned().unwrap_or_default());
+    let differs: Vec<String> = (compared::<R>(wanted.clone()).iter())
         .filter(|(field, value)| {
-            current
-                .get(*field)
-                .is_some_and(|now| !alike::<R>(field, now, value))
+            let none = Value::Null;
+            !alike::<R>(field, held.get(*field).unwrap_or(&none), value)
         })
         .map(|(field, _)| field.clone())
         .collect();
@@ -697,10 +715,11 @@ pub(crate) async fn drifted<R: Plain>(
     let Some(found) = read_one::<R>(api, &at, &id::<R>(prior.attrs)).await? else {
         return Ok(Vec::new());
     };
-    let notes = desired::<R>(name, props)
+    let held = compared::<R>(found.as_object().cloned().unwrap_or_default());
+    let notes = compared::<R>(desired::<R>(name, props))
         .into_iter()
         .filter_map(|(field, value)| {
-            let held = found
+            let held = held
                 .get(&field)
                 .filter(|held| !alike::<R>(&field, held, &value) && !changes.prop(&field))?;
             Some(format!(
@@ -766,19 +785,16 @@ mod tests {
     }
 
     #[test]
-    fn empty_values_cloudflare_adds_or_leaves_out_are_no_difference() {
+    fn values_compare_exactly_and_a_missing_field_is_none() {
         let alike = super::alike_value;
-        assert!(alike(
-            &json!({"a": 1, "b": {}, "c": null, "d": []}),
-            &json!({"a": 1})
+        assert!(alike(&json!({"a": 1, "c": null}), &json!({"a": 1})));
+        assert!(!alike(&json!({"a": 1, "b": {}}), &json!({"a": 1})));
+        assert!(!alike(
+            &json!({"path": "^/docs "}),
+            &json!({"path": "^/docs"})
         ));
-        assert!(alike(
-            &json!([{"hostname": "a", "originRequest": {}}, {"service": "x"}]),
-            &json!([{"hostname": "a"}, {"service": "x", "path": ""}])
-        ));
-        assert!(!alike(&json!({"a": 1, "path": "/x"}), &json!({"a": 1})));
+        assert!(!alike(&json!({"path": ""}), &json!({})));
         assert!(!alike(&json!([1, 2]), &json!([1])));
-        assert!(alike(&json!(null), &json!("")));
-        assert!(alike(&json!("a\r\n"), &json!("a")));
+        assert!(!alike(&json!(null), &json!("")));
     }
 }
