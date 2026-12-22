@@ -241,8 +241,8 @@ impl Website {
         site
     }
 
-    /// Deploy a Worker without a domain, workers.dev or preview URLs. Remote
-    /// operations need `CLOUDFLARE_ACCOUNT_ID`.
+    /// Deploy a Worker without a domain, workers.dev or preview URLs, to the
+    /// account the provider chooses, as [`Cloudflare::account`] says.
     pub fn private<D, B>(stack: &str, worker: D) -> Self
     where
         D: Declare<Resource = Worker<B>> + Clone + Send + Sync + 'static,
@@ -352,7 +352,7 @@ impl Website {
 
     /// The same stack, for tests and programmatic deployments.
     pub fn app(self) -> App {
-        let cloud = Cloudflare::with_wrangler();
+        let cloud = Cloudflare::default();
         let state = self
             .database
             .map(|db| D1State::for_worker(cloud.clone(), self.site.domain.clone(), db));
@@ -456,7 +456,10 @@ impl Site {
         let zone = self.domain.as_ref().map(|name| cloud.zone(name));
         let account = match &zone {
             Some(zone) => zone.account_id.clone(),
-            None => Output::compute(|| async { super::selected_account() }),
+            None => {
+                let cloud = cloud.clone();
+                Output::compute(move || std::future::ready(cloud.account_id()))
+            }
         };
         let mut stack = Stack::new(&self.stack).provide(cloud);
         if let Some(state) = state {

@@ -12,8 +12,6 @@ pub enum Target {
     Aws,
 }
 
-const WORKSPACE: &str = include_str!("../../../Cargo.toml");
-
 fn probe(program: impl AsRef<OsStr>, args: &[&str]) -> Option<String> {
     let mut command = Command::new(program);
     spelter_core::tool_environment(&mut command);
@@ -91,25 +89,31 @@ impl Check {
     }
 }
 
-fn checks(target: Option<Target>) -> Vec<Check> {
-    let manifest = toml::from_str::<toml::Table>(WORKSPACE).expect("workspace manifest");
-    let minimum = manifest["workspace"]["package"]["rust-version"]
-        .as_str()
-        .unwrap();
-    let mut rust = Check::program(
-        "rustc",
-        &["--version"],
-        &format!("Install Rust {minimum} or newer"),
-    );
-    let parts = |v: &str| {
-        v.split('.')
-            .filter_map(|n| n.parse::<u32>().ok())
-            .collect::<Vec<_>>()
+fn rust(found: Option<String>, minimum: &str) -> Check {
+    let older = |v: &String| crate::sdk::older_rust(&format!("rustc {v}"), minimum);
+    let hint = match found.as_ref() {
+        Some(v) if older(v).is_some() => crate::sdk::too_old(v),
+        _ => format!("Install Rust {minimum} or newer"),
     };
-    rust.ok = rust
-        .version
-        .as_ref()
-        .is_some_and(|v| parts(v) >= parts(minimum));
+    Check {
+        ok: found.as_ref().is_some_and(|v| older(v).is_none()),
+        version: found,
+        ..Check::new("rustc", false, &hint)
+    }
+}
+
+fn status(check: &Check) -> &'static str {
+    match (check.ok, check.required, check.version.is_some()) {
+        (true, _, _) => "ok",
+        (false, true, true) => "older",
+        (false, true, false) => "missing",
+        (false, false, _) => "optional",
+    }
+}
+
+fn checks(target: Option<Target>) -> Vec<Check> {
+    let found = probe("rustc", &["--version"]).as_deref().and_then(version);
+    let rust = rust(found, crate::sdk::minimum_rust());
     let mut checks = vec![
         rust,
         Check::program("cargo", &["--version"], "Install Cargo with rustup"),
@@ -259,13 +263,7 @@ pub fn run(target: Option<Target>, json: bool) -> io::Result<ExitCode> {
         );
     } else {
         for c in checks {
-            let status = if c.ok {
-                "ok"
-            } else if c.required {
-                "missing"
-            } else {
-                "optional"
-            };
+            let status = status(&c);
             let detail = if c.ok {
                 c.version.unwrap_or_default()
             } else {
@@ -279,4 +277,22 @@ pub fn run(target: Option<Target>, json: bool) -> io::Result<ExitCode> {
     } else {
         ExitCode::FAILURE
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn an_older_rustc_is_found_and_called_older() {
+        let rust = super::rust(Some("1.96.1".to_owned()), "1.100.1");
+        assert!(!rust.ok);
+        assert_eq!(super::status(&rust), "older");
+        assert_eq!(rust.hint, crate::sdk::too_old("1.96.1"));
+        let missing = super::rust(None, "1.100.1");
+        assert_eq!(super::status(&missing), "missing");
+        assert_eq!(missing.hint, "Install Rust 1.100.1 or newer");
+        assert_eq!(
+            super::status(&super::rust(Some("1.100.1".to_owned()), "1.100.1")),
+            "ok"
+        );
+    }
 }

@@ -58,17 +58,8 @@ impl Access {
                 let endpoint = path
                     .get_or_try_init(|| async {
                         let account = match zone {
-                            Some(zone) => {
-                                cloud
-                                    .resolve_zone(
-                                        zone,
-                                        std::env::var("CLOUDFLARE_ACCOUNT_ID").ok(),
-                                        std::env::var("CLOUDFLARE_ZONE_ID").ok(),
-                                    )
-                                    .await?
-                                    .account
-                            }
-                            None => super::selected_account()?,
+                            Some(zone) => cloud.locate(zone).await?.account,
+                            None => cloud.account_id()?,
                         };
                         let prefix = format!("/accounts/{account}/d1/database");
                         let request = api.request(Method::GET, &prefix).query(&[("name", name)]);
@@ -644,7 +635,7 @@ mod tests {
     async fn concurrent_deployers_and_recovery() -> Result<()> {
         let zone = std::env::var("SPELTER_TEST_ZONE").expect("SPELTER_TEST_ZONE");
         let db = std::env::var("SPELTER_TEST_D1").expect("SPELTER_TEST_D1");
-        let cloud = Cloudflare::with_wrangler();
+        let cloud = Cloudflare::default();
         let first = D1State::new(cloud.clone(), &zone, &db);
         let other = D1State::new(cloud, zone, db);
         let stack = "spelter-state-test";
@@ -696,7 +687,7 @@ mod fencing;
 async fn writes_fail_after_manual_unlock() {
     let zone = std::env::var("SPELTER_TEST_ZONE").unwrap();
     let db = std::env::var("SPELTER_TEST_D1").unwrap();
-    let store = D1State::new(Cloudflare::with_wrangler(), zone, db);
+    let store = D1State::new(Cloudflare::default(), zone, db);
     let stack = "spelter-state-test";
     let stage = &format!("probe-{:016x}", getrandom::u64().unwrap());
     fencing::check(&store, stack, stage, async {

@@ -227,8 +227,56 @@ pub fn prepare_lock(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+pub fn minimum_rust() -> &'static str {
+    static MINIMUM: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    MINIMUM.get_or_init(|| {
+        let manifest: toml::Table = WORKSPACE.parse().expect("workspace manifest");
+        let rust = &manifest["workspace"]["package"]["rust-version"];
+        rust.as_str().expect("rust-version").to_owned()
+    })
+}
+
+pub fn older_rust(found: &str, minimum: &str) -> Option<String> {
+    let parts = |v: &str| {
+        (v.split('.').map(str::parse::<u32>))
+            .collect::<Result<Vec<_>, _>>()
+            .ok()
+    };
+    let version = found.strip_prefix("rustc ")?.split_whitespace().next()?;
+    let release = version.split(['-', '+']).next()?;
+    (parts(release)? < parts(minimum)?).then(|| release.to_owned())
+}
+
+pub fn too_old(found: &str) -> String {
+    let minimum = minimum_rust();
+    format!(
+        "this project builds with Rust {found}, older than the {minimum} the Spelter SDK needs: run `rustup update`, or add rust-toolchain.toml with channel = \"{minimum}\""
+    )
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_rust_older_than_the_sdk_needs_is_named_with_the_way_on() {
+        let minimum = super::minimum_rust();
+        assert_eq!(minimum, "1.100.1");
+        let older = |found| super::older_rust(found, minimum);
+        assert_eq!(
+            older("rustc 1.96.1 (17067e9ac 2026-02-01)\n").as_deref(),
+            Some("1.96.1")
+        );
+        assert_eq!(older("rustc 1.100.1 (e408947bf 2026-11-01)\n"), None);
+        assert_eq!(
+            older("rustc 1.101.0-nightly (0d0d0d0d0 2026-12-01)\n"),
+            None
+        );
+        assert_eq!(older("not rustc"), None);
+        assert_eq!(
+            super::too_old("1.96.1"),
+            "this project builds with Rust 1.96.1, older than the 1.100.1 the Spelter SDK needs: run `rustup update`, or add rust-toolchain.toml with channel = \"1.100.1\""
+        );
+    }
+
     use super::*;
 
     #[test]

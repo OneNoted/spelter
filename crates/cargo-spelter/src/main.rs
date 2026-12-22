@@ -288,6 +288,16 @@ impl Project<'_> {
     }
 
     fn host(&self, operation: &str, dev_defaults: bool, announce: bool) -> io::Result<Command> {
+        let mut rustc = Command::new(env::var_os("RUSTC").unwrap_or("rustc".into()));
+        spelter_core::tool_environment(&mut rustc);
+        let found = rustc.arg("--version").current_dir(self.dir).output();
+        let found = found.map(|found| String::from_utf8_lossy(&found.stdout).into_owned());
+        if let Some(older) = found
+            .ok()
+            .and_then(|v| sdk::older_rust(&v, sdk::minimum_rust()))
+        {
+            return Err(io::Error::other(sdk::too_old(&older)));
+        }
         let standalone = matches!(self.entry, Entry::Standalone if self.features.is_none());
         let manifest = if standalone {
             sdk::prepare(self.dir)?

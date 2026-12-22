@@ -4,6 +4,26 @@
 `EDGE_WRITE_TOKEN`. [Lambda Notes](aws.md#notes) uses Lambda HTTP types
 and `NOTES_WRITE_TOKEN`. Both bind storage, a size limit and a secret.
 
+## A first Worker
+
+```sh
+cargo spelter new worker my-app
+cd my-app
+cargo spelter dev
+```
+
+The project pins the Rust it needs in `rust-toolchain.toml`, which rustup
+fetches on the first build, and `cargo spelter doctor` checks the other
+tools. `dev` serves the Worker at <http://localhost:8787>, which answers
+"Hello from Rust".
+
+To deploy, sign in with `wrangler login`, or set `CLOUDFLARE_API_TOKEN` to
+an API token. When the sign-in reaches several accounts, set
+`CLOUDFLARE_ACCOUNT_ID` to one of them. Then run `cargo spelter deploy` and
+confirm the plan it shows. The Worker is private, so its `url` is `null`
+until `.public()` is added to it in `src/lib.rs` and it is deployed again.
+`cargo spelter destroy` deletes what the deploy made.
+
 ## Handlers and triggers
 
 Use one handler per event, including one per consumed queue. See the
@@ -485,8 +505,12 @@ delivered. It says nothing for an R2 bucket: Cloudflare refuses to delete a
 bucket that holds an object and Spelter never empties one, so such a
 deletion fails and the objects stay.
 
-Set `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`, or configure
-`Cloudflare::default().account(id)` with `Stack::provide`.
+Spelter signs in with `CLOUDFLARE_API_TOKEN` or the Wrangler login, as
+[Check a token](#check-a-token) says. The account is the one the program
+names with `Cloudflare::default().account(id)` in `Stack::provide`, else
+`CLOUDFLARE_ACCOUNT_ID`, else the one account the sign-in reaches, which a
+line names. A sign-in that reaches several accounts is refused with their
+names and IDs until one is chosen.
 
 ### Ownership of resources without tags
 
@@ -575,18 +599,35 @@ endpoints. See the [provider](../crates/spelter-cloudflare/src/remote/worker.rs)
 ## Check a token
 
 Run `cargo spelter auth status cloudflare` in a project linking the
-provider, with `CLOUDFLARE_API_TOKEN` in the process environment. Also set
-`CLOUDFLARE_ACCOUNT_ID` for an
-[account-owned token](https://developers.cloudflare.com/fundamentals/api/get-started/account-owned-tokens/).
-With an account configured, Spelter checks the account endpoint first. It
-can also verify a user token, and then reports only the public token ID. A
-successful check says nothing about a specific zone or Worker.
-`Cloudflare::with_token_env("SITE_TOKEN")` gives a named client that reads
-only that variable.
+provider. It says how Spelter signs in, `wrangler login` or `token:<id>`
+for a token from `CLOUDFLARE_API_TOKEN`, and which account,
+`cloudflare:<id>`. The token's ID comes from Cloudflare's check for an
+[account-owned token](https://developers.cloudflare.com/fundamentals/api/get-started/account-owned-tokens/)
+or a user token; a token that check does not know, such as a Wrangler
+login's, shows as `token in CLOUDFLARE_API_TOKEN`. It exits 0 exactly when
+the sign-in reaches that account, and otherwise says what is missing. A
+successful check says nothing about a specific
+zone or Worker. The check sees only the environment, so an account named
+in the program with `.account(id)` needs `CLOUDFLARE_ACCOUNT_ID` here when
+the sign-in reaches several. `Cloudflare::with_token_env("SITE_TOKEN")`
+gives a named client that reads only that variable.
 
-For interactive use, `Cloudflare::with_wrangler()` can use a Wrangler login
-when `CLOUDFLARE_API_TOKEN` is unset. Pass each permission with `--scope`
-to `cargo spelter auth login cloudflare`. Spelter refuses an empty list
+Without `CLOUDFLARE_API_TOKEN`, Spelter signs in with the Wrangler login,
+which it asks [`wrangler auth token`](https://developers.cloudflare.com/workers/wrangler/commands/general/)
+for, in Wrangler 4.57.0 or later, and says so in one line. Wrangler gets
+only what it needs from the environment: the settings a sign-in tool reads
+and the proxy settings, not the application's secrets. Wrangler renews
+an expired login when asked, so when Cloudflare answers a call with 401,
+or 403 with code 10000, Spelter asks once more and tries that call again.
+Spelter keeps the token only in memory. A token in the
+environment always wins, and `Cloudflare::with_token_env` never uses the
+login. A Wrangler login does not cover every product: a call Cloudflare
+refuses with 403 says that the sign-in may lack the permission, or may not
+reach the account the call names, and that an API token with the
+permission is the way on. The provider, a `Website` and its D1 state share this
+sign-in. The GitHub publisher reads only `CLOUDFLARE_API_TOKEN`, and the
+state Worker is deployed with Wrangler's own sign-in. Pass each permission
+with `--scope` to `cargo spelter auth login cloudflare`. Spelter refuses an empty list
 because [Wrangler requests every scope by default](https://developers.cloudflare.com/workers/wrangler/commands/general/).
 
 ## Logs

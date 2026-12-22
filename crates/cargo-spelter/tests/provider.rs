@@ -76,6 +76,34 @@ fn new_projects_are_formatted_and_locked_after_name_substitution() {
             String::from_utf8_lossy(&output.stderr)
         );
         let path = dir.path().join(package);
+        if kind == "worker" {
+            let printed = String::from_utf8_lossy(&output.stdout);
+            let steps = "  cd hello-world
+  cargo spelter dev      # serves http://localhost:8787
+  wrangler login         # or set CLOUDFLARE_API_TOKEN, and CLOUDFLARE_ACCOUNT_ID when it reaches several accounts
+  cargo spelter deploy   # prints the url once the Worker in src/lib.rs has .public()
+  cargo spelter destroy
+";
+            assert!(printed.ends_with(steps), "{printed}");
+            let site = std::fs::read_to_string(path.join("src/lib.rs")).unwrap();
+            assert!(
+                site.contains("outputs! { worker: site.name, url: site.url }"),
+                "{site}"
+            );
+        }
+        let workspace: toml::Table = include_str!("../../../Cargo.toml").parse().unwrap();
+        let rust = workspace["workspace"]["package"]["rust-version"]
+            .as_str()
+            .unwrap();
+        let targets = match kind {
+            "worker" => "targets = [\"wasm32-unknown-unknown\"]\n",
+            _ => "",
+        };
+        assert_eq!(
+            std::fs::read_to_string(path.join("rust-toolchain.toml")).unwrap(),
+            format!("[toolchain]\nchannel = \"{rust}\"\n{targets}"),
+            "{kind} {name}"
+        );
         let manifest = std::fs::read_to_string(path.join("Cargo.toml")).unwrap();
         assert!(
             manifest.contains("[profile.dev.package.\"*\"]\ndebug = 0"),
@@ -85,12 +113,16 @@ fn new_projects_are_formatted_and_locked_after_name_substitution() {
             !manifest.contains("[profile.dev]\n"),
             "{kind} {name} should keep debug info for the project crate:\n{manifest}"
         );
-        for args in [
+        let checks = [
             &["fmt", "--all", "--", "--check"][..],
             &["tree", "--locked", "--offline", "--depth", "0", "--quiet"],
-        ] {
+            &["check", "--locked", "--offline", "--all-targets", "--quiet"],
+        ];
+        for args in checks.into_iter().take(if name == longest { 2 } else { 3 }) {
             let check = Command::new(env!("CARGO"))
                 .current_dir(&path)
+                .env("CARGO_TARGET_DIR", dir.path().join("target"))
+                .env("RUSTFLAGS", "-D warnings")
                 .args(args)
                 .output()
                 .unwrap();

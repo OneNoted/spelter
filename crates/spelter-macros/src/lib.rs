@@ -740,6 +740,10 @@ fn fields_impl(
     fields: &[TokenStream2],
     idents: &[&Ident],
 ) -> TokenStream2 {
+    let (cx, wiring, env) = match idents.is_empty() {
+        true => (quote!(_), quote!(_), quote!(_)),
+        false => (quote!(cx), quote!(mut wiring), quote!(env)),
+    };
     quote::quote_spanned! {name.span()=>
         impl #impl_generics ::spelter::BindingFields<__Host> for #name #ty_generics
         #where_clause
@@ -749,15 +753,15 @@ fn fields_impl(
                 &[#((#names, ::core::stringify!(#types), <#types as ::spelter::Bindings<__Host>>::CONTRACT),)*]
             );
 
-            fn __grant(cx: &::spelter::Scope) -> ::spelter::Result<::spelter::Grant<__Host, ::spelter::Group>> {
+            fn __grant(#cx: &::spelter::Scope) -> ::spelter::Result<::spelter::Grant<__Host, ::spelter::Group>> {
                 ::core::result::Result::Ok(
                     ::spelter::Grant::group() #(#fields)*
                 )
             }
 
             fn __connect<'__env>(
-                mut wiring: ::spelter::Group,
-                env: &'__env <__Host as ::spelter::Host>::Env,
+                #wiring: ::spelter::Group,
+                #env: &'__env <__Host as ::spelter::Host>::Env,
             ) -> ::spelter::futures::future::LocalBoxFuture<'__env, ::spelter::Result<Self>> {
                 ::std::boxed::Box::pin(async move {
                     ::core::result::Result::Ok(Self {
