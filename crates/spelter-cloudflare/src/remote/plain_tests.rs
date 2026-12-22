@@ -401,3 +401,41 @@ async fn a_list_that_repeats_a_page_is_an_error_not_an_end() {
         "{error}"
     );
 }
+
+#[tokio::test]
+async fn a_delete_cloudflare_accepts_is_waited_for_before_the_replacement() {
+    use crate::mtls::Certificate;
+    let (server, account) = simulator::account().await;
+    let state = MemoryState::new();
+    let app = |pem: &'static str| {
+        Stack::new("web")
+            .state_key(spelter::Secret::new([7; 32]))
+            .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+            .state(state.clone())
+            .program(move |cx| async move {
+                cx.add(Certificate::new("Origin", pem).name("origin"));
+                Ok(())
+            })
+    };
+    let options = Options::stage("prod");
+    app("PEM-1").deploy(&options).await.unwrap();
+    account.lock().unwrap().next_delete = Some(Deletion::Accepted(3));
+    app("PEM-2").deploy(&options).await.unwrap();
+    let now = objects::<Certificate>(&account);
+    assert!(
+        now.len() == 1 && now[0]["certificates"] == "PEM-2",
+        "{now:?}"
+    );
+
+    account.lock().unwrap().next_delete = Some(Deletion::Accepted(1000));
+    let cloud = Cloudflare::mock(server.uri()).account(ACCOUNT);
+    let id = now[0]["id"].as_str().unwrap();
+    let waited = super::plain::delete::<Certificate>(cloud.api().await.unwrap(), ACCOUNT, id).await;
+    let error = waited.unwrap_err();
+    assert_eq!(error.kind(), spelter::ErrorKind::NotReady);
+    assert!(
+        error
+            .to_string()
+            .contains("is still there after Cloudflare accepted its delete")
+    );
+}

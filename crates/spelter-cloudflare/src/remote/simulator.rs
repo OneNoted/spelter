@@ -167,6 +167,8 @@ const SERVICES: &[Service] = &[
 pub enum Deletion {
     Refused,
     GoneAlready,
+    /// Answered 202 with no body, the object still there for this many reads.
+    Accepted(usize),
 }
 
 #[derive(Default)]
@@ -430,6 +432,19 @@ impl Account {
                     ),
                 }
             }
+            ("GET", _, Some(at)) if items[at].get("lingering").is_some() => {
+                let left = items[at]["lingering"].as_u64().unwrap_or_default();
+                if left == 0 {
+                    items.remove(at);
+                    fail(404, code)
+                } else {
+                    items[at]["lingering"] = json!(left - 1);
+                    let mut item = shown(items[at].clone(), false);
+                    item.as_object_mut()
+                        .map(|fields| fields.remove("lingering"));
+                    ok(item)
+                }
+            }
             ("GET", _, Some(at)) => ok(shown(items[at].clone(), false)),
             ("GET", _, None) => fail(404, code),
             ("PUT", _, Some(at)) if service.put => {
@@ -441,6 +456,10 @@ impl Account {
             }
             ("DELETE", _, Some(at)) => match deletion {
                 Some(Deletion::Refused) => fail(400, 1000),
+                Some(Deletion::Accepted(lingering)) => {
+                    items[at]["lingering"] = json!(lingering);
+                    ResponseTemplate::new(202)
+                }
                 Some(Deletion::GoneAlready) => {
                     items.remove(at);
                     fail(gone, code)

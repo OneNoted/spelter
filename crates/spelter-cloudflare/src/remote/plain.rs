@@ -231,10 +231,22 @@ pub(crate) async fn update<R: Plain>(
 pub(crate) async fn delete<R: Plain>(api: &Api, account: &str, id: &str) -> Result<()> {
     let one = one::<R>(account, id);
     match api.delete(&one).await {
-        Ok(()) => Ok(()),
-        Err(refused) if api.found(&one).await?.is_some() => Err(refused),
-        Err(_) => Ok(()),
+        Ok(()) => {}
+        Err(refused) if api.found(&one).await?.is_some() => return Err(refused),
+        Err(_) => return Ok(()),
     }
+    const READS: u32 = 20;
+    let pause = std::time::Duration::from_millis(if cfg!(test) { 1 } else { 500 });
+    for _ in 0..READS {
+        if api.found(&one).await?.is_none() {
+            return Ok(());
+        }
+        tokio::time::sleep(pause).await;
+    }
+    Err(Error::not_ready(format!(
+        "{} {id} is still there after Cloudflare accepted its delete. Deploy again in a moment",
+        R::TYPE
+    )))
 }
 
 pub(crate) fn forecast<R: Plain>(

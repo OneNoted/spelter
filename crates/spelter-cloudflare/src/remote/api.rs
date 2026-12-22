@@ -358,7 +358,7 @@ impl Api {
 }
 
 fn interpret(path: &str, status: StatusCode, mut envelope: Value) -> Result<(Value, Value)> {
-    if status == StatusCode::NO_CONTENT {
+    if status == StatusCode::NO_CONTENT || (status.is_success() && envelope.is_null()) {
         return Ok((Value::Null, Value::Null));
     }
     if status.is_success() && envelope["success"] == true {
