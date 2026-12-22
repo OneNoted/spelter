@@ -356,6 +356,36 @@ async fn a_reverted_rollout_fails_the_deploy_in_cloudflares_words() {
 }
 
 #[tokio::test]
+async fn a_deploy_never_takes_an_earlier_rollout_for_its_own() {
+    let (_server, live) = Live::new().await;
+    let options = Options::stage("prod");
+    let cloud = live.cloud();
+    let app = |says: &'static str| {
+        let (live, cloud) = (live.clone(), cloud.clone());
+        let app = Stack::new("shop").provide(cloud).state(live.state.clone());
+        app.program(move |cx| {
+            cx.add(live.application(says));
+            async { Ok(()) }
+        })
+    };
+    app("one").deploy(&options).await.unwrap();
+    let id = live.runs()["id"].as_str().unwrap().to_owned();
+    live.lock().containers.reads = Some(3);
+    live.lock().fail_once = Some(format!("GET containers/applications/{id}/rollouts/"));
+    app("two").deploy(&options).await.unwrap_err();
+    app("three").deploy(&options).await.unwrap();
+    let runs = live.runs();
+    let image = runs["configuration"]["image"].as_str().unwrap();
+    assert!(image.ends_with(&digest("three")), "{image}");
+    live.lock().containers.ends = Some(("reverted", "unhealthy"));
+    app("four").deploy(&options).await.unwrap_err();
+    app("four").deploy(&options).await.unwrap();
+    let runs = live.runs();
+    let image = runs["configuration"]["image"].as_str().unwrap();
+    assert!(image.ends_with(&digest("four")), "{image}");
+}
+
+#[tokio::test]
 async fn a_removal_deletes_the_application_before_its_images_and_finishes_after_a_stop() {
     let (_server, live) = Live::new().await;
     let options = Options::stage("prod");

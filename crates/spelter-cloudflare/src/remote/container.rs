@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 use reqwest::Method;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use spelter::{Apply, Error, Forecast, Identity, Planning, Result};
+use spelter::{Apply, Error, ErrorKind, Forecast, Identity, Planning, Result};
 use spelter_image::{Architecture, Image, Registry};
 
 use super::api::Api;
@@ -51,6 +51,7 @@ impl Record {
 /// what it last said of it.
 #[derive(Clone)]
 pub(super) struct Watched {
+    wanted: Wanted,
     rollout: String,
     since: Instant,
     said: String,
@@ -114,6 +115,7 @@ impl InstanceType {
     }
 }
 
+#[derive(Clone, PartialEq)]
 struct Wanted {
     image: String,
     instance: InstanceType,
@@ -298,7 +300,6 @@ async fn through(api: &Api, path: &str, name: &str, watched: Watched) -> Result<
             return Ok(true);
         }
         if !rollout.under_way() {
-            api.watch(path, None);
             let words = rollout.words();
             let colon = if words.is_empty() { "" } else { ": " };
             return Err(Error::msg(format!(
@@ -457,12 +458,14 @@ impl Remote for Application {
         let active = under_way(api, account, &record).await?;
         let runs = (active.as_ref()).map_or(&record.configuration, |r| &r.target_configuration);
         let watched = |rollout: String| Watched {
+            wanted: wanted.clone(),
             rollout,
             since: Instant::now(),
             said: String::new(),
         };
-        let rollout = if let Some(watched) = api.watched(&path) {
-            Some(watched)
+        let own = api.watched(&path);
+        let rollout = if let Some(own) = own.filter(|own| own.wanted == wanted) {
+            Some(own)
         } else if wanted.is(runs) {
             active.map(|rollout| watched(rollout.id))
         } else {
@@ -486,7 +489,13 @@ impl Remote for Application {
             Some(watched(started.id))
         };
         let settled = match rollout {
-            Some(rollout) => through(api, &path, name, rollout).await?,
+            Some(rollout) => {
+                let through = through(api, &path, name, rollout).await;
+                if (through.as_ref()).is_err_and(|error| error.kind() != ErrorKind::NotReady) {
+                    api.watch(&path, None);
+                }
+                through?
+            }
             None => true,
         };
         if settled && let Err(error) = clean(api, account, &found.id, name).await {
