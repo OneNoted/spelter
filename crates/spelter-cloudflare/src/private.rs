@@ -908,18 +908,25 @@ mod tests {
         let plan = app(NOTES).plan(&options()).await.unwrap();
         assert!(plan.is_noop(), "{plan}");
 
-        app(|cx| {
+        let public: Program = |cx| {
             let origin = Origin::postgres("db.example.com", "notes", "app");
             cx.add(Config::new("Notes", origin, Canary));
-        })
-        .deploy(&options())
-        .await
-        .unwrap();
-        assert_eq!(deleted(&account), ["services", "cfd_tunnel"]);
+        };
+        let refused = app(public).deploy(&options()).await.map(|_| ());
+        let refused = refused.unwrap_err().to_string();
+        assert!(
+            refused.contains("its connector still runs. Stop `cloudflared` wherever it runs with this tunnel, then try again (code 1022)"),
+            "{refused}"
+        );
+        account.lock().unwrap().connected = false;
+        app(public).deploy(&options()).await.unwrap();
+        assert_eq!(deleted(&account), ["services", "cfd_tunnel", "cfd_tunnel"]);
+        account.lock().unwrap().connected = true;
         app(NOTES).deploy(&options()).await.unwrap();
+        account.lock().unwrap().connected = false;
         app(NOTES).destroy(&options()).await.unwrap();
         assert_eq!(
-            deleted(&account)[2..],
+            deleted(&account)[3..],
             ["configs", "services", "cfd_tunnel"]
         );
     }

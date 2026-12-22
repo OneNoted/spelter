@@ -954,6 +954,11 @@ impl Account {
                 ok(shown(item.clone(), false))
             }
             ("DELETE", _, Some(_)) if holding => fail(409, 1005),
+            ("DELETE", _, Some(_)) if service.path == "cfd_tunnel" && connected => fail_saying(
+                400,
+                1022,
+                "This tunnel has active connections. Please stop all cloudflared replicas, or wait a few minutes for connections to close, then try again.",
+            ),
             ("DELETE", _, Some(at)) if let Some(field) = service.soft => {
                 if items[at][field].is_null() {
                     items[at][field] = json!(now.clone());

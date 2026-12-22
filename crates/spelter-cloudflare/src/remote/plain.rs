@@ -729,13 +729,30 @@ pub(crate) async fn delete<R: Plain>(
             .json(&json!({ field: cleared }));
         return api.send::<Value>(put).await.map(drop);
     }
+    let name = json(found)["name"].as_str().unwrap_or(&id).to_owned();
     let in_use = |code| R::IN_USE.is_some_and(|(busy, _)| busy == code);
+    let words = |errors: &Value| {
+        let (code, said) = told(&errors[0]);
+        R::refusal(code, said).map(|why| (code, why))
+    };
     for tried in 1.. {
         let delete = api.request(Method::DELETE, &at.one(&id));
-        match api.send_unless(delete, in_use).await {
+        let known = |errors: &Value| in_use(told(&errors[0]).0) || words(errors).is_some();
+        let errors = match api.send_or_errors(delete, known).await {
             Ok(Ok(_)) => break,
-            Ok(Err(_)) if tried < READS / 2 => tokio::time::sleep(pause()).await,
-            Ok(Err(code)) => {
+            Ok(Err(errors)) => Ok(Value::Array(errors)),
+            Err(refused) => Err(refused),
+        };
+        match errors {
+            Ok(errors) if let Some((code, why)) = words(&errors) => {
+                return Err(Error::conflict(format!(
+                    "Cloudflare does not delete {} {name}: {why} (code {code})",
+                    R::TYPE
+                )));
+            }
+            Ok(_) if tried < READS / 2 => tokio::time::sleep(pause()).await,
+            Ok(errors) => {
+                let code = told(&errors[0]).0;
                 let (_, what) = R::IN_USE.unwrap_or_default();
                 return Err(Error::conflict(format!(
                     "{} {id} is still in use after half a minute of deletes (code {code}): {what}. Remove that binding, then deploy again",

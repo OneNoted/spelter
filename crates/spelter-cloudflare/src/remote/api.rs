@@ -444,16 +444,6 @@ impl Api {
             .await
     }
 
-    pub(super) async fn send_unless(
-        &self,
-        request: RequestBuilder,
-        refused: impl Fn(u64) -> bool,
-    ) -> Result<std::result::Result<Value, u64>> {
-        let code = |errors: &Value| errors[0]["code"].as_u64().unwrap_or_default();
-        let sent = self.send_or_errors(request, |errors| refused(code(errors)));
-        Ok(sent.await?.map_err(|errors| code(&Value::Array(errors))))
-    }
-
     pub(super) async fn send_or_errors(
         &self,
         request: RequestBuilder,

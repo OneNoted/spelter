@@ -781,6 +781,9 @@ or the service's host name is not found.
   service outside the program still uses. Which Workers use a service
   Cloudflare does not say, so the plan reminds you of those outside the
   program.
+- Stop `cloudflared` before you remove its tunnel. Cloudflare does not delete
+  a tunnel whose connector still runs. The deploy then says so, with the
+  Worker and the services already removed, and the next one finishes.
 - In local development a request goes out from your machine and not through
   the tunnel. Join that network, or declare another host for the local
   stage. In a native test `Client::answering` answers.
