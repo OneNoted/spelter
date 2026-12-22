@@ -579,13 +579,14 @@ endpoints. See the [provider](../crates/spelter-cloudflare/src/remote/worker.rs)
 ## Check a token
 
 Run `cargo spelter auth status cloudflare` in a project linking the
-provider. It says how Spelter signs in, `token:<id>` for an API token from
-`CLOUDFLARE_API_TOKEN` or `wrangler login` for the Wrangler login, and which
-account, `cloudflare:<id>`. It exits 0 only when a deploy could sign in and
-reach that account, and otherwise says what is missing. A token is checked
-at the account's endpoint first, for an
-[account-owned token](https://developers.cloudflare.com/fundamentals/api/get-started/account-owned-tokens/),
-then as a user token, and a successful check says nothing about a specific
+provider. It says how Spelter signs in, `wrangler login` or `token:<id>`
+for a token from `CLOUDFLARE_API_TOKEN`, and which account,
+`cloudflare:<id>`. The token's ID comes from Cloudflare's check for an
+[account-owned token](https://developers.cloudflare.com/fundamentals/api/get-started/account-owned-tokens/)
+or a user token; a token that check does not know, such as a Wrangler
+login's, shows as `token in CLOUDFLARE_API_TOKEN`. It exits 0 exactly when
+the sign-in reaches that account, and otherwise says what is missing. A
+successful check says nothing about a specific
 zone or Worker. The check sees only the environment, so an account named
 in the program with `.account(id)` needs `CLOUDFLARE_ACCOUNT_ID` here when
 the sign-in reaches several. `Cloudflare::with_token_env("SITE_TOKEN")`
