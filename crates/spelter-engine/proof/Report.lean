@@ -260,50 +260,295 @@ namespace Cloudflare
 private def binding (name kind : String) (values : List String) : Statement :=
   .allow [.bind] [.exact (.worker name kind values)]
 
-private def remote (name : String) (j : Json) : Read Statement := do
+/-- For each binding type of a Worker that names a resource, the field that names
+it and the attribute a reference in that field must name. -/
+def named : List (String × String × String) := [
+  ("d1", "database_id", "id"), ("kv_namespace", "namespace_id", "id"),
+  ("r2_bucket", "bucket_name", "name"), ("queue", "queue_name", "name"),
+  ("service", "service", "name"), ("hyperdrive", "id", "id"),
+  ("vectorize", "index_name", "name"), ("ai_search", "instance_name", "name")]
+
+private def reference (j : Json) : Option (String × String) := do
+  let r ← (j.getObjVal? "$ref").toOption
+  let [id, attr] ← (Lean.fromJson? (α := List String) r).toOption | none
+  guard (!id.isEmpty && (j.getObj?.toOption.map (·.size)) == some 1)
+  return (id, attr)
+
+-- A literal is not known to name a declared resource, so it might name any of its kind.
+private def anyOf (kind : String) : Statement :=
+  .allow [.bind] [.ofKind kind]
+
+private def exact (kind : String) (ids : List String) : Statement :=
+  .allow [.bind] [.exact (.bound kind ids)]
+
+private def remote (name : String) (j : Json) : Read (List Statement) := do
   let kind ← string j "type"
   let keys := match kind with
     | "ai" => some []
     | "ai_search" => some ["instance_name"]
     | "vectorize" => some ["index_name"]
-    | "d1" => some ["id"]
+    | "d1" => some [if (j.getObjVal? "database_id").toOption.isSome then "database_id" else "id"]
     | "kv_namespace" => some ["namespace_id"]
     | "r2_bucket" => some ["bucket_name"]
     | "queue" => some ["queue_name"]
-    | "service" => some ["service"]
+    | "service" => some ("service" :: if (optional j "entrypoint").isSome then ["entrypoint"] else [])
     | "secrets_store_secret" => some ["store_id", "secret_name"]
+    | "mtls_certificate" => some ["certificate_id"]
     | _ => none
+  -- A typed Worker's binding names its resource by `.bound`, and this literal might be any of them.
+  let typed := if kind == "ai" then [exact "ai" []]
+    else if ["plain_text", "secret_text"].contains kind then []
+    else if kind == "service" && ((optional j "entrypoint").map (· != Json.str "default")).getD false then
+      [anyOf "calls"]
+    else [anyOf kind]
   if let some keys := keys then
     fields j ("type" :: keys)
-    return binding name kind (← keys.mapM (string j))
+    return binding name kind (← keys.mapM (string j)) :: typed
+  if kind == "ratelimit" then
+    fields j ["type", "namespace_id", "simple"]
+    let simple ← j.getObjVal? "simple"
+    fields simple ["limit", "period"]
+    discard <| simple.getObjValAs? Nat "limit"
+    discard <| simple.getObjValAs? Nat "period"
+    return binding name kind [← string j "namespace_id"] :: typed
   let named := (← j.getObj?).toList.filter (·.1 != "type")
-  return binding name kind (← named.mapM fun (key, value) => do return [key, ← value.getStr?]).flatten
+  return binding name kind (← named.mapM fun (key, value) => do return [key, ← value.getStr?]).flatten :: typed
 
-def additional (kind : String) (j : Json) : Read (List Statement) := do
+/-- A binding of a typed Worker `self`. -/
+private def bound (self : String) (j : Json) : Read (List Statement) := do
+  let kind ← string j "type"
+  if kind != "queue_consumer" then discard <| string j "name"
+  if kind == "service" && (optional j "entrypoint").isSome then
+    fields j ["type", "name", "service", "entrypoint"]
+    let entrypoint ← string j "entrypoint"
+    let handler := entrypoint == "default"
+    let value ← j.getObjVal? "service"
+    if let some (id, named) := reference value then
+      requireShape (named == "name") s!"a call names {repr named}, not \"name\""
+      return [if handler then exact "service" [id] else exact "calls" [id, entrypoint]]
+    discard value.getStr?
+    return [if handler then anyOf "service" else anyOf "calls"]
+  if kind == "mtls_certificate" then
+    fields j ["type", "name", "certificate_id", "certificate_name"]
+    let id ← j.getObjVal? "certificate_id"
+    let name := optional j "certificate_name"
+    for value in id :: name.toList do
+      if (reference value).isNone then discard value.getStr?
+    let some (certificate, "id") := reference id | return [anyOf kind]
+    return [match name.map reference with
+      | none => exact kind [certificate]
+      | some (some (other, "name")) => if other == certificate then exact kind [certificate] else anyOf kind
+      | some _ => anyOf kind]
+  if let some (_, field, attr) := named.find? (·.1 == kind) then
+    fields j ["type", "name", field]
+    let value ← j.getObjVal? field
+    if let some (id, named) := reference value then
+      requireShape (named == attr) s!"a {kind} binding names {repr named}, not {repr attr}"
+      return [exact kind [id]]
+    discard value.getStr?
+    return [anyOf kind]
+  match kind with
+  | "durable_object_namespace" | "workflow" =>
+    let own := if kind == "workflow" then ["workflow_name", "class_name"] else ["class_name"]
+    fields j (["type", "name", "script_name"] ++ own)
+    let named ← string j (if kind == "workflow" then "workflow_name" else "class_name")
+    if kind == "workflow" then discard <| string j "class_name"
+    let host ← match optional j "script_name" with
+      | none => pure (some self)
+      | some value => match reference value with
+        | some (id, "name") => pure (some id)
+        | some (_, other) => throw s!"a {kind} binding's script names {repr other}"
+        | none => do discard value.getStr?; pure none
+    return [match host with
+      | some host => exact kind [host, named]
+      | none => anyOf kind]
+  | "secrets_store_secret" =>
+    fields j ["type", "name", "store_id", "secret_name"]
+    match reference (← j.getObjVal? "store_id"), reference (← j.getObjVal? "secret_name") with
+    | some (store, "store_id"), some (secret, "name") =>
+      if store == secret then return [exact kind [secret]]
+      return [anyOf kind]
+    | _, _ =>
+      for field in ["store_id", "secret_name"] do
+        let value ← j.getObjVal? field
+        if (reference value).isNone then discard value.getStr?
+      return [anyOf kind]
+  | "ai" | "version_metadata" | "assets" =>
+    fields j ["type", "name"]
+    return [exact kind []]
+  | "analytics_engine" =>
+    fields j ["type", "name", "dataset"]
+    return [exact kind [← string j "dataset"]]
+  | "ratelimit" =>
+    fields j ["type", "name", "namespace_id", "simple"]
+    let simple ← j.getObjVal? "simple"
+    fields simple ["limit", "period"]
+    discard <| simple.getObjValAs? Nat "limit"
+    discard <| simple.getObjValAs? Nat "period"
+    return [exact kind [← string j "namespace_id"]]
+  | "plain_text" =>
+    fields j ["type", "name", "text"]
+    discard <| string j "text"
+    return []
+  | "secret_text" =>
+    fields j ["type", "name", "text"]
+    let text ← j.getObjVal? "text"
+    fields text ["$secret"]
+    discard <| string text "$secret"
+    return []
+  | "queue_consumer" =>
+    fields j ["type", "handler", "queue_name"]
+    discard <| string j "handler"
+    match reference (← j.getObjVal? "queue_name") with
+    | some (queue, "name") => return [.allow [.deliver] [.exact (.delivery queue self)]]
+    | some (_, other) => throw s!"a queue delivery names {repr other}"
+    | none => do discard <| string j "queue_name"; return [.allow [.deliver] [.any]]
+  | _ => throw s!"unsupported Worker binding {repr kind}"
+
+def worker (s : Subject) (j : Json) : Read (List Statement) := do
+  return (← (← j.getArr?).toList.mapM (bound s.id)).flatten
+
+private def additions (s : Subject) (j : Json) : Read (List Statement) := do
+  fields j ["public", "crons", "events", "classes", "workflows", "entrypoints"]
   let mut result := []
-  if kind == "Cloudflare.WorkerScript" then
-    fields j ["resources", "logs", "workers_dev_subdomain"]
-    if let some value := optional j "logs" then
-      if value != .null then discard value.getBool?
-    if let some value := optional j "workers_dev_subdomain" then
-      if value != .null then
-        discard value.getStr?
-        result := .publicUrl :: result
-    if let some resources := optional j "resources" then
-      for (name, value) in (← resources.getObj?).toList do
-        result := (← remote name value) :: result
-  else
-    fields j ["kv", "databases", "buckets", "producers", "queues", "services"]
-    for (field, ty) in [("kv", "kv_namespace"), ("databases", "d1"), ("buckets", "r2_bucket"),
-                        ("producers", "queue"), ("queues", "queue")] do
-      if (optional j field).isSome then
-        for name in ← strings j field do
-          result := binding name ty [name] :: result
-          if field == "queues" then result := binding name "consumer" [name] :: result
-    if let some services := optional j "services" then
-      for (name, target) in (← services.getObj?).toList do
-        result := binding name "service" [← target.getStr?] :: result
+  if let some value := optional j "public" then
+    if ← value.getBool? then result := .publicUrl :: result
+  if let some value := optional j "crons" then
+    let crons ← Lean.fromJson? (α := List String) value
+    unless crons.isEmpty do result := .scheduled :: result
+  if let some value := optional j "events" then
+    for event in ← Lean.fromJson? (α := List String) value do
+      requireShape (["fetch", "queue", "scheduled"].contains event) s!"unsupported Worker event {repr event}"
+  -- A module reaches the classes, workflows and entrypoints it exports through `ctx.exports`,
+  -- without a binding.
+  -- https://developers.cloudflare.com/workers/runtime-apis/context/#exports
+  for (field, kind) in [("classes", "durable_object_namespace"), ("workflows", "workflow"),
+      ("entrypoints", "calls")] do
+    if let some value := optional j field then
+      for name in ← Lean.fromJson? (α := List String) value do
+        result := .exports kind name :: exact kind [s.id, name] :: result
   return result
+
+/-- Kinds that hold no permission and give none, with every field they may disclose. A
+kind missing here, or a field missing from its row, is unknown. -/
+def inert : List (String × List String) := [
+  ("Cloudflare.KV.Namespace", ["title", "jurisdiction"]),
+  ("Cloudflare.D1.Database", ["name", "location", "read_replication"]),
+  ("Cloudflare.R2.Bucket", ["name", "location", "storage_class"]),
+  ("Cloudflare.Queue", ["name", "delivery_delay", "message_retention_period"]),
+  ("Cloudflare.Vectorize.Index", ["dimensions", "metric", "name", "description", "metadata_indexes"]),
+  ("Cloudflare.AiSearch.Instance", ["name"]),
+  ("Cloudflare.SecretsStore.Store", ["name"]),
+  ("Cloudflare.SecretsStore.Secret", ["store_id", "name"]),
+  ("Cloudflare.Turnstile.Widget", ["domains", "mode", "name", "clearance_level", "region"]),
+  ("Cloudflare.MtlsCertificate", ["certificates", "private_key", "ca", "name"]),
+  ("Cloudflare.Hyperdrive.Config", ["origin", "password", "name", "caching", "origin_connection_limit"]),
+  ("Cloudflare.Tunnel", ["name"])]
+
+/-- Kinds that deliver, route or publish, with every field they may disclose. -/
+def granting : List (String × List String) := [
+  ("Cloudflare.Queue.Consumer", ["queue", "script", "batch_size", "batch_window", "max_retries",
+    "retry_delay", "max_concurrency", "dead_letter_queue"]),
+  ("Cloudflare.Worker.Domain", ["hostname", "worker", "owner"]),
+  ("Cloudflare.Tunnel.Ingress", ["tunnel_id", "rules", "otherwise"]),
+  ("Cloudflare.SecretsStore.ManagedSecret", ["store_id", "value", "name", "scopes", "comment"])]
+
+/-- The services a managed secret's scopes may name. `workers` reads it only through a binding. -/
+def scopes : List String := ["workers", "ai_gateway", "dex", "access", "containers", "websearch", "agents"]
+
+private def worker? (j : Json) : Read String := do
+  match reference j with
+  | some (id, "name") => return id
+  | _ => throw s!"names a Worker outside the program {j.compress}"
+
+private def manages (s : Subject) (props : Json) : Read (List Statement) := do
+  if let some (_, allowed) := inert.find? (·.1 == s.kind) then
+    fields props allowed
+    return []
+  if let some (_, allowed) := granting.find? (·.1 == s.kind) then
+    fields props allowed
+  match s.kind with
+  | "Cloudflare.Queue.Consumer" =>
+    let queue := (reference (← props.getObjVal? "queue")).filter (·.2 == "name")
+    let script := (reference (← props.getObjVal? "script")).filter (·.2 == "name")
+    let delivery : Statement := match queue, script with
+      | some (queue, _), some (script, _) => .allow [.deliver] [.exact (.delivery queue script)]
+      | _, _ => .allow [.deliver] [.any]
+    let some failed := optional props "dead_letter_queue" | return [delivery]
+    match queue, reference failed with
+    | some (queue, _), some (failed, "name") => return [delivery, .forwards queue failed]
+    | _, _ => throw s!"a dead-letter queue names {failed.compress}"
+  | "Cloudflare.Worker.Domain" =>
+    return [.route (← worker? (← props.getObjVal? "worker"))]
+  | "Cloudflare.Tunnel.Ingress" =>
+    let rules ← props.getObjValAs? (List Json) "rules"
+    let published ← rules.mapM fun rule => do
+      fields rule ["hostname", "service", "path"]
+      return .publishes (match (← rule.getObjVal? "hostname").getStr? with
+        | .ok "" | .error _ => "*"
+        | .ok host => host)
+    let some otherwise := optional props "otherwise" | return published
+    let service := (← otherwise.getStr?).toList
+    if service.length == 15 && service.take 12 == "http_status:".toList && (service.drop 12).all Char.isDigit
+    then return published
+    return published ++ [.publishes "*"]
+  | "Cloudflare.SecretsStore.ManagedSecret" =>
+    let some listed := optional props "scopes" | return []
+    let listed ← Lean.fromJson? (α := List String) listed
+    for scope in listed do
+      requireShape (scopes.contains scope) s!"unsupported secret scope {repr scope}"
+    return (listed.filter (· != "workers")).map .shares
+  | _ => throw s!"unsupported provider additions for {repr s.kind}"
+
+def additional (s : Subject) (j : Json) : Read (List Statement) := do
+  let kind := s.kind
+  if kind == "Cloudflare.Worker" then return ← additions s j
+  if kind == "Cloudflare.CustomDomain" then
+    fields j ["publicHostname", "zone", "service"]
+    let service ← j.getObjVal? "service"
+    let some (script, "service") := reference service
+      | throw s!"names a Worker outside the program {service.compress}"
+    return [.route script]
+  if kind != "Cloudflare.WorkerScript" then
+    fields j ["manages"]
+    return ← manages s (← j.getObjVal? "manages")
+  let mut result := []
+  fields j ["resources", "logs", "workers_dev_subdomain"]
+  if let some value := optional j "logs" then
+    if value != .null then discard value.getBool?
+  if let some value := optional j "workers_dev_subdomain" then
+    if value != .null then
+      discard value.getStr?
+      result := .publicUrl :: result
+  if let some resources := optional j "resources" then
+    for (name, value) in (← resources.getObj?).toList do
+      result := (← remote name value) ++ result
+  return result
+
+/-- Kinds a binding may name, with the family of the binding and the field that holds the
+object's name. An account has one Secrets Store, so a secret's store tells nothing apart. -/
+def identities : List (String × String × String) := [
+  ("Cloudflare.D1.Database", "d1", "name"),
+  ("Cloudflare.KV.Namespace", "kv_namespace", "title"),
+  ("Cloudflare.R2.Bucket", "r2_bucket", "name"),
+  ("Cloudflare.Queue", "queue", "name"),
+  ("Cloudflare.Vectorize.Index", "vectorize", "name"),
+  ("Cloudflare.AiSearch.Instance", "ai_search", "name"),
+  ("Cloudflare.Hyperdrive.Config", "hyperdrive", "name"),
+  ("Cloudflare.SecretsStore.Secret", "secrets_store_secret", "name"),
+  ("Cloudflare.SecretsStore.ManagedSecret", "secrets_store_secret", "name"),
+  ("Cloudflare.MtlsCertificate", "mtls_certificate", "name"),
+  ("Cloudflare.Worker", "service", "name"),
+  ("Cloudflare.WorkerScript", "service", "name")]
+
+/-- Which object the subject may be, from what it discloses: a name that is not a literal
+string shows nothing. -/
+def object (s : Subject) (j : Option Json) : List Statement :=
+  let props := j.map fun j => (j.getObjVal? "manages").toOption.getD j
+  let literal (field : String) := props.bind fun p => ((p.getObjVal? field).toOption.bind (·.getStr?.toOption))
+  match identities.find? (·.1 == s.kind) with
+  | some (_, family, name) => [.object family s.lookup (literal name)]
+  | none => []
 
 end Cloudflare
 
@@ -313,9 +558,18 @@ def decode : Decoder := fun s b => do
     match s.kind with
     | "AWS.Lambda.Function" => return (← js.mapM (AWS.binding s)).flatten
     | "Kubernetes.Object" => return (← js.mapM Kubernetes.binding).flatten
+    | "Cloudflare.Worker" => Cloudflare.worker s (← Json.parse b.statement)
     | _ => throw s!"unsupported binding host {repr s.kind}"
   else
-    let some text := s.additional | throw "provider did not disclose access"
+    -- Additions on Cloudflare that are not understood might route the public to any Worker.
+    let cloudflare := s.kind.startsWith "Cloudflare."
+    let unknown (why : String) : Read (List Statement) :=
+      if cloudflare then pure ([.unknown none why, .routesAny] ++ Cloudflare.object s none) else throw why
+    let some text := s.additional | unknown "provider did not disclose access"
+    if cloudflare then
+      return ← match Json.parse text >>= Cloudflare.additional s with
+        | .ok statements => pure (statements ++ Cloudflare.object s (Json.parse text).toOption)
+        | .error why => unknown why
     let j ← Json.parse text
     if (← j.getObj?).isEmpty then return []
     match s.kind with
@@ -325,7 +579,6 @@ def decode : Decoder := fun s b => do
       fields j ["generateKeys"]
       let _ ← strings j "generateKeys"
       return []
-    | "Cloudflare.WorkerScript" | "Cloudflare.Worker" => Cloudflare.additional s.kind j
     | _ => throw s!"unsupported provider additions for {repr s.kind}"
 
 elab "permissions% " input:str : term => do

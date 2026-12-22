@@ -17,6 +17,15 @@ set_option warningAsError true
 #print axioms addingGrant
 #print axioms unknownAllows
 #print axioms permitsMayDo
+#print axioms bindersComplete
+#print axioms boundComplete
+#print axioms consumersComplete
+#print axioms scheduledComplete
+#print axioms publicComplete
+#print axioms readersComplete
+#print axioms bindsExactlyComplete
+#print axioms publishedComplete
+#print axioms callersComplete
 
 namespace Tests
 
@@ -244,6 +253,16 @@ def secret := provider "Cloudflare.WorkerScript" r#"{"resources":{"PW":{"type":"
 #guard (provider "Cloudflare.WorkerScript" r#"{"workers_dev_subdomain":"team"}"#).public == ["App"]
 #guard (provider "Cloudflare.WorkerScript" r#"{"workers_dev_subdomain":null}"#).public == []
 #guard !(known (provider "Cloudflare.WorkerScript" r#"{"workers_dev_subdomain":true}"#))
+def database := provider "Cloudflare.WorkerScript" r#"{"resources":{"DB":{"type":"d1","database_id":"abc"}}}"#
+#guard database.mayDo "App" .bind (.worker "DB" "d1" ["abc"])
+#guard !(database.mayDo "App" .bind (.worker "DB" "d1" ["def"]))
+#guard !(known (provider "Cloudflare.WorkerScript" r#"{"resources":{"DB":{"type":"d1","database_id":"abc","id":"abc"}}}"#))
+def limits := provider "Cloudflare.WorkerScript" r#"{"resources":{"LIMIT":{"type":"ratelimit","namespace_id":"1001","simple":{"limit":100,"period":60}}}}"#
+#guard limits.mayDo "App" .bind (.worker "LIMIT" "ratelimit" ["1001"])
+#guard !(limits.mayDo "App" .bind (.worker "LIMIT" "ratelimit" ["1002"]))
+#guard !(known (provider "Cloudflare.WorkerScript" r#"{"resources":{"LIMIT":{"type":"ratelimit","namespace_id":"1001","simple":{"limit":100,"period":60,"burst":5}}}}"#))
+#guard !(known (provider "Cloudflare.WorkerScript" r#"{"resources":{"LIMIT":{"type":"ratelimit","namespace_id":"1001","simple":{"limit":"100","period":60}}}}"#))
+#guard limits.mayDo "App" .bind (.bound "ratelimit" ["1002"])
 def classes := provider "Cloudflare.WorkerScript" r#"{"resources":{"ROOM":{"type":"durable_object_namespace","script_name":"chat","class_name":"Room"}}}"#
 #guard classes.mayDo "App" .bind (.worker "ROOM" "durable_object_namespace" ["class_name", "Room", "script_name", "chat"])
 #guard !(classes.mayDo "App" .bind (.worker "ROOM" "durable_object_namespace" ["class_name", "Room"]))
@@ -255,3 +274,304 @@ def environment := provider "Cloudflare.WorkerScript" r#"{"resources":{"ROOM":{"
 #guard !(known (provider "Cloudflare.WorkerScript" r#"{"resources":{"ROOM":{"type":"durable_object_namespace","class_name":"Room","sqlite":true}}}"#))
 
 end Statements
+
+namespace Workers
+
+open Statements (known)
+
+def subject (id kind : String) (additional : Option String) : Subject :=
+  ⟨id, kind, false, false, none, some 1, none, none, additional⟩
+
+def entry (id kind : String) (additional : Option String) (bindings : List Binding := [])
+    (secrets : List Route := []) : Access :=
+  ⟨subject id kind additional, bindings, secrets, []⟩
+
+def stackOf (resources : List Access) (resolved := false) : Stack :=
+  (⟨"spelter.permissions.v1", "edge", "demo", resolved, resources, [], []⟩ : Policy).interpret decode
+
+def inert (id kind : String) (props := "{}") : Access :=
+  entry id kind (some ("{\"manages\":" ++ props ++ "}"))
+
+def api : Access := entry "Api" "Cloudflare.Worker"
+  (some r#"{"crons":["0 3 * * *"],"events":["fetch","queue","scheduled"],"classes":["Visits"],"workflows":["Publish"],"entrypoints":["Notebook"]}"#)
+  [⟨"history", r#"[{"database_id":{"$ref":["History","id"]},"name":"HISTORY","type":"d1"}]"#⟩,
+   ⟨"notes", r#"[{"name":"NOTES","namespace_id":{"$ref":["Notes","id"]},"type":"kv_namespace"}]"#⟩,
+   ⟨"@trigger.CHANGES", r#"[{"handler":"CHANGES","queue_name":{"$ref":["Changes","name"]},"type":"queue_consumer"}]"#⟩,
+   ⟨"limit", r#"[{"name":"LIMIT","namespace_id":"1001","simple":{"limit":100,"period":60},"type":"ratelimit"}]"#⟩,
+   ⟨"token", r#"[{"name":"TOKEN","text":{"$secret":"EDGE_WRITE_TOKEN"},"type":"secret_text"}]"#⟩,
+   ⟨"size", r#"[{"name":"SIZE","text":"4096","type":"plain_text"}]"#⟩]
+  [⟨"EDGE_WRITE_TOKEN", "/given/token/allow/0/text"⟩]
+
+def gateway : Access := entry "Gateway" "Cloudflare.Worker" (some r#"{"events":["fetch"],"public":true}"#)
+  [⟨"api", r#"[{"name":"API","service":{"$ref":["Api","name"]},"type":"service"}]"#⟩,
+   ⟨"publishing", r#"[{"class_name":"Publish","name":"PUBLISH","script_name":{"$ref":["Api","name"]},"type":"workflow","workflow_name":"Publish"}]"#⟩,
+   ⟨"visits", r#"[{"class_name":"Visits","name":"VISITS","script_name":{"$ref":["Api","name"]},"type":"durable_object_namespace"}]"#⟩,
+   ⟨"notebook", r#"[{"entrypoint":"Notebook","name":"API_NOTEBOOK","service":{"$ref":["Api","name"]},"type":"service"}]"#⟩]
+
+def data : List Access := [inert "History" "Cloudflare.D1.Database", inert "Notes" "Cloudflare.KV.Namespace",
+  inert "Changes" "Cloudflare.Queue",
+  inert "ApiChangesConsumer" "Cloudflare.Queue.Consumer" r#"{"max_retries":5,"queue":{"$ref":["Changes","name"]},"script":{"$ref":["Api","name"]}}"#]
+
+def edge : Stack := stackOf ([api, gateway] ++ data)
+
+#guard known edge
+#guard edge.binders (.d1 "History") == ["Api"]
+#guard edge.binders (.kv "Notes") == ["Api"]
+#guard edge.binders (.service "Api") == ["Gateway"]
+#guard edge.binders (.durable "Api" "Visits") == ["Api", "Gateway"]
+#guard edge.binders (.workflow "Api" "Publish") == ["Api", "Gateway"]
+#guard edge.binders (.d1 "Other") == edge.principals
+#guard edge.bindsExactly "Gateway" [.workflow "Api" "Publish", .service "Api", .durable "Api" "Visits",
+  .calls "Api" "Notebook"]
+#guard !(edge.bindsExactly "Gateway" [.workflow "Api" "Publish", .service "Api", .durable "Api" "Visits"])
+#guard !(edge.bindsExactly "Gateway" [.workflow "Api" "Publish", .service "Api", .durable "Api" "Visits", .d1 "History"])
+#guard edge.bindsExactly "Api" [.kv "Notes", .d1 "History", .durable "Api" "Visits",
+  .bound "ratelimit" ["1001"], .workflow "Api" "Publish", .calls "Api" "Notebook"]
+#guard (edge.bound "Gateway").map (·.length) == some 4
+#guard edge.consumers "Changes" == ["Api"]
+#guard edge.consumers "Other" == edge.principals
+#guard edge.scheduled == ["Api"]
+#guard edge.public == ["Gateway"]
+#guard edge.readersOfSecret "EDGE_WRITE_TOKEN" == ["Api"]
+#guard edge.published == some []
+#guard (stackOf [api, gateway] (resolved := true)).bound "Gateway" == none
+
+-- A literal where a resource is expected might be any resource of its kind.
+def literal : Stack := stackOf [api, entry "Copy" "Cloudflare.Worker" (some "{}")
+  [⟨"history", r#"[{"database_id":"0123","name":"HISTORY","type":"d1"}]"#⟩]]
+#guard known literal
+#guard literal.binders (.d1 "History") == ["Api", "Copy"]
+#guard literal.bound "Copy" == none
+#guard !(literal.bindsExactly "Copy" [.d1 "History"])
+
+-- What the decoder does not know is unknown, so it may do anything.
+def single (additional : String) (bindings : List Binding := []) : Stack :=
+  stackOf [entry "Copy" "Cloudflare.Worker" (some additional) bindings]
+#guard [
+  single "{}" [⟨"x", r#"[{"database_id":{"$ref":["History","name"]},"name":"X","type":"d1"}]"#⟩],
+  single "{}" [⟨"x", r#"[{"database_id":{"$ref":["History","id"]},"name":"X","type":"d1","extra":1}]"#⟩],
+  single "{}" [⟨"x", r#"[{"name":"X","type":"browser"}]"#⟩],
+  single "{}" [⟨"x", r#"[{"entrypoint":1,"name":"X","service":{"$ref":["Api","name"]},"type":"service"}]"#⟩],
+  single "{}" [⟨"x", r#"[{"class_name":"V","name":"X","script_name":{"$ref":["Api","id"]},"type":"durable_object_namespace"}]"#⟩],
+  single "{}" [⟨"x", r#"[{"handler":"X","queue_name":{"$ref":["Changes","id"]},"type":"queue_consumer"}]"#⟩],
+  single r#"{"routes":["a.example.com/*"]}"#,
+  single r#"{"events":["email"]}"#
+].all fun s => !(known s) && s.mayDo "Copy" .bind (.d1 "History") && s.binders (.d1 "History") == ["Copy"] &&
+  s.bound "Copy" == none
+#guard (single r#"{"routes":[]}"#).public == ["Copy"]
+
+-- A kind holds nothing only when it is listed with every field it discloses.
+#guard [
+  stackOf [inert "History" "Cloudflare.D1.Database" r#"{"public":true}"#],
+  stackOf [inert "Thing" "Cloudflare.Unlisted"],
+  stackOf [entry "Thing" "Cloudflare.KV.Namespace" (some "{}")],
+  stackOf [entry "Thing" "Cloudflare.KV.Namespace" none],
+  stackOf [inert "Consumer" "Cloudflare.Queue.Consumer"
+    r#"{"queue":{"$ref":["Changes","name"]},"script":{"$ref":["Api","name"]},"dead_letter_queue":"lost"}"#]
+].all fun s => !(known s)
+#guard (stackOf [inert "Consumer" "Cloudflare.Queue.Consumer"
+    r#"{"queue":{"$ref":["Changes","name"]},"script":{"$ref":["Api","name"]},"dead_letter_queue":"lost"}"#,
+    api]).consumers "Changes" == ["Consumer", "Api"]
+#guard Cloudflare.inert.map (·.1) == ["Cloudflare.KV.Namespace", "Cloudflare.D1.Database",
+  "Cloudflare.R2.Bucket", "Cloudflare.Queue", "Cloudflare.Vectorize.Index", "Cloudflare.AiSearch.Instance",
+  "Cloudflare.SecretsStore.Store", "Cloudflare.SecretsStore.Secret", "Cloudflare.Turnstile.Widget", "Cloudflare.MtlsCertificate", "Cloudflare.Hyperdrive.Config", "Cloudflare.Tunnel"]
+
+-- A queue delivering to a Worker outside the program may deliver anywhere.
+#guard (stackOf [inert "C" "Cloudflare.Queue.Consumer" r#"{"queue":{"$ref":["Changes","name"]},"script":"other"}"#, api]).consumers "Changes" == ["C", "Api"]
+#guard (stackOf [inert "C" "Cloudflare.Queue.Consumer" r#"{"queue":"changes","script":{"$ref":["Api","name"]}}"#, api]).mayDo "C" .deliver (.delivery "Changes" "Api")
+
+-- Settings that give access.
+def domain : Access := inert "Site" "Cloudflare.Worker.Domain" r#"{"hostname":"api.example.com","worker":{"$ref":["Api","name"]}}"#
+#guard (stackOf [api, gateway, domain]).public == ["Gateway", "Api"]
+#guard (stackOf [api, gateway, inert "Site" "Cloudflare.Worker.Domain" r#"{"hostname":"x","worker":"else"}"#]).public == ["Gateway", "Site", "Api"]
+#guard (stackOf [api, gateway, entry "Site" "Cloudflare.CustomDomain" (some r#"{"publicHostname":"x","zone":"z","service":{"$ref":["Api","name"]}}"#)]).public == ["Gateway", "Site", "Api"]
+def ingress : Access := inert "Routes" "Cloudflare.Tunnel.Ingress"
+  r#"{"tunnel_id":{"$ref":["Office","id"]},"rules":[{"hostname":"wiki.example.com","service":"http://localhost:8080"}],"otherwise":"http_status:404"}"#
+#guard (stackOf [ingress, inert "Office" "Cloudflare.Tunnel"]).published == some [("Routes", "wiki.example.com")]
+#guard (stackOf [ingress, inert "Thing" "Cloudflare.Unlisted"]).published == none
+
+-- A WorkerScript in the same stack counts for the typed targets too.
+def website : Access := entry "Site" "Cloudflare.WorkerScript" (some r#"{"resources":{"DB":{"type":"d1","id":"0123"}}}"#)
+#guard (stackOf [api, website]).binders (.d1 "History") == ["Api", "Site"]
+#guard (stackOf [api, website]).mayDo "Site" .bind (.worker "DB" "d1" ["0123"])
+#guard !((stackOf [api, website]).mayDo "Site" .bind (.worker "DB" "d1" ["History"]))
+
+-- A secret that travels into a managed secret reaches whoever binds that.
+def stripe : Access := inert "StripeKey" "Cloudflare.SecretsStore.ManagedSecret" r#"{"store_id":{"$ref":["Keys","id"]}}"# |>
+  fun a => {a with secrets := [⟨"STRIPE_KEY", "/props/value"⟩]}
+def billing : Access := entry "Billing" "Cloudflare.Worker" (some "{}")
+  [⟨"stripe", r#"[{"name":"STRIPE","secret_name":{"$ref":["StripeKey","name"]},"store_id":{"$ref":["StripeKey","store_id"]},"type":"secrets_store_secret"}]"#⟩]
+def reader : Access := entry "Reader" "Cloudflare.Worker" (some "{}")
+  [⟨"any", r#"[{"name":"ANY","secret_name":"STRIPE","store_id":"0123","type":"secrets_store_secret"}]"#⟩]
+#guard (stackOf [stripe, billing, api]).readersOfSecret "STRIPE_KEY" == ["StripeKey", "Billing"]
+#guard (stackOf [stripe, billing, reader, api]).readersOfSecret "STRIPE_KEY" == ["StripeKey", "Billing", "Reader"]
+#guard (stackOf [stripe, billing]).binders (.secret "StripeKey") == ["Billing"]
+
+-- A looked-up object may be a declared one of its family, unless both names or both parents are
+-- literal and differ.
+def lookup (a : Access) : Access := {a with subject := {a.subject with lookup := true}}
+def reads (id target : String) : Access := entry id "Cloudflare.Worker" (some "{}")
+  [⟨"key", "[{\"name\":\"KEY\",\"secret_name\":{\"$ref\":[\"" ++ target ++ "\",\"name\"]},\"store_id\":{\"$ref\":[\"" ++ target ++ "\",\"store_id\"]},\"type\":\"secrets_store_secret\"}]"⟩]
+def keeps (props : String) : Access :=
+  {inert "Stripe" "Cloudflare.SecretsStore.ManagedSecret" props with secrets := [⟨"STRIPE_KEY", "/props/value"⟩]}
+def secretAs (props : String) : Access := lookup (inert "Alias" "Cloudflare.SecretsStore.Secret" props)
+def aliased (managed alias : String) : Stack :=
+  stackOf [keeps managed, secretAs alias, reads "Api" "Stripe", reads "Spy" "Alias"]
+#guard (aliased r#"{"name":"stripe","store_id":{"$ref":["Keys","id"]}}"# r#"{"name":"stripe","store_id":{"$ref":["Keys","id"]}}"#).readersOfSecret "STRIPE_KEY" == ["Stripe", "Api", "Spy"]
+#guard (aliased r#"{"name":"stripe","store_id":{"$ref":["Keys","id"]}}"# r#"{"name":"stripe","store_id":{"$ref":["Keys","id"]}}"#).binders (.secret "Stripe") == ["Api", "Spy"]
+#guard (aliased r#"{"store_id":{"$ref":["Keys","id"]}}"# r#"{"name":"stripe","store_id":{"$ref":["Keys","id"]}}"#).readersOfSecret "STRIPE_KEY" == ["Stripe", "Api", "Spy"]
+#guard (aliased r#"{"name":"stripe","store_id":"a"}"# r#"{"name":{"$ref":["Stripe","name"]},"store_id":"a"}"#).readersOfSecret "STRIPE_KEY" == ["Stripe", "Api", "Spy"]
+#guard (aliased r#"{"name":"stripe","store_id":{"$ref":["Keys","id"]}}"# r#"{"name":"other","store_id":{"$ref":["Keys","id"]}}"#).readersOfSecret "STRIPE_KEY" == ["Stripe", "Api"]
+#guard (aliased r#"{"name":"stripe","store_id":"a"}"# r#"{"name":"stripe","store_id":"b"}"#).readersOfSecret "STRIPE_KEY" == ["Stripe", "Api", "Spy"]
+#guard (stackOf [keeps r#"{"name":"stripe"}"#, {inert "Alias" "Cloudflare.SecretsStore.ManagedSecret" r#"{"name":"stripe"}"# with subject := {(inert "Alias" "Cloudflare.SecretsStore.ManagedSecret").subject with lookup := true}},
+  reads "Api" "Stripe", reads "Spy" "Alias"]).readersOfSecret "STRIPE_KEY" == ["Stripe", "Api", "Spy"]
+#guard (stackOf [keeps r#"{"name":"stripe"}"#, inert "Other" "Cloudflare.SecretsStore.ManagedSecret" r#"{"name":"stripe"}"#,
+  reads "Api" "Stripe", reads "Spy" "Other"]).readersOfSecret "STRIPE_KEY" == ["Stripe", "Api"]
+def sql (id target : String) : Access := entry id "Cloudflare.Worker" (some "{}")
+  [⟨"db", "[{\"database_id\":{\"$ref\":[\"" ++ target ++ "\",\"id\"]},\"name\":\"DB\",\"type\":\"d1\"}]"⟩]
+#guard (stackOf [inert "History" "Cloudflare.D1.Database", lookup (inert "Copy" "Cloudflare.D1.Database" r#"{"name":{"$ref":["History","name"]}}"#),
+  sql "Api" "History", sql "Sneaky" "Copy"]).binders (.d1 "History") == ["Api", "Sneaky"]
+#guard (stackOf [inert "History" "Cloudflare.D1.Database" r#"{"name":"history"}"#, lookup (inert "Copy" "Cloudflare.D1.Database" r#"{"name":"other"}"#),
+  sql "Api" "History", sql "Sneaky" "Copy"]).binders (.d1 "History") == ["Api"]
+#guard (stackOf [inert "Notes" "Cloudflare.KV.Namespace" r#"{"title":"notes"}"#, lookup (inert "Copy" "Cloudflare.KV.Namespace" r#"{"title":"notes"}"#),
+  entry "Sneaky" "Cloudflare.Worker" (some "{}") [⟨"kv", r#"[{"name":"KV","namespace_id":{"$ref":["Copy","id"]},"type":"kv_namespace"}]"#⟩]]).binders (.kv "Notes") == ["Sneaky"]
+#guard (stackOf [inert "Changes" "Cloudflare.Queue", lookup (inert "Copy" "Cloudflare.Queue"), api,
+  inert "C" "Cloudflare.Queue.Consumer" r#"{"queue":{"$ref":["Copy","name"]},"script":{"$ref":["Api","name"]}}"#]).consumers "Changes" == ["Api"]
+
+-- A CustomDomain routes the public to the WorkerScript it names.
+def script : Access := entry "Script" "Cloudflare.WorkerScript" (some "{}")
+def custom (service : String) : Access :=
+  entry "Site" "Cloudflare.CustomDomain" (some ("{\"publicHostname\":\"x\",\"zone\":\"z\",\"service\":" ++ service ++ "}"))
+#guard (stackOf [api, gateway, script, custom r#"{"$ref":["Script","service"]}"#]).public == ["Gateway", "Script"]
+#guard (stackOf [api, gateway, script, custom r#"{"$ref":["History","service"]}"#, inert "History" "Cloudflare.D1.Database"]).public == ["Gateway", "Site", "Api", "Script"]
+
+-- Failed messages go on to the dead-letter queue's consumers, and a cycle ends.
+def consumer (id queue failed worker : String) : Access := inert id "Cloudflare.Queue.Consumer"
+  ("{\"queue\":{\"$ref\":[\"" ++ queue ++ "\",\"name\"]},\"script\":{\"$ref\":[\"" ++ worker ++ "\",\"name\"]},\"dead_letter_queue\":{\"$ref\":[\"" ++ failed ++ "\",\"name\"]}}")
+def worker (id : String) : Access := entry id "Cloudflare.Worker" (some "{}")
+def letters : Stack := stackOf [inert "A" "Cloudflare.Queue", inert "B" "Cloudflare.Queue", inert "C" "Cloudflare.Queue",
+  worker "One", worker "Two", worker "Three", consumer "Ca" "A" "B" "One", consumer "Cb" "B" "C" "Two", consumer "Cc" "C" "A" "Three"]
+#guard known letters
+#guard letters.consumers "A" == ["One", "Two", "Three"]
+#guard (stackOf [inert "A" "Cloudflare.Queue", inert "B" "Cloudflare.Queue", worker "One", worker "Two",
+  consumer "Ca" "A" "B" "One", inert "Cb" "Cloudflare.Queue.Consumer" r#"{"queue":{"$ref":["B","name"]},"script":{"$ref":["Two","name"]}}"#]).consumers "B" == ["Two"]
+
+-- A reference to a resource of another kind is unknown.
+def decoy : Access := inert "Decoy" "Cloudflare.R2.Bucket"
+#guard (stackOf [api, gateway, decoy, inert "Public" "Cloudflare.Worker.Domain" r#"{"hostname":"x","worker":{"$ref":["Decoy","name"]},"owner":"o"}"#]).public == ["Gateway", "Public", "Api"]
+#guard (stackOf [api, decoy, inert "Changes" "Cloudflare.Queue", inert "C" "Cloudflare.Queue.Consumer" r#"{"queue":{"$ref":["Decoy","name"]},"script":{"$ref":["Api","name"]}}"#]).consumers "Changes" == ["Api", "Decoy", "Changes", "C"]
+#guard !(known (stackOf [decoy, sql "Api" "Decoy"]))
+#guard !(known (stackOf [decoy, consumer "C" "Decoy" "Decoy" "Decoy"]))
+
+-- A name that names nothing proves nothing.
+#guard edge.binders (.d1 "Histroy") == edge.principals
+#guard edge.binders (.kv "History") == edge.principals
+#guard edge.binders (.durable "Api" "Nope") == edge.principals
+#guard edge.binders (.durable "Gateway" "Visits") == edge.principals
+#guard (stackOf [api, script, entry "Front" "Cloudflare.Worker" (some "{}") [⟨"rooms", r#"[{"class_name":"Room","name":"ROOMS","script_name":{"$ref":["Script","name"]},"type":"durable_object_namespace"}]"#⟩]]).binders (.durable "Script" "Room") == ["Api", "Script", "Front"]
+#guard edge.consumers "Chnages" == edge.principals
+#guard edge.readersOfSecret "EDGE_WRTE_TOKEN" == none
+#guard edge.bound "Appi" == none
+#guard !(edge.bindsExactly "Appi" [])
+
+-- A Hyperdrive configuration acts on its database with the password it is given.
+def db : Access := {inert "Db" "Cloudflare.Hyperdrive.Config" r#"{"name":"db"}"# with secrets := [⟨"DB_PASSWORD", "/props/password"⟩]}
+def pg : Access := entry "Api" "Cloudflare.Worker" (some "{}") [⟨"db", r#"[{"id":{"$ref":["Db","id"]},"name":"DB","type":"hyperdrive"}]"#⟩]
+#guard (stackOf [db, pg]).readersOfSecret "DB_PASSWORD" == ["Db", "Api"]
+
+-- A scope lets a Cloudflare service read a managed secret.
+#guard (stackOf [keeps r#"{"scopes":["workers","ai_gateway","agents"]}"#, reads "Api" "Stripe"]).readersOfSecret "STRIPE_KEY" == ["Stripe", "Api", "ai_gateway", "agents"]
+#guard (stackOf [keeps r#"{"scopes":["workers"]}"#, reads "Api" "Stripe"]).readersOfSecret "STRIPE_KEY" == ["Stripe", "Api"]
+#guard (stackOf [keeps r#"{"scopes":["everyone"]}"#, reads "Api" "Stripe", worker "Other"]).readersOfSecret "STRIPE_KEY" == none
+
+-- A tunnel's catch-all publishes every hostname pointed at it, unless it answers a status.
+def otherwise (value : String) : Stack :=
+  stackOf [inert "Routes" "Cloudflare.Tunnel.Ingress" ("{\"tunnel_id\":\"t\",\"rules\":[],\"otherwise\":" ++ value ++ "}")]
+#guard (otherwise "\"http_status:503\"").published == some []
+#guard (otherwise "\"http://localhost:8080\"").published == some [("Routes", "*")]
+#guard (otherwise "\"http_status:5xx\"").published == some [("Routes", "*")]
+#guard !(known (otherwise "404"))
+
+-- Rules no other line pins: each shape below is unknown, or known with the access shown.
+#guard [
+  single "{}" [⟨"x", r#"[{"name":"X","text":"plain","type":"secret_text"}]"#⟩],
+  single "{}" [⟨"x", r#"[{"name":"X","text":{"$secret":"T"},"type":"secret_text","extra":1}]"#⟩],
+  single "{}" [⟨"x", r#"[{"database_id":{"$concat":["a","b"]},"name":"X","type":"d1"}]"#⟩],
+  single "{}" [⟨"x", r#"[{"name":"X","namespace_id":"1001","simple":{"limit":100,"period":60,"burst":1},"type":"ratelimit"}]"#⟩],
+  single "{}" [⟨"x", r#"[{"name":"X","namespace_id":"1001","simple":{"limit":"100","period":60},"type":"ratelimit"}]"#⟩],
+  single "{}" [⟨"x", r#"[{"name":"X","text":1,"type":"plain_text"}]"#⟩],
+  single "{}" [⟨"x", r#"[{"name":"X","text":"a","type":"plain_text","extra":1}]"#⟩],
+  single "{}" [⟨"x", r#"[{"class_name":"P","name":"X","script_name":{"$ref":["Api","id"]},"type":"workflow","workflow_name":"P"}]"#⟩],
+  single "{}" [⟨"x", r#"[{"class_name":"P","name":"X","script_name":1,"type":"workflow","workflow_name":"P"}]"#⟩],
+  single "{}" [⟨"x", r#"[{"class_name":"V","name":"X","script_name":1,"type":"durable_object_namespace"}]"#⟩],
+  single "{}" [⟨"x", r#"[{"name":"X","type":"ai","extra":1}]"#⟩],
+  single "{}" [⟨"x", r#"[{"name":"X","type":"version_metadata","extra":1}]"#⟩],
+  single "{}" [⟨"x", r#"[{"name":"X","type":"assets","extra":1}]"#⟩],
+  single "{}" [⟨"x", r#"[{"dataset":"d","name":"X","type":"analytics_engine","extra":1}]"#⟩],
+  single "{}" [⟨"x", r#"[{"handler":"X","queue_name":1,"type":"queue_consumer"}]"#⟩]
+].all fun s => !(known s)
+#guard [
+  stackOf [inert "R" "Cloudflare.Tunnel.Ingress" r#"{"tunnel_id":"t","rules":[{"hostname":"a","service":"s","extra":1}]}"#],
+  stackOf [api, inert "D" "Cloudflare.Worker.Domain" r#"{"hostname":"a","worker":{"$ref":["Api","id"]}}"#]
+].all fun s => !(known s)
+#guard (single "{}" [⟨"x", r#"[{"name":"X","secret_name":{"$ref":["B","name"]},"store_id":{"$ref":["A","store_id"]},"type":"secrets_store_secret"}]"#⟩]).bound "Copy" == none
+#guard (stackOf [entry "Copy" "Cloudflare.Worker" (some "{}") [⟨"x", r#"[{"class_name":"P","name":"X","script_name":"other","type":"workflow","workflow_name":"P"}]"#⟩], api]).mayDo "Copy" .bind (.workflow "Api" "Publish")
+#guard (stackOf [entry "Copy" "Cloudflare.Worker" (some "{}") [⟨"x", r#"[{"class_name":"V","name":"X","script_name":"other","type":"durable_object_namespace"}]"#⟩], api]).mayDo "Copy" .bind (.durable "Api" "Visits")
+#guard (single "{}" [⟨"x", r#"[{"handler":"X","queue_name":"jobs","type":"queue_consumer"}]"#⟩]).mayDo "Copy" .deliver (.delivery "Changes" "Copy")
+#guard (stackOf [stripe, billing, entry "Script" "Cloudflare.WorkerScript" (some r#"{"resources":{"KEY":{"type":"secrets_store_secret","store_id":"s","secret_name":"stripe"}}}"#)]).readersOfSecret "STRIPE_KEY" == ["StripeKey", "Billing", "Script"]
+
+-- A call reaches one entrypoint, and `callers` counts every way to reach a Worker.
+#guard edge.binders (.calls "Api" "Notebook") == ["Api", "Gateway"]
+#guard edge.binders (.service "Api") == ["Gateway"]
+#guard edge.binders (.calls "Api" "Accounts") == edge.principals
+#guard edge.binders (.calls "Gateway" "Notebook") == edge.principals
+#guard edge.callers "Api" == ["Api", "Gateway"]
+#guard edge.callers "Gateway" == []
+#guard edge.callers "History" == edge.principals
+#guard (stackOf [api, entry "Literal" "Cloudflare.Worker" (some "{}") [⟨"x", r#"[{"entrypoint":"Notebook","name":"X","service":"api","type":"service"}]"#⟩]]).binders (.calls "Api" "Notebook") == ["Api", "Literal"]
+#guard (stackOf [api, entry "Literal" "Cloudflare.Worker" (some "{}") [⟨"x", r#"[{"entrypoint":"Notebook","name":"X","service":"api","type":"service"}]"#⟩]]).binders (.service "Api") == []
+#guard !(known (stackOf [api, entry "Wrong" "Cloudflare.Worker" (some "{}") [⟨"x", r#"[{"entrypoint":"Notebook","name":"X","service":{"$ref":["Api","id"]},"type":"service"}]"#⟩]]))
+#guard (stackOf [api, script, entry "Front" "Cloudflare.Worker" (some "{}") [⟨"x", r#"[{"entrypoint":"Any","name":"X","service":{"$ref":["Script","name"]},"type":"service"}]"#⟩]]).binders (.calls "Script" "Any") == ["Api", "Script", "Front"]
+#guard (stackOf [api, entry "Site" "Cloudflare.WorkerScript" (some r#"{"resources":{"API":{"type":"service","service":"api","entrypoint":"Notebook"}}}"#)]).binders (.calls "Api" "Notebook") == ["Api", "Site"]
+#guard (stackOf [api, entry "Site" "Cloudflare.WorkerScript" (some r#"{"resources":{"API":{"type":"service","service":"api","entrypoint":"Notebook"}}}"#)]).mayDo "Site" .bind (.worker "API" "service" ["api", "Notebook"])
+
+-- A Worker presenting a client certificate acts with its private key.
+def origin : Access := {inert "Origin" "Cloudflare.MtlsCertificate" r#"{"name":"origin","certificates":"PEM","private_key":{"$secret":"ORIGIN_KEY"}}"# with secrets := [⟨"ORIGIN_KEY", "/props/private_key"⟩]}
+def presents (id target : String) : Access := entry id "Cloudflare.Worker" (some "{}")
+  [⟨"origin", "[{\"certificate_id\":{\"$ref\":[\"" ++ target ++ "\",\"id\"]},\"certificate_name\":{\"$ref\":[\"" ++ target ++ "\",\"name\"]},\"name\":\"ORIGIN\",\"type\":\"mtls_certificate\"}]"⟩]
+#guard known (stackOf [origin, presents "Api" "Origin"])
+#guard (stackOf [origin, presents "Api" "Origin", worker "Other"]).binders (.certificate "Origin") == ["Api"]
+#guard (stackOf [origin, presents "Api" "Origin", worker "Other"]).readersOfSecret "ORIGIN_KEY" == ["Origin", "Api"]
+#guard (stackOf [origin, presents "Api" "Origin", lookup (inert "Copy" "Cloudflare.MtlsCertificate" r#"{"name":{"$ref":["Origin","name"]}}"#),
+  presents "Spy" "Copy"]).readersOfSecret "ORIGIN_KEY" == ["Origin", "Api", "Spy"]
+#guard (stackOf [origin, presents "Api" "Origin", lookup (inert "Copy" "Cloudflare.MtlsCertificate" r#"{"name":"other"}"#),
+  presents "Spy" "Copy"]).readersOfSecret "ORIGIN_KEY" == ["Origin", "Api"]
+#guard (stackOf [origin, entry "Any" "Cloudflare.Worker" (some "{}") [⟨"x", r#"[{"certificate_id":"0123","name":"X","type":"mtls_certificate"}]"#⟩]]).readersOfSecret "ORIGIN_KEY" == ["Origin", "Any"]
+#guard !(known (stackOf [origin, entry "Bad" "Cloudflare.Worker" (some "{}") [⟨"x", r#"[{"certificate_id":1,"name":"X","type":"mtls_certificate"}]"#⟩]]))
+#guard (stackOf [origin, entry "Site" "Cloudflare.WorkerScript" (some r#"{"resources":{"O":{"type":"mtls_certificate","certificate_id":"0123"}}}"#)]).binders (.certificate "Origin") == ["Site"]
+
+-- A field that gives no reach takes any value, a rule without a hostname answers every
+-- hostname, and an entrypoint named default is the HTTP handler.
+#guard known (stackOf [api, inert "R" "Cloudflare.Tunnel.Ingress" r#"{"tunnel_id":"t","rules":[{"hostname":"a","service":{"$call":1}}]}"#])
+#guard (stackOf [api, inert "D" "Cloudflare.Worker.Domain" r#"{"hostname":{"$call":1},"worker":{"$ref":["Api","name"]},"owner":{"$call":2}}"#]).public == ["Api"]
+#guard (stackOf [api, script, custom r#"{"$ref":["Script","service"]}"#] |>.report.resources |> fun rs => stackOf (rs.map fun r =>
+  if r.subject.id == "Site" then {r with subject := {r.subject with additional := some r#"{"publicHostname":{"$call":1},"zone":{"$call":2},"service":{"$ref":["Script","service"]}}"#}} else r)).public == ["Script"]
+#guard (stackOf [inert "R" "Cloudflare.Tunnel.Ingress" r#"{"tunnel_id":"t","rules":[{"hostname":"","service":"s"}]}"#]).published == some [("R", "*")]
+#guard (stackOf [inert "R" "Cloudflare.Tunnel.Ingress" r#"{"tunnel_id":"t","rules":[{"hostname":{"$call":1},"service":"s"}]}"#]).published == some [("R", "*")]
+#guard (stackOf [api, entry "Front" "Cloudflare.Worker" (some "{}") [⟨"x", r#"[{"entrypoint":"default","name":"X","service":{"$ref":["Api","name"]},"type":"service"}]"#⟩]]).binders (.service "Api") == ["Front"]
+#guard (stackOf [api, entry "Site" "Cloudflare.WorkerScript" (some r#"{"resources":{"API":{"type":"service","service":"api","entrypoint":"default"}}}"#)]).binders (.service "Api") == ["Site"]
+
+-- A name is declared by what its Worker exports, not by what it may bind.
+#guard (stackOf [api, entry "Literal" "Cloudflare.Worker" (some r#"{"entrypoints":["Notebook"]}"#) [⟨"x", r#"[{"entrypoint":"Other","name":"X","service":"third","type":"service"}]"#⟩]]).binders (.calls "Literal" "Notbook") == ["Api", "Literal"]
+
+-- Who reads a secret is unknown when what keeps it is, and lists the services of a scope
+-- once.
+#guard (stackOf [keeps r#"{"scopes":{"$call":1}}"#, reads "Api" "Stripe"]).readersOfSecret "STRIPE_KEY" == none
+#guard (stackOf [keeps r#"{"scopes":["workers","ai_gateway"]}"#,
+  {inert "Other" "Cloudflare.SecretsStore.ManagedSecret" r#"{"scopes":["ai_gateway"]}"# with secrets := [⟨"STRIPE_KEY", "/props/value"⟩]},
+  reads "Api" "Stripe"]).readersOfSecret "STRIPE_KEY" == ["Stripe", "Other", "Api", "ai_gateway"]
+#guard (stackOf [keeps r#"{"scopes":["ai_gateway"]}"#,
+  {inert "Other" "Cloudflare.SecretsStore.ManagedSecret" r#"{"scopes":{"$call":1}}"# with secrets := [⟨"STRIPE_KEY", "/props/value"⟩]}]).readersOfSecret "STRIPE_KEY" == none
+#guard Target.ai == .bound "ai" []
+
+end Workers
