@@ -1111,3 +1111,58 @@ async fn a_store_looked_up_in_local_development_is_a_stand_in() {
         "default_secrets_store"
     );
 }
+
+fn keys_and_key(
+    server: &wiremock::MockServer,
+    state: &MemoryState,
+    declared: bool,
+) -> spelter::App {
+    use crate::secrets_store::{ManagedSecret, Store};
+    use spelter::testing::Canary;
+    Stack::new("web")
+        .state_key(spelter::Secret::new([7; 32]))
+        .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+        .state(state.clone())
+        .program(move |cx| async move {
+            if declared {
+                let keys = cx.add(Store::new("Keys").name("keys"));
+                cx.add(ManagedSecret::new("Key", keys.id.clone(), Canary));
+            }
+            Ok(())
+        })
+}
+
+fn deletes_and_creates(account: &Shared, from: usize) -> Vec<String> {
+    let account = account.lock().unwrap();
+    account.writes[from..]
+        .iter()
+        .filter(|write| !write.starts_with("PATCH"))
+        .cloned()
+        .collect()
+}
+
+#[tokio::test]
+async fn a_store_and_its_secret_removed_together_go_secret_first() {
+    use crate::secrets_store::Store;
+    let (server, account) = simulator::account().await;
+    let state = MemoryState::new();
+    let options = Options::stage("prod");
+    keys_and_key(&server, &state, true)
+        .deploy(&options)
+        .await
+        .unwrap();
+    let store = objects::<Store>(&account)[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let writes = account.lock().unwrap().writes.len();
+    keys_and_key(&server, &state, false)
+        .deploy(&options)
+        .await
+        .unwrap();
+    let done = deletes_and_creates(&account, writes);
+    assert_eq!(done.len(), 2, "{done:?}");
+    assert!(done[0].starts_with(&format!("DELETE secrets_store/stores/{store}/secrets/")));
+    assert_eq!(done[1], format!("DELETE secrets_store/stores/{store}"));
+    assert!(objects::<Store>(&account).is_empty());
+}
