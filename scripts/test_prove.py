@@ -8,6 +8,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 NOTES = ROOT / "examples/notes"
+EDGE = ROOT / "examples/edge"
 
 
 def cli(project, *args, failure=False, env=None):
@@ -64,6 +65,15 @@ deriving instance Lean.ToJson for Policy
     result = subprocess.run(["lean", "--stdin"], input=read, text=True, capture_output=True)
     assert result.returncode == 0, result.stdout + result.stderr
     assert restore(json.loads(result.stdout)) == json.loads(cli(project, "permissions", "--json"))
+
+
+def refused(project, name, claim):
+    with tempfile.TemporaryDirectory() as directory:
+        policy = Path(directory) / "false.lean"
+        policy.write_text(f"import Spelter\nopen Spelter\n\ntheorem {name} : {claim} := by decide\n")
+        output = cli(project, "prove", str(policy), failure=True)
+        print(output, end="")
+        assert f"{name}: Tactic `decide` proved that the proposition" in output, output
 
 
 UNKNOWN = """
@@ -136,9 +146,10 @@ async fn other(_deps: &{client}, _: Request) -> Result<Response<Body>> {{
 
 if __name__ == "__main__":
     os.environ.setdefault("STATE_PASSPHRASE", secrets.token_urlsafe(32))
-    for app in [NOTES, ROOT / "examples/jobs"]:
+    for app in [NOTES, ROOT / "examples/jobs", EDGE]:
         print(cli(app, "prove"), end="")
         round_trip(app)
+    refused(EDGE, "nobody_calls_the_api", 'stack.binders (.service "Api") = []')
     os.environ.setdefault("CARGO_TARGET_DIR", str(ROOT / "target"))
     (ROOT / "target").mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=ROOT / "target") as directory:
