@@ -69,7 +69,8 @@ pub(crate) trait Plain: Resource<Props: Serialize> {
 
     const IN_USE: Option<(u64, &'static str)> = None;
 
-    fn refusal(_: u64) -> Option<&'static str> {
+    /// In words, for the code and message Cloudflare answers.
+    fn refusal(_: u64, _: &str) -> Option<&'static str> {
         None
     }
 
@@ -472,16 +473,21 @@ fn wrapped<R: Plain>(mut body: Map<String, Value>, create: bool) -> Value {
 }
 
 async fn sent<R: Plain>(api: &Api, request: reqwest::RequestBuilder, name: &str) -> Result<Value> {
-    match api
-        .send_unless(request, |code| R::refusal(code).is_some())
-        .await?
-    {
+    let refused = |error: &Value| {
+        let code = error["code"].as_u64().unwrap_or_default();
+        let said = error["message"].as_str().unwrap_or_default();
+        R::refusal(code, said).map(|why| (code, why))
+    };
+    let known = |errors: &Value| refused(&errors[0]).is_some();
+    match api.send_or_errors(request, known).await? {
         Ok(record) => Ok(record),
-        Err(code) => Err(Error::invalid(format!(
-            "Cloudflare refused {} {name}: {} (code {code})",
-            R::TYPE,
-            R::refusal(code).unwrap_or_default()
-        ))),
+        Err(errors) => {
+            let (code, why) = refused(&errors[0]).unwrap_or_default();
+            Err(Error::invalid(format!(
+                "Cloudflare refused {} {name}: {why} (code {code})",
+                R::TYPE,
+            )))
+        }
     }
 }
 

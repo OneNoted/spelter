@@ -1,4 +1,5 @@
-//! Private services: an HTTP service on a network of one's own, which Cloudflare reaches [through a tunnel](https://developers.cloudflare.com/workers-vpc/)
+//! Private services: an HTTP service or a database on a network of one's own,
+//! which Cloudflare reaches [through a tunnel](https://developers.cloudflare.com/workers-vpc/)
 //! and nobody else reaches through Cloudflare.
 //!
 //! ```no_run
@@ -78,6 +79,8 @@ struct Record {
     host: Value,
     http_port: Option<u16>,
     https_port: Option<u16>,
+    tcp_port: Option<u16>,
+    app_protocol: Option<String>,
     tls_settings: Option<Value>,
     account_id: Option<String>,
 }
@@ -195,6 +198,65 @@ impl Service {
     }
 }
 
+#[spelter::attrs]
+#[serde(from = "Record")]
+pub struct PostgresAttrs {
+    pub service_id: String,
+    pub name: String,
+    /// The host as declared.
+    pub address: String,
+    #[doc(hidden)]
+    pub r#type: String,
+    #[doc(hidden)]
+    pub app_protocol: Option<String>,
+    /// As Cloudflare keeps it, with the tunnel that reaches it.
+    pub host: Value,
+    pub tcp_port: Option<u16>,
+    pub tls_settings: Option<Value>,
+    /// `None` in local development.
+    pub account_id: Option<String>,
+}
+
+impl From<Record> for PostgresAttrs {
+    fn from(record: Record) -> Self {
+        PostgresAttrs {
+            address: record.address(),
+            service_id: record.service_id,
+            name: record.name,
+            r#type: record.r#type,
+            app_protocol: record.app_protocol,
+            host: without_nulls(record.host),
+            tcp_port: record.tcp_port,
+            tls_settings: record.tls_settings.map(without_nulls),
+            account_id: record.account_id,
+        }
+    }
+}
+
+/// A Postgres database on a private network, which Hyperdrive reaches: see
+/// [`Origin::private`](crate::hyperdrive::Origin::private). The database has
+/// to offer TLS.
+#[spelter::resource("Cloudflare.Private.Postgres", attrs = PostgresAttrs, provider = crate::Cloudflare)]
+pub struct Postgres {
+    /// A host name the connector's machine resolves, or an address.
+    #[prop(required)]
+    pub host: String,
+    /// The [`Tunnel`](crate::tunnel::Tunnel)'s ID.
+    #[prop(required)]
+    pub tunnel_id: String,
+    /// 5432 if omitted.
+    pub port: Option<u16>,
+    /// [`Verify::Full`] if omitted, which a database reached by its address
+    /// rarely passes: its certificate names a host.
+    pub verify: Option<Verify>,
+    /// The ID of an [`mtls::Certificate`](crate::mtls::Certificate) declared
+    /// with `.ca(true)`, to trust beside the public authorities.
+    pub authority: Option<String>,
+    /// Generated from the stack, stage and ID if omitted. Unique on the
+    /// account.
+    pub name: Option<String>,
+}
+
 #[cfg(not(spelter_function))]
 fn shaped(body: &mut Map<String, Value>, ports: impl FnOnce(&Value) -> Value, tls: bool) {
     if let Some(Value::String(host)) = body.get("host") {
@@ -290,7 +352,40 @@ impl Plain for Service {
         shaped(body, ports, tls);
     }
 
-    fn refusal(code: u64) -> Option<&'static str> {
+    fn refusal(code: u64, _: &str) -> Option<&'static str> {
+        (code == 5101).then_some(TAKEN)
+    }
+}
+
+#[cfg(not(spelter_function))]
+impl Plain for Postgres {
+    const KIND: &'static str = REACHED_THROUGH.kind;
+    const PATH: &'static str = PATH;
+    const ID: &'static str = "service_id";
+    const LONGEST: usize = 64;
+    const UPDATE: Update = Update::Put;
+    const MISSING: Option<(u16, u64)> = Some((404, 5104));
+    const USED_BY: &'static [User] = &[User {
+        path: "hyperdrive/configs",
+        id: "id",
+        kind: "hyperdrive",
+        noun: "Hyperdrive configuration",
+        at: &["/origin/service_id"],
+    }];
+
+    fn check(props: &PostgresProps) -> Option<String> {
+        checked(&props.host, props.verify, props.authority.as_ref())
+    }
+
+    fn shaped(body: &mut Map<String, Value>) {
+        let ports = |port: &Value| {
+            let port = if port.is_null() { &json!(5432) } else { port };
+            json!({"type": "tcp", "tcp_port": port, "app_protocol": "postgresql"})
+        };
+        shaped(body, ports, true);
+    }
+
+    fn refusal(code: u64, _: &str) -> Option<&'static str> {
         (code == 5101).then_some(TAKEN)
     }
 }
@@ -479,10 +574,12 @@ mod requests {
 mod tests {
     use serde_json::{Value, json};
     use spelter::prelude::*;
+    use spelter::testing::Canary;
     use spelter::{Action, App, MemoryState, Options, Stack};
 
-    use super::{Service, Verify};
+    use super::{Postgres, Service, Verify};
     use crate::Cloudflare;
+    use crate::hyperdrive::{Config, Origin};
     use crate::remote::simulator::{self, ACCOUNT, Account};
     use crate::tunnel::Tunnel;
 
@@ -661,14 +758,14 @@ mod tests {
             ),
             (
                 |cx| {
-                    cx.add(Service::http("Wiki", "wiki.internal:8080", "t"));
+                    cx.add(Postgres::new("Wiki", "db.internal:5433", "t"));
                 },
                 "the port with .port()",
             ),
             (
                 |cx| {
-                    let wiki = Service::https("Wiki", "wiki.internal", "t");
-                    cx.add(wiki.verify(Verify::Nothing).authority("ca".to_owned()));
+                    let db = Postgres::new("Wiki", "db.internal", "t");
+                    cx.add(db.verify(Verify::Nothing).authority("ca".to_owned()));
                 },
                 "the authority would count for nothing",
             ),
@@ -735,13 +832,107 @@ mod tests {
         assert_eq!(services(&account), [after]);
     }
 
+    const NOTES: Program = |cx| {
+        let office = cx.add(Tunnel::new("Office"));
+        let db = cx.add(Postgres::new("Db", "db.internal", &office.id));
+        cx.add(Config::new(
+            "Notes",
+            Origin::private(&db, "notes", "app"),
+            Canary,
+        ));
+    };
+
     #[tokio::test]
-    async fn locally_a_service_is_a_stand_in_at_the_declared_address() {
+    async fn a_first_deploy_stops_at_a_tunnel_nothing_runs_and_goes_on_from_there() {
+        let (server, account) = simulator::account().await;
+        let state = MemoryState::new();
+        let app = |program: Program| app(&server, &state, program);
+        let stopped = app(NOTES).deploy(&options()).await.map(|_| ());
+        let stopped = stopped.unwrap_err().to_string();
+        assert!(
+            stopped.contains("wrangler tunnel run") && stopped.contains("deploy again"),
+            "{stopped}"
+        );
+        let made = services(&account);
+        assert_eq!(made.len(), 1);
+        account.lock().unwrap().connected = true;
+        app(NOTES).deploy(&options()).await.unwrap();
+        assert_eq!(services(&account), made);
+        assert_eq!(made[0]["app_protocol"], "postgresql");
+        assert_eq!(made[0]["tcp_port"], 5432);
+        let config = account.lock().unwrap().plain["hyperdrive/configs"][0].clone();
+        let mut origin = config["origin"].clone();
+        origin.as_object_mut().unwrap().remove("password");
+        let service = &made[0]["service_id"];
+        assert_eq!(
+            origin,
+            json!({"service_id": service, "database": "notes", "user": "app", "scheme": "postgres"})
+        );
+        let plan = app(NOTES).plan(&options()).await.unwrap();
+        assert!(plan.is_noop(), "{plan}");
+
+        app(|cx| {
+            let origin = Origin::postgres("db.example.com", "notes", "app");
+            cx.add(Config::new("Notes", origin, Canary));
+        })
+        .deploy(&options())
+        .await
+        .unwrap();
+        assert_eq!(deleted(&account), ["services", "cfd_tunnel"]);
+        app(NOTES).deploy(&options()).await.unwrap();
+        app(NOTES).destroy(&options()).await.unwrap();
+        assert_eq!(
+            deleted(&account)[2..],
+            ["configs", "services", "cfd_tunnel"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_database_a_configuration_outside_the_stack_uses_stays() {
+        let (server, account) = simulator::account().await;
+        account.lock().unwrap().connected = true;
+        let state = MemoryState::new();
+        let app = |program: Program| app(&server, &state, program);
+        app(NOTES).deploy(&options()).await.unwrap();
+        add_theirs(&account, "hyperdrive/configs", "their-notes", "id");
+        let refused = app(|_| {}).deploy(&options()).await.map(|_| ());
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains("their-notes"), "{refused}");
+        assert_eq!(services(&account).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn locally_both_are_stand_ins_at_the_declared_address() {
         use crate::remote::plain_tests::local;
         let wiki =
             local::<Service, Service>(|| Service::http("Wiki", "wiki.internal", "t").port(8080))
                 .await;
         assert_eq!(wiki["url"], "http://wiki.internal:8080");
         assert!(wiki["account_id"].is_null(), "{wiki}");
+        let db = local::<Postgres, Postgres>(|| Postgres::new("Db", "db.internal", "t")).await;
+        assert_eq!(
+            (&db["address"], &db["tcp_port"]),
+            (&json!("db.internal"), &json!(5432))
+        );
+    }
+
+    #[tokio::test]
+    async fn locally_hyperdrive_connects_to_the_declared_address_itself() {
+        let root = tempfile::tempdir().unwrap();
+        let store = spelter::LocalState::new(root.path().join("state"));
+        let app = Stack::new("web").program(move |mut cx| async move {
+            NOTES(&mut cx);
+            Ok(())
+        });
+        let deploy = app.deploy_dev("dev", Cloudflare::local(), &store);
+        let deploy = crate::local::ROOT.scope(root.path().to_path_buf(), deploy);
+        deploy.await.unwrap();
+        let kept = root.path().join("local").join("hyperdrive-connections");
+        let connection = std::fs::read_dir(kept).unwrap().next().unwrap().unwrap();
+        let connection = std::fs::read_to_string(connection.path()).unwrap();
+        assert!(
+            connection.ends_with("@db.internal:5432/notes"),
+            "{connection}"
+        );
     }
 }

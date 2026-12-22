@@ -150,6 +150,17 @@ spelter::declare! {
             .authority("ca".to_owned())
             .name("wiki")
     };
+    pub Ledgers: private::Postgres = |cx: &Scope| {
+        private::Postgres::new("Ledgers", "db.internal", &cx.resolve::<Office>().id)
+            .port(6432)
+            .verify(private::Verify::Issuer)
+            .authority("ca".to_owned())
+            .name("ledgers")
+    };
+    pub Books: crate::hyperdrive::Config = |cx: &Scope| {
+        let origin = Origin::private(&cx.resolve::<Ledgers>(), "books", "app");
+        crate::hyperdrive::Config::new("Books", origin, Token)
+    };
 }
 
 #[allow(dead_code)]
@@ -261,6 +272,7 @@ async fn everything() -> spelter::Permissions {
                         .name("origin"),
                 );
                 cx.add(Wiki);
+                cx.add(Books);
                 let office = cx.resolve::<Office>();
                 cx.add(
                     Ingress::new(

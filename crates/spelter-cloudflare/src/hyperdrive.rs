@@ -56,15 +56,68 @@ enum Scheme {
 /// The database Hyperdrive connects to.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Origin {
-    /// A public hostname or address.
+    /// A public hostname or address. Cloudflare gives none for a private
+    /// database.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub host: String,
+    #[serde(default, skip_serializing_if = "none")]
     pub port: u16,
+    /// Of the [`private::Postgres`](crate::private::Postgres) that reaches a
+    /// private database.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_id: Option<String>,
     pub database: String,
     pub user: String,
     scheme: Scheme,
 }
 
+fn none(port: &u16) -> bool {
+    *port == 0
+}
+
 impl Origin {
+    /// A database on a private network:
+    ///
+    /// ```
+    /// use spelter::prelude::*;
+    /// use spelter_cloudflare::hyperdrive::{Config, Origin};
+    /// use spelter_cloudflare::private::Postgres;
+    /// use spelter_cloudflare::tunnel::Tunnel;
+    ///
+    /// spelter::secret! {
+    ///     pub DbPassword = "NOTES_DB_PASSWORD";
+    /// }
+    ///
+    /// declare! {
+    ///     pub Office: Tunnel = Tunnel::new("Office");
+    ///     pub Db: Postgres = |cx: &Scope| {
+    ///         Postgres::new("Db", "db.internal", &cx.resolve::<Office>().id)
+    ///     };
+    ///     pub Notes: Config = |cx: &Scope| {
+    ///         let origin = Origin::private(&cx.resolve::<Db>(), "notes", "app");
+    ///         Config::new("Notes", origin, DbPassword)
+    ///     };
+    /// }
+    /// ```
+    ///
+    /// Cloudflare connects to it when the configuration is made, so the
+    /// tunnel's connector has to run by then.
+    pub fn private(
+        database: &crate::private::PostgresAttrsOutputs,
+        name: impl Into<String>,
+        user: impl Into<String>,
+    ) -> spelter::Input<Origin> {
+        use spelter::Input;
+        Input::fields([
+            ("service_id", Input::from(&database.service_id).erase()),
+            ("host", Input::from(&database.address).erase()),
+            ("port", Input::from(&database.tcp_port).erase()),
+            ("database", Input::from(name.into()).erase()),
+            ("user", Input::from(user.into()).erase()),
+            ("scheme", Input::from(Scheme::Postgres).erase()),
+        ])
+    }
+
     /// On port 5432.
     pub fn postgres(
         host: impl Into<String>,
@@ -74,6 +127,7 @@ impl Origin {
         Origin {
             host: host.into(),
             port: 5432,
+            service_id: None,
             database: database.into(),
             user: user.into(),
             scheme: Scheme::Postgres,
@@ -173,7 +227,7 @@ impl crate::remote::plain::Plain for Config {
     }
 
     // https://developers.cloudflare.com/hyperdrive/observability/troubleshooting/
-    fn refusal(code: u64) -> Option<&'static str> {
+    fn refusal(code: u64, said: &str) -> Option<&'static str> {
         Some(match code {
             2008 => "Cloudflare cannot find the database's host in public DNS",
             2009 => {
@@ -184,6 +238,9 @@ impl crate::remote::plain::Plain for Config {
             2012 => "the database does not offer TLS, which Hyperdrive requires",
             2013 => "the database refused the user and password",
             2014 => "the database named in the origin does not exist on that server",
+            2015 if said.contains("destination_unavailable") => {
+                "it cannot reach the database through its tunnel: the database is down, or nothing connects the tunnel to Cloudflare. To connect the tunnel, run `wrangler tunnel run` with its name on a machine in that network. Then deploy again, which goes on from here"
+            }
             2016 => "the user cannot run Hyperdrive's test query; give it read and write access",
             2017 => "another Hyperdrive configuration on the account has that name",
             _ => return None,
@@ -191,6 +248,9 @@ impl crate::remote::plain::Plain for Config {
     }
 
     fn read_back(body: &mut serde_json::Map<String, serde_json::Value>) {
+        if let Some(serde_json::Value::Object(origin)) = body.get_mut("origin") {
+            private(origin);
+        }
         let Some(caching) = body.get_mut("caching").and_then(|c| c.as_object_mut()) else {
             return;
         };
@@ -205,6 +265,9 @@ impl crate::remote::plain::Plain for Config {
     }
 
     fn shaped(body: &mut serde_json::Map<String, serde_json::Value>) {
+        if let Some(serde_json::Value::Object(origin)) = body.get_mut("origin") {
+            private(origin);
+        }
         if let Some(password) = body.remove("password") {
             let origin = body
                 .entry("origin")
@@ -221,11 +284,19 @@ impl crate::remote::plain::Plain for Config {
                 crate::local::forget_connection(&before.id)?;
             }
         }
-        crate::local::keep_connection(&attrs.id, &connection(&attrs.origin, password)?)
+        crate::local::keep_connection(&attrs.id, &connection(&request.props.origin, password)?)
     }
 
     fn forgotten_locally(attrs: &ConfigAttrs) -> Result<()> {
         crate::local::forget_connection(&attrs.id)
+    }
+}
+
+/// The service knows where a private database is.
+#[cfg(not(spelter_function))]
+fn private(origin: &mut serde_json::Map<String, serde_json::Value>) {
+    if origin.get("service_id").is_some_and(|id| !id.is_null()) {
+        origin.retain(|field, _| !["host", "port"].contains(&field.as_str()));
     }
 }
 
@@ -599,9 +670,9 @@ mod tests {
     fn every_origin_refusal_has_words() {
         use crate::remote::plain::Plain;
         for code in [2008, 2009, 2010, 2011, 2012, 2013, 2014, 2016, 2017] {
-            assert!(Config::refusal(code).is_some(), "{code}");
+            assert!(Config::refusal(code, "").is_some(), "{code}");
         }
-        assert!(Config::refusal(2015).is_none());
+        assert!(Config::refusal(2015, "").is_none());
     }
 
     #[tokio::test]

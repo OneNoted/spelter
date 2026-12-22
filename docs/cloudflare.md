@@ -709,6 +709,8 @@ different configurations are refused, and so is a host that is not a host
 name or address. A `.env` holding lines Spelter did not write is left as
 it is, and Spelter says it is in the way.
 
+A database on a private network has a section [below](#a-private-database).
+
 ## Private services
 
 A Worker can reach an HTTP service on a network of your own, such as an
@@ -787,13 +789,53 @@ or the service's host name is not found.
   and has them in beta. Whole networks and raw TCP from a Worker are not
   supported here.
 
+### A private database
+
+Hyperdrive reaches a Postgres database through a tunnel in the same way. The
+database is a `private::Postgres`, and `Origin::private` takes it with the
+database's name and user:
+
+```rust
+use spelter::prelude::*;
+use spelter_cloudflare::hyperdrive::{Config, Origin};
+use spelter_cloudflare::private::Postgres;
+use spelter_cloudflare::tunnel::Tunnel;
+
+spelter::secret! {
+    pub DbPassword = "NOTES_DB_PASSWORD";
+}
+
+declare! {
+    pub Office: Tunnel = Tunnel::new("Office").name("office");
+    pub Db: Postgres = |cx: &Scope| {
+        Postgres::new("Db", "db.internal", &cx.resolve::<Office>().id)
+    };
+    pub Notes: Config = |cx: &Scope| {
+        Config::new("Notes", Origin::private(&cx.resolve::<Db>(), "notes", "app"), DbPassword)
+    };
+}
+```
+
+A Worker then has a [`hyperdrive::Postgres<Notes>`](#databases-through-hyperdrive)
+field, as with a public one.
+
+Hyperdrive connects to the database when the configuration is made, so the
+first deploy makes the tunnel and stops there, saying that nothing connects
+it. Start the connector and deploy again: that goes on from where it stopped
+and makes nothing twice. The database has to offer TLS with a certificate
+for its host. For one from an authority of your own, use `.authority()` as
+above.
+
+In local development the Worker connects to the declared host itself, as to
+any other database.
+
 ## Account configuration
 
 Some of what an account keeps is configuration:
 `secrets_store::Store`, `secrets_store::ManagedSecret`, `turnstile::Widget`,
 `mtls::Certificate`, `hyperdrive::Config`, `tunnel::Tunnel`,
-`tunnel::Ingress` and `private::Service`. Each is a typed resource like the
-others.
+`tunnel::Ingress`, `private::Service` and `private::Postgres`. Each is a
+typed resource like the others.
 
 - Spelter knows an object by the ID Cloudflare gave it, read directly.
   After a deploy that lost Cloudflare's reply it knows one by the name it

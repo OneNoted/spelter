@@ -478,6 +478,8 @@ pub struct Account {
     pub fail_once: Option<String>,
     pub mtls_busy: u32,
     pub containers: Containers,
+    /// Something runs the connector of every tunnel.
+    pub connected: bool,
     /// Lists of this collection answer 403, code 10000.
     pub hidden: Option<&'static str>,
     next: u64,
@@ -681,6 +683,7 @@ impl Account {
         let reads_answer = self.reads_answer;
         let pending_reads = self.pending_reads;
         let ignores_page = self.ignores_page;
+        let connected = self.connected;
         if method == "GET" && one.is_empty() && self.hidden == Some(service.path) {
             return Some(fail(403, 10000));
         }
@@ -740,6 +743,13 @@ impl Account {
         let private = ["localhost", "127.", "10.", "192.168."];
         if service.public_origin && private.iter().any(|p| host.starts_with(p)) {
             return Some(fail(400, 2009));
+        }
+        if service.public_origin && body["origin"]["service_id"].is_string() && !connected {
+            let said = "Failed to connect to the provided database: Server connection attempt failed: destination_unavailable";
+            return Some(ResponseTemplate::new(400).set_body_json(json!({
+                "success": false, "messages": [], "result": null,
+                "errors": [{"code": 2015, "message": said}],
+            })));
         }
         if service.public_origin && host.starts_with("nowhere.") {
             return Some(fail(400, 2008));
@@ -877,7 +887,14 @@ impl Account {
                             if field == "origin" && item[field].is_object() =>
                         {
                             let mut merged = item[field].clone();
-                            merged.as_object_mut().unwrap().extend(fields.clone());
+                            let merging = merged.as_object_mut().unwrap();
+                            if fields.contains_key("service_id") {
+                                merging
+                                    .retain(|field, _| !["host", "port"].contains(&field.as_str()));
+                            } else if fields.contains_key("host") {
+                                merging.remove("service_id");
+                            }
+                            merging.extend(fields.clone());
                             merged
                         }
                         (false, value) => value.clone(),
