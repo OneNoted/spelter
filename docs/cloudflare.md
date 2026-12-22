@@ -252,6 +252,12 @@ A Worker that binds it with `Calls<Accounts, On<Api>>`, bound as
   panic as an error that names the entrypoint and the call, and during a
   rollout a call one side cannot follow as `ErrorKind::NotReady`. A Worker
   that binds an entrypoint needs RPC as a Worker that binds a class does.
+- A call to an entrypoint its Worker does not export, not yet or no
+  longer, reaches no code of Spelter's: Cloudflare answers it with
+  `internal error; reference = …`, which names nothing, and the caller gets
+  that error as it is. It can happen while an entrypoint is being removed,
+  between the upload of the Worker that drops it and the upload of a Worker
+  that still called it.
 - With the `testing` feature, `Calls::answering(given)` runs the
   entrypoint's own calls in a native test, through the same encoding.
 - Local development runs both Workers in local Wrangler, where the binding
