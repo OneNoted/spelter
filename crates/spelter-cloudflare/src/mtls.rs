@@ -57,7 +57,6 @@ impl crate::remote::plain::Plain for Certificate {
     const PATH: &'static str = "mtls_certificates";
     const ID: &'static str = "id";
     const LONGEST: usize = 128;
-    const UNIQUE: bool = true;
     const WRITE_ONLY: &'static [&'static str] = &["private_key"];
 
     fn absent() -> serde_json::Map<String, serde_json::Value> {

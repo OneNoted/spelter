@@ -125,6 +125,11 @@ pub(crate) trait Remote: Resource {
         account: &str,
         forecast: Forecast<Self>,
     ) -> Forecast<Self>;
+
+    /// While a prop is not known yet.
+    fn unsettled(_: &Planning<'_, Self>, forecast: Forecast<Self>) -> Forecast<Self> {
+        forecast
+    }
 }
 
 fn same_account(recorded: Option<&String>, account: &str) -> Result<()> {
@@ -166,7 +171,7 @@ impl Cloudflare {
     ) -> Result<Forecast<R>> {
         let forecast = request.forecast();
         let Some(props) = request.props else {
-            return Ok(forecast);
+            return Ok(R::unsettled(&request, forecast));
         };
         let account = self.account_id()?;
         let name = R::name(request.identity, props);

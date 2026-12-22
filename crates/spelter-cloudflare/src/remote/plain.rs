@@ -24,9 +24,6 @@ pub(crate) trait Plain: Resource<Props: Serialize> {
     /// Fields Cloudflare makes, which a list leaves out and a read of the
     /// one object carries.
     const ONE_ONLY: &'static [&'static str] = &[];
-    /// Cloudflare refuses a second object with the same name, so a
-    /// replacement under a name fixed by hand deletes first.
-    const UNIQUE: bool = false;
     /// Secret inputs Cloudflare never returns.
     const WRITE_ONLY: &'static [&'static str] = &[];
 
@@ -72,13 +69,28 @@ pub(crate) fn id<R: Plain>(found: &PublicAttrs<R>) -> String {
     json(found)[R::ID].as_str().unwrap_or_default().to_owned()
 }
 
-/// A kind renamed in place keeps its address, so the engine sees an update.
+/// A replacement under a name fixed by hand has the address of what it
+/// replaces, so the engine deletes that first instead of taking it for
+/// someone else's.
 pub(crate) fn address<R: Plain>(identity: Identity<'_>, props: &R::Props) -> String {
-    if R::immutable_props().contains(&"name") {
-        name::<R>(identity, props)
-    } else {
-        identity.instance.to_owned()
+    name::<R>(identity, props)
+}
+
+fn deletes_first<R: Plain>(request: &Planning<'_, R>) -> bool {
+    let (Some(prior), changes) = (request.prior, request.changes) else {
+        return false;
+    };
+    R::immutable_props().iter().any(|prop| changes.prop(prop))
+        && named::<R>(prior.props).is_some()
+        && !changes.prop("name")
+        && !changes.unknown("name")
+}
+
+pub(crate) fn unsettled<R: Plain>(request: &Planning<'_, R>, forecast: Forecast<R>) -> Forecast<R> {
+    if deletes_first(request) {
+        return Forecast::replace_delete_first();
     }
+    forecast
 }
 
 fn read<T: DeserializeOwned>(mut record: Value, account: &str) -> Result<T> {
@@ -255,17 +267,14 @@ pub(crate) fn forecast<R: Plain>(
     account: &str,
     forecast: Forecast<R>,
 ) -> Forecast<R> {
+    if deletes_first(request) {
+        return Forecast::replace_delete_first();
+    }
     let (Some(prior), Some(props)) = (request.prior, request.props) else {
         return forecast;
     };
     let changes = request.changes;
     if (R::immutable_props().iter()).any(|prop| changes.prop(prop) || changes.unknown(prop)) {
-        if R::UNIQUE
-            && named::<R>(props).is_some_and(|fixed| fixed == name)
-            && !changes.prop("name")
-        {
-            return Forecast::replace_delete_first();
-        }
         return forecast;
     }
     let mut attrs = json(prior.attrs);

@@ -340,6 +340,10 @@ macro_rules! plain_provider {
                 crate::remote::plain::delete::<Self>(api, account, &id).await
             }
 
+            fn unsettled(request: &Planning<'_, Self>, forecast: Forecast<Self>) -> Forecast<Self> {
+                crate::remote::plain::unsettled::<Self>(request, forecast)
+            }
+
             fn forecast(
                 request: &Planning<'_, Self>,
                 name: &str,

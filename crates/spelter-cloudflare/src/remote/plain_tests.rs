@@ -439,3 +439,109 @@ async fn a_delete_cloudflare_accepts_is_waited_for_before_the_replacement() {
             .contains("is still there after Cloudflare accepted its delete")
     );
 }
+
+fn deletes_first(plan: &spelter::Plan, id: &str) -> bool {
+    let change = plan.change(id).unwrap();
+    change.action == Action::Replace
+        && format!("{:?}", change.removals[0].disposition) == "BeforeReplacement"
+}
+
+#[tokio::test]
+async fn a_hand_named_widget_is_replaced_by_deleting_it_first() {
+    use crate::turnstile::{Mode, Region, Widget};
+    let (server, account) = simulator::account().await;
+    let state = MemoryState::new();
+    let app = |region: Region| {
+        Stack::new("web")
+            .state_key(spelter::Secret::new([7; 32]))
+            .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+            .state(state.clone())
+            .program(move |cx| async move {
+                let widget =
+                    Widget::new("Signup", vec!["app.example.com".to_owned()], Mode::Managed);
+                cx.add(widget.name("signup").region(region));
+                Ok(())
+            })
+    };
+    let options = Options::stage("prod");
+    app(Region::World).deploy(&options).await.unwrap();
+    let before = objects::<Widget>(&account);
+    let plan = app(Region::China).plan(&options).await.unwrap();
+    assert!(deletes_first(&plan, "Signup"), "{plan:?}");
+    app(Region::China).deploy(&options).await.unwrap();
+    let after = objects::<Widget>(&account);
+    assert!(
+        after.len() == 1 && after[0]["region"] == "china",
+        "{after:?}"
+    );
+    assert_ne!(after[0]["sitekey"], before[0]["sitekey"]);
+}
+
+#[tokio::test]
+async fn a_hand_named_replacement_deletes_first_while_a_prop_is_unknown() {
+    use crate::mtls::Certificate;
+    use crate::turnstile::{Mode, Region, Widget};
+    let (server, account) = simulator::account().await;
+    let state = MemoryState::new();
+    let app = |pem: &'static str, region: Region| {
+        Stack::new("web")
+            .state_key(spelter::Secret::new([7; 32]))
+            .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+            .state(state.clone())
+            .program(move |cx| async move {
+                let widget = Widget::new("Key", vec!["app.example.com".to_owned()], Mode::Managed);
+                let key = cx.add(widget.region(region));
+                cx.add(
+                    Certificate::new("Origin", pem)
+                        .name("origin")
+                        .private_key(&key.secret),
+                );
+                Ok(())
+            })
+    };
+    let options = Options::stage("prod");
+    app("PEM-1", Region::World).deploy(&options).await.unwrap();
+    let plan = app("PEM-2", Region::China).plan(&options).await.unwrap();
+    assert!(deletes_first(&plan, "Origin"), "{plan:?}");
+    app("PEM-2", Region::China).deploy(&options).await.unwrap();
+    let now = objects::<Certificate>(&account);
+    assert!(
+        now.len() == 1 && now[0]["certificates"] == "PEM-2",
+        "{now:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_widget_renamed_in_place_is_updated() {
+    use crate::turnstile::{Mode, Widget};
+    let (server, account) = simulator::account().await;
+    let state = MemoryState::new();
+    let app = |name: Option<&'static str>| {
+        Stack::new("web")
+            .state_key(spelter::Secret::new([7; 32]))
+            .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+            .state(state.clone())
+            .program(move |cx| async move {
+                let widget =
+                    Widget::new("Signup", vec!["app.example.com".to_owned()], Mode::Managed);
+                cx.add(match name {
+                    Some(name) => widget.name(name),
+                    None => widget,
+                });
+                Ok(())
+            })
+    };
+    let options = Options::stage("prod");
+    app(None).deploy(&options).await.unwrap();
+    let before = objects::<Widget>(&account);
+    for name in ["signup", "sign-up"] {
+        let plan = app(Some(name)).plan(&options).await.unwrap();
+        assert_eq!(plan.change("Signup").unwrap().action, Action::Update);
+        app(Some(name)).deploy(&options).await.unwrap();
+        let after = objects::<Widget>(&account);
+        assert!(after.len() == 1 && after[0]["name"] == name, "{after:?}");
+        assert_eq!(after[0]["sitekey"], before[0]["sitekey"]);
+    }
+    let plan = app(Some("sign-up")).plan(&options).await.unwrap();
+    assert_eq!(plan.change("Signup").unwrap().action, Action::Noop);
+}
