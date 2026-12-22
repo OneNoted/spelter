@@ -356,6 +356,75 @@ impl durable::Object for Room {
 - `auto_reply("ping", "pong")` answers a client's ping without starting the
   object.
 
+## Containers
+
+A Durable Object class can run a [container](https://developers.cloudflare.com/containers/)
+beside each of its objects, a Linux image that does what a Worker cannot.
+`CONTAINER` on the class says what it is and all it may do, and the object
+drives it through a `container::Container`:
+
+```rust,ignore
+impl durable::Object for Echo {
+    const CLASS: &'static str = "Echo";
+    const CONTAINER: Option<Spec> =
+        Some(Spec::new(Image::rust("echo-server")).max_instances(3));
+    type Given = WebDeps;
+
+    async fn start(state: State, _: &WebDeps) -> Result<Self> {
+        Ok(Echo { container: Container::of::<Self>(&state)? })
+    }
+
+    async fn fetch(&self, deps: &WebDeps, request: Request) -> Result<Response> {
+        let start = Start::new().secret("API_KEY", &deps.key);
+        self.container.start(start).await?;
+        let server = self.container.port(8080)?;
+        server.ready().await?;
+        server.fetch(request).await
+    }
+}
+```
+
+- `Image::rust("echo-server")` is a binary of the workspace, built for
+  `x86_64-unknown-linux-musl` and pushed to Cloudflare's registry by the
+  deploy, without Docker. It needs
+  `rustup target add x86_64-unknown-linux-musl`. `Image::registry` names an image by digest that
+  Cloudflare pulls [from Docker Hub, Amazon ECR or Google Artifact Registry](https://developers.cloudflare.com/containers/platform-details/image-management/#use-pre-built-container-images).
+- A container reaches no other machine unless the class says
+  `.open_internet()`. The plan says when it does, and `stack.online` in a
+  [policy](../crates/spelter-engine/proof/README.md) lists every class that
+  does.
+- A container is handed only what `start` gives it. A secret given with
+  `.secret(…)` is in no plan, state or log.
+- Its disk is empty at each start. Cloudflare stops it soon after its object
+  was last used, or after the time `.idle(…)` gives. `start` does nothing
+  when it runs already, so call it before each use.
+- `ready` waits up to a minute for an HTTP answer. A first start on
+  Cloudflare took 19 seconds. A container that cannot start is an error
+  that says why.
+
+The application that runs the containers is a resource of its own, made
+after the Worker and gone before it. The API token needs `Containers Write`.
+
+A new image or instance type rolls out to the containers after the Worker's
+new code is live, so **new Worker code talks to old containers until the
+rollout is through**. Change what the two say to each other in two deploys.
+The plan says that containers restart, and the deploy says how far the
+rollout is and waits up to two minutes for it. A container is asked to stop
+with SIGTERM and [killed after 15 minutes](https://developers.cloudflare.com/containers/platform-details/rollouts/).
+Linux ignores a signal the first process of a container does not handle, so
+handle SIGTERM in your server or a rollout waits for the kill.
+
+The registry keeps two images of a class: the one its containers run and the
+one before it. A deploy that changes the application deletes older ones once
+its rollout is through. When a rollout outlasts its deploy, they stay until
+the next deploy that changes the application. Rolling a Worker back to a
+version whose image is gone fails.
+
+Local Wrangler runs the same image with Docker, or with another engine
+whose socket `DOCKER_HOST` names. `dev` says when none answers, and then
+`Container::of` fails. In a native test, `Container::answering` stands in
+for a container.
+
 ## Calls between Workers
 
 A Worker can answer calls from another Worker, with types the compiler
@@ -996,6 +1065,8 @@ verification:
 - Deletion of Workers in use by domains or service bindings, forced
   deletion and old endpoint annotations.
 - Hibernating WebSockets of a Durable Object through Wasm.
+- Containers deployed by Spelter. The requests it makes were tried one by
+  one on 2026-12-22, and the image and the runtime only in local Wrangler.
 - Persisted application versus invocation logs, AI decisions, Search
   response shapes, Vectorize mutations and delayed metadata indexing.
 
