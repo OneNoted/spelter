@@ -345,7 +345,7 @@ impl WorkerBuild {
             }
         }
         let pins = &cache;
-        let modules = pin_directory(staging, pins)?;
+        let modules = crate::build::pin(staging, pins)?;
         check(&modules)?;
         for browser in &self.browser {
             browser.build(
@@ -414,19 +414,4 @@ fn stage_modules(build: &Path, staging: &Path) -> Result<()> {
         fs::copy(path, staging.join(name))?;
     }
     Ok(())
-}
-
-fn pin_directory(staging: tempfile::TempDir, cache: &Path) -> Result<Artifact> {
-    let pin = Artifact::from_path(staging.path())?;
-    let dest = cache.join(&pin.digest);
-    if !dest.exists() {
-        fs::rename(staging.path(), &dest)?;
-    }
-    let pinned = Artifact::from_path(dest)?;
-    if pinned.digest != pin.digest {
-        return Err(Error::conflict(
-            "Worker build cache changed. Remove target/spelter/workers and rebuild",
-        ));
-    }
-    Ok(pinned)
 }
