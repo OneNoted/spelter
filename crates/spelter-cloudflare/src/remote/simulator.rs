@@ -211,9 +211,9 @@ const SERVICES: &[Service] = &[
         path: "hyperdrive/configs",
         id: "id",
         created: 200,
-        gone: (404, 1001),
-        missing: (404, 1001),
-        unique: None,
+        gone: (404, 2006),
+        missing: (404, 2006),
+        unique: Some((400, 2017)),
         uuid: false,
         soft: None,
         document: None,
@@ -230,7 +230,7 @@ const SERVICES: &[Service] = &[
         one_per_account: false,
         emptied: &[],
         sorted: &[],
-        orphaned: (404, 1001),
+        orphaned: (404, 2006),
     },
     Service {
         path: "cfd_tunnel",
@@ -694,7 +694,13 @@ impl Account {
             .unwrap_or("public.example.com");
         let private = ["localhost", "127.", "10.", "192.168."];
         if service.public_origin && private.iter().any(|p| host.starts_with(p)) {
+            return Some(fail(400, 2009));
+        }
+        if service.public_origin && host.starts_with("nowhere.") {
             return Some(fail(400, 2008));
+        }
+        if service.public_origin && body["origin"]["password"] == "wrong" {
+            return Some(fail(400, 2013));
         }
         Some(match (method, one.as_str(), at) {
             ("GET", "", _) => {

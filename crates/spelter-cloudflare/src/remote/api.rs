@@ -415,6 +415,21 @@ impl Api {
         Ok(Ok(interpret(&path, status, envelope, &self.by)?.0))
     }
 
+    pub(super) async fn send_unless(
+        &self,
+        request: RequestBuilder,
+        refused: impl Fn(u64) -> bool,
+    ) -> Result<std::result::Result<Value, u64>> {
+        let request = request.build()?;
+        let path = request.url().path().to_owned();
+        let (status, envelope) = self.answer(request).await?;
+        let code = envelope["errors"][0]["code"].as_u64().unwrap_or_default();
+        if !status.is_success() && refused(code) {
+            return Ok(Err(code));
+        }
+        Ok(Ok(interpret(&path, status, envelope, &self.by)?.0))
+    }
+
     pub(super) async fn found(&self, path: &str, missing: &[(u16, u64)]) -> Result<Option<Value>> {
         let (status, envelope) = self
             .answer(self.request(Method::GET, path).build()?)

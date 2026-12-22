@@ -157,6 +157,7 @@ impl crate::remote::plain::Plain for Config {
     const LONGEST: usize = 64;
     const UPDATE: crate::remote::plain::Update = crate::remote::plain::Update::Patch;
     const WRITE_ONLY: &'static [&'static str] = &["password"];
+    const MISSING: Option<(u16, u64)> = Some((404, 2006));
 
     fn absent() -> serde_json::Map<String, serde_json::Value> {
         let caching = serde_json::to_value(Caching::max_age(60)).unwrap_or_default();
@@ -166,6 +167,24 @@ impl crate::remote::plain::Plain for Config {
     fn secret_body(secrets: &ConfigSecrets) -> serde_json::Map<String, serde_json::Value> {
         let password = secrets.password.expose().clone();
         serde_json::Map::from_iter([("password".to_owned(), password.into())])
+    }
+
+    // https://developers.cloudflare.com/hyperdrive/observability/troubleshooting/
+    fn refusal(code: u64) -> Option<&'static str> {
+        Some(match code {
+            2008 => "Cloudflare cannot find the database's host in public DNS",
+            2009 => {
+                "the database's host is not a public address, and Hyperdrive reaches only public ones"
+            }
+            2010 => "Cloudflare cannot connect to the database's host and port",
+            2011 => "the database refused the connection; let the public internet reach its port",
+            2012 => "the database does not offer TLS, which Hyperdrive requires",
+            2013 => "the database refused the user and password",
+            2014 => "the database named in the origin does not exist on that server",
+            2016 => "the user cannot run Hyperdrive's test query; give it read and write access",
+            2017 => "another Hyperdrive configuration on the account has that name",
+            _ => return None,
+        })
     }
 
     fn read_back(body: &mut serde_json::Map<String, serde_json::Value>) {
@@ -503,6 +522,70 @@ mod tests {
         );
     }
 
+    struct Wrong;
+
+    impl spelter::SecretSource for Wrong {
+        const NAME: &'static str = "SPELTER_WRONG_PASSWORD";
+
+        fn read() -> spelter::Result<spelter::Secret<String>> {
+            Ok(spelter::Secret::new("wrong".to_owned()))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_origin_is_said_in_words_and_never_with_the_password() {
+        let (server, account) = simulator::account().await;
+        let state = MemoryState::new();
+        let options = Options::stage("prod");
+        let wrong = || Config::new("Notes", notes("db.example.com"), Wrong);
+        let refused = app(&server, &state, wrong)
+            .deploy(&options)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains("the database refused the user and password (code 2013)"),
+            "{refused}"
+        );
+        let nowhere = || Config::new("Notes", notes("nowhere.example.com"), Canary);
+        let refused = app(&server, &state, nowhere)
+            .deploy(&options)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused
+                .contains("Cloudflare cannot find the database's host in public DNS (code 2008)"),
+            "{refused}"
+        );
+        assert!(configs(&account).is_empty());
+
+        let right = || Config::new("Notes", notes("db.example.com"), Canary);
+        app(&server, &state, right).deploy(&options).await.unwrap();
+        let refused = app(&server, &state, wrong)
+            .deploy(&options)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains("the database refused the user and password (code 2013)"),
+            "{refused}"
+        );
+        assert!(
+            !refused.contains("wrong") && !refused.contains(SECRET_CANARY),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn every_origin_refusal_has_words() {
+        use crate::remote::plain::Plain;
+        for code in [2008, 2009, 2010, 2011, 2012, 2013, 2014, 2016, 2017] {
+            assert!(Config::refusal(code).is_some(), "{code}");
+        }
+        assert!(Config::refusal(2015).is_none());
+    }
+
     #[tokio::test]
     async fn a_private_origin_is_refused_with_cloudflares_answer() {
         let (server, account) = simulator::account().await;
@@ -511,7 +594,10 @@ mod tests {
             .deploy(&Options::stage("prod"))
             .await;
         let refused = refused.unwrap_err().to_string();
-        assert!(refused.contains("2008"), "{refused}");
+        assert!(
+            refused.contains("is not a public address") && refused.contains("(code 2009)"),
+            "{refused}"
+        );
         assert!(!refused.contains(SECRET_CANARY), "{refused}");
         assert!(configs(&account).is_empty());
     }

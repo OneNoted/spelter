@@ -46,6 +46,10 @@ pub(crate) trait Plain: Resource<Props: Serialize> {
 
     fn read_back(_: &mut Map<String, Value>) {}
 
+    fn refusal(_: u64) -> Option<&'static str> {
+        None
+    }
+
     fn local(_: &mut Value) {}
 
     fn kept_locally(_: &Apply<'_, Self>, _: &Self::Attrs) -> Result<()> {
@@ -403,18 +407,33 @@ fn wrapped<R: Plain>(mut body: Map<String, Value>, create: bool) -> Value {
     }
 }
 
+async fn sent<R: Plain>(api: &Api, request: reqwest::RequestBuilder, name: &str) -> Result<Value> {
+    match api
+        .send_unless(request, |code| R::refusal(code).is_some())
+        .await?
+    {
+        Ok(record) => Ok(record),
+        Err(code) => Err(Error::invalid(format!(
+            "Cloudflare refused {} {name}: {} (code {code})",
+            R::TYPE,
+            R::refusal(code).unwrap_or_default()
+        ))),
+    }
+}
+
 async fn written_back<R: Plain>(
     api: &Api,
     at: &Place,
     method: Method,
     id: &str,
+    name: &str,
     body: Value,
 ) -> Result<Value> {
     let path = match (R::DOCUMENT, method == Method::POST) {
         (None, true) => at.path.clone(),
         _ => spot::<R>(at, id),
     };
-    let record: Value = api.send(api.request(method, &path).json(&body)).await?;
+    let record = sent::<R>(api, api.request(method, &path).json(&body), name).await?;
     flattened::<R>(single(record)).ok_or_else(|| {
         Error::msg(format!(
             "Cloudflare answered a write of {} {id} with nothing in it",
@@ -496,7 +515,7 @@ pub(crate) async fn create<R: Plain>(
     body.extend(R::secret_body(request.secrets));
     let body = wrapped::<R>(body, true);
     if R::DOCUMENT.is_some() {
-        let record = written_back::<R>(api, &at, Method::PUT, "", body).await?;
+        let record = written_back::<R>(api, &at, Method::PUT, "", name, body).await?;
         api.wrote(written(request), record[R::ID].as_str().unwrap_or_default());
         return read(settled::<R>(api, &at, record).await?, &at.account);
     }
@@ -515,7 +534,7 @@ pub(crate) async fn create<R: Plain>(
             }
         }
     } else {
-        api.send(post).await?
+        sent::<R>(api, post, name).await?
     };
     let record = single(record);
     api.wrote(written(request), record[R::ID].as_str().unwrap_or_default());
@@ -596,7 +615,7 @@ pub(crate) async fn update<R: Plain>(
     let differing = |field: &String| differs.contains(field) || R::UPDATE == Update::Put;
     body.retain(|field, _| differing(field) && !R::immutable_props().contains(&field.as_str()));
     body.extend(sent);
-    let record = written_back::<R>(api, &at, method, &id, wrapped::<R>(body, false)).await?;
+    let record = written_back::<R>(api, &at, method, &id, name, wrapped::<R>(body, false)).await?;
     api.wrote(written(request), &id);
     read(settled::<R>(api, &at, record).await?, account)
 }

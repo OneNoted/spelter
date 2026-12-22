@@ -336,7 +336,11 @@ A `hyperdrive::Config` names a Postgres database by its origin and a
 password, which is a secret input: never in a plan or state, and never
 returned by Cloudflare. Cloudflare connects to the database when a
 configuration is made or changed, so the origin must be reachable from the
-internet then. A changed password, host, caching or name is sent in place.
+internet then; when it cannot, or the database refuses the user and
+password, Spelter says which, from [Cloudflare's error codes](https://developers.cloudflare.com/hyperdrive/observability/troubleshooting/).
+Hyperdrive accepts a database whose certificate comes from its provider's
+own authority, as Amazon RDS's does, without being told about it. A
+changed password, host, caching or name is sent in place.
 
 A Worker reaches the database through a `hyperdrive::Postgres<H>` field,
 with the crate's `postgres` feature. `connect()` returns a
