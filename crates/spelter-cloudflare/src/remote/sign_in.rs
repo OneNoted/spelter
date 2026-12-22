@@ -57,7 +57,7 @@ pub(crate) fn sign_in(
     };
     let none = |why: String| {
         Error::invalid(format!(
-            "no Cloudflare sign-in: {variable} is not set, and {why}. Run `wrangler login` (Wrangler 4.152.0 or later), or set {variable} to an API token"
+            "no Cloudflare sign-in: {variable} is not set, and {why}. Run `wrangler login` (Wrangler 4.57.0 or later), or set {variable} to an API token"
         ))
     };
     let output = (ask(&mut command, within))
@@ -73,7 +73,8 @@ pub(crate) fn sign_in(
         return Err(none(why));
     }
     // `wrangler auth token --json` gives {"type": "oauth", "token": ...} for a login, or the API
-    // key or token Wrangler holds, since 4.57.0; below the default WRANGLER_LOG, since 4.152.0.
+    // key or token Wrangler holds, since 4.57.0. Before 4.152.0 it printed that through its logger,
+    // so only the default WRANGLER_LOG shows it in every version.
     // https://developers.cloudflare.com/workers/wrangler/commands/general/
     // https://github.com/cloudflare/workers-sdk/releases/tag/wrangler@4.57.0
     // https://raw.githubusercontent.com/cloudflare/workers-sdk/refs/heads/main/packages/wrangler/CHANGELOG.md
@@ -84,8 +85,7 @@ pub(crate) fn sign_in(
     }
     match serde_json::from_slice(&output.stdout) {
         _ if output.stdout.trim_ascii().is_empty() => Err(none(
-            "`wrangler auth token --json` printed nothing, as Wrangler before 4.152.0 does"
-                .to_owned(),
+            "`wrangler auth token --json` printed nothing".to_owned(),
         )),
         Ok(Given { r#type, .. }) if r#type == "api_key" => Err(none(
             "Wrangler gives an API key and email, which Spelter cannot use".to_owned(),
@@ -202,7 +202,7 @@ pub(crate) fn wrangler() -> Wrangler {
     command
         .args(["auth", "token", "--json"])
         .env("WRANGLER_SEND_METRICS", "false")
-        .env("WRANGLER_LOG", "error")
+        .env("WRANGLER_LOG", "log")
         .stdin(Stdio::null());
     Wrangler {
         command,
@@ -298,7 +298,7 @@ mod tests {
 
     #[test]
     fn no_login_no_answer_and_no_wrangler_each_say_both_ways_in() {
-        let ways = "Run `wrangler login` (Wrangler 4.152.0 or later), or set CLOUDFLARE_API_TOKEN to an API token";
+        let ways = "Run `wrangler login` (Wrangler 4.57.0 or later), or set CLOUDFLARE_API_TOKEN to an API token";
         let dir = tempfile::tempdir().unwrap();
         let failed = sign_in(TOKEN, None, Some(stand_in(dir.path(), "", 1)));
         assert_eq!(
@@ -316,10 +316,7 @@ mod tests {
                 r#"{"type":"oauth","token":""}"#,
                 "`wrangler auth token --json` printed no Wrangler login",
             ),
-            (
-                "",
-                "`wrangler auth token --json` printed nothing, as Wrangler before 4.152.0 does",
-            ),
+            ("", "`wrangler auth token --json` printed nothing"),
             (
                 r#"{"type":"api_key","key":"k","email":"e"}"#,
                 "Wrangler gives an API key and email, which Spelter cannot use",
@@ -383,7 +380,7 @@ mod tests {
             .filter_map(|line| line.split('=').next())
             .collect();
         assert!(
-            names.contains(&"PATH") && seen.contains("\nWRANGLER_LOG=error\n"),
+            names.contains(&"PATH") && seen.contains("\nWRANGLER_LOG=log\n"),
             "{seen}"
         );
         assert!(seen.contains("WRANGLER_SEND_METRICS=false"), "{seen}");
