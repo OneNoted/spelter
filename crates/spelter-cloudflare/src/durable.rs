@@ -832,6 +832,31 @@ mod deploy {
         source
     }
 
+    // A module cannot bind these words as names.
+    // https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Lexical_grammar#reserved_words
+    const RESERVED: &str = "break case catch class const continue debugger default delete do else \
+        export extends false finally for function if import in instanceof new null return super \
+        switch this throw true try typeof var void while with let static yield await enum \
+        implements interface package private protected public arguments eval";
+
+    const BOUND: [&str; 4] = [
+        "durable",
+        "workflow",
+        "WorkflowEntrypoint",
+        "NonRetryableError",
+    ];
+
+    pub(crate) fn unexportable(kind: &str, name: &str) -> Option<String> {
+        if !is_identifier(name) {
+            return Some(format!(
+                "the {kind} {name:?} needs a JavaScript identifier for a name: letters, digits, '_' or '$', not starting with a digit"
+            ));
+        }
+        (RESERVED.split_whitespace().any(|word| word == name) || BOUND.contains(&name)).then(|| {
+            format!("the {kind} {name} needs another name, since JavaScript or the Worker's module already uses {name}")
+        })
+    }
+
     fn is_identifier(name: &str) -> bool {
         name.chars()
             .next()
@@ -846,10 +871,8 @@ mod deploy {
         renamed: &[(Option<String>, String)],
     ) -> Option<String> {
         for (index, class) in classes.iter().enumerate() {
-            if !is_identifier(class) || class == "default" {
-                return Some(format!(
-                    "the Durable Object class {class:?} needs a JavaScript identifier for a name: letters, digits, '_' or '$', not starting with a digit"
-                ));
+            if let Some(refusal) = unexportable("Durable Object class", class) {
+                return Some(refusal);
             }
             if classes[..index].contains(class) {
                 return Some(format!(

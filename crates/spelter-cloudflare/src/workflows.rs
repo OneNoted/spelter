@@ -906,6 +906,9 @@ mod deploy {
                     "the workflow {workflow:?} needs a name of letters, digits and '_', not starting with a digit"
                 ));
             }
+            if let Some(refusal) = crate::durable::unexportable("workflow", workflow) {
+                return Some(refusal);
+            }
             if let Some(twin) =
                 (workflows[..index].iter()).find(|w| w.eq_ignore_ascii_case(workflow))
             {
@@ -1260,6 +1263,30 @@ mod tests {
             refused.to_string(),
             "the workflow Tuples cannot be started: key must be a string"
         );
+    }
+
+    #[test]
+    fn a_name_javascript_or_the_module_already_uses_is_refused_for_a_workflow_and_a_class() {
+        let names = [
+            "default",
+            "durable",
+            "workflow",
+            "WorkflowEntrypoint",
+            "NonRetryableError",
+            "let",
+        ];
+        for name in names {
+            let said = format!(
+                "needs another name, since JavaScript or the Worker's module already uses {name}"
+            );
+            let workflow = invalid(&[name.to_owned()], &[], false, "2026-01-01");
+            assert_eq!(workflow, Some(format!("the workflow {name} {said}")));
+            let class = crate::durable::invalid(&[name.to_owned()], &[]);
+            assert_eq!(
+                class,
+                Some(format!("the Durable Object class {name} {said}"))
+            );
+        }
     }
 
     #[test]
