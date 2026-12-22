@@ -27,6 +27,7 @@ pub(super) async fn lifecycle<K, D>(
     let state = MemoryState::new();
     let app = |declare: fn() -> D| {
         Stack::new("web")
+            .state_key(spelter::Secret::new([7; 32]))
             .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
             .state(state.clone())
             .program(move |cx| async move {
@@ -60,7 +61,9 @@ pub(super) async fn lifecycle<K, D>(
     app(replaced).destroy(&options).await.unwrap();
     assert!(objects::<K>(&account).is_empty());
 
-    let theirs = serde_json::json!({"name": name, (K::ID): "theirs"});
+    let mut theirs = made[0].clone();
+    theirs["name"] = name.into();
+    theirs[K::ID] = "theirs".into();
     account
         .lock()
         .unwrap()
@@ -123,4 +126,89 @@ async fn a_secrets_store() {
         local["id"].is_string() && local["account_id"].is_null(),
         "{local}"
     );
+}
+
+#[tokio::test]
+async fn a_turnstile_widget() {
+    use crate::turnstile::{Mode, Region, Widget};
+    lifecycle::<Widget, Widget>(
+        "Signup",
+        [
+            || Widget::new("Signup", vec!["app.example.com".to_owned()], Mode::Managed),
+            || {
+                Widget::new("Signup", vec!["app.example.com".to_owned()], Mode::Managed)
+                    .region(Region::China)
+            },
+            || {
+                Widget::new("Signup", vec!["app.example.com".to_owned()], Mode::Managed)
+                    .name("signup")
+            },
+        ],
+        "signup",
+    )
+    .await;
+    let local = local::<Widget, Widget>(|| {
+        Widget::new("Signup", vec!["localhost".to_owned()], Mode::Managed)
+    })
+    .await;
+    assert_eq!(local["sitekey"], "1x00000000000000000000AA");
+    assert!(local.get("secret").is_none(), "{local}");
+}
+
+#[tokio::test]
+async fn a_turnstile_widget_changes_in_place_and_shows_drift() {
+    use crate::turnstile::{Mode, Widget};
+    let (server, account) = simulator::account().await;
+    let state = MemoryState::new();
+    let app = |mode: Mode| {
+        Stack::new("web")
+            .state_key(spelter::Secret::new([7; 32]))
+            .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+            .state(state.clone())
+            .program(move |cx| async move {
+                cx.add(Widget::new(
+                    "Signup",
+                    vec!["app.example.com".to_owned()],
+                    mode,
+                ));
+                Ok(())
+            })
+    };
+    let options = Options::stage("prod");
+    app(Mode::Managed).deploy(&options).await.unwrap();
+    let plan = app(Mode::Invisible).plan(&options).await.unwrap();
+    assert_eq!(plan.change("Signup").unwrap().action, Action::Update);
+    app(Mode::Invisible).deploy(&options).await.unwrap();
+    let widgets = objects::<Widget>(&account);
+    assert_eq!(
+        (widgets.len(), &widgets[0]["mode"]),
+        (1, &"invisible".into())
+    );
+    assert!(
+        account
+            .lock()
+            .unwrap()
+            .writes
+            .iter()
+            .any(|w| w.starts_with("PUT challenges/widgets/"))
+    );
+    let plan = app(Mode::Invisible).plan(&options).await.unwrap();
+    assert_eq!(plan.change("Signup").unwrap().action, Action::Noop);
+
+    let edit = |mode: &str| {
+        let mut account = account.lock().unwrap();
+        account.plain.get_mut("challenges/widgets").unwrap()[0]["mode"] = mode.into();
+    };
+    edit("non-interactive");
+    let drift = app(Mode::Invisible).drift(&options).await.unwrap();
+    assert_eq!(
+        drift.resources.get("Signup"),
+        Some(&spelter::Drift::Changed)
+    );
+    let forced = Options {
+        force: true,
+        ..options.clone()
+    };
+    app(Mode::Invisible).deploy(&forced).await.unwrap();
+    assert_eq!(objects::<Widget>(&account)[0]["mode"], "invisible");
 }

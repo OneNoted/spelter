@@ -72,6 +72,7 @@ mod refusal;
 #[doc(hidden)]
 pub use refusal::message as binding_error;
 pub mod secrets_store;
+pub mod turnstile;
 mod values;
 pub mod vectorize;
 pub mod version;
@@ -153,6 +154,7 @@ spelter::manages!(
     ai::SearchInstance,
     secrets_store::Secret,
     secrets_store::Store,
+    turnstile::Widget,
     worker::Domain,
     remote::WorkerScript,
     remote::CustomDomain

@@ -257,7 +257,8 @@ which value goes in which column, as Cloudflare needs.
 ## Account configuration
 
 Some of what an account keeps is configuration with no binding:
-`secrets_store::Store`. Each is a typed resource like the others.
+`secrets_store::Store` and `turnstile::Widget`. Each is a typed resource
+like the others.
 
 - Spelter knows an object by the ID Cloudflare gave it. After a deploy that
   lost Cloudflare's reply it knows one by the name it generated for the
@@ -269,6 +270,9 @@ Some of what an account keeps is configuration with no binding:
 - A delete Cloudflare refuses counts as done only when a read then shows
   the object gone.
 - Local development keeps a stand-in record, with an ID made locally.
+- A Turnstile widget's secret is kept as private state, never in a plan.
+  Drift on it is repaired with `deploy --force`. In local development the
+  widget is Cloudflare's [test widget that always passes](https://developers.cloudflare.com/turnstile/troubleshooting/testing/).
 
 ## Variables and secrets
 

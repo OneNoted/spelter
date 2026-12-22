@@ -332,7 +332,13 @@ impl Account {
                     .iter()
                     .skip((page - 1) * per_page)
                     .take(per_page)
-                    .cloned()
+                    .map(|item| {
+                        let mut item = item.clone();
+                        for field in spec.one_only {
+                            item.as_object_mut().map(|fields| fields.remove(*field));
+                        }
+                        item
+                    })
                     .collect();
                 let info = json!({"page": page, "per_page": per_page, "count": shown.len(), "total_count": items.len(), "total_pages": items.len().div_ceil(per_page).max(1)});
                 ResponseTemplate::new(200).set_body_json(json!({"success": true, "errors": [], "messages": [], "result": shown, "result_info": info}))
@@ -340,10 +346,23 @@ impl Account {
             ("POST", "", _) => {
                 let mut item = body.clone();
                 item[spec.id] = json!(id);
+                for field in spec.one_only {
+                    item[*field] = json!(format!(
+                        "made-{}",
+                        item[spec.id].as_str().unwrap_or_default()
+                    ));
+                }
                 items.push(item.clone());
                 if lose { fail(500, 10000) } else { ok(item) }
             }
             ("GET", _, Some(at)) => ok(items[at].clone()),
+            ("PUT", _, Some(at)) if spec.put => {
+                let item = &mut items[at];
+                for (field, value) in body.as_object().into_iter().flatten() {
+                    item[field] = value.clone();
+                }
+                ok(item.clone())
+            }
             ("DELETE", _, Some(at)) => match deletion {
                 Some(Deletion::Refused) => fail(400, 1000),
                 Some(Deletion::GoneAlready) => {

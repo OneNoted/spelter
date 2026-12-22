@@ -375,6 +375,11 @@ plain_provider!(
     crate::secrets_store::StoreAttrs,
     id
 );
+plain_provider!(
+    crate::turnstile::Widget,
+    crate::turnstile::PublicWidgetAttrs,
+    sitekey
+);
 
 impl Provider<Consumer> for Cloudflare {
     fn describe(&self, r: &spelter::Inspection<'_>) -> spelter::Description {

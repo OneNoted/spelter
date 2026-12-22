@@ -17,6 +17,12 @@ pub(crate) trait Plain: Resource {
     const ID: &'static str;
     const LONGEST: usize;
     const HOLDS: Option<&'static str> = None;
+    /// Cloudflare changes it in place with a PUT of every field a create
+    /// takes, but those that replace it.
+    const PUT: bool = false;
+    /// Fields Cloudflare makes, which a list leaves out and a read of the
+    /// one object carries.
+    const ONE_ONLY: &'static [&'static str] = &[];
 
     /// The name the program gives, if any.
     fn named(props: &Self::Props) -> Option<&str>;
@@ -31,6 +37,8 @@ pub(crate) trait Plain: Resource {
 pub(crate) struct Spec {
     pub path: &'static str,
     pub id: &'static str,
+    pub put: bool,
+    pub one_only: &'static [&'static str],
 }
 
 #[cfg(any(test, feature = "testing"))]
@@ -38,11 +46,16 @@ const fn spec<R: Plain>() -> Spec {
     Spec {
         path: R::PATH,
         id: R::ID,
+        put: R::PUT,
+        one_only: R::ONE_ONLY,
     }
 }
 
 #[cfg(any(test, feature = "testing"))]
-pub(crate) const KINDS: &[Spec] = &[spec::<crate::secrets_store::Store>()];
+pub(crate) const KINDS: &[Spec] = &[
+    spec::<crate::secrets_store::Store>(),
+    spec::<crate::turnstile::Widget>(),
+];
 
 fn json(value: &impl Serialize) -> Value {
     serde_json::to_value(value).unwrap_or_default()
@@ -137,6 +150,14 @@ fn desired<R: Plain>(name: &str, props: &R::Props) -> Map<String, Value> {
     body
 }
 
+async fn complete<R: Plain>(api: &Api, account: &str, record: Value) -> Result<Value> {
+    if R::ONE_ONLY.iter().all(|field| record.get(*field).is_some()) {
+        return Ok(record);
+    }
+    let id = record[R::ID].as_str().unwrap_or_default();
+    api.get(&format!("{}/{id}", path::<R>(account))).await
+}
+
 pub(crate) async fn create<R: Plain>(
     api: &Api,
     account: &str,
@@ -148,30 +169,42 @@ pub(crate) async fn create<R: Plain>(
     let record: Value = api
         .send(api.request(Method::POST, &path).json(&body))
         .await?;
-    read(record, account)
+    read(complete::<R>(api, account, record).await?, account)
 }
 
 pub(crate) async fn update<R: Plain>(
-    _: &Api,
+    api: &Api,
     account: &str,
     name: &str,
     request: &Apply<'_, R>,
     found: PublicAttrs<R>,
 ) -> Result<R::Attrs> {
     let current = json(&found);
-    let differs: Vec<String> = desired::<R>(name, request.props)
-        .into_iter()
-        .filter(|(field, value)| current.get(field).is_some_and(|now| now != value))
-        .map(|(field, _)| field)
+    let mut wanted = desired::<R>(name, request.props);
+    let differs: Vec<String> = (wanted.iter())
+        .filter(|(field, value)| current.get(*field).is_some_and(|now| now != *value))
+        .map(|(field, _)| field.clone())
         .collect();
-    if !differs.is_empty() {
+    if differs.is_empty() {
+        return read(complete::<R>(api, account, current).await?, account);
+    }
+    if !R::PUT {
         return Err(Error::conflict(format!(
             "{} {name} cannot be changed in place, and its {} changed. Change something that replaces it as well",
             R::TYPE,
             differs.join(", ")
         )));
     }
-    read(current, account)
+    wanted.retain(|field, _| !R::immutable_props().contains(&field.as_str()));
+    let one = format!(
+        "{}/{}",
+        path::<R>(account),
+        current[R::ID].as_str().unwrap_or_default()
+    );
+    let record: Value = api
+        .send(api.request(Method::PUT, &one).json(&wanted))
+        .await?;
+    read(complete::<R>(api, account, record).await?, account)
 }
 
 pub(crate) async fn delete<R: Plain>(api: &Api, account: &str, id: &str) -> Result<()> {
