@@ -389,6 +389,9 @@ impl durable::Object for Echo {
   deploy, without Docker. It needs
   `rustup target add x86_64-unknown-linux-musl`. `Image::registry` names an image by digest that
   Cloudflare pulls [from Docker Hub, Amazon ECR or Google Artifact Registry](https://developers.cloudflare.com/containers/platform-details/image-management/#use-pre-built-container-images).
+- `Start::command` runs in place of the image's command. An image with an
+  `ENTRYPOINT` runs it in place of that on Cloudflare, and gets it as
+  arguments in local Wrangler.
 - A container reaches no other machine unless the class says
   `.open_internet()`. The plan says when it does, and `stack.online` in a
   [policy](../crates/spelter-engine/proof/README.md) lists every class that

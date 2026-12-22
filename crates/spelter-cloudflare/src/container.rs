@@ -377,7 +377,9 @@ impl Start {
         Self::default()
     }
 
-    /// Runs this instead of the image's own command.
+    /// Runs this instead of the image's own command. Where an image has an
+    /// `ENTRYPOINT`, Cloudflare runs this in its place too, and local Wrangler
+    /// gives it these as arguments.
     pub fn command<T: Into<String>>(mut self, words: impl IntoIterator<Item = T>) -> Self {
         self.arguments = words.into_iter().map(Into::into).collect();
         self
