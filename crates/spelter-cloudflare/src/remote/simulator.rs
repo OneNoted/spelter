@@ -480,6 +480,8 @@ pub struct Account {
     pub containers: Containers,
     /// Something runs the connector of every tunnel.
     pub connected: bool,
+    /// The connector runs, and a private database does not answer it.
+    pub database_down: bool,
     /// Lists of this collection answer 403, code 10000.
     pub hidden: Option<&'static str>,
     next: u64,
@@ -495,8 +497,12 @@ fn done() -> ResponseTemplate {
 }
 
 fn fail(status: u16, code: u64) -> ResponseTemplate {
+    fail_saying(status, code, "simulated")
+}
+
+fn fail_saying(status: u16, code: u64, said: &str) -> ResponseTemplate {
     ResponseTemplate::new(status).set_body_json(
-        json!({"success": false, "errors": [{"code": code, "message": "simulated"}], "messages": [], "result": null}),
+        json!({"success": false, "errors": [{"code": code, "message": said}], "messages": [], "result": null}),
     )
 }
 
@@ -683,7 +689,7 @@ impl Account {
         let reads_answer = self.reads_answer;
         let pending_reads = self.pending_reads;
         let ignores_page = self.ignores_page;
-        let connected = self.connected;
+        let (connected, database_down) = (self.connected, self.database_down);
         if method == "GET" && one.is_empty() && self.hidden == Some(service.path) {
             return Some(fail(403, 10000));
         }
@@ -744,12 +750,18 @@ impl Account {
         if service.public_origin && private.iter().any(|p| host.starts_with(p)) {
             return Some(fail(400, 2009));
         }
-        if service.public_origin && body["origin"]["service_id"].is_string() && !connected {
-            let said = "Failed to connect to the provided database: Server connection attempt failed: destination_unavailable";
-            return Some(ResponseTemplate::new(400).set_body_json(json!({
-                "success": false, "messages": [], "result": null,
-                "errors": [{"code": 2015, "message": said}],
-            })));
+        if service.public_origin && body["origin"]["service_id"].is_string() {
+            let word = match (connected, database_down) {
+                (false, _) => Some("destination_unavailable"),
+                (_, true) => Some("connection_timeout"),
+                _ => None,
+            };
+            if let Some(word) = word {
+                let said = format!(
+                    "Failed to connect to the provided database: Server connection attempt failed: {word}"
+                );
+                return Some(fail_saying(400, 2015, &said));
+            }
         }
         if service.public_origin && host.starts_with("nowhere.") {
             return Some(fail(400, 2008));

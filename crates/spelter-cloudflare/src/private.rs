@@ -352,8 +352,8 @@ impl Plain for Service {
         shaped(body, ports, tls);
     }
 
-    fn refusal(code: u64, _: &str) -> Option<&'static str> {
-        (code == 5101).then_some(TAKEN)
+    fn refusal(code: u64, _: &str) -> Option<String> {
+        (code == 5101).then(|| TAKEN.to_owned())
     }
 }
 
@@ -385,8 +385,8 @@ impl Plain for Postgres {
         shaped(body, ports, true);
     }
 
-    fn refusal(code: u64, _: &str) -> Option<&'static str> {
-        (code == 5101).then_some(TAKEN)
+    fn refusal(code: u64, _: &str) -> Option<String> {
+        (code == 5101).then(|| TAKEN.to_owned())
     }
 }
 
@@ -856,6 +856,14 @@ mod tests {
         let made = services(&account);
         assert_eq!(made.len(), 1);
         account.lock().unwrap().connected = true;
+        account.lock().unwrap().database_down = true;
+        let stopped = app(NOTES).deploy(&options()).await.map(|_| ());
+        let stopped = stopped.unwrap_err().to_string();
+        assert!(
+            stopped.contains("the database does not answer"),
+            "{stopped}"
+        );
+        account.lock().unwrap().database_down = false;
         app(NOTES).deploy(&options()).await.unwrap();
         assert_eq!(services(&account), made);
         assert_eq!(made[0]["app_protocol"], "postgresql");

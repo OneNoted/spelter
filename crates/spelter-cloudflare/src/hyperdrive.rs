@@ -227,8 +227,8 @@ impl crate::remote::plain::Plain for Config {
     }
 
     // https://developers.cloudflare.com/hyperdrive/observability/troubleshooting/
-    fn refusal(code: u64, said: &str) -> Option<&'static str> {
-        Some(match code {
+    fn refusal(code: u64, said: &str) -> Option<String> {
+        let why = match code {
             2008 => "Cloudflare cannot find the database's host in public DNS",
             2009 => {
                 "the database's host is not a public address, and Hyperdrive reaches only public ones"
@@ -238,13 +238,12 @@ impl crate::remote::plain::Plain for Config {
             2012 => "the database does not offer TLS, which Hyperdrive requires",
             2013 => "the database refused the user and password",
             2014 => "the database named in the origin does not exist on that server",
-            2015 if said.contains("destination_unavailable") => {
-                "it cannot reach the database through its tunnel: the database is down, or nothing connects the tunnel to Cloudflare. To connect the tunnel, run `wrangler tunnel run` with its name on a machine in that network. Then deploy again, which goes on from here"
-            }
+            2015 => return Some(unconnected(said)),
             2016 => "the user cannot run Hyperdrive's test query; give it read and write access",
             2017 => "another Hyperdrive configuration on the account has that name",
             _ => return None,
-        })
+        };
+        Some(why.to_owned())
     }
 
     fn read_back(body: &mut serde_json::Map<String, serde_json::Value>) {
@@ -289,6 +288,36 @@ impl crate::remote::plain::Plain for Config {
 
     fn forgotten_locally(attrs: &ConfigAttrs) -> Result<()> {
         crate::local::forget_connection(&attrs.id)
+    }
+}
+
+/// Cloudflare ends its answer with a word for what happened, and gives no list
+/// of them.
+#[cfg(not(spelter_function))]
+fn last_word(said: &str) -> &str {
+    let word = said.rsplit(": ").next().unwrap_or_default().trim();
+    let plain = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_';
+    match word.chars().all(plain) {
+        true => word,
+        false => "",
+    }
+}
+
+#[cfg(not(spelter_function))]
+fn unconnected(said: &str) -> String {
+    let again = "Then deploy again, which goes on from here";
+    match last_word(said) {
+        "destination_unavailable" => format!(
+            "nothing connects the database's tunnel to Cloudflare. Run `wrangler tunnel run` with the tunnel's name on a machine in that network. {again}"
+        ),
+        "connection_timeout" => format!(
+            "the database does not answer at its host and port. Start it, or correct them. {again}"
+        ),
+        "dns_error" => format!(
+            "the tunnel's network does not know the database's host name. Start the database, or correct the host. {again}"
+        ),
+        "" => "Cloudflare could not connect to the database and does not say why".to_owned(),
+        word => format!("Cloudflare could not connect to the database, and says only {word}"),
     }
 }
 
@@ -672,7 +701,17 @@ mod tests {
         for code in [2008, 2009, 2010, 2011, 2012, 2013, 2014, 2016, 2017] {
             assert!(Config::refusal(code, "").is_some(), "{code}");
         }
-        assert!(Config::refusal(2015, "").is_none());
+        let said = |word: &str| {
+            let said = format!(
+                "Failed to connect to the provided database: Server connection attempt failed: {word}"
+            );
+            Config::refusal(2015, &said).unwrap()
+        };
+        assert!(said("destination_unavailable").contains("Run `wrangler tunnel run`"));
+        assert!(said("connection_timeout").starts_with("the database does not answer"));
+        assert!(said("dns_error").starts_with("the tunnel's network does not know"));
+        assert!(said("tls_error").ends_with("and says only tls_error"));
+        assert!(said("for user App with P@ss").ends_with("does not say why"));
     }
 
     #[tokio::test]

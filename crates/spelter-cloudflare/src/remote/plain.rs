@@ -70,7 +70,7 @@ pub(crate) trait Plain: Resource<Props: Serialize> {
     const IN_USE: Option<(u64, &'static str)> = None;
 
     /// In words, for the code and message Cloudflare answers.
-    fn refusal(_: u64, _: &str) -> Option<&'static str> {
+    fn refusal(_: u64, _: &str) -> Option<String> {
         None
     }
 
