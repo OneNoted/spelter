@@ -56,9 +56,12 @@ enum Backend {
     #[cfg(all(feature = "testing", not(spelter_function)))]
     Answering {
         answer: Answering,
-        kept: std::cell::RefCell<std::collections::BTreeMap<String, Code>>,
+        kept: std::cell::RefCell<std::collections::BTreeMap<String, Kept>>,
     },
 }
+
+#[cfg(all(feature = "testing", not(spelter_function)))]
+type Kept = Rc<spelter::futures::lock::Mutex<Option<Code>>>;
 
 #[cfg(all(feature = "testing", not(spelter_function)))]
 type Answering = Box<
@@ -347,12 +350,13 @@ impl Load {
             }
             #[cfg(all(feature = "testing", not(spelter_function)))]
             Backend::Answering { answer, kept } => {
-                let known = kept.borrow().get(id).cloned();
-                let code = match known {
-                    Some(code) => code,
-                    None => code().await?,
-                };
-                kept.borrow_mut().insert(id.to_owned(), code.clone());
+                let kept = kept.borrow_mut().entry(id.to_owned()).or_default().clone();
+                let mut known = kept.lock().await;
+                if known.is_none() {
+                    *known = Some(code().await?);
+                }
+                let code = known.clone().expect("filled above");
+                drop(known);
                 answer(code, request).await
             }
         }
@@ -388,6 +392,18 @@ mod tests {
             let answer = loader.get("one", code, Request::get(path)).await.unwrap();
             assert_eq!(answer.text_body().await.unwrap(), format!("v1 {path}"));
         }
+        let slow = async || {
+            asked.set(asked.get() + 1);
+            tokio::task::yield_now().await;
+            Ok(Code::new("slow"))
+        };
+        let before = asked.get();
+        let (a, b) = tokio::join!(
+            loader.get("slow", slow, Request::get("/a")),
+            loader.get("slow", slow, Request::get("/b")),
+        );
+        assert!(a.is_ok() && b.is_ok());
+        assert_eq!(asked.get(), before + 1);
         let failed = async || Err(spelter::Error::msg("no such plugin"));
         let refused = loader.get("two", failed, Request::get("/")).await;
         assert_eq!(refused.unwrap_err().to_string(), "no such plugin");

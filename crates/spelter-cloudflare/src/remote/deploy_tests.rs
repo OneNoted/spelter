@@ -648,6 +648,32 @@ mod tails {
     }
 
     #[tokio::test]
+    async fn two_consumers_may_share_the_name_of_their_type() {
+        mod audit {
+            spelter::declare! {
+                pub Watch: super::Worker<()> = super::Worker::new("Audit").handler(super::watch);
+            }
+        }
+        let (server, account) = simulator::account().await;
+        let app = app(&server, &MemoryState::new(), || {
+            let api = Worker::new("Api").handler(serve);
+            api.tailed_by::<Watch>().tailed_by::<audit::Watch>().into()
+        });
+        prebuilt(app.deploy(&Options::stage("prod"))).await.unwrap();
+        let account = account.lock().unwrap();
+        let api = (account.scripts.iter()).find(|(name, _)| name.starts_with("web-api-"));
+        let consumers = api.unwrap().1.metadata["tail_consumers"]
+            .as_array()
+            .unwrap();
+        let named = |prefix: &str| {
+            let mut names = consumers.iter().map(|c| c["service"].as_str().unwrap());
+            names.any(|name| name.starts_with(prefix))
+        };
+        assert_eq!(consumers.len(), 2);
+        assert!(named("web-watch-") && named("web-audit-"), "{consumers:?}");
+    }
+
+    #[tokio::test]
     async fn a_consumer_that_takes_no_events_and_a_circle_are_refused() {
         let (server, account) = simulator::account().await;
         type Declared = fn() -> Worker<()>;

@@ -130,9 +130,10 @@ one names nothing.
 * `stack.callers "Api"` lists every Worker that may reach `Api` in any
   form: its HTTP handler, an entrypoint, or a class or workflow it hosts.
 * `stack.watchers "Api"` lists every Worker that may be handed the events of
-  `Api`. A watcher sees the requests, with their headers when it asks for
-  them, and the logs of the Worker it watches, so a secret in a request
-  reaches it, and `stack.readersOfSecret` does not follow that. Code that a
+  `Api`. A watcher sees the logs of the Worker it watches, and the URL and
+  headers of its requests, all of them when it asks, but no body. A secret
+  in one of these reaches it, and `stack.readersOfSecret` does not follow
+  that. Code that a
   Worker with `.loader` runs gets only what the Worker gives it, which the
   report cannot see.
 * `stack.bindsExactly "Gateway" [...]` holds when the Worker may bind those

@@ -490,12 +490,17 @@ pub(crate) fn given(cx: &Scope, _: &str, consumers: &[Consumer]) -> spelter::Res
 
 #[cfg(not(spelter_function))]
 pub(crate) fn given(cx: &Scope, worker: &str, consumers: &[Consumer]) -> spelter::Result<Given> {
-    if let Some(refusal) = circle(cx.info(), consumers, &mut Vec::new()) {
+    if let Some(refusal) = circle(cx.info(), consumers, &mut Vec::new(), &mut Vec::new()) {
         return Err(spelter::Error::invalid(refusal));
     }
     let mut all = Given::default();
-    for consumer in consumers {
-        all = all.join((consumer.grant)(cx, worker)?.nest(consumer.name)?)?;
+    for (index, consumer) in consumers.iter().enumerate() {
+        let before = consumers[..index].iter();
+        let field = match before.filter(|other| other.name == consumer.name).count() {
+            0 => consumer.name.to_owned(),
+            namesakes => format!("{}{}", consumer.name, namesakes + 1),
+        };
+        all = all.join((consumer.grant)(cx, worker)?.nest(&field)?)?;
     }
     Ok(all)
 }
@@ -532,7 +537,12 @@ pub(crate) fn recorded(consumers: Vec<String>) -> Option<Vec<String>> {
 }
 
 #[cfg(not(spelter_function))]
-fn circle(info: &StackInfo, next: &[Consumer], path: &mut Vec<Consumer>) -> Option<String> {
+fn circle(
+    info: &StackInfo,
+    next: &[Consumer],
+    path: &mut Vec<Consumer>,
+    clear: &mut Vec<Consumer>,
+) -> Option<String> {
     for consumer in next {
         if let Some(start) = path.iter().position(|seen| seen.is(consumer)) {
             let round: Vec<&str> = path[start..].iter().map(|worker| worker.name).collect();
@@ -544,12 +554,16 @@ fn circle(info: &StackInfo, next: &[Consumer], path: &mut Vec<Consumer>) -> Opti
                     .join(", which is tailed by ")
             ));
         }
+        if clear.iter().any(|seen| seen.is(consumer)) {
+            continue;
+        }
         path.push(*consumer);
-        let found = circle(info, &(consumer.tailed_by)(info), path);
+        let found = circle(info, &(consumer.tailed_by)(info), path, clear);
         path.pop();
         if found.is_some() {
             return found;
         }
+        clear.push(*consumer);
     }
     None
 }
@@ -611,6 +625,32 @@ mod tests {
         assert_eq!(run.exceptions[0].message, "on purpose");
         let cron = json!({"entrypoint": "default", "event": {"cron": "* * * * *"}});
         assert_eq!(Invocation::read(&cron).entrypoint, None);
+    }
+
+    #[test]
+    fn a_consumer_two_others_share_is_looked_at_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static LOOKED: AtomicUsize = AtomicUsize::new(0);
+        fn worker(path: &'static str, tailed_by: fn(&StackInfo) -> Vec<Consumer>) -> Consumer {
+            Consumer {
+                path,
+                name: path,
+                grant: |_, _| Ok(Given::default()),
+                tailed_by,
+            }
+        }
+        fn last(_: &StackInfo) -> Vec<Consumer> {
+            LOOKED.fetch_add(1, Ordering::SeqCst);
+            Vec::new()
+        }
+        let both = |_: &StackInfo| vec![worker("last", last)];
+        let next = [worker("left", both), worker("right", both)];
+        let info = StackInfo {
+            name: "web".to_owned(),
+            stage: "prod".to_owned(),
+        };
+        assert_eq!(circle(&info, &next, &mut Vec::new(), &mut Vec::new()), None);
+        assert_eq!(LOOKED.load(Ordering::SeqCst), 1);
     }
 
     #[test]
