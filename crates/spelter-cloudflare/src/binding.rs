@@ -36,6 +36,9 @@ pub enum Binding {
         store_id: String,
         secret_name: String,
     },
+    Hyperdrive {
+        id: String,
+    },
     DurableObjectNamespace {
         class_name: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]

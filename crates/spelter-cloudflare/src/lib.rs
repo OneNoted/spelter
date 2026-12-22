@@ -63,6 +63,7 @@ mod binding;
 pub mod cron;
 pub mod d1;
 pub mod durable;
+pub mod hyperdrive;
 pub mod kv;
 pub mod mtls;
 pub mod queues;
@@ -73,6 +74,7 @@ mod refusal;
 #[doc(hidden)]
 pub use refusal::message as binding_error;
 pub mod secrets_store;
+pub mod tunnel;
 pub mod turnstile;
 mod values;
 pub mod vectorize;
@@ -159,6 +161,9 @@ spelter::manages!(
     secrets_store::ManagedSecret,
     turnstile::Widget,
     mtls::Certificate,
+    hyperdrive::Config,
+    tunnel::Tunnel,
+    tunnel::Ingress,
     worker::Domain,
     remote::WorkerScript,
     remote::CustomDomain

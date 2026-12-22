@@ -134,6 +134,22 @@ fn collection(template: &str, path: &str) -> Option<(String, String)> {
     Some((got[..want.len()].join("/"), one))
 }
 
+fn as_hyperdrive_keeps(item: &mut Value) {
+    let caching = &mut item["caching"];
+    caching["max_age"] = caching["max_age"].as_u64().unwrap_or(60).into();
+    caching["stale_while_revalidate"] = caching["stale_while_revalidate"]
+        .as_u64()
+        .unwrap_or(15)
+        .into();
+    let defaults = caching["max_age"] == 60 && caching["stale_while_revalidate"] == 15;
+    if caching["disabled"] == true || defaults {
+        *caching = json!({"disabled": caching["disabled"] == true});
+    }
+    if item["origin_connection_limit"].is_null() {
+        item["origin_connection_limit"] = json!(60);
+    }
+}
+
 fn sort(service: &Service, item: &mut Value, written: &Value) {
     for field in service
         .sorted
@@ -155,8 +171,17 @@ struct Service {
     gone: (u16, u64),
     /// A read of what is not there.
     missing: (u16, u64),
-    /// Names are unique, a second refused with 400 and this code.
-    unique: Option<u64>,
+    /// Names are unique, a second refused with this status and code.
+    unique: Option<(u16, u64)>,
+    /// IDs are UUIDs.
+    uuid: bool,
+    /// A delete sets this field, and the object is still read.
+    soft: Option<&'static str>,
+    /// The collection path is one object, this field of which is put whole.
+    document: Option<&'static str>,
+    /// A write whose `origin.host` is not a public address is refused with
+    /// 400, code 2008.
+    public_origin: bool,
     put: bool,
     patch: bool,
     /// Creates take and give an array of one.
@@ -183,12 +208,91 @@ struct Service {
 
 const SERVICES: &[Service] = &[
     Service {
+        path: "hyperdrive/configs",
+        id: "id",
+        created: 200,
+        gone: (404, 2006),
+        missing: (404, 2006),
+        unique: Some((400, 2017)),
+        uuid: false,
+        soft: None,
+        document: None,
+        public_origin: true,
+        put: false,
+        patch: true,
+        many: false,
+        ready: None,
+        deleted: 200,
+        made: &[],
+        write_only: &["origin.password"],
+        defaults: &[],
+        holds_secrets: false,
+        one_per_account: false,
+        emptied: &[],
+        sorted: &[],
+        orphaned: (404, 2006),
+    },
+    Service {
+        path: "cfd_tunnel",
+        id: "id",
+        created: 200,
+        gone: (404, 1003),
+        missing: (404, 1003),
+        unique: Some((409, 1013)),
+        uuid: true,
+        soft: Some("deleted_at"),
+        document: None,
+        public_origin: false,
+        put: false,
+        patch: true,
+        many: false,
+        ready: None,
+        deleted: 200,
+        made: &[],
+        write_only: &[],
+        defaults: &[],
+        holds_secrets: false,
+        one_per_account: false,
+        emptied: &[],
+        sorted: &[],
+        orphaned: (404, 1003),
+    },
+    Service {
+        path: "cfd_tunnel/{tunnel_id}/configurations",
+        id: "tunnel_id",
+        created: 200,
+        gone: (404, 1003),
+        missing: (404, 1003),
+        unique: None,
+        uuid: false,
+        soft: None,
+        document: Some("config"),
+        public_origin: false,
+        put: true,
+        patch: false,
+        many: false,
+        ready: None,
+        deleted: 200,
+        made: &[],
+        write_only: &[],
+        defaults: &[],
+        holds_secrets: false,
+        one_per_account: false,
+        emptied: &[],
+        sorted: &[],
+        orphaned: (404, 1003),
+    },
+    Service {
         path: "secrets_store/stores",
         id: "id",
         created: 200,
         gone: (404, 1001),
         missing: (404, 1001),
         unique: None,
+        uuid: false,
+        soft: None,
+        document: None,
+        public_origin: false,
         put: false,
         patch: false,
         many: false,
@@ -209,7 +313,11 @@ const SERVICES: &[Service] = &[
         created: 200,
         gone: (404, 1001),
         missing: (404, 1001),
-        unique: Some(1003),
+        unique: Some((400, 1003)),
+        uuid: false,
+        soft: None,
+        document: None,
+        public_origin: false,
         put: false,
         patch: true,
         many: true,
@@ -231,6 +339,10 @@ const SERVICES: &[Service] = &[
         gone: (404, 10407),
         missing: (404, 10407),
         unique: None,
+        uuid: false,
+        soft: None,
+        document: None,
+        public_origin: false,
         put: true,
         patch: false,
         many: false,
@@ -251,7 +363,11 @@ const SERVICES: &[Service] = &[
         created: 201,
         gone: (400, 1407),
         missing: (400, 1472),
-        unique: Some(1481),
+        unique: Some((400, 1481)),
+        uuid: false,
+        soft: None,
+        document: None,
+        public_origin: false,
         put: false,
         patch: false,
         many: false,
@@ -504,7 +620,14 @@ impl Account {
             let (status, code) = service.orphaned;
             return Some(fail(status, code));
         }
-        let id = (method == "POST").then(|| self.id(32));
+        let id = (method == "POST").then(|| match service.uuid {
+            true => {
+                let n = self.id(12);
+                format!("c0ffee00-0000-4000-8000-{n}")
+            }
+            false => self.id(32),
+        });
+        let now = (method == "DELETE" && service.soft.is_some()).then(|| self.now());
         let lose = method == "POST" && std::mem::take(&mut self.lose_next_create);
         let deletion = (method == "DELETE")
             .then(|| self.next_delete.take())
@@ -523,7 +646,13 @@ impl Account {
                 .chain(if listed { service.made } else { &[] })
                 .chain(&["settling"]);
             for field in hidden {
-                item.as_object_mut().map(|fields| fields.remove(*field));
+                let (outer, inner) = field.split_once('.').unwrap_or(("", field));
+                let held = if outer.is_empty() {
+                    &mut item
+                } else {
+                    &mut item[outer]
+                };
+                held.as_object_mut().map(|fields| fields.remove(inner));
             }
             item
         };
@@ -536,6 +665,43 @@ impl Account {
         if let (Some((status, code)), "GET", false) = (reads_answer, method, one.is_empty()) {
             return Some(fail(status, code));
         }
+        if let Some(field) = service.document {
+            let parent = parents
+                .first()
+                .map(|(_, id)| id.clone())
+                .unwrap_or_default();
+            if items.is_empty() {
+                items.push(json!({"version": 0, field: null}));
+            }
+            let held = &mut items[0];
+            if method == "PUT" {
+                let document = body[field].clone();
+                let rules = document["ingress"].as_array().into_iter().flatten();
+                if rules.filter(|rule| rule.get("hostname").is_none()).count() > 1 {
+                    return Some(fail(400, 1000));
+                }
+                held[field] = document;
+                held["version"] = json!(held["version"].as_u64().unwrap_or_default() + 1);
+            }
+            let mut answer = held.clone();
+            answer[service.id] = parent;
+            answer["source"] = json!("cloudflare");
+            return Some(ok(answer));
+        }
+        let live = |item: &Value| service.soft.is_none_or(|field| item[field].is_null());
+        let host = body["origin"]["host"]
+            .as_str()
+            .unwrap_or("public.example.com");
+        let private = ["localhost", "127.", "10.", "192.168."];
+        if service.public_origin && private.iter().any(|p| host.starts_with(p)) {
+            return Some(fail(400, 2009));
+        }
+        if service.public_origin && host.starts_with("nowhere.") {
+            return Some(fail(400, 2008));
+        }
+        if service.public_origin && body["origin"]["password"] == "wrong" {
+            return Some(fail(400, 2013));
+        }
         Some(match (method, one.as_str(), at) {
             ("GET", "", _) => {
                 let number = |key, default| {
@@ -547,7 +713,9 @@ impl Account {
                 let page = if ignores_page { 1 } else { page };
                 let per_page = cap.map_or(asked, |cap| asked.min(cap));
                 let search = query(req, "search").unwrap_or_default();
+                let only_live = query(req, "is_deleted").as_deref() == Some("false");
                 let found: Vec<&Value> = (items.iter())
+                    .filter(|item| !only_live || live(item))
                     .filter(|item| {
                         item["name"]
                             .as_str()
@@ -565,15 +733,18 @@ impl Account {
             }
             ("POST", "", _) if service.one_per_account && !items.is_empty() => fail(400, 1003),
             ("POST", "", _)
-                if let Some(code) = service.unique
-                    && items.iter().any(|item| {
+                if let Some((status, code)) = service.unique
+                    && items.iter().filter(|item| live(item)).any(|item| {
                         item["name"] == if service.many { &body[0] } else { body }["name"]
                     }) =>
             {
-                fail(400, code)
+                fail(status, code)
             }
             ("POST", "", _) => {
                 let mut item = if service.many { &body[0] } else { body }.clone();
+                if let Some(field) = service.soft {
+                    item[field] = Value::Null;
+                }
                 if let Some(field) = service.ready {
                     item[field] = json!("pending");
                     item["settling"] = json!(pending_reads);
@@ -585,6 +756,9 @@ impl Account {
                 }
                 let written = item.clone();
                 sort(service, &mut item, &written);
+                if service.public_origin {
+                    as_hyperdrive_keeps(&mut item);
+                }
                 for (field, value) in service.defaults {
                     if item.get(*field).is_none_or(Value::is_null) {
                         item[*field] = json!(value);
@@ -638,15 +812,36 @@ impl Account {
                 }
                 ok(shown(item.clone(), false))
             }
+            ("PATCH", _, Some(_)) if service.path == "cfd_tunnel" && body["name"].is_null() => {
+                fail(404, 1002)
+            }
             ("PATCH", _, Some(at)) if service.patch => {
                 let item = &mut items[at];
                 for (field, value) in body.as_object().into_iter().flatten() {
-                    item[field] = match service.emptied.contains(&field.as_str()) && value == "" {
-                        true => Value::Null,
-                        false => value.clone(),
+                    if service.path == "cfd_tunnel" && field == "config_src"
+                        || field == "origin_connection_limit" && value.is_null()
+                    {
+                        continue;
+                    }
+                    item[field] = match (
+                        service.emptied.contains(&field.as_str()) && value == "",
+                        value,
+                    ) {
+                        (true, _) => Value::Null,
+                        (false, Value::Object(fields))
+                            if field == "origin" && item[field].is_object() =>
+                        {
+                            let mut merged = item[field].clone();
+                            merged.as_object_mut().unwrap().extend(fields.clone());
+                            merged
+                        }
+                        (false, value) => value.clone(),
                     };
                 }
                 sort(service, item, body);
+                if service.public_origin {
+                    as_hyperdrive_keeps(item);
+                }
                 if let Some(field) = service.ready {
                     item[field] = json!("pending");
                     item["settling"] = json!(pending_reads);
@@ -654,6 +849,12 @@ impl Account {
                 ok(shown(item.clone(), false))
             }
             ("DELETE", _, Some(_)) if holding => fail(409, 1005),
+            ("DELETE", _, Some(at)) if let Some(field) = service.soft => {
+                if items[at][field].is_null() {
+                    items[at][field] = json!(now.clone());
+                }
+                ok(items[at].clone())
+            }
             ("DELETE", _, Some(at)) => match deletion {
                 Some(Deletion::Refused) => fail(400, 1000),
                 Some(Deletion::Accepted(lingering)) => {
@@ -1389,6 +1590,13 @@ impl Account {
                 Some(_) => done(),
                 None => fail(404, 100116),
             },
+            ("GET", ["cfd_tunnel", tunnel, "token"]) => {
+                let tunnels = self.plain.get("cfd_tunnel").into_iter().flatten();
+                match tunnels.into_iter().find(|t| t["id"] == *tunnel) {
+                    Some(_) => ok(json!(format!("tunnel-token-{tunnel}"))),
+                    None => fail(404, 1003),
+                }
+            }
             ("GET", ["ai-search", "namespaces", "default", "instances"]) => {
                 let items = self.search_instances.iter().map(|id| json!({"id": id})).collect();
                 page(req, items, 20, (1, 100)).unwrap_or_else(refused)

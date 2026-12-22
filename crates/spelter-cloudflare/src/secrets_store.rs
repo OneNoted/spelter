@@ -150,6 +150,7 @@ impl crate::remote::plain::Plain for ManagedSecret {
     const WRITE_ONLY: &'static [&'static str] = &["value"];
     const SETS: &'static [&'static str] = &["scopes"];
     const PARENT_GONE: Option<(u16, u64)> = Some((404, 1001));
+    const LOOSE: &'static [&'static str] = &["comment"];
 
     fn absent() -> serde_json::Map<String, serde_json::Value> {
         serde_json::Map::from_iter([

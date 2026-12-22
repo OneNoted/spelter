@@ -330,11 +330,41 @@ which value goes in which column, as Cloudflare needs.
 - Local Wrangler drops every write. `Write::recording()` keeps them for a
   native test, and `written()` returns them in order.
 
+## Databases through Hyperdrive
+
+A `hyperdrive::Config` names a Postgres database by its origin and a
+password, which is a secret input: never in a plan or state, and never
+returned by Cloudflare. Cloudflare connects to the database when a
+configuration is made or changed, so the origin must be reachable from the
+internet then; when it cannot, or the database refuses the user and
+password, Spelter says which, from [Cloudflare's error codes](https://developers.cloudflare.com/hyperdrive/observability/troubleshooting/).
+Hyperdrive accepts a database whose certificate comes from its provider's
+own authority, as Amazon RDS's does, without being told about it. A
+changed password, host, caching or name is sent in place.
+
+A Worker reaches the database through a `hyperdrive::Postgres<H>` field,
+with the crate's `postgres` feature. `connect()` returns a
+`tokio_postgres::Client` over TLS whose connection runs beside the
+handler; a database that declines TLS is refused. When the connection
+ends, the next query fails with "connection closed", and why is in the
+Worker's log.
+
+In local development a Worker connects to the declared origin directly,
+without TLS, so a local stage declares its own database. Local Wrangler
+reads the connection only from the directory it serves from, so Spelter
+writes every Hyperdrive binding of the stage into each of its Workers'
+`.env`, which only its owner can read, as it can the directory Spelter
+keeps the connections in. Two Workers that use one binding name for
+different configurations are refused, and so is a host that is not a host
+name or address. A `.env` holding lines Spelter did not write is left as
+it is, and Spelter says it is in the way.
+
 ## Account configuration
 
 Some of what an account keeps is configuration with no binding:
-`secrets_store::Store`, `secrets_store::ManagedSecret`, `turnstile::Widget`
-and `mtls::Certificate`. Each is a typed resource like the others.
+`secrets_store::Store`, `secrets_store::ManagedSecret`, `turnstile::Widget`,
+`mtls::Certificate`, `hyperdrive::Config`, `tunnel::Tunnel` and
+`tunnel::Ingress`. Each is a typed resource like the others.
 
 - Spelter knows an object by the ID Cloudflare gave it, read directly.
   After a deploy that lost Cloudflare's reply it knows one by the name it
@@ -347,8 +377,12 @@ and `mtls::Certificate`. Each is a typed resource like the others.
   fixed by hand the old object is deleted before the new one is made, and
   the plan says so.
 - A plan that repairs drift says which fields Cloudflare holds differently
-  and what the deploy sets. A field the program leaves out is set to what
-  Cloudflare gives it when left out.
+  and what the deploy sets, and every difference counts, down to a space;
+  only a certificate's PEM and a secret's comment are compared without
+  their surrounding whitespace. A field the program stops declaring is set
+  to what Cloudflare gives it when left out, or cleared; where Cloudflare
+  can do neither, as with a Hyperdrive connection limit, the plan refuses
+  and asks for a value. A field it never declared is Cloudflare's to choose.
 - An account has one Secrets Store, shared by every stack and stage.
   Look it up by name with `cx.lookup`; one stack may declare and own it.
   Looking one up by another name is refused at plan, and declaring one
@@ -370,6 +404,17 @@ and `mtls::Certificate`. Each is a typed resource like the others.
   forgets nothing. To let the stage move on, declare the object with
   `.retain()` and deploy: Spelter forgets it without deleting it.
 - Local development keeps a stand-in record, with an ID made locally.
+- A tunnel's token is read from Cloudflare and kept as private state,
+  never in a plan; it is a secret output for whatever runs `cloudflared`.
+  A deleted tunnel, which Cloudflare still reads with `deleted_at` set,
+  counts as gone. Its `Ingress` is put whole, ends with a rule for any
+  request no other matches, and when removed is put back to that rule
+  alone. Routes someone else put on a tunnel are taken only with
+  `--adopt`. A tunnel that reads its routes from a file beside
+  `cloudflared` is not adopted: Cloudflare cannot change where they are
+  kept. A published hostname also needs a CNAME to the tunnel in a zone on
+  the same account, which Spelter does not declare. In local development a
+  tunnel is a stand-in whose token `cloudflared` cannot run with.
 - A Turnstile widget's secret is kept as private state, never in a plan.
   Drift on it is repaired with `deploy --force`. In local development the
   widget is Cloudflare's [test widget that always passes](https://developers.cloudflare.com/turnstile/troubleshooting/testing/).

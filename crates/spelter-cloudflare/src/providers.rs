@@ -440,6 +440,9 @@ plain_provider!(
     crate::turnstile::PublicWidgetAttrs
 );
 plain_provider!(crate::mtls::Certificate, crate::mtls::CertificateAttrs);
+plain_provider!(crate::tunnel::Tunnel, crate::tunnel::PublicTunnelAttrs);
+plain_provider!(crate::hyperdrive::Config, crate::hyperdrive::ConfigAttrs);
+plain_provider!(crate::tunnel::Ingress, crate::tunnel::IngressAttrs);
 plain_provider!(
     crate::secrets_store::ManagedSecret,
     crate::secrets_store::ManagedSecretAttrs

@@ -611,6 +611,23 @@ async fn worker_logs_are_explicit_and_limited_to_the_confirmed_version() {
     assert!(cloud.lock().unwrap().writes.is_empty());
 }
 
+#[test]
+#[ignore = "compares a binding with Wrangler. Use scripts/check edge"]
+fn a_hyperdrive_binding_matches_wrangler_dry_run() {
+    let reference = tempfile::tempdir().unwrap();
+    let path = reference.path();
+    fs::write(path.join("index.js"), "export default {};").unwrap();
+    let id = "0123456789abcdef0123456789abcdef";
+    let config = json!({
+        "name": "demo", "main": "index.js", "compatibility_date": "2026-10-01",
+        "hyperdrive": [{"binding": "DB", "id": id}],
+    });
+    let expected = dry_run(path, &config, &[]);
+    let mut ours = serde_json::to_value(Binding::Hyperdrive { id: id.into() }).unwrap();
+    ours["name"] = json!("DB");
+    assert_eq!(expected["bindings"], json!([ours]));
+}
+
 #[tokio::test]
 #[ignore = "compares a multipart upload with Wrangler. Use scripts/check edge"]
 async fn ai_upload_matches_wrangler_dry_run() {

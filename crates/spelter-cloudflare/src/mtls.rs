@@ -61,6 +61,7 @@ impl crate::remote::plain::Plain for Certificate {
     const LONGEST: usize = 128;
     const WRITE_ONLY: &'static [&'static str] = &["private_key"];
     const MISSING: Option<(u16, u64)> = Some((400, 1472));
+    const LOOSE: &'static [&'static str] = &["certificates"];
 
     fn absent() -> serde_json::Map<String, serde_json::Value> {
         serde_json::Map::from_iter([("ca".to_owned(), false.into())])

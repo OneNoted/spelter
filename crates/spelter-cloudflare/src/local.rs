@@ -142,11 +142,11 @@ fn kept_secret_in(root: &Path, store: &str, name: &str) -> Result<PathBuf> {
             )));
         }
     }
-    Ok(std::path::absolute(root)?
+    let kept = std::path::absolute(root)?
         .join("local")
-        .join("secrets-store")
-        .join(store)
-        .join(name))
+        .join("secrets-store");
+    owner_only(&kept)?;
+    Ok(kept.join(store).join(name))
 }
 
 pub(crate) fn keep_secret(store: &str, name: &str, value: &str) -> Result<()> {
@@ -160,6 +160,119 @@ pub(crate) fn keep_secret(store: &str, name: &str, value: &str) -> Result<()> {
 
 pub(crate) fn forget_secret(store: &str, name: &str) -> Result<()> {
     remove(&kept_secret_in(&root(), store, name)?)
+}
+
+fn connection_in(root: &Path, id: &str) -> Result<PathBuf> {
+    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err(Error::invalid(format!(
+            "{id:?} cannot name a Hyperdrive configuration in local development"
+        )));
+    }
+    let kept = std::path::absolute(root)?
+        .join("local")
+        .join("hyperdrive-connections");
+    owner_only(&kept)?;
+    Ok(kept.join(id))
+}
+
+pub(crate) fn keep_connection(id: &str, connection: &str) -> Result<()> {
+    write_private(&connection_in(&root(), id)?, connection.as_bytes())?;
+    connect_workers(&root())
+}
+
+pub(crate) fn forget_connection(id: &str) -> Result<()> {
+    remove(&connection_in(&root(), id)?)?;
+    connect_workers(&root())
+}
+
+// Local Wrangler takes a Hyperdrive connection string from the environment, which it loads from the .env file where it runs.
+// https://developers.cloudflare.com/hyperdrive/configuration/local-development/
+fn connect_workers(root: &Path) -> Result<()> {
+    let workers = std::path::absolute(root)?.join("workers");
+    let dirs: Vec<PathBuf> = match fs::read_dir(&workers) {
+        Ok(entries) => entries
+            .filter_map(|e| Some(e.ok()?.path()))
+            .filter(|p| p.is_dir())
+            .collect(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    let mut stages: BTreeMap<String, Vec<(PathBuf, Value)>> = BTreeMap::new();
+    for dir in dirs {
+        let Some(bytes) = read_if_present(&dir.join("wrangler.json"))? else {
+            continue;
+        };
+        let config: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+        let stage = config["vars"]["SPELTER_STAGE"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        stages.entry(stage).or_default().push((dir, config));
+    }
+    for workers in stages.values() {
+        connect_stage(root, workers)?;
+    }
+    Ok(())
+}
+
+const CONNECTION: &str = "CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_";
+
+fn connect_stage(root: &Path, workers: &[(PathBuf, Value)]) -> Result<()> {
+    let mut bound: BTreeMap<String, (String, String)> = BTreeMap::new();
+    for (_, config) in workers {
+        let worker = config["name"].as_str().unwrap_or_default().to_owned();
+        for binding in config["hyperdrive"].as_array().into_iter().flatten() {
+            let name = binding["binding"].as_str().unwrap_or_default().to_owned();
+            let id = binding["id"].as_str().unwrap_or_default().to_owned();
+            match bound.get(&name) {
+                Some((other, by)) if *other != id => {
+                    return Err(Error::invalid(format!(
+                        "local Wrangler gives every Worker of a dev session one database per binding name, and the Workers {by} and {worker} bind {name} to different Hyperdrive configurations; give one of them another name"
+                    )));
+                }
+                _ => drop(bound.insert(name, (id, worker.clone()))),
+            }
+        }
+    }
+    let mut env = String::new();
+    for (name, (id, _)) in &bound {
+        if let Some(connection) = read_if_present(&connection_in(root, id)?)? {
+            let connection = String::from_utf8_lossy(&connection);
+            env.push_str(&format!("{CONNECTION}{name}={connection}\n"));
+        }
+    }
+    for (dir, _) in workers {
+        let path = dir.join(".env");
+        let theirs = read_if_present(&path)?.filter(|held| !spelters_env(held));
+        match (theirs, env.is_empty()) {
+            (Some(_), true) => {}
+            (Some(_), false) => {
+                return Err(Error::invalid(format!(
+                    "{} holds lines Spelter did not write, and local Wrangler would read them for every Worker of the dev session; move them elsewhere so Spelter can write the Hyperdrive connections there",
+                    path.display()
+                )));
+            }
+            (None, true) => remove(&path)?,
+            (None, false) => write_private(&path, env.as_bytes())?,
+        }
+    }
+    Ok(())
+}
+
+fn spelters_env(held: &[u8]) -> bool {
+    String::from_utf8_lossy(held)
+        .lines()
+        .all(|line| line.is_empty() || line.starts_with(CONNECTION))
+}
+
+fn owner_only(dir: &Path) -> Result<()> {
+    fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
 }
 
 pub(crate) fn kept_secret(root: &Path, store: &str, name: &str) -> Result<Option<Vec<u8>>> {
@@ -474,6 +587,18 @@ impl LocalWorker {
                         json!({"binding": name, "store_id": store_id, "secret_name": secret_name}),
                     );
                 }
+                Binding::Hyperdrive { id } => {
+                    if read_if_present(&connection_in(&root(), id)?)?.is_none() {
+                        return Err(Error::invalid(format!(
+                            "local development has no database for the Hyperdrive binding {name}; declare its configuration in this stack"
+                        )));
+                    }
+                    listed(
+                        &mut optional,
+                        "hyperdrive",
+                        json!({"binding": name, "id": id}),
+                    );
+                }
             }
         }
         let consumers: Vec<Value> = deliveries
@@ -595,7 +720,8 @@ impl LocalWorker {
             Some(secrets) => write_private(&dev_vars(&self.config), &secrets.bytes())?,
             None => remove(&dev_vars(&self.config))?,
         }
-        write_atomic(&self.config, &self.bytes)
+        write_atomic(&self.config, &self.bytes)?;
+        connect_workers(&root())
     }
 
     pub(crate) fn on_disk(name: &str) -> Result<Option<OnDisk>> {
@@ -623,7 +749,12 @@ impl LocalWorker {
         remove(&config.with_file_name("entry.js"))?;
         remove(&dev_vars_temp(&config))?;
         remove(&dev_vars(&config))?;
-        remove(&config)
+        let env = config.with_file_name(".env");
+        if read_if_present(&env)?.is_some_and(|held| spelters_env(&held)) {
+            remove(&env)?;
+        }
+        remove(&config)?;
+        connect_workers(&root())
     }
 }
 

@@ -319,8 +319,14 @@ def edge():
     run("cargo", "test", "--locked", "-p", "spelter-cloudflare", "--lib",
         "dev::tests::a_worker_reads_its_managed_secret_under_local_wrangler",
         "--", "--ignored", "--exact")
+    run("cargo", "test", "--locked", "-p", "spelter-cloudflare", "--lib",
+        "remote::tests::a_hyperdrive_binding_matches_wrangler_dry_run", "--", "--ignored", "--exact")
     run("cargo", "clippy", "--locked", "-p", "spelter-cloudflare", "--lib",
         "-p", "edge-notes", "--bin", "edge-notes", "-p", "triage", "--bin", "triage",
+        "--target", "wasm32-unknown-unknown", "--", "-D", "warnings",
+        env=dict(os.environ, RUSTFLAGS="--cfg spelter_function",
+                 CARGO_TARGET_DIR=str(ROOT / "target/spelter/worker-lint")))
+    run("cargo", "clippy", "--locked", "-p", "spelter-cloudflare", "--lib", "--features", "postgres",
         "--target", "wasm32-unknown-unknown", "--", "-D", "warnings",
         env=dict(os.environ, RUSTFLAGS="--cfg spelter_function",
                  CARGO_TARGET_DIR=str(ROOT / "target/spelter/worker-lint")))
