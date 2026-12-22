@@ -341,18 +341,21 @@ pub(crate) async fn create<R: Plain>(
         Value::Object(body)
     };
     let request = api.request(Method::POST, &at.path).json(&body);
-    let record = match api.send_or_refused(request, MAXIMUM_EXCEEDED).await? {
-        Ok(record) => record,
-        Err(errors) => {
-            let all = records::<R>(api, &at).await?;
-            return Err(match all.first().filter(|_| R::ONE_PER_ACCOUNT) {
-                Some(other) => one_per_account::<R>(other),
-                None => Error::conflict(format!(
-                    "Cloudflare refused {name}: {}",
-                    Value::from(errors)
-                )),
-            });
+    let record = if R::ONE_PER_ACCOUNT {
+        match api.send_or_refused(request, MAXIMUM_EXCEEDED).await? {
+            Ok(record) => record,
+            Err(errors) => {
+                return Err(match records::<R>(api, &at).await?.first() {
+                    Some(other) => one_per_account::<R>(other),
+                    None => Error::conflict(format!(
+                        "Cloudflare refused {name}: {}",
+                        Value::from(errors)
+                    )),
+                });
+            }
         }
+    } else {
+        api.send(request).await?
     };
     read(settled::<R>(api, &at, single(record)).await?, &at.account)
 }
