@@ -120,8 +120,8 @@ async fn several_workers_a_schedule_and_a_domain_below_the_apex() {
 mod every_binding {
     use super::*;
     use crate::{
-        ai, analytics, assets, d1, kv, queues, r2, ratelimit, secrets_store, vectorize, version,
-        workflows,
+        ai, analytics, assets, d1, kv, mtls, queues, r2, ratelimit, secrets_store, vectorize,
+        version, workflows,
     };
 
     pub struct Refund;
@@ -194,6 +194,7 @@ mod every_binding {
         pub Docs: vectorize::Index = vectorize::Index::new("Docs", 2u32, vectorize::Metric::Cosine);
         pub Help: ai::SearchInstance = ai::SearchInstance::new("Help", "help-center");
         pub Key: secrets_store::Secret = secrets_store::Secret::new("Key", "b".repeat(32), "stripe-key");
+        pub Origin: mtls::Certificate = mtls::Certificate::new("Origin", "PEM");
         pub Backend: Worker<()> = Worker::new("Backend").handler(serve).runs::<Refund>().answers::<Ledger>();
     }
 
@@ -217,6 +218,7 @@ mod every_binding {
         site: assets::Files,
         refunds: workflows::Workflows<Refund, workflows::On<Backend>>,
         ledger: worker::Calls<Ledger, worker::On<Backend>>,
+        origin: mtls::Client<Origin>,
     }
 
     async fn front(_: &Everything, _: Request) -> spelter::Result<Response> {
@@ -291,10 +293,11 @@ mod every_binding {
             let files = account.buckets.keys().next().unwrap().clone();
             let (orders, _) = account.databases.iter().next().unwrap();
             let docs = account.indexes.keys().next().unwrap().clone();
+            let origin = account.plain["mtls_certificates"][0]["id"].clone();
             (
                 front.clone(),
                 script.uploaded(),
-                json!({"backend": backend, "notes": notes, "jobs": jobs, "files": files, "orders": orders, "docs": docs}),
+                json!({"backend": backend, "notes": notes, "jobs": jobs, "files": files, "orders": orders, "docs": docs, "origin": origin}),
             )
         };
 
@@ -321,6 +324,7 @@ mod every_binding {
                 "script_name": values["backend"],
             }],
             "secrets_store_secrets": [{"binding": "KEY", "store_id": "b".repeat(32), "secret_name": "stripe-key"}],
+            "mtls_certificates": [{"binding": "ORIGIN", "certificate_id": values["origin"]}],
             "ai": {"binding": "AI"},
             "ai_search": [{"binding": "HELP", "instance_name": "help-center"}],
             "vectorize": [{"binding": "DOCS", "index_name": values["docs"]}],
@@ -530,6 +534,95 @@ mod compatibility_flags {
             .await
             .unwrap();
         assert!(uploaded().is_null());
+    }
+}
+
+mod mtls_client {
+    use super::*;
+    use crate::mtls::{Certificate, Client};
+
+    static PEM: std::sync::Mutex<&'static str> = std::sync::Mutex::new("PEM-1");
+
+    spelter::declare! {
+        pub Origin: Certificate = Certificate::new("Origin", *PEM.lock().unwrap());
+    }
+
+    #[allow(dead_code)]
+    #[derive(spelter::Bindings)]
+    pub struct CallerDeps {
+        origin: Client<Origin>,
+    }
+
+    async fn caller(_: &CallerDeps, _: Request) -> spelter::Result<Response> {
+        Ok(Response::ok(""))
+    }
+
+    #[tokio::test]
+    async fn a_changed_certificate_moves_the_binding_in_the_same_deploy() {
+        use spelter::Bindings;
+        let (server, account) = simulator::account().await;
+        let dir = module();
+        let evidence = crate::build::evidence(&<CallerDeps as Bindings<Worker>>::CONTRACT);
+        fs::write(dir.path().join("index_bg.wasm"), evidence).unwrap();
+        let prebuilt = Artifact::from_path(dir.path()).unwrap();
+        let state = MemoryState::new();
+        let app = || {
+            Stack::new("web")
+                .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+                .state(state.clone())
+                .program(|cx| {
+                    cx.add(Worker::new("Caller").handler(caller));
+                    async { Ok(()) }
+                })
+        };
+        let options = Options::stage("prod");
+        let bound = || {
+            let account = account.lock().unwrap();
+            let script = account.scripts.values().next().unwrap();
+            let mut bindings = script.metadata["bindings"].as_array().unwrap().iter();
+            bindings.find(|b| b["name"] == "ORIGIN").unwrap().clone()
+        };
+        let certificates = || {
+            let account = account.lock().unwrap();
+            let all = account.plain["mtls_certificates"].iter();
+            all.map(|c| c["id"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        let plan = crate::build::PREBUILT
+            .scope(prebuilt.clone(), app().plan(&options))
+            .await;
+        let plan = plan.unwrap().to_string();
+        assert!(plan.contains("\n    + may present Origin\n"), "{plan}");
+        crate::build::PREBUILT
+            .scope(prebuilt.clone(), app().deploy(&options))
+            .await
+            .unwrap();
+        let first = certificates();
+        assert_eq!(
+            bound(),
+            serde_json::json!({"name": "ORIGIN", "type": "mtls_certificate", "certificate_id": first[0]})
+        );
+        *PEM.lock().unwrap() = "PEM-2";
+        let plan = crate::build::PREBUILT
+            .scope(prebuilt.clone(), app().plan(&options))
+            .await;
+        let plan = plan.unwrap();
+        assert_eq!(plan.change("Origin").unwrap().action, Action::Replace);
+        let before = account.lock().unwrap().writes.len();
+        crate::build::PREBUILT
+            .scope(prebuilt.clone(), app().deploy(&options))
+            .await
+            .unwrap();
+        let now = certificates();
+        assert!(now.len() == 1 && now[0] != first[0], "{now:?}");
+        assert_eq!(bound()["certificate_id"], serde_json::json!(now[0]));
+        let writes = account.lock().unwrap().writes[before..].to_vec();
+        let at = |prefix: &str| writes.iter().position(|w| w.starts_with(prefix)).unwrap();
+        assert!(
+            at("POST mtls_certificates") < at("PUT workers/scripts/")
+                && at("PUT workers/scripts/") < at("DELETE mtls_certificates"),
+            "{writes:?}"
+        );
     }
 }
 

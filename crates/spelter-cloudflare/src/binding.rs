@@ -29,6 +29,9 @@ pub enum Binding {
     Queue {
         queue_name: String,
     },
+    MtlsCertificate {
+        certificate_id: String,
+    },
     Service {
         service: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]

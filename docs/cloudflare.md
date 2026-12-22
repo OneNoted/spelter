@@ -409,7 +409,7 @@ it is, and Spelter says it is in the way.
 
 ## Account configuration
 
-Some of what an account keeps is configuration with no binding:
+Some of what an account keeps is configuration:
 `secrets_store::Store`, `secrets_store::ManagedSecret`, `turnstile::Widget`,
 `mtls::Certificate`, `hyperdrive::Config`, `tunnel::Tunnel` and
 `tunnel::Ingress`. Each is a typed resource like the others.
@@ -443,6 +443,12 @@ Some of what an account keeps is configuration with no binding:
   state, and never returned by Cloudflare. A changed or removed key alone
   is refused, since Cloudflare cannot change a certificate in place; change
   the certificate with it.
+- A Worker presents a certificate through an `mtls::Client<Origin>` field,
+  bound as `ORIGIN`, whose `fetch` sends a request with a full URL. A
+  changed certificate is replaced under a new ID, and the same deploy moves
+  the binding to it. Local Wrangler cannot present a certificate, so
+  `cargo spelter dev` names each such binding, and a request through one
+  fails there and says why.
 - A delete Cloudflare refuses counts as done only when a read of the
   object then finds it gone: a 404, or what that kind answers instead, such
   as 400 with code 1472 for an mTLS certificate. After a delete it accepts,
