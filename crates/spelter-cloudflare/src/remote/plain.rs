@@ -15,7 +15,7 @@ pub(crate) trait Plain: Resource<Props: Serialize> {
     const PUT: bool = false;
     const ONE_ONLY: &'static [&'static str] = &[];
     const WRITE_ONLY: &'static [&'static str] = &[];
-    const INSIDE: Option<(&'static str, &'static str)> = None;
+    const INSIDE: Option<(&'static str, &'static str, &'static str)> = None;
     const MISSING: Option<(u16, u64)> = None;
 
     fn absent() -> Map<String, Value> {
@@ -33,8 +33,42 @@ fn json(value: &impl Serialize) -> Value {
     serde_json::to_value(value).unwrap_or_default()
 }
 
-fn path<R: Plain>(account: &str) -> String {
-    format!("/accounts/{account}/{}", R::PATH)
+fn holes<R: Plain>() -> impl Iterator<Item = &'static str> {
+    holes_in(R::PATH)
+}
+
+fn holes_in(path: &str) -> impl Iterator<Item = &str> {
+    path.split('/')
+        .filter_map(|part| part.strip_prefix('{')?.strip_suffix('}'))
+}
+
+fn fill(path: &str, fields: &Value) -> std::result::Result<String, String> {
+    let mut filled = path.to_owned();
+    for hole in holes_in(path) {
+        let value = fields[hole].as_str().filter(|value| !value.is_empty());
+        filled = filled.replace(&format!("{{{hole}}}"), value.ok_or(hole)?);
+    }
+    Ok(filled)
+}
+
+pub(crate) struct Place {
+    account: String,
+    path: String,
+}
+
+impl Place {
+    fn one(&self, id: &str) -> String {
+        format!("{}/{id}", self.path)
+    }
+}
+
+fn place<R: Plain>(account: &str, fields: &Value) -> Result<Place> {
+    let path = fill(R::PATH, fields)
+        .map_err(|hole| Error::invalid(format!("{} has no {hole} to find it under", R::TYPE)))?;
+    Ok(Place {
+        account: account.to_owned(),
+        path: format!("/accounts/{account}/{path}"),
+    })
 }
 
 fn named<R: Plain>(props: &R::Props) -> Option<String> {
@@ -59,7 +93,13 @@ pub(crate) fn id<R: Plain>(found: &PublicAttrs<R>) -> String {
 }
 
 pub(crate) fn address<R: Plain>(identity: Identity<'_>, props: &R::Props) -> String {
-    name::<R>(identity, props)
+    let fields = json(props);
+    let parents = holes::<R>().map(|hole| fields[hole].as_str().unwrap_or_default().to_owned());
+    let name = name::<R>(identity, props);
+    parents
+        .chain(std::iter::once(name))
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 fn deletes_first<R: Plain>(request: &Planning<'_, R>) -> bool {
@@ -104,8 +144,8 @@ fn shown(value: &Value) -> String {
     }
 }
 
-async fn read_one<R: Plain>(api: &Api, account: &str, id: &str) -> Result<Option<Value>> {
-    let read = api.found(&one::<R>(account, id), R::MISSING).await;
+async fn read_one<R: Plain>(api: &Api, at: &Place, id: &str) -> Result<Option<Value>> {
+    let read = api.found(&at.one(id), R::MISSING).await;
     read.map_err(|error| match error.kind() {
         spelter::ErrorKind::NotReady => error,
         _ => Error::conflict(format!(
@@ -115,12 +155,8 @@ async fn read_one<R: Plain>(api: &Api, account: &str, id: &str) -> Result<Option
     })
 }
 
-fn one<R: Plain>(account: &str, id: &str) -> String {
-    format!("{}/{id}", path::<R>(account))
-}
-
-async fn records<R: Plain>(api: &Api, account: &str) -> Result<Vec<Value>> {
-    listed(api, &path::<R>(account), R::ID).await
+async fn records<R: Plain>(api: &Api, at: &Place) -> Result<Vec<Value>> {
+    listed(api, &at.path, R::ID).await
 }
 
 async fn listed(api: &Api, path: &str, id: &str) -> Result<Vec<Value>> {
@@ -157,15 +193,17 @@ pub(crate) async fn find<R: Plain>(
     api: &Api,
     account: &str,
     name: &str,
+    props: &R::Props,
     hint: Option<&PublicAttrs<R>>,
 ) -> Result<Option<PublicAttrs<R>>> {
+    let at = place::<R>(account, &json(props))?;
     let recorded = hint.map(|hint| json(hint)[R::ID].clone());
     if let Some(id) = recorded.as_ref().and_then(Value::as_str)
-        && let Some(found) = read_one::<R>(api, account, id).await?
+        && let Some(found) = read_one::<R>(api, &at, id).await?
     {
         return Ok(Some(read(found, account)?));
     }
-    let all = records::<R>(api, account).await?;
+    let all = records::<R>(api, &at).await?;
     let named: Vec<&Value> = all.iter().filter(|r| r["name"] == name).collect();
     match named.as_slice() {
         [] => Ok(None),
@@ -181,21 +219,23 @@ pub(crate) async fn find<R: Plain>(
 fn desired<R: Plain>(name: &str, props: &R::Props) -> Map<String, Value> {
     let mut body = R::absent();
     if let Value::Object(fields) = json(props) {
-        body.extend(fields.into_iter().filter(|(_, value)| !value.is_null()));
+        let hole = |field: &str| holes::<R>().any(|hole| hole == field);
+        body.extend(
+            fields
+                .into_iter()
+                .filter(|(field, value)| !value.is_null() && !hole(field)),
+        );
     }
     body.insert("name".into(), json!(name));
     body
 }
 
-async fn complete<R: Plain>(api: &Api, account: &str, record: Value) -> Result<Value> {
+async fn complete<R: Plain>(api: &Api, at: &Place, record: Value) -> Result<Value> {
     if R::ONE_ONLY.iter().all(|field| record.get(*field).is_some()) {
         return Ok(record);
     }
-    api.get(&one::<R>(
-        account,
-        record[R::ID].as_str().unwrap_or_default(),
-    ))
-    .await
+    api.get(&at.one(record[R::ID].as_str().unwrap_or_default()))
+        .await
 }
 
 pub(crate) async fn create<R: Plain>(
@@ -204,13 +244,13 @@ pub(crate) async fn create<R: Plain>(
     name: &str,
     request: &Apply<'_, R>,
 ) -> Result<R::Attrs> {
+    let at = place::<R>(account, &json(request.props))?;
     let mut body = desired::<R>(name, request.props);
     body.extend(R::secret_body(request.secrets));
-    let path = path::<R>(account);
     let record: Value = api
-        .send(api.request(Method::POST, &path).json(&body))
+        .send(api.request(Method::POST, &at.path).json(&body))
         .await?;
-    read(complete::<R>(api, account, record).await?, account)
+    read(complete::<R>(api, &at, record).await?, &at.account)
 }
 
 pub(crate) async fn update<R: Plain>(
@@ -220,6 +260,7 @@ pub(crate) async fn update<R: Plain>(
     request: &Apply<'_, R>,
     found: PublicAttrs<R>,
 ) -> Result<R::Attrs> {
+    let at = place::<R>(account, &json(request.props))?;
     let current = json(&found);
     let mut wanted = desired::<R>(name, request.props);
     let differs: Vec<String> = (wanted.iter())
@@ -247,7 +288,7 @@ pub(crate) async fn update<R: Plain>(
         .chain(unread.iter().map(|f| f.to_string()))
         .collect();
     if differs.is_empty() {
-        return read(complete::<R>(api, account, current).await?, account);
+        return read(complete::<R>(api, &at, current).await?, account);
     }
     if !R::PUT || removed {
         return Err(Error::conflict(format!(
@@ -258,24 +299,28 @@ pub(crate) async fn update<R: Plain>(
     }
     wanted.retain(|field, _| !R::immutable_props().contains(&field.as_str()));
     wanted.extend(sent);
-    let one = one::<R>(account, current[R::ID].as_str().unwrap_or_default());
+    let one = at.one(current[R::ID].as_str().unwrap_or_default());
     let record: Value = api
         .send(api.request(Method::PUT, &one).json(&wanted))
         .await?;
-    read(complete::<R>(api, account, record).await?, account)
+    read(complete::<R>(api, &at, record).await?, account)
 }
 
-pub(crate) async fn delete<R: Plain>(api: &Api, account: &str, id: &str) -> Result<()> {
-    let one = one::<R>(account, id);
-    match api.delete(&one).await {
+pub(crate) async fn delete<R: Plain>(
+    api: &Api,
+    account: &str,
+    found: &PublicAttrs<R>,
+) -> Result<()> {
+    let (at, id) = (place::<R>(account, &json(found))?, id::<R>(found));
+    match api.delete(&at.one(&id)).await {
         Ok(()) => {}
-        Err(refused) if read_one::<R>(api, account, id).await?.is_some() => return Err(refused),
+        Err(refused) if read_one::<R>(api, &at, &id).await?.is_some() => return Err(refused),
         Err(_) => return Ok(()),
     }
     const READS: u32 = 20;
     let pause = std::time::Duration::from_millis(if cfg!(test) { 1 } else { 500 });
     for _ in 0..READS {
-        if read_one::<R>(api, account, id).await?.is_none() {
+        if read_one::<R>(api, &at, &id).await?.is_none() {
             return Ok(());
         }
         tokio::time::sleep(pause).await;
@@ -292,15 +337,15 @@ pub(crate) async fn contents<R: Plain>(
     found: &PublicAttrs<R>,
 ) -> Result<spelter::Contents> {
     let mut contents = spelter::Contents::default();
-    let Some((below, noun)) = R::INSIDE else {
+    let Some((below, noun, kind)) = R::INSIDE else {
         return Ok(contents);
     };
-    let id = id::<R>(found);
-    for item in listed(api, &format!("{}/{below}", one::<R>(account, &id)), "id").await? {
+    let (at, id) = (place::<R>(account, &json(found))?, id::<R>(found));
+    for item in listed(api, &format!("{}/{below}", at.one(&id)), "id").await? {
         let name = item["name"].as_str().unwrap_or_default();
         contents.waits.push(spelter::Inside {
             kind: Some(noun.to_owned()),
-            ..spelter::Inside::at(format!("{account}/{}/{id}/{below}/{name}", R::KIND))
+            ..spelter::Inside::at(format!("{account}/{kind}/{id}/{name}"))
         });
     }
     Ok(contents)
@@ -347,7 +392,8 @@ pub(crate) async fn drifted<R: Plain>(
     if (R::immutable_props().iter()).any(|prop| changes.prop(prop)) {
         return Ok(Vec::new());
     }
-    let Some(found) = read_one::<R>(api, account, &id::<R>(prior.attrs)).await? else {
+    let at = place::<R>(account, &json(prior.props))?;
+    let Some(found) = read_one::<R>(api, &at, &id::<R>(prior.attrs)).await? else {
         return Ok(Vec::new());
     };
     let notes = desired::<R>(name, props)
@@ -371,4 +417,28 @@ pub(crate) fn local<R: Plain>(identity: Identity<'_>, props: &R::Props) -> Resul
     record[R::ID] = json!(crate::local::id(&name));
     R::local(&mut record);
     Ok(serde_json::from_value(record)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    #[test]
+    fn a_path_takes_its_parents_id_from_the_props() {
+        let path = "secrets_store/stores/{store_id}/secrets";
+        let filled = super::fill(path, &json!({"store_id": "abc", "name": "KEY"}));
+        assert_eq!(filled.as_deref(), Ok("secrets_store/stores/abc/secrets"));
+        assert_eq!(
+            super::fill(path, &json!({"name": "KEY"})),
+            Err("store_id".to_owned())
+        );
+        assert_eq!(
+            super::fill(path, &json!({"store_id": ""})),
+            Err("store_id".to_owned())
+        );
+        assert_eq!(
+            super::fill("challenges/widgets", &json!({})).as_deref(),
+            Ok("challenges/widgets")
+        );
+    }
 }

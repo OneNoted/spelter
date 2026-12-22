@@ -80,7 +80,7 @@ pub(super) async fn lifecycle<K, D>(
         .lock()
         .unwrap()
         .plain
-        .entry(K::PATH)
+        .entry(K::PATH.to_owned())
         .or_default()
         .push(theirs);
     let refused = app(by_hand).plan(&options).await.unwrap_err().to_string();
@@ -365,7 +365,10 @@ async fn removing_a_key_cloudflare_never_shows_is_refused() {
 
 fn stores(account: &Shared, count: usize) {
     let mut account = account.lock().unwrap();
-    let stores = account.plain.entry("secrets_store/stores").or_default();
+    let stores = account
+        .plain
+        .entry("secrets_store/stores".to_owned())
+        .or_default();
     stores
         .extend((0..count).map(
             |n| serde_json::json!({"id": format!("other-{n}"), "name": format!("other-{n}")}),
@@ -462,8 +465,11 @@ async fn a_delete_cloudflare_accepts_is_waited_for_before_the_replacement() {
 
     account.lock().unwrap().next_delete = Some(Deletion::Accepted(1000));
     let cloud = Cloudflare::mock(server.uri()).account(ACCOUNT);
-    let id = now[0]["id"].as_str().unwrap();
-    let waited = super::plain::delete::<Certificate>(cloud.api().await.unwrap(), ACCOUNT, id).await;
+    let mut found = now[0].clone();
+    found["account_id"] = ACCOUNT.into();
+    let found: crate::mtls::CertificateAttrs = serde_json::from_value(found).unwrap();
+    let waited =
+        super::plain::delete::<Certificate>(cloud.api().await.unwrap(), ACCOUNT, &found).await;
     let error = waited.unwrap_err();
     assert_eq!(error.kind(), spelter::ErrorKind::NotReady);
     assert!(
@@ -586,12 +592,12 @@ async fn adopting_an_object_whose_fixed_fields_differ_is_refused() {
     let (server, account) = simulator::account().await;
     {
         let mut account = account.lock().unwrap();
-        account.plain.insert("challenges/widgets", vec![serde_json::json!({
+        account.plain.insert("challenges/widgets".to_owned(), vec![serde_json::json!({
             "sitekey": "theirs", "name": "signup", "domains": ["app.example.com"], "mode": "managed",
             "region": "china", "clearance_level": "no_clearance", "secret": "theirs"
         })]);
         account.plain.insert(
-            "mtls_certificates",
+            "mtls_certificates".to_owned(),
             vec![serde_json::json!({
                 "id": "theirs", "name": "origin", "certificates": "OLD-PEM\n", "ca": false
             })],

@@ -96,6 +96,7 @@ pub(crate) trait Remote: Resource {
         api: &Api,
         account: &str,
         name: &str,
+        props: &Self::Props,
         hint: Option<&PublicAttrs<Self>>,
     ) -> impl Future<Output = Result<Option<PublicAttrs<Self>>>> + Send;
 
@@ -235,7 +236,7 @@ impl Cloudflare {
         same_account(request.attrs.and_then(Accounted::account), &account)?;
         let api = self.api().await?;
         let name = R::name(request.identity, request.props);
-        let Some(found) = R::find(api, &account, &name, request.attrs).await? else {
+        let Some(found) = R::find(api, &account, &name, request.props, request.attrs).await? else {
             return Ok(None);
         };
         let evidence = Self::evidence::<R>(
@@ -258,7 +259,7 @@ impl Cloudflare {
         same_account(request.attrs.and_then(Accounted::account), &account)?;
         let api = self.api().await?;
         let name = R::name(request.identity, request.props);
-        match R::find(api, &account, &name, request.attrs).await? {
+        match R::find(api, &account, &name, request.props, request.attrs).await? {
             None if request.prior.is_some() || request.adopting => Err(Error::not_found(format!(
                 "{name} no longer exists. Plan again to create it"
             ))),
@@ -298,7 +299,7 @@ impl Cloudflare {
         let account = self.account_id()?;
         let api = self.api().await?;
         let name = R::name(request.identity, request.props);
-        match R::find(api, &account, &name, request.attrs).await? {
+        match R::find(api, &account, &name, request.props, request.attrs).await? {
             Some(found) => R::contents(api, &account, &found).await,
             None => Ok(spelter::Contents::default()),
         }
@@ -312,7 +313,7 @@ impl Cloudflare {
         same_account(request.attrs.and_then(Accounted::account), &account)?;
         let api = self.api().await?;
         let name = R::name(request.identity, request.props);
-        let Some(found) = R::find(api, &account, &name, request.attrs).await? else {
+        let Some(found) = R::find(api, &account, &name, request.props, request.attrs).await? else {
             return Ok(());
         };
         let fresh = Self::evidence::<R>(
@@ -421,6 +422,7 @@ impl Remote for Namespace {
         api: &Api,
         account: &str,
         name: &str,
+        _: &Self::Props,
         hint: Option<&NamespaceAttrs>,
     ) -> Result<Option<NamespaceAttrs>> {
         let path = format!("/accounts/{account}/storage/kv/namespaces");
@@ -554,6 +556,7 @@ impl<T: 'static> Remote for Queue<T> {
         api: &Api,
         account: &str,
         name: &str,
+        _: &Self::Props,
         _: Option<&QueueAttrs>,
     ) -> Result<Option<QueueAttrs>> {
         let all: Vec<QueueRecord> = pages(
@@ -683,6 +686,7 @@ impl Remote for Bucket {
         api: &Api,
         account: &str,
         name: &str,
+        _: &Self::Props,
         _: Option<&BucketAttrs>,
     ) -> Result<Option<BucketAttrs>> {
         let path = format!("/accounts/{account}/r2/buckets");
@@ -819,6 +823,7 @@ impl Remote for Database {
         api: &Api,
         account: &str,
         name: &str,
+        _: &Self::Props,
         _: Option<&DatabaseAttrs>,
     ) -> Result<Option<DatabaseAttrs>> {
         let all: Vec<D1Record> = pages(
@@ -962,6 +967,7 @@ impl Remote for Index {
         api: &Api,
         account: &str,
         name: &str,
+        _: &Self::Props,
         _: Option<&IndexAttrs>,
     ) -> Result<Option<IndexAttrs>> {
         let all: Vec<IndexRecord> = api
@@ -1205,6 +1211,7 @@ impl Remote for Domain {
         api: &Api,
         account: &str,
         name: &str,
+        _: &Self::Props,
         _: Option<&DomainAttrs>,
     ) -> Result<Option<DomainAttrs>> {
         let request = api

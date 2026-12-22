@@ -328,9 +328,10 @@ macro_rules! plain_provider {
                 api: &crate::remote::Api,
                 account: &str,
                 name: &str,
+                props: &Self::Props,
                 hint: Option<&$attrs>,
             ) -> Result<Option<$attrs>> {
-                crate::remote::plain::find::<Self>(api, account, name, hint).await
+                crate::remote::plain::find::<Self>(api, account, name, props, hint).await
             }
 
             async fn create(
@@ -361,8 +362,7 @@ macro_rules! plain_provider {
             }
 
             async fn delete(api: &crate::remote::Api, account: &str, found: &$attrs) -> Result<()> {
-                let id = crate::remote::plain::id::<Self>(found);
-                crate::remote::plain::delete::<Self>(api, account, &id).await
+                crate::remote::plain::delete::<Self>(api, account, found).await
             }
 
             fn unsettled(request: &Planning<'_, Self>, forecast: Forecast<Self>) -> Forecast<Self> {

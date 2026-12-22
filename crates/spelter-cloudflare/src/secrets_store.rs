@@ -72,7 +72,8 @@ impl crate::remote::plain::Plain for Store {
     const PATH: &'static str = "secrets_store/stores";
     const ID: &'static str = "id";
     const LONGEST: usize = 64;
-    const INSIDE: Option<(&'static str, &'static str)> = Some(("secrets", "Secrets Store secret"));
+    const INSIDE: Option<(&'static str, &'static str, &'static str)> =
+        Some(("secrets", "Secrets Store secret", "secrets-store-secrets"));
 }
 
 /// Never its value.

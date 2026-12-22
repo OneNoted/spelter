@@ -120,6 +120,20 @@ impl Script {
     }
 }
 
+fn collection(template: &str, path: &str) -> Option<(String, String)> {
+    let (want, got): (Vec<&str>, Vec<&str>) =
+        (template.split('/').collect(), path.split('/').collect());
+    let fits = want
+        .iter()
+        .zip(&got)
+        .all(|(want, got)| want.starts_with('{') || want == got);
+    if !fits || !(want.len()..=want.len() + 1).contains(&got.len()) {
+        return None;
+    }
+    let one = got.get(want.len()).copied().unwrap_or_default().to_owned();
+    Some((got[..want.len()].join("/"), one))
+}
+
 /// How a Cloudflare collection answers, as seen on the live service.
 struct Service {
     path: &'static str,
@@ -219,7 +233,7 @@ pub struct Account {
     /// Another owner takes the Worker while its assets upload.
     pub taken_during_asset_upload: bool,
     /// Objects of the kinds described by `plain::Plain`, by collection.
-    pub plain: BTreeMap<&'static str, Vec<Value>>,
+    pub plain: BTreeMap<String, Vec<Value>>,
     /// Make the next plain object and lose the reply.
     pub lose_next_create: bool,
     /// Answer the next plain delete with a refusal, the object kept, or
@@ -386,14 +400,10 @@ impl Account {
         req: &Request,
         body: &Value,
     ) -> Option<ResponseTemplate> {
-        let service = SERVICES.iter().find(|service| {
-            (path.strip_prefix(service.path)).is_some_and(|rest| {
-                rest.is_empty() || rest.strip_prefix('/').is_some_and(|id| !id.contains('/'))
-            })
+        let (service, collection, one) = SERVICES.iter().find_map(|service| {
+            let (collection, one) = collection(service.path, path)?;
+            Some((service, collection, one))
         })?;
-        let one = path[service.path.len()..]
-            .trim_start_matches('/')
-            .to_owned();
         let id = (method == "POST").then(|| self.id(32));
         let lose = method == "POST" && std::mem::take(&mut self.lose_next_create);
         let deletion = (method == "DELETE")
@@ -414,7 +424,7 @@ impl Account {
             }
             item
         };
-        let items = self.plain.entry(service.path).or_default();
+        let items = self.plain.entry(collection).or_default();
         let at = items
             .iter()
             .position(|item| item[service.id] == one.as_str());
@@ -1233,4 +1243,26 @@ pub async fn account() -> (MockServer, Arc<Mutex<Account>>) {
         .mount(&server)
         .await;
     (server, account)
+}
+
+#[test]
+fn a_path_fits_a_template_with_a_parent_and_names_the_object() {
+    let secrets = "secrets_store/stores/{store_id}/secrets";
+    let fits = |template, path| collection(template, path);
+    assert_eq!(
+        fits(secrets, "secrets_store/stores/s1/secrets"),
+        Some(("secrets_store/stores/s1/secrets".into(), String::new()))
+    );
+    assert_eq!(
+        fits(secrets, "secrets_store/stores/s1/secrets/k1"),
+        Some(("secrets_store/stores/s1/secrets".into(), "k1".into()))
+    );
+    assert_eq!(
+        fits("secrets_store/stores", "secrets_store/stores/s1/secrets"),
+        None
+    );
+    assert_eq!(
+        fits("secrets_store/stores", "secrets_store/stores/s1"),
+        Some(("secrets_store/stores".into(), "s1".into()))
+    );
 }
