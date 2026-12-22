@@ -7,10 +7,12 @@ use super::simulator::{self, ACCOUNT, Account, Deletion};
 
 type Shared = std::sync::Arc<std::sync::Mutex<Account>>;
 
-/// Under a parent with the ID `s1`.
+const STORE: &str = "5ec0e75000000000000000000000000a";
+
+/// Under the parent [`STORE`].
 fn collection<K: Plain>() -> String {
     let parents: serde_json::Map<String, Value> = super::plain::holes_in(K::PATH)
-        .map(|hole| (hole.to_owned(), "s1".into()))
+        .map(|hole| (hole.to_owned(), STORE.into()))
         .collect();
     super::plain::fill(K::PATH, &parents.into()).unwrap()
 }
@@ -854,9 +856,9 @@ async fn a_managed_secret() {
     lifecycle::<ManagedSecret, ManagedSecret>(
         "Key",
         [
-            || ManagedSecret::new("Key", "s1", Canary),
-            || ManagedSecret::new("Key", "s1", Canary).name("KEY_RENAMED"),
-            || ManagedSecret::new("Key", "s1", Canary).name("KEY"),
+            || ManagedSecret::new("Key", STORE, Canary),
+            || ManagedSecret::new("Key", STORE, Canary).name("KEY_RENAMED"),
+            || ManagedSecret::new("Key", STORE, Canary).name("KEY"),
         ],
         "KEY",
         None,
@@ -877,9 +879,9 @@ async fn a_managed_secrets_new_value_is_sent_alone_and_waited_on() {
             .state(state.clone())
             .program(move |cx| async move {
                 let secret = if canary {
-                    ManagedSecret::new("Key", "s1", Canary)
+                    ManagedSecret::new("Key", STORE, Canary)
                 } else {
-                    ManagedSecret::new("Key", "s1", OtherKey)
+                    ManagedSecret::new("Key", STORE, OtherKey)
                 };
                 cx.add(secret.comment(comment));
                 Ok(())
@@ -897,7 +899,7 @@ async fn a_managed_secrets_new_value_is_sent_alone_and_waited_on() {
         )
     );
     let path = format!(
-        "secrets_store/stores/s1/secrets/{}",
+        "secrets_store/stores/{STORE}/secrets/{}",
         made[0]["id"].as_str().unwrap()
     );
     let writes = account.lock().unwrap().writes.len();
@@ -945,13 +947,13 @@ async fn a_managed_secret_whose_name_is_taken_in_its_store_is_found_not_made_twi
     use crate::secrets_store::ManagedSecret;
     use spelter::testing::Canary;
     let (server, account) = simulator::account().await;
-    account.lock().unwrap().keep_secret("s1", "KEY");
+    account.lock().unwrap().keep_secret(STORE, "KEY");
     let app = Stack::new("web")
         .state_key(spelter::Secret::new([7; 32]))
         .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
         .state(MemoryState::new())
         .program(|cx| async move {
-            cx.add(ManagedSecret::new("Key", "s1", Canary).name("KEY"));
+            cx.add(ManagedSecret::new("Key", STORE, Canary).name("KEY"));
             Ok(())
         });
     let refused = app
@@ -1165,4 +1167,38 @@ async fn a_store_and_its_secret_removed_together_go_secret_first() {
     assert!(done[0].starts_with(&format!("DELETE secrets_store/stores/{store}/secrets/")));
     assert_eq!(done[1], format!("DELETE secrets_store/stores/{store}"));
     assert!(objects::<Store>(&account).is_empty());
+}
+
+#[tokio::test]
+async fn a_parent_id_that_is_not_one_is_refused_before_any_request() {
+    use crate::secrets_store::ManagedSecret;
+    use spelter::testing::Canary;
+    let (server, account) = simulator::account().await;
+    let app = Stack::new("web")
+        .state_key(spelter::Secret::new([7; 32]))
+        .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+        .state(MemoryState::new())
+        .program(|cx| async move {
+            cx.add(ManagedSecret::new(
+                "Key",
+                "../../challenges/widgets",
+                Canary,
+            ));
+            Ok(())
+        });
+    let refused = app
+        .plan(&Options::stage("prod"))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refused.contains("store_id \"../../challenges/widgets\" is not a Cloudflare ID"),
+        "{refused}"
+    );
+    let account = account.lock().unwrap();
+    assert!(
+        account.reads.is_empty() && account.writes.is_empty(),
+        "{:?}",
+        account.reads
+    );
 }

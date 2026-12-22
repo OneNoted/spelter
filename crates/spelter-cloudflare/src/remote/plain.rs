@@ -73,6 +73,16 @@ impl Place {
 }
 
 fn place<R: Plain>(account: &str, fields: &Value) -> Result<Place> {
+    for hole in holes::<R>() {
+        if let Some(value) = fields[hole].as_str()
+            && super::validate_id(value).is_err()
+        {
+            return Err(Error::invalid(format!(
+                "{} {hole} {value:?} is not a Cloudflare ID: expected 32 hexadecimal digits",
+                R::TYPE
+            )));
+        }
+    }
     let path = fill(R::PATH, fields)
         .map_err(|hole| Error::invalid(format!("{} has no {hole} to find it under", R::TYPE)))?;
     Ok(Place {
