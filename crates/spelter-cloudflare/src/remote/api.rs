@@ -14,17 +14,23 @@ use super::sign_in::{SignedIn, Signer};
 
 const BASE: &str = "https://api.cloudflare.com/client/v4";
 
+#[cfg(test)]
+type SignIn = Arc<dyn Fn() -> Result<SignedIn> + Send + Sync>;
+
 /// Cloudflare's REST API, or local Wrangler. It signs in with the API token in
 /// `CLOUDFLARE_API_TOKEN`, else with the Wrangler login. Credentials stay on
 /// the provider, never in props or state.
 #[derive(Clone, Default)]
 pub struct Cloudflare {
-    api: Arc<OnceCell<Api>>,
+    api: Arc<std::sync::OnceLock<Api>>,
+    signing: Arc<Mutex<()>>,
     found: Arc<std::sync::OnceLock<String>>,
     token_env: Option<String>,
     local: bool,
     account: Option<String>,
     pub(super) publication: Option<Arc<std::sync::OnceLock<super::Permit>>>,
+    #[cfg(test)]
+    stand_in: Option<(String, SignIn)>,
 }
 
 impl Cloudflare {
@@ -61,10 +67,7 @@ impl Cloudflare {
         if let Some(id) = self.found.get() {
             return Ok(id.clone());
         }
-        if self.api.get().is_none() {
-            let _ = self.api.set(Api::signed(BASE.to_owned(), self.sign_in()?)?);
-        }
-        let api = (self.api.get()).ok_or_else(|| Error::msg("no Cloudflare client"))?;
+        let api = self.client()?;
         let signed = SignedIn {
             token: api.token.clone(),
             by: api.by.clone(),
@@ -116,6 +119,10 @@ impl Cloudflare {
     }
 
     fn sign_in(&self) -> Result<SignedIn> {
+        #[cfg(test)]
+        if let Some((_, stand_in)) = &self.stand_in {
+            return stand_in();
+        }
         if cfg!(test) {
             return Err(Error::invalid("a unit test never signs in to Cloudflare"));
         }
@@ -150,27 +157,44 @@ impl Cloudflare {
     }
 
     pub(super) async fn api(&self) -> Result<&Api> {
-        self.api
-            .get_or_try_init(|| async {
-                let cloud = self.clone();
-                let signed = tokio::task::spawn_blocking(move || cloud.sign_in()).await??;
-                Api::signed(BASE.to_owned(), signed)
-            })
-            .await
+        if self.api.get().is_none() {
+            let cloud = self.clone();
+            tokio::task::spawn_blocking(move || cloud.client().map(drop)).await??;
+        }
+        self.client()
+    }
+
+    fn client(&self) -> Result<&Api> {
+        if let Some(api) = self.api.get() {
+            return Ok(api);
+        }
+        let _one = self.signing.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(api) = self.api.get() {
+            return Ok(api);
+        }
+        #[cfg(test)]
+        let base = (self.stand_in.as_ref()).map_or(BASE, |(base, _)| base.as_str());
+        #[cfg(not(test))]
+        let base = BASE;
+        let api = Api::signed(base.to_owned(), self.sign_in()?)?;
+        Ok(self.api.get_or_init(|| api))
     }
 
     #[cfg(any(test, feature = "testing"))]
     #[doc(hidden)]
     pub fn mock(base: String) -> Self {
         Self {
-            api: Arc::new(OnceCell::new_with(Some(
+            api: Arc::new(std::sync::OnceLock::from(
                 Api::new(base, "test-credential".to_owned()).unwrap(),
-            ))),
+            )),
+            signing: Arc::default(),
             found: Arc::default(),
             token_env: None,
             local: false,
             account: None,
             publication: None,
+            #[cfg(test)]
+            stand_in: None,
         }
     }
 }
@@ -555,7 +579,9 @@ fn signed(base: String, by: Signer) -> Cloudflare {
         by,
     };
     Cloudflare {
-        api: Arc::new(OnceCell::new_with(Some(Api::signed(base, signed).unwrap()))),
+        api: Arc::new(std::sync::OnceLock::from(
+            Api::signed(base, signed).unwrap(),
+        )),
         ..Cloudflare::default()
     }
 }
@@ -679,4 +705,52 @@ async fn status_says_how_spelter_signed_in_and_which_account_and_refuses_what_wo
             "the Wrangler login does not reach the Cloudflare account {b}. Set CLOUDFLARE_ACCOUNT_ID to an account it reaches, or set CLOUDFLARE_API_TOKEN to an API token for this one"
         )
     );
+}
+
+#[cfg(test)]
+fn signing(
+    base: String,
+    sign_in: impl Fn() -> Result<SignedIn> + Send + Sync + 'static,
+) -> Cloudflare {
+    Cloudflare {
+        stand_in: Some((base, Arc::new(sign_in))),
+        ..Cloudflare::default()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_sign_in_serves_every_caller_of_a_client() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use wiremock::matchers::path;
+    let a = "a".repeat(32);
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(path("/accounts"))
+        .respond_with(listing(&[(&a, "Alpha")], 1))
+        .mount(&server)
+        .await;
+    let runs = Arc::new(AtomicUsize::new(0));
+    let counted = runs.clone();
+    let cloud = signing(server.uri(), move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(500));
+        let token = "t".to_owned();
+        Ok(SignedIn {
+            token,
+            by: Signer::Wrangler,
+        })
+    });
+    let signing_in = {
+        let cloud = cloud.clone();
+        tokio::spawn(async move { cloud.api().await.map(drop) })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let chosen = {
+        let cloud = cloud.clone();
+        tokio::task::spawn_blocking(move || cloud.account_from(None))
+            .await
+            .unwrap()
+    };
+    signing_in.await.unwrap().unwrap();
+    assert_eq!(chosen.unwrap(), a);
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
 }
