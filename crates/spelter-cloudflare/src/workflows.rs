@@ -699,9 +699,9 @@ fn write<T: Serialize + ?Sized>(
     what: impl FnOnce() -> String,
     value: &T,
 ) -> spelter::Result<String> {
-    let written = match crate::calls::finite::finite(value) {
-        true => serde_json::to_string(value).map_err(|error| error.to_string()),
-        false => Err("it holds a number that is not finite, which JSON cannot carry".to_owned()),
+    let written = match crate::calls::finite::unwritable(value) {
+        None => serde_json::to_string(value).map_err(|error| error.to_string()),
+        Some(why) => Err(format!("it holds {why}")),
     };
     written.map_err(|why| spelter::Error::invalid(format!("{}: {why}", what())))
 }
@@ -1087,6 +1087,20 @@ mod tests {
         assert_eq!(
             missing.to_string(),
             "the workflow Checkout has no instance order-3"
+        );
+    }
+
+    #[test]
+    fn a_value_json_would_read_back_as_another_is_refused_where_it_is_written() {
+        let collapsed = write(|| "the value".to_owned(), &Some(None::<u64>)).unwrap_err();
+        assert_eq!(
+            collapsed.to_string(),
+            "the value: it holds Some of a value JSON writes as null, such as Some(None), which reads back as None"
+        );
+        let float = 0.985_690_694_632_869_5;
+        assert_eq!(
+            read::<f64>(&write(String::new, &float).unwrap()).unwrap(),
+            float
         );
     }
 

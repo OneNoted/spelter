@@ -166,7 +166,10 @@ method, its arguments and its answer where the call is made.
 - A call is an `async fn` that takes `&self`, then what the class is given,
   then its arguments, and answers a `Result`. Arguments and answer travel
   as JSON over [Workers RPC](https://developers.cloudflare.com/workers/runtime-apis/rpc/),
-  so they are owned types that serde writes and reads, at most 32 MiB.
+  so they are owned types that serde writes and reads, at most 32 MiB. A
+  float arrives as it was sent, and a value JSON would read back as another,
+  a number that is not finite or `Some(None)`, is refused where it is
+  written.
 - A panic in a call, or in a class's `fetch` or `alarm`, reaches the caller
   as an error that names the class and the event and says the Worker's code
   panicked. Every event then running in that Worker ends the same way, since
@@ -264,7 +267,7 @@ saves a proposed note once someone with its token approves it.
 
 - Params, events, step values and output travel as JSON text, the same in
   a native test, and one that JSON cannot carry, such as a number that is
-  not finite, is refused where it is written. Params or an event given
+  not finite or `Some(None)`, is refused where it is written. Params or an event given
   outside Spelter, from the dashboard or Wrangler, are read from their
   JSON, in which JavaScript has put keys that look like integers first, in
   ascending order.

@@ -106,7 +106,7 @@ fn kind_name(kind: spelter::ErrorKind) -> &'static str {
 pub enum Outcome {
     Answered(String),
     Failed(spelter::Error),
-    NotFinite,
+    Unwritable(&'static str),
     Unknown,
     Unread(String),
 }
@@ -117,10 +117,12 @@ pub fn arguments<T: DeserializeOwned>(arguments: &str) -> std::result::Result<T,
 
 pub fn answer<T: Serialize>(answer: spelter::Result<T>) -> Outcome {
     match answer {
-        Ok(answer) if !finite::finite(&answer) => Outcome::NotFinite,
-        Ok(answer) => match serde_json::to_string(&answer) {
-            Ok(answer) => Outcome::Answered(answer),
-            Err(error) => Outcome::Failed(error.into()),
+        Ok(answer) => match finite::unwritable(&answer) {
+            Some(why) => Outcome::Unwritable(why),
+            None => match serde_json::to_string(&answer) {
+                Ok(answer) => Outcome::Answered(answer),
+                Err(error) => Outcome::Failed(error.into()),
+            },
         },
         Err(error) => Outcome::Failed(error),
     }
@@ -142,8 +144,8 @@ pub(crate) fn reply(
     let reply = match outcome {
         Outcome::Answered(answer) => format!("{{\"ok\":{answer}}}"),
         Outcome::Failed(error) => refused(error),
-        Outcome::NotFinite => refused(spelter::Error::invalid(format!(
-            "the call {name} of {subject} cannot send its answer: it holds a number that is not finite, which JSON cannot carry"
+        Outcome::Unwritable(why) => refused(spelter::Error::invalid(format!(
+            "the call {name} of {subject} cannot send its answer: it holds {why}"
         ))),
         Outcome::Unknown => refused(mismatch(same, format!("{subject} answers no call {name}"))),
         Outcome::Unread(error) => refused(mismatch(
@@ -212,10 +214,10 @@ pub(crate) fn send<'a, A: Serialize, T: DeserializeOwned>(
     name: &'static str,
     arguments: A,
 ) -> impl Future<Output = spelter::Result<T>> + use<'a, A, T> {
-    let arguments = match finite::finite(&arguments) {
-        true => serde_json::to_string(&arguments).map_err(spelter::Error::from),
-        false => Err(spelter::Error::invalid(format!(
-            "the call {name} of {subject} cannot send its arguments: they hold a number that is not finite, which JSON cannot carry"
+    let arguments = match finite::unwritable(&arguments) {
+        None => serde_json::to_string(&arguments).map_err(spelter::Error::from),
+        Some(why) => Err(spelter::Error::invalid(format!(
+            "the call {name} of {subject} cannot send its arguments: they hold {why}"
         ))),
     };
     async move {

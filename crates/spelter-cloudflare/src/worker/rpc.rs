@@ -244,6 +244,19 @@ mod tests {
         async fn big(_: &(), n: u128) -> spelter::Result<u128> {
             Ok(n)
         }
+
+        #[call]
+        async fn float(_: &(), value: f64) -> spelter::Result<f64> {
+            Ok(value)
+        }
+
+        #[call]
+        async fn nested(
+            _: &(),
+            value: Option<Option<u64>>,
+        ) -> spelter::Result<Option<Option<u64>>> {
+            Ok(value.map(|_| None))
+        }
     }
 
     #[tokio::test]
@@ -267,6 +280,28 @@ mod tests {
         assert_eq!(
             shout.to_string(),
             "the Worker entrypoint Ledger answers no call shout, though the caller runs the same build, so this is a defect and not a rollout"
+        );
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        for _ in 0..200 {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let sent = (seed >> 11) as f64 / (1u64 << 53) as f64;
+            assert_eq!(ledger.float(sent).await.unwrap(), sent);
+        }
+        assert_eq!(
+            ledger.float(0.985_690_694_632_869_5).await.unwrap(),
+            0.985_690_694_632_869_5
+        );
+        assert_eq!(ledger.nested(None).await.unwrap(), None);
+        let sent = ledger.nested(Some(None)).await.unwrap_err();
+        assert_eq!(sent.kind(), spelter::ErrorKind::Invalid);
+        assert_eq!(
+            sent.to_string(),
+            "the call nested of the Worker entrypoint Ledger cannot send its arguments: they hold Some of a value JSON writes as null, such as Some(None), which reads back as None"
+        );
+        let answered = ledger.nested(Some(Some(2))).await.unwrap_err();
+        assert_eq!(
+            answered.to_string(),
+            "the call nested of the Worker entrypoint Ledger cannot send its answer: it holds Some of a value JSON writes as null, such as Some(None), which reads back as None"
         );
         let unread: spelter::Result<u64> = __private::call(&ledger, "balance", (3,)).await;
         let unread = unread.unwrap_err().to_string();
