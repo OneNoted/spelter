@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use reqwest::Method;
 use serde::Deserialize;
@@ -21,16 +22,25 @@ pub(crate) struct SignedIn {
     pub(crate) by: Signer,
 }
 
+pub(crate) struct Wrangler {
+    command: Command,
+    within: Duration,
+}
+
 pub(crate) fn sign_in(
     variable: &str,
     token: Option<String>,
-    wrangler: Option<Command>,
+    wrangler: Option<Wrangler>,
 ) -> Result<SignedIn> {
     if let Some(token) = token.filter(|token| !token.trim().is_empty()) {
         let by = Signer::Token(variable.to_owned());
         return Ok(SignedIn { token, by });
     }
-    let Some(mut wrangler) = wrangler else {
+    let Some(Wrangler {
+        mut command,
+        within,
+    }) = wrangler
+    else {
         return Err(Error::invalid(format!(
             "the Cloudflare API token is not set. Set {variable} to a token for the account"
         )));
@@ -40,8 +50,14 @@ pub(crate) fn sign_in(
             "no Cloudflare sign-in: {variable} is not set, and {why}. Run `wrangler login` (Wrangler 4.57.0 or later), or set {variable} to an API token"
         ))
     };
-    let output = (wrangler.output())
+    let output = (ask(&mut command, within))
         .map_err(|error| none(format!("Wrangler could not be started ({error})")))?;
+    let Some(output) = output else {
+        return Err(Error::invalid(format!(
+            "no Cloudflare sign-in: {variable} is not set, and `wrangler auth token` gave no answer within {} seconds. Try again, or set {variable} to an API token",
+            within.as_secs_f64()
+        )));
+    };
     if !output.status.success() {
         let why = format!("`wrangler auth token` gave no login ({})", output.status);
         return Err(none(why));
@@ -71,6 +87,20 @@ pub(crate) fn sign_in(
             "`wrangler auth token --json` printed no Wrangler login".to_owned(),
         )),
     }
+}
+
+fn ask(command: &mut Command, within: Duration) -> std::io::Result<Option<Output>> {
+    let mut child = (command.stdout(Stdio::piped()).stderr(Stdio::null())).spawn()?;
+    let started = Instant::now();
+    while child.try_wait()?.is_none() {
+        if started.elapsed() >= within {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    child.wait_with_output().map(Some)
 }
 
 impl Signer {
@@ -133,14 +163,17 @@ pub(crate) async fn only_account(api: &Api) -> Result<String> {
 
 // Wrangler logs at the level WRANGLER_LOG names, "log" by default.
 // https://developers.cloudflare.com/workers/wrangler/system-environment-variables/
-pub(crate) fn wrangler() -> Command {
+pub(crate) fn wrangler() -> Wrangler {
     let mut command = Command::new("wrangler");
     command
         .args(["auth", "token", "--json"])
         .env("WRANGLER_SEND_METRICS", "false")
         .env("WRANGLER_LOG", "log")
         .stdin(Stdio::null());
-    command
+    Wrangler {
+        command,
+        within: Duration::from_secs(30),
+    }
 }
 
 fn notice(line: String) {
@@ -163,18 +196,19 @@ mod tests {
 
     const TOKEN: &str = "CLOUDFLARE_API_TOKEN";
 
-    fn stand_in(dir: &Path, reply: &str, code: i32) -> Command {
+    fn stand_in(dir: &Path, reply: &str, code: i32) -> Wrangler {
+        script(dir, &format!("printf '%s' '{reply}'\nexit {code}"))
+    }
+
+    fn script(dir: &Path, then: &str) -> Wrangler {
         let script = dir.join("wrangler");
         let runs = dir.join("runs");
-        let body = format!(
-            "#!/bin/sh\necho \"$@\" >> '{}'\nprintf '%s' '{reply}'\nexit {code}\n",
-            runs.display()
-        );
+        let body = format!("#!/bin/sh\necho \"$@\" >> '{}'\n{then}\n", runs.display());
         std::fs::write(&script, body).unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let mut command = wrangler();
-        command.env("PATH", dir);
-        command
+        let mut asked = wrangler();
+        asked.command.env("PATH", dir);
+        asked
     }
 
     fn runs(dir: &Path) -> String {
@@ -254,12 +288,30 @@ mod tests {
         }
         let empty = tempfile::tempdir().unwrap();
         let mut missing = wrangler();
-        missing.env("PATH", empty.path());
+        missing.command.env("PATH", empty.path());
         let missing = refused(sign_in(TOKEN, None, Some(missing)));
         assert!(
             missing.starts_with("no Cloudflare sign-in: CLOUDFLARE_API_TOKEN is not set, and Wrangler could not be started (")
                 && missing.ends_with(&format!("). {ways}")),
             "{missing}"
+        );
+    }
+
+    #[test]
+    fn a_wrangler_that_does_not_answer_is_given_up_on_and_says_how_to_go_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let login = r#"{"type":"oauth","token":"late"}"#;
+        let mut stalled = script(
+            dir.path(),
+            &format!("/usr/bin/sleep 5\nprintf '%s' '{login}'"),
+        );
+        stalled.within = std::time::Duration::from_millis(500);
+        let started = std::time::Instant::now();
+        let given = sign_in(TOKEN, None, Some(stalled));
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+        assert_eq!(
+            refused(given),
+            "no Cloudflare sign-in: CLOUDFLARE_API_TOKEN is not set, and `wrangler auth token` gave no answer within 0.5 seconds. Try again, or set CLOUDFLARE_API_TOKEN to an API token"
         );
     }
 }
