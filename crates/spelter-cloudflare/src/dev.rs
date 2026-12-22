@@ -134,6 +134,10 @@ async fn seed(root: &Path, configs: &[String]) -> Result<()> {
                 continue;
             };
             value.push(b'\n');
+            let kept = dir.join(".wrangler");
+            std::fs::create_dir_all(&kept)?;
+            let owner_only = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+            std::fs::set_permissions(&kept, owner_only)?;
             let mut wrangler = wrangler_in(dir, home.path());
             wrangler
                 .args(["secrets-store", "secret", "create", store])
@@ -406,6 +410,11 @@ mod tests {
         let workers = deployed.resources_of::<Worker<()>>().unwrap();
         let configs = vec![workers["Billing"].config.clone().unwrap()];
         super::seed(dir.path(), &configs).await.unwrap();
+        let kept = std::path::Path::new(&configs[0]);
+        let kept = kept.parent().unwrap().join(".wrangler");
+        let mode = std::fs::metadata(&kept).unwrap().permissions();
+        let mode = std::os::unix::fs::PermissionsExt::mode(&mode);
+        assert_eq!(mode & 0o777, 0o700);
         let port = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()

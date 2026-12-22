@@ -406,7 +406,8 @@ Cloudflare for the value at run time. There is no memory client.
 In local development a Worker reads a managed secret's declared value.
 Spelter keeps the value in a file only its owner can read, and `dev` puts
 it in local Wrangler's Secrets Store, which keeps it unencrypted in its
-local data directory. A value with a line break is refused, since local
+local data directory; Spelter closes that directory to everyone but its
+owner. A value with a line break is refused, since local
 Wrangler takes a value only up to the first. A looked-up secret cannot be
 read locally.
 
