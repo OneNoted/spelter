@@ -46,6 +46,8 @@
 //! has been idle. It reaches no other machine unless the spec
 //! [opens the internet](Spec::open_internet) to it.
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::time::Duration;
 
 use spelter::{Artifact, Error, SecretSource, SecretValue};
@@ -122,7 +124,8 @@ pub struct Application {
 /// Where a container's image comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Image {
-    pub(crate) binary: &'static str,
+    #[cfg_attr(spelter_function, allow(dead_code))]
+    binary: &'static str,
 }
 
 impl Image {
@@ -136,10 +139,13 @@ impl Image {
 /// What the containers of a class are and may do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Spec {
-    pub(crate) image: Image,
-    pub(crate) instance: InstanceType,
-    pub(crate) max_instances: u32,
-    pub(crate) internet: bool,
+    #[cfg_attr(spelter_function, allow(dead_code))]
+    image: Image,
+    #[cfg_attr(spelter_function, allow(dead_code))]
+    instance: InstanceType,
+    #[cfg_attr(spelter_function, allow(dead_code))]
+    max_instances: u32,
+    internet: bool,
     idle: Option<Duration>,
 }
 
@@ -187,6 +193,119 @@ impl Spec {
     }
 }
 
+#[cfg(not(spelter_function))]
+impl Spec {
+    pub(crate) fn application(
+        &self,
+        worker: &str,
+        script: &spelter::Output<String>,
+        class: &str,
+        previous: Option<&str>,
+    ) -> Application {
+        use spelter::ResourceExt;
+        let id = |class: &str| format!("{worker}{class}Container");
+        let built = spelter::Output::shared(build::Build(self.image.binary));
+        let (image, executable) = (
+            built.map(|built| built.image),
+            built.map(|built| built.executable),
+        );
+        let application = Application::new(id(class), script, class, image, executable)
+            .instance(self.instance)
+            .max_instances(self.max_instances)
+            .internet(self.internet);
+        match previous {
+            Some(previous) => application.renamed_from(id(previous)),
+            None => application,
+        }
+    }
+}
+
+/// Where an image keeps the executable.
+#[cfg(not(spelter_function))]
+pub(crate) const EXECUTABLE: (spelter_image::Runs, &str) = (spelter_image::Runs::Command, "/app");
+
+#[cfg(all(test, not(spelter_function)))]
+pub(crate) use build::PREBUILT;
+
+#[cfg(not(spelter_function))]
+mod build {
+    use std::path::{Path, PathBuf};
+
+    use spelter::{Artifact, Error, Result};
+    use spelter_image::{Architecture, Binary, Image};
+
+    use super::EXECUTABLE;
+
+    #[derive(PartialEq, Eq)]
+    pub(super) struct Build(pub &'static str);
+
+    #[derive(serde::Serialize, serde::Deserialize)]
+    pub(super) struct Built {
+        pub image: String,
+        pub executable: Artifact,
+    }
+
+    impl spelter::Computation for Build {
+        type Output = Built;
+
+        async fn run(&self) -> Result<Built> {
+            let local = crate::build::LOCAL
+                .try_with(|local| *local)
+                .unwrap_or(false);
+            #[cfg(test)]
+            if let Ok(binary) = PREBUILT.try_with(Clone::clone) {
+                return keep(&binary, local);
+            }
+            let binary = Binary {
+                name: self.0,
+                package: None,
+                architecture: Architecture::Amd64,
+                release: !local,
+                default_features: true,
+                features: &[],
+                linker: None,
+                c_compiler: None,
+                directory: "spelter/containers",
+            };
+            let choose = "CC_x86_64_unknown_linux_musl and CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER in the environment";
+            let path = binary.build(choose).await?;
+            tokio::task::spawn_blocking(move || keep(&path, local)).await?
+        }
+    }
+
+    #[cfg(test)]
+    tokio::task_local! {
+        pub(crate) static PREBUILT: PathBuf;
+    }
+
+    /// Keeps the executable apart from what Cargo builds next and, for local
+    /// Wrangler, a Dockerfile beside it that makes the same image.
+    fn keep(binary: &Path, local: bool) -> Result<Built> {
+        let bytes = std::fs::read(binary)?;
+        spelter_image::inspect(&bytes, Architecture::Amd64)?;
+        let image = Image::pack(&bytes, EXECUTABLE, None, Architecture::Amd64, !local)?;
+        let kept: PathBuf = std::path::absolute(crate::local::root())?
+            .join("containers")
+            .join(image.digest());
+        std::fs::create_dir_all(&kept)?;
+        let mut files = vec![("app", bytes)];
+        if local {
+            files.push(("layer.tar", image.blobs[1].bytes.clone()));
+            files.push(("Dockerfile", image.dockerfile("layer.tar")?.into_bytes()));
+        }
+        for (name, bytes) in files {
+            let mut file = tempfile::NamedTempFile::new_in(&kept)?;
+            std::io::Write::write_all(&mut file, &bytes)?;
+            file.persist(kept.join(name))
+                .map_err(|error| Error::from(error.error))?;
+        }
+        Ok(Built {
+            image: image.manifest.digest,
+            executable: Artifact::from_path(kept.join("app"))?,
+        })
+    }
+}
+
 /// What one container is started with.
 #[derive(Clone, Default)]
 pub struct Start {
@@ -199,7 +318,7 @@ impl Start {
         Self::default()
     }
 
-    /// Runs this command instead of the image's own.
+    /// Runs this instead of the image's own command.
     pub fn command<T: Into<String>>(mut self, words: impl IntoIterator<Item = T>) -> Self {
         self.arguments = words.into_iter().map(Into::into).collect();
         self
@@ -270,7 +389,7 @@ struct Options<'a> {
 enum Runs {
     Live(Raw, ::worker::Container),
     #[cfg(all(feature = "testing", not(spelter_function)))]
-    Answering(std::rc::Rc<Stand>),
+    Answering(Rc<Stand>),
 }
 
 #[cfg(all(feature = "testing", not(spelter_function)))]
@@ -287,9 +406,20 @@ fn answering(answer: impl Fn(Request) -> Answer + 'static) -> Target {
     Target::Answering(std::sync::Arc::new(answer))
 }
 
+/// The container this object started last.
+#[derive(Default)]
+enum Started {
+    #[default]
+    Never,
+    Runs,
+    /// With what Cloudflare said of its end.
+    Ended(String),
+}
+
 /// The container beside one object.
 pub struct Container {
     runs: Runs,
+    started: Rc<RefCell<Started>>,
     class: &'static str,
     spec: Spec,
 }
@@ -313,6 +443,7 @@ impl Container {
             .unchecked_into();
         Ok(Container {
             runs: Runs::Live(raw, container),
+            started: Rc::default(),
             class,
             spec,
         })
@@ -355,6 +486,18 @@ impl Container {
                     let options = serde::Serialize::serialize(&options, &plain)
                         .map_err(|error| Error::msg(error.to_string()))?;
                     crate::js(raw.start(&options))?;
+                    // A container that cannot start says so only here.
+                    // https://github.com/cloudflare/containers/blob/main/src/lib/container.ts
+                    let monitor = raw.monitor();
+                    self.started.replace(Started::Runs);
+                    let started = self.started.clone();
+                    ::worker::wasm_bindgen_futures::spawn_local(async move {
+                        let ended = match settled(monitor).await {
+                            Ok(()) => "it exited with code 0".to_owned(),
+                            Err(error) => error.to_string(),
+                        };
+                        started.replace(Started::Ended(ended));
+                    });
                 }
                 if let Some(idle) = self.spec.idle {
                     settled(raw.set_inactivity_timeout(idle.as_millis() as f64)).await?;
@@ -425,10 +568,11 @@ impl Container {
         Fut: Future<Output = spelter::Result<Response>> + 'static,
     {
         Container {
-            runs: Runs::Answering(std::rc::Rc::new(Stand {
+            runs: Runs::Answering(Rc::new(Stand {
                 running: Default::default(),
                 answer: Box::new(move |port, request| Box::pin(answer(port, request))),
             })),
+            started: Rc::default(),
             class: "Answering",
             spec: Spec::new(Image::rust("answering")),
         }
@@ -461,18 +605,27 @@ impl Port<'_> {
         self.target.fetch(request).await
     }
 
-    /// Waits up to a minute until something answers HTTP here.
+    /// Waits up to a minute until something answers HTTP here. A container
+    /// that cannot start, or stops before that, is an error that says why.
     pub async fn ready(&self) -> spelter::Result<()> {
         const PAUSE: Duration = Duration::from_millis(300);
         let (class, number) = (self.container.class, self.number);
         for _ in 0..200 {
             let mut request = Request::get("/");
             *request.method_mut() = http::Method::HEAD;
-            match self.fetch(request).await {
-                Ok(_) => return Ok(()),
-                Err(error) if !self.container.running() => return Err(error),
-                Err(_) => ::worker::Delay::from(PAUSE).await,
+            let Err(error) = self.fetch(request).await else {
+                return Ok(());
+            };
+            match &*self.container.started.borrow() {
+                Started::Ended(said) => {
+                    return Err(Error::msg(format!(
+                        "the container of the class {class} stopped before it answered on port {number}: {said}"
+                    )));
+                }
+                Started::Never if !self.container.running() => return Err(error),
+                _ => {}
             }
+            ::worker::Delay::from(PAUSE).await;
         }
         Err(Error::not_ready(format!(
             "nothing answers on port {number} of the container of the class {class}"

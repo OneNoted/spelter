@@ -110,6 +110,7 @@ pub enum Delivery {
     },
 }
 
+#[cfg_attr(all(spelter_function, not(target_arch = "wasm32")), allow(dead_code))]
 pub(crate) const QUEUES_VAR: &str = "SPELTER_QUEUES";
 
 pub(crate) const BUILD_VAR: &str = "SPELTER_BUILD";

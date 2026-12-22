@@ -8,10 +8,9 @@ use spelter_image::{Architecture, Image, Registry};
 
 use super::api::Api;
 use super::resources::{Remote, generated, pages};
-use crate::container::{Application, ApplicationAttrs, ApplicationProps, InstanceType};
+use crate::container::{Application, ApplicationAttrs, ApplicationProps, EXECUTABLE, InstanceType};
 
 const REGISTRY: &str = "registry.cloudflare.com";
-const EXECUTABLE: &str = "/app";
 const ALREADY_HAS_ONE: u64 = 1608;
 const GONE: u64 = 1609;
 const PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 120 });

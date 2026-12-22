@@ -13,7 +13,7 @@ use spelter::{
 };
 use spelter::{Artifact, Error, Handle, Output, Result, Scope, bail};
 #[cfg(not(spelter_function))]
-use spelter_image::{Architecture, Binary, Image};
+use spelter_image::{Architecture, Binary, Image, Runs};
 #[cfg(not(spelter_function))]
 use tokio::process::Command;
 
@@ -54,7 +54,13 @@ fn pack(
     architecture: Architecture,
     kind: bool,
 ) -> Result<Archive> {
-    let image = Image::pack(binary, EXECUTABLE, certificates, architecture, !kind)?;
+    let image = Image::pack(
+        binary,
+        (Runs::Entrypoint, EXECUTABLE),
+        certificates,
+        architecture,
+        !kind,
+    )?;
     let digest = image.digest().to_owned();
     let mut names = vec![format!("{repository}@sha256:{digest}")];
     if kind {

@@ -11,7 +11,7 @@ mod push;
 pub mod testing;
 
 pub use binary::{Binary, UNFLAGGED, executable, inspect};
-pub use image::{Blob, Image};
+pub use image::{Blob, Image, Runs};
 #[cfg(feature = "push")]
 pub use push::Registry;
 

@@ -218,7 +218,14 @@ mod tests {
     }
 
     fn image(binary: &[u8]) -> Image {
-        Image::pack(binary, "/app", None, Architecture::Amd64, true).unwrap()
+        Image::pack(
+            binary,
+            (crate::Runs::Entrypoint, "/app"),
+            None,
+            Architecture::Amd64,
+            true,
+        )
+        .unwrap()
     }
 
     #[tokio::test]

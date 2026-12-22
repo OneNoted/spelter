@@ -1,0 +1,13 @@
+[package]
+name = "worker-container"
+description = "A Worker that starts a container beside a Durable Object and hands back what the container was given."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+default-run = "worker-container"
+
+[dependencies]
+spelter.workspace = true
+spelter-cloudflare.workspace = true

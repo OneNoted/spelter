@@ -234,6 +234,10 @@ pub(crate) fn metadata(
     if let Some(placement) = &props.placement {
         metadata["placement"] = placement.upload();
     }
+    if !props.containers.is_empty() {
+        let classes = (props.containers.iter()).map(|class| json!({"class_name": class}));
+        metadata["containers"] = classes.collect();
+    }
     if let Some(exports) = crate::durable::exports(props, prior) {
         metadata["exports"] = exports;
     }

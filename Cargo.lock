@@ -5294,6 +5294,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "worker-container"
+version = "0.1.0"
+dependencies = [
+ "spelter",
+ "spelter-cloudflare",
+]
+
+[[package]]
 name = "worker-macros"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

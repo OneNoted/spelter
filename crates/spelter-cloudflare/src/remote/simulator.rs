@@ -1486,6 +1486,12 @@ impl Account {
                 if let Some(refused) = self.reconcile(name, &metadata["exports"], &text) {
                     return refused;
                 }
+                for class in metadata["containers"].as_array().into_iter().flatten() {
+                    for namespace in self.namespaces.values_mut() {
+                        namespace.use_containers |=
+                            namespace.script == *name && class["class_name"] == namespace.class;
+                    }
+                }
                 let script = self.scripts.entry(name.to_string()).or_default();
                 let kept: Vec<Value> = script.metadata["bindings"]
                     .as_array()

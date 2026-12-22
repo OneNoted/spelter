@@ -37,6 +37,15 @@ impl Blob {
     }
 }
 
+/// How an image names its executable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Runs {
+    /// What a container is started with are its arguments.
+    Entrypoint,
+    /// What a container is started with runs in its place.
+    Command,
+}
+
 /// An image for one architecture.
 pub struct Image {
     /// Its configuration, then its layers.
@@ -46,12 +55,13 @@ pub struct Image {
 }
 
 impl Image {
-    /// An image that runs `binary`, kept at the absolute path `executable`.
+    /// An image that runs `binary`, kept at the absolute path `executable`,
+    /// and named there as `runs` says.
     /// The same input gives the same bytes.
     /// `certificates` are PEM certificates it trusts beside Mozilla's.
     pub fn pack(
         binary: &[u8],
-        executable: &str,
+        (runs, executable): (Runs, &str),
         certificates: Option<&str>,
         architecture: Architecture,
         compress: bool,
@@ -77,9 +87,13 @@ impl Image {
         directory(&mut layer, "tmp/", 0o1777)?;
         let layer = layer.into_inner()?;
         let content = Artifact::content_digest(&layer);
+        let runs = match runs {
+            Runs::Entrypoint => "Entrypoint",
+            Runs::Command => "Cmd",
+        };
         let config = json!({
             "architecture":architecture.name(), "os":"linux",
-            "config":{"Entrypoint":[executable],"User":"65532:65532","WorkingDir":"/"},
+            "config":{runs:[executable],"User":"65532:65532","WorkingDir":"/"},
             "rootfs":{"type":"layers","diff_ids":[format!("sha256:{content}")]}
         });
         let config = Blob::new(
@@ -111,6 +125,21 @@ impl Image {
     /// The digest that names the image, without `sha256:`.
     pub fn digest(&self) -> &str {
         &self.manifest.digest["sha256:".len()..]
+    }
+
+    /// A Dockerfile that makes this image of its layer, kept beside it as
+    /// `layer`.
+    pub fn dockerfile(&self, layer: &str) -> Result<String> {
+        let config: Value = serde_json::from_slice(&self.blobs[0].bytes)?;
+        let run = &config["config"];
+        let user = run["User"].as_str().unwrap_or_default();
+        let runs = match run.get("Cmd") {
+            Some(command) => format!("CMD {command}"),
+            None => format!("ENTRYPOINT {}", run["Entrypoint"]),
+        };
+        Ok(format!(
+            "FROM scratch\nADD {layer} /\nUSER {user}\nWORKDIR /\n{runs}\n"
+        ))
     }
 
     /// The image as an [OCI layout](https://github.com/opencontainers/image-spec/blob/v1.1.1/image-layout.md) in one tar archive, known by each of
@@ -216,7 +245,14 @@ mod tests {
 
     #[test]
     fn the_image_has_system_roots_users_and_a_tmp_directory() {
-        let plain = Image::pack(b"binary", "/app", None, Architecture::Amd64, false).unwrap();
+        let plain = Image::pack(
+            b"binary",
+            (Runs::Entrypoint, "/app"),
+            None,
+            Architecture::Amd64,
+            false,
+        )
+        .unwrap();
         let entries = layer(&plain);
         let find = |entries: &[(String, u32, Vec<u8>)], path: &str| {
             entries
@@ -262,10 +298,22 @@ mod tests {
         assert_eq!(find(&entries, "tmp").1, 0o1777);
 
         let private = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n";
-        let trusted =
-            Image::pack(b"binary", "/app", Some(private), Architecture::Amd64, false).unwrap();
-        let again =
-            Image::pack(b"binary", "/app", Some(private), Architecture::Amd64, false).unwrap();
+        let trusted = Image::pack(
+            b"binary",
+            (Runs::Entrypoint, "/app"),
+            Some(private),
+            Architecture::Amd64,
+            false,
+        )
+        .unwrap();
+        let again = Image::pack(
+            b"binary",
+            (Runs::Entrypoint, "/app"),
+            Some(private),
+            Architecture::Amd64,
+            false,
+        )
+        .unwrap();
         assert_eq!(trusted.manifest.bytes, again.manifest.bytes);
         assert_ne!(trusted.digest(), plain.digest());
         let bundle = String::from_utf8(find(&layer(&trusted), CA_BUNDLE).2).unwrap();
@@ -274,20 +322,46 @@ mod tests {
 
     #[test]
     fn deterministic_and_bound_to_binary_and_platform() {
-        let a = Image::pack(b"binary", "/app", None, Architecture::Amd64, false).unwrap();
-        let same = Image::pack(b"binary", "/app", None, Architecture::Amd64, false).unwrap();
+        let a = Image::pack(
+            b"binary",
+            (Runs::Entrypoint, "/app"),
+            None,
+            Architecture::Amd64,
+            false,
+        )
+        .unwrap();
+        let same = Image::pack(
+            b"binary",
+            (Runs::Entrypoint, "/app"),
+            None,
+            Architecture::Amd64,
+            false,
+        )
+        .unwrap();
         assert_eq!(a.archive(&[]).unwrap(), same.archive(&[]).unwrap());
         assert_ne!(
             a.digest(),
-            Image::pack(b"change", "/app", None, Architecture::Amd64, false)
-                .unwrap()
-                .digest()
+            Image::pack(
+                b"change",
+                (Runs::Entrypoint, "/app"),
+                None,
+                Architecture::Amd64,
+                false
+            )
+            .unwrap()
+            .digest()
         );
         assert_ne!(
             a.digest(),
-            Image::pack(b"binary", "/app", None, Architecture::Arm64, false)
-                .unwrap()
-                .digest()
+            Image::pack(
+                b"binary",
+                (Runs::Entrypoint, "/app"),
+                None,
+                Architecture::Arm64,
+                false
+            )
+            .unwrap()
+            .digest()
         );
     }
 }

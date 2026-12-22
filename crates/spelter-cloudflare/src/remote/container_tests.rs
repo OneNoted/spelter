@@ -9,7 +9,9 @@ use spelter_image::{Architecture, Image};
 
 use super::Cloudflare;
 use super::simulator::{self, ACCOUNT, Account, ObjectNamespace};
-use crate::container::{Application, InstanceType};
+use crate::container::{Application, EXECUTABLE, Image as Runs, InstanceType, PREBUILT, Spec};
+use crate::durable::{Object, State};
+use crate::worker::{Request, Response, Worker};
 
 fn executable(says: &str) -> Vec<u8> {
     let mut elf = vec![0; 64 + 56];
@@ -31,7 +33,7 @@ fn executable(says: &str) -> Vec<u8> {
 
 fn digest(says: &str) -> String {
     let binary = executable(says);
-    let image = Image::pack(&binary, "/app", None, Architecture::Amd64, true).unwrap();
+    let image = Image::pack(&binary, EXECUTABLE, None, Architecture::Amd64, true).unwrap();
     image.manifest.digest
 }
 
@@ -474,4 +476,156 @@ async fn a_plan_says_when_containers_may_reach_the_internet() {
     assert!(live.lock().containers.rollouts.is_empty());
     let text = open.plan(&options).await.unwrap().render(false);
     assert!(!text.contains(says), "{text}");
+}
+
+struct Echo;
+
+struct Loud;
+
+macro_rules! contained {
+    ($class:ident, $spec:expr) => {
+        impl Object for $class {
+            const CLASS: &'static str = stringify!($class);
+            const CONTAINER: Option<Spec> = Some($spec);
+            type Given = ();
+
+            async fn start(_: State, _: &()) -> Result<Self> {
+                Ok($class)
+            }
+
+            async fn fetch(&self, _: &(), _: Request) -> Result<Response> {
+                Ok(Response::ok(""))
+            }
+        }
+    };
+}
+
+contained!(Echo, Spec::new(Runs::rust("echo-server")).max_instances(3));
+contained!(
+    Loud,
+    Spec::new(Runs::rust("echo-server"))
+        .instance(InstanceType::Basic)
+        .open_internet()
+);
+
+async fn page(_: &(), _: Request) -> Result<Response> {
+    Ok(Response::ok(""))
+}
+
+async fn built<F: Future>(dir: &std::path::Path, run: F) -> F::Output {
+    let module = dir.join("module");
+    std::fs::create_dir_all(&module).unwrap();
+    std::fs::write(module.join("index.js"), "export default {}").unwrap();
+    let evidence = crate::build::evidence(&<() as Bindings<Worker>>::CONTRACT);
+    std::fs::write(module.join("index_bg.wasm"), evidence).unwrap();
+    std::fs::write(dir.join("echo-server"), executable("one")).unwrap();
+    let module = Artifact::from_path(&module).unwrap();
+    let run = crate::build::PREBUILT.scope(module, run);
+    let run = PREBUILT.scope(dir.join("echo-server"), run);
+    crate::local::ROOT.scope(dir.join("local"), run).await
+}
+
+#[tokio::test]
+async fn a_hosted_class_brings_the_application_of_its_container() {
+    let (server, account) = simulator::account().await;
+    let (dir, state) = (tempfile::tempdir().unwrap(), MemoryState::new());
+    let options = Options::stage("prod");
+    let app = |class: Option<bool>| {
+        let cloud = Cloudflare::mock(server.uri()).account(ACCOUNT);
+        let app = Stack::new("shop").provide(cloud).state(state.clone());
+        app.program(move |cx| async move {
+            let web = Worker::new("Web").handler(page);
+            match class {
+                Some(false) => cx.add(web.hosts::<Echo>()),
+                Some(true) => cx.add(web.hosts::<Loud>().class_renamed_from("Echo")),
+                None => cx.add(web.destroy()),
+            };
+            Ok(())
+        })
+    };
+    let plan = built(dir.path(), app(Some(false)).plan(&options)).await;
+    let text = plan.unwrap().to_string();
+    for said in [
+        "+ WebEchoContainer",
+        "max_instances: 3",
+        r#"containers: ["Echo"]"#,
+    ] {
+        assert!(text.contains(said), "{said}: {text}");
+    }
+    built(dir.path(), app(Some(false)).deploy(&options))
+        .await
+        .unwrap();
+    let (namespace, first) = {
+        let account = account.lock().unwrap();
+        let script = account.scripts.values().next().unwrap();
+        assert_eq!(
+            script.metadata["containers"],
+            json!([{"class_name": "Echo"}])
+        );
+        let namespace = account.namespaces.keys().next().unwrap().clone();
+        (namespace, account.containers.applications[0].clone())
+    };
+    assert_eq!(first["durable_objects"]["namespace_id"], json!(namespace));
+    let image = first["configuration"]["image"].as_str().unwrap();
+    assert!(image.ends_with(&digest("one")), "{image}");
+    let plan = built(dir.path(), app(Some(false)).plan(&options)).await;
+    assert!(plan.unwrap().is_noop());
+
+    let plan = built(dir.path(), app(Some(true)).plan(&options)).await;
+    let text = plan.unwrap().to_string();
+    assert!(
+        text.contains("its containers may reach the internet"),
+        "{text}"
+    );
+    built(dir.path(), app(Some(true)).deploy(&options))
+        .await
+        .unwrap();
+    {
+        let account = account.lock().unwrap();
+        let [renamed] = account.containers.applications.as_slice() else {
+            panic!("{:?}", account.containers.applications);
+        };
+        assert_eq!(renamed["id"], first["id"]);
+        assert_eq!(renamed["max_instances"], 20);
+    }
+
+    built(dir.path(), app(None).deploy(&options)).await.unwrap();
+    let account = account.lock().unwrap();
+    assert!(account.containers.applications.is_empty() && account.namespaces.is_empty());
+}
+
+#[tokio::test]
+async fn a_local_worker_is_given_the_image_of_its_class() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = spelter::LocalState::new(dir.path().join("state"));
+    let deploy = |date: &'static str| {
+        let store = &store;
+        let app = Stack::new("shop").program(move |cx| async move {
+            let web = Worker::new("Web").handler(page).hosts::<Echo>();
+            cx.add(web.compatibility_date(date));
+            Ok(())
+        });
+        let local = async move { app.deploy_dev("dev", Cloudflare::local(), store).await };
+        async {
+            let local = crate::build::LOCAL.scope(true, local);
+            let deployed = built(dir.path(), local).await.unwrap();
+            let workers = deployed.resources_of::<Worker<()>>().unwrap();
+            let config = std::fs::read(workers["Web"].config.as_ref().unwrap()).unwrap();
+            serde_json::from_slice::<Value>(&config).unwrap()
+        }
+    };
+    let config = deploy("2026-10-01").await;
+    let [container] = config["containers"].as_array().unwrap().as_slice() else {
+        panic!("{config}");
+    };
+    assert_eq!(container["class_name"], "Echo");
+    let dockerfile = std::path::Path::new(container["image"].as_str().unwrap());
+    assert_eq!(
+        std::fs::read_to_string(dockerfile).unwrap(),
+        "FROM scratch\nADD layer.tar /\nUSER 65532:65532\nWORKDIR /\nCMD [\"/app\"]\n"
+    );
+    assert!(dockerfile.with_file_name("layer.tar").is_file());
+    let changed = deploy("2026-10-02").await;
+    assert_eq!(changed["compatibility_date"], "2026-10-02");
+    assert_eq!(changed["containers"], config["containers"]);
 }
