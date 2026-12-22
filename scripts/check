@@ -287,6 +287,9 @@ cargo spelter graph --json | jq -r '
 def proof():
     review()
     run("cargo", "test", "--locked", "-p", "spelter-cloudflare", "--test", "publisher", "--", "--ignored")
+    run("cargo", "test", "--locked", "-p", "spelter-cloudflare", "--features", "postgres", "--lib", "--", "--ignored",
+        "remote::refused::", "remote::proof_tests::")
+    run("cargo", "test", "--locked", "-p", "spelter-cloudflare", "--test", "refused", "--", "--ignored")
     check_lean("spelter-core", "Recovery", {
         "wellFormed", "noOrphan", "releaseOnly", "releasedSurvives", "retainedSurvives",
         "protectedCurrent", "retiredExit", "acceptedPath", "recoveryConverges", "recreationNeedsPermission", "availability",
@@ -299,6 +302,9 @@ def proof():
         "noReplay", "resumedAuthorization",
         "exactCoverage", "exactPolicy", "authorizedSecret", "authorizedBinding",
         "addingGrant", "unknownAllows", "permitsMayDo",
+        "bindersComplete", "boundComplete", "consumersComplete", "scheduledComplete",
+        "publicComplete", "readersComplete", "bindsExactlyComplete", "publishedComplete",
+        "callersComplete",
     }, imports=("Approval", "Grants"))
     check_lean("spelter-cloudflare", "Worker", {
         "exactBindings", "confinedWrites", "unchangedDomain", "noSideEffects",
@@ -366,7 +372,8 @@ USES = {
     "edge": (["edge-notes", "triage", "worker-parity", "cargo-spelter"],
              ["state-worker/", "scripts/edge-local", "scripts/test_worker_reload.py", "scripts/test_worker_ai.py",
               "scripts/verify-worker", "scripts/test_verify_worker.py"]),
-    "proof": (["cargo-spelter", "files", "links", "notes", "jobs", "spelter-cloudflare"], ["scripts/test_prove.py"]),
+    "proof": (["cargo-spelter", "files", "links", "notes", "jobs", "edge-notes", "spelter-cloudflare"],
+              ["scripts/test_prove.py"]),
     "kubernetes": (["links", "cargo-spelter"],
                    ["docs/kubernetes.md", "scripts/test_kubernetes.py", "scripts/test_links.py",
                     "scripts/test_links_reload.py"]),

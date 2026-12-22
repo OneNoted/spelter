@@ -255,6 +255,16 @@ fn split_bindings(
     (vars, resources)
 }
 
+macro_rules! disclosed {
+    ($props:path { $($shown:ident),* ; $($hidden:ident),* }) => {{
+        let _ = |props: &$props| {
+            let $props { $($shown: _,)* $($hidden: _,)* } = props;
+        };
+        [$(stringify!($shown)),*]
+    }};
+}
+pub(crate) use disclosed;
+
 pub(crate) fn worker_description(
     r: &spelter::Inspection<'_>,
     fields: &[&str],
@@ -673,7 +683,10 @@ impl Provider<WorkerScript> for Cloudflare {
     fn describe(&self, r: &spelter::Inspection<'_>) -> spelter::Description {
         worker_description(
             r,
-            &["resources", "logs", "workers_dev_subdomain"],
+            &disclosed!(WorkerScriptProps {
+                resources, logs, workers_dev_subdomain;
+                account_id, name, bundle, compatibility_date, assets, vars, cpu_ms, subrequests
+            }),
             "bundle",
             Some("assets"),
         )
@@ -862,6 +875,10 @@ mod conformance;
 mod deploy_tests;
 #[cfg(test)]
 mod plain_tests;
+#[cfg(test)]
+mod proof_tests;
+#[cfg(test)]
+mod refused;
 #[cfg(any(test, feature = "testing"))]
 pub mod simulator;
 #[cfg(test)]

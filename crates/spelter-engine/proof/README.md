@@ -3,7 +3,9 @@
 Install the version in [lean-toolchain](lean-toolchain) and put `lean` on
 `PATH`. Write `spelter.lean` in the project root. For example, in
 [Notes](../../../examples/notes/spelter.lean) you can ask for a complete
-list of writers and forbid deletion.
+list of writers and forbid deletion, and in
+[Edge](../../../examples/edge/spelter.lean) for the only Workers that are
+public, run on a schedule or hold the data.
 
 Run `cargo spelter prove --stage demo`. See [review](../../../docs/approvals.md)
 for selecting and protecting the policy. Lean accepts arbitrary axioms.
@@ -75,15 +77,92 @@ false. `stack.confined p a none` is the same with no log group allowed.
   typed bindings, environment sources and direct Secret or ConfigMap volumes.
   Count the entire volume even if no container mounts it. Projected volumes
   are unknown. Service discovery by itself gives no API or key permission.
-* Use `.bind` and `.worker "DB" "d1" ["database-id"]` for Worker bindings.
-  Remote targets are the reported identifiers, including a store ID and
+* Use `.bind` and `.worker "DB" "d1" ["database-id"]` for the bindings of
+  a `WorkerScript`. Remote targets are the reported identifiers, including a store ID and
   secret name for Secrets Store, or an empty list for AI. Any other kind
   lists each field's name followed by its value, in field-name order:
   `["class_name", "Room", "script_name", "chat"]`. Local resources
   use binding names because the report omits generated IDs. Local service
   links retain their target names. Worker reports omit permissions internal
   to bound services and the account's effective policy. The binding check
-  makes no claim about public routes or operations behind a binding.
+  makes no claim about public routes or operations behind a binding. Such
+  a binding also counts in `stack.binders` for every resource of its kind,
+  since its identifier is not known to name a declared one.
+
+### Cloudflare Workers
+
+Name a target by the ID the program gives it: `.d1 "History"`, `.kv`,
+`.r2`, `.queue`, `.hyperdrive`, `.vectorize`, `.search`, `.secret
+"StripeKey"`, `.certificate "Origin"` for a client certificate, `.ai` for
+Workers AI, `.service "Api"` for the HTTP handler of the Worker `Api`, and
+`.calls "Api" "Notebook"`, `.durable "Api" "Visits"` or
+`.workflow "Api" "Publish"` for an entrypoint it answers or a class or
+workflow it hosts. A binding to the entrypoint `default` reaches the HTTP
+handler. From [Edge](../../../examples/edge/spelter.lean):
+
+```lean
+theorem only_the_api_holds_history : stack.binders (.d1 "History") = ["Api"] := by decide
+```
+
+`.d1 "History"` names a declaration. A resource the program looks up may
+be a declared one of its family, unless both names are literal strings
+and differ. A binding to it then also counts for each declared one it may
+be. Secrets Store secrets and managed secrets are one family, and an
+account has one Secrets Store, so a secret's store tells none apart. Workers
+and WorkerScripts are one family, and so are client certificates. A deploy
+refuses two declared resources that would own one object. Check physical
+aliases outside the program as well: a binding by literal ID or another
+stack can reach the same database.
+
+A target or queue that names nothing in the report proves nothing: every
+principal may bind or consume it, and `stack.bound` is `none` for a
+principal that is not declared. `.calls`, `.durable` and `.workflow` name
+nothing unless their Worker discloses that it exports that entrypoint,
+class or workflow. A WorkerScript discloses none, so every such name on
+one names nothing.
+
+* `stack.binders t` lists every Worker that may bind `t`. The Worker that
+  exports a class, workflow or entrypoint counts. A binding by literal ID
+  counts for every resource of its kind. `.service "Api"` asks who reaches
+  the HTTP handler only, and `.calls "Api" "Notebook"` who makes the calls
+  of one entrypoint.
+* `stack.callers "Api"` lists every Worker that may reach `Api` in any
+  form: its HTTP handler, an entrypoint, or a class or workflow it hosts.
+* `stack.bindsExactly "Gateway" [...]` holds when the Worker may bind those
+  targets and no others, in any order. It is false when a grant of the
+  Worker is unknown or names a literal ID, and for a resolved report.
+* `stack.consumers "Changes"` lists the Workers the queue may deliver to,
+  and those its failed messages reach through any number of dead-letter
+  queues. A consumer whose queue, Worker or dead-letter queue is not
+  declared makes every principal a consumer.
+* `stack.scheduled` lists the Workers that run on a cron, and any resource
+  whose additions are not understood. It does not count an alarm a
+  Durable Object sets or a Workflow that sleeps.
+* `stack.public` lists the Workers with a `workers.dev` URL, a
+  `Worker.Domain` or a `CustomDomain`.
+* `stack.published` pairs each tunnel ingress with a hostname it publishes.
+  A rule without a literal hostname, and a catch-all that does not answer
+  `http_status:` and a code, publish every hostname pointed at the tunnel,
+  listed as `*`.
+* `stack.readersOfSecret "EDGE_WRITE_TOKEN"` is `some` list without
+  repeats of the resources given the secret, the Workers that may bind
+  what keeps it, and the Cloudflare services its scopes name, such as
+  `"ai_gateway"`. What keeps a secret is a `SecretsStore.ManagedSecret`
+  holding it, a `Hyperdrive.Config`, whose Workers act on its database with
+  it as the password, or a client certificate, whose Workers act with it as
+  the private key. A Secrets Store binding by literal store or name counts
+  for every secret. It is `none` when no resource is given the secret, or
+  when something that keeps it is not understood, a scope that is not
+  understood included. A value passed on through a service, queue,
+  Durable Object, response or log is not followed.
+
+A binding, event or field that is not understood decodes as unknown, and
+so does a reference to a resource of another kind than its field expects.
+A field that gives no reach, such as a domain's zone, may hold any value.
+An addition on any Cloudflare resource that is not understood might route
+the public to any Worker: every Worker is then public and
+`stack.published` is `none`. A `--local` report discloses no Cloudflare
+additions, so it leaves every Cloudflare resource unknown.
 
 ## What is trusted
 
@@ -99,12 +178,13 @@ the bundled modules, the generated module and the selected policy. The
 trusted `permissions%` elaborator parses the JSON and quotes concrete
 constructors, so no provider data is read as Lean source. The projection,
 decoder and quotation are part of the trusted input path. The kernel checks
-`by decide` over the resulting stack; both examples need only ordinary
+`by decide` over the resulting stack; the examples need only ordinary
 `decide` and no Mathlib. For larger reports, splitting goals or raising
 heartbeats keeps that boundary. `native_decide` also trusts compiled
 evaluation and adds an axiom.
 
 Run `scripts/check proof` for the examples, round trips and [axioms](Checks.lean).
-Grant transfer and conservative decoding assume independent decoding of one
-subject and request at a time. Allowlist comparison still needs two resolved
+Grant transfer assumes that each subject and request decodes alone. The
+resolution after decoding reads the whole report, and a report that grows
+only lets it allow more. Allowlist comparison still needs two resolved
 reports. A declaration proof never approves a plan.

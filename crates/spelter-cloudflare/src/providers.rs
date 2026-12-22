@@ -264,6 +264,10 @@ managed_provider!(crate::worker::Domain; None::<&str>);
 macro_rules! lookup_provider {
     ($resource:ty, $find:path) => {
         impl Provider<$resource> for Cloudflare {
+            fn describe(&self, r: &spelter::Inspection<'_>) -> spelter::Description {
+                manages(r)
+            }
+
             async fn plan(&self, request: Planning<'_, $resource>) -> Result<Forecast<$resource>> {
                 local_plan(request).await
             }
@@ -527,12 +531,23 @@ lookup_provider!(Secret, crate::remote::find_secret);
 
 impl<B: Bindings<Worker>> Provider<Worker<B>> for Cloudflare {
     fn describe(&self, r: &spelter::Inspection<'_>) -> spelter::Description {
-        crate::remote::worker_description(
+        let mut description = crate::remote::worker_description(
             r,
-            &["public", "crons", "events"],
+            &crate::remote::disclosed!(crate::worker::WorkerProps {
+                public, crons, events, classes, workflows, entrypoints;
+                module, compatibility_date, compatibility_flags, logs, cpu_ms, subrequests,
+                renamed_classes, assets, asset_handling, placement
+            }),
             "module",
             Some("assets"),
-        )
+        );
+        if let Some(serde_json::Value::Object(access)) = &mut description.access {
+            let none = |value: &serde_json::Value| value.as_array().is_some_and(Vec::is_empty);
+            access.retain(|field, value| {
+                !(["classes", "workflows"].contains(&field.as_str()) && none(value))
+            });
+        }
+        description
     }
 
     fn observation(&self) -> spelter::Observation {
