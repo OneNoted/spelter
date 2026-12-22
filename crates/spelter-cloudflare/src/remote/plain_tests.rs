@@ -329,3 +329,75 @@ async fn removing_a_key_cloudflare_never_shows_is_refused() {
         SECRET_CANARY
     );
 }
+
+fn stores(account: &Shared, count: usize) {
+    let mut account = account.lock().unwrap();
+    let stores = account.plain.entry("secrets_store/stores").or_default();
+    stores
+        .extend((0..count).map(
+            |n| serde_json::json!({"id": format!("other-{n}"), "name": format!("other-{n}")}),
+        ));
+}
+
+#[tokio::test]
+async fn an_object_on_a_later_page_is_found_and_never_forgotten_on_a_refused_delete() {
+    use crate::secrets_store::Store;
+    let (server, account) = simulator::account().await;
+    account.lock().unwrap().per_page_cap = Some(25);
+    stores(&account, 30);
+    let state = MemoryState::new();
+    let app = |name: &'static str| {
+        Stack::new("web")
+            .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+            .state(state.clone())
+            .program(move |cx| async move {
+                cx.add(Store::new("Keys").name(name));
+                Ok(())
+            })
+    };
+    let options = Options::stage("prod");
+    let refused = app("other-27")
+        .plan(&options)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("--adopt"), "{refused}");
+    app("keys").deploy(&options).await.unwrap();
+    account.lock().unwrap().next_delete = Some(Deletion::Refused);
+    assert!(app("keys").destroy(&options).await.is_err());
+    let names: Vec<Value> = objects::<Store>(&account)
+        .iter()
+        .map(|s| s["name"].clone())
+        .collect();
+    assert!(names.contains(&"keys".into()));
+    app("keys").destroy(&options).await.unwrap();
+    assert_eq!(objects::<Store>(&account).len(), 30);
+}
+
+#[tokio::test]
+async fn a_list_that_repeats_a_page_is_an_error_not_an_end() {
+    use crate::secrets_store::Store;
+    let (server, account) = simulator::account().await;
+    {
+        let mut account = account.lock().unwrap();
+        account.per_page_cap = Some(25);
+        account.ignores_page = true;
+    }
+    stores(&account, 30);
+    let app = Stack::new("web")
+        .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+        .state(MemoryState::new())
+        .program(|cx| async move {
+            cx.add(Store::new("Keys").name("other-27"));
+            Ok(())
+        });
+    let error = app
+        .plan(&Options::stage("prod"))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("answered page 2 with objects it had already listed"),
+        "{error}"
+    );
+}

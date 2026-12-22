@@ -89,6 +89,13 @@ fn read<T: DeserializeOwned>(mut record: Value, account: &str) -> Result<T> {
         .map_err(|error| Error::msg(format!("unexpected Cloudflare record: {error}")))
 }
 
+fn one<R: Plain>(account: &str, id: &str) -> String {
+    format!("{}/{id}", path::<R>(account))
+}
+
+/// Every object, page by page until Cloudflare says there are no more. Only
+/// for finding a name with no record: whether one object is there is a read
+/// of that object.
 async fn records<R: Plain>(api: &Api, account: &str) -> Result<Vec<Value>> {
     const PER_PAGE: usize = 100;
     let path = path::<R>(account);
@@ -98,16 +105,22 @@ async fn records<R: Plain>(api: &Api, account: &str) -> Result<Vec<Value>> {
             .request(Method::GET, &path)
             .query(&[("page", page), ("per_page", PER_PAGE)]);
         let (items, info): (Vec<Value>, Value) = api.send_listing(request).await?;
-        let full = items.len() >= PER_PAGE;
-        if items
-            .first()
-            .is_some_and(|first| all.iter().any(|seen| seen[R::ID] == first[R::ID]))
-        {
+        if items.is_empty() {
             break;
         }
+        if items
+            .iter()
+            .any(|item| all.iter().any(|seen| seen[R::ID] == item[R::ID]))
+        {
+            return Err(Error::msg(format!(
+                "Cloudflare answered page {page} with objects it had already listed at {path}, so the list cannot be trusted. Try again"
+            )));
+        }
         all.extend(items);
-        let last = info["total_pages"].as_u64();
-        if !full || last.is_some_and(|last| page as u64 >= last) {
+        if info["total_pages"]
+            .as_u64()
+            .is_some_and(|last| page as u64 >= last)
+        {
             break;
         }
     }
@@ -121,10 +134,12 @@ pub(crate) async fn find<R: Plain>(
     hint: Option<&PublicAttrs<R>>,
 ) -> Result<Option<PublicAttrs<R>>> {
     let recorded = hint.map(|hint| json(hint)[R::ID].clone());
-    let all = records::<R>(api, account).await?;
-    if let Some(found) = all.iter().find(|r| Some(&r[R::ID]) == recorded.as_ref()) {
-        return Ok(Some(read(found.clone(), account)?));
+    if let Some(id) = recorded.as_ref().and_then(Value::as_str)
+        && let Some(found) = api.found(&one::<R>(account, id)).await?
+    {
+        return Ok(Some(read(found, account)?));
     }
+    let all = records::<R>(api, account).await?;
     let named: Vec<&Value> = all.iter().filter(|r| r["name"] == name).collect();
     match named.as_slice() {
         [] => Ok(None),
@@ -150,8 +165,11 @@ async fn complete<R: Plain>(api: &Api, account: &str, record: Value) -> Result<V
     if R::ONE_ONLY.iter().all(|field| record.get(*field).is_some()) {
         return Ok(record);
     }
-    let id = record[R::ID].as_str().unwrap_or_default();
-    api.get(&format!("{}/{id}", path::<R>(account))).await
+    api.get(&one::<R>(
+        account,
+        record[R::ID].as_str().unwrap_or_default(),
+    ))
+    .await
 }
 
 pub(crate) async fn create<R: Plain>(
@@ -203,11 +221,7 @@ pub(crate) async fn update<R: Plain>(
     }
     wanted.retain(|field, _| !R::immutable_props().contains(&field.as_str()));
     wanted.extend(sent);
-    let one = format!(
-        "{}/{}",
-        path::<R>(account),
-        current[R::ID].as_str().unwrap_or_default()
-    );
+    let one = one::<R>(account, current[R::ID].as_str().unwrap_or_default());
     let record: Value = api
         .send(api.request(Method::PUT, &one).json(&wanted))
         .await?;
@@ -215,16 +229,10 @@ pub(crate) async fn update<R: Plain>(
 }
 
 pub(crate) async fn delete<R: Plain>(api: &Api, account: &str, id: &str) -> Result<()> {
-    match api.delete(&format!("{}/{id}", path::<R>(account))).await {
+    let one = one::<R>(account, id);
+    match api.delete(&one).await {
         Ok(()) => Ok(()),
-        Err(refused)
-            if records::<R>(api, account)
-                .await?
-                .iter()
-                .any(|r| r[R::ID] == id) =>
-        {
-            Err(refused)
-        }
+        Err(refused) if api.found(&one).await?.is_some() => Err(refused),
         Err(_) => Ok(()),
     }
 }

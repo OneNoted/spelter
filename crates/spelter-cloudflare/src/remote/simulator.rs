@@ -207,6 +207,8 @@ pub struct Account {
     pub next_delete: Option<Deletion>,
     /// The most a plain list gives in one page, whatever it is asked.
     pub per_page_cap: Option<usize>,
+    /// A plain list answers every page with the first.
+    pub ignores_page: bool,
     next: u64,
 }
 
@@ -372,6 +374,7 @@ impl Account {
             .then(|| self.next_delete.take())
             .flatten();
         let cap = self.per_page_cap;
+        let ignores_page = self.ignores_page;
         let shown = |mut item: Value, listed: bool| {
             let hidden = service
                 .write_only
@@ -395,6 +398,7 @@ impl Account {
                         .unwrap_or(default)
                 };
                 let (page, asked): (usize, usize) = (number("page", 1), number("per_page", 20));
+                let page = if ignores_page { 1 } else { page };
                 let per_page = cap.map_or(asked, |cap| asked.min(cap));
                 let listed: Vec<Value> = (items.iter().skip((page - 1) * per_page).take(per_page))
                     .map(|item| shown(item.clone(), true))

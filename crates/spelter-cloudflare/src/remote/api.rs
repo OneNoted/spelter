@@ -334,6 +334,17 @@ impl Api {
         Ok(Ok(interpret(&path, status, envelope)?.0))
     }
 
+    /// `None` when Cloudflare answers 404.
+    pub(super) async fn found(&self, path: &str) -> Result<Option<Value>> {
+        let (status, envelope) = self
+            .answer(self.request(Method::GET, path).build()?)
+            .await?;
+        if status == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        Ok(Some(interpret(path, status, envelope)?.0))
+    }
+
     async fn answer(&self, request: reqwest::Request) -> Result<(StatusCode, Value)> {
         let response = self.http.execute(request).await?;
         Ok((response.status(), response.json().await.unwrap_or_default()))
