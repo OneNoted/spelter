@@ -47,6 +47,12 @@ pub(super) async fn lifecycle<K, D>(
     app(initial).deploy(&options).await.unwrap();
     let made = objects::<K>(&account);
     assert_eq!(made.len(), 1, "{made:?}");
+    for field in K::WRITE_ONLY {
+        assert!(
+            made[0].get(*field).is_some_and(|v| !v.is_null()),
+            "{field} was not sent"
+        );
+    }
     assert_eq!(action(initial, &options).await, Some(Action::Noop));
     let state = app(initial).export_state(&options).await.unwrap();
     let canary = spelter::testing::SECRET_CANARY;

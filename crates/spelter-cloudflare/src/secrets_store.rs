@@ -73,14 +73,6 @@ impl crate::remote::plain::Plain for Store {
     const ID: &'static str = "id";
     const LONGEST: usize = 64;
     const HOLDS: Option<&'static str> = Some("every secret in it");
-
-    fn named(props: &StoreProps) -> Option<&str> {
-        props.name.as_deref()
-    }
-
-    fn body(_: &StoreProps) -> serde_json::Value {
-        serde_json::json!({})
-    }
 }
 
 /// Never its value.

@@ -60,12 +60,8 @@ impl crate::remote::plain::Plain for Certificate {
     const UNIQUE: bool = true;
     const WRITE_ONLY: &'static [&'static str] = &["private_key"];
 
-    fn named(props: &CertificateProps) -> Option<&str> {
-        props.name.as_deref()
-    }
-
-    fn body(props: &CertificateProps) -> serde_json::Value {
-        serde_json::json!({"certificates": props.certificates, "ca": props.ca.unwrap_or(false)})
+    fn absent() -> serde_json::Map<String, serde_json::Value> {
+        serde_json::Map::from_iter([("ca".to_owned(), false.into())])
     }
 
     fn secret_body(secrets: &CertificateSecrets) -> serde_json::Map<String, serde_json::Value> {

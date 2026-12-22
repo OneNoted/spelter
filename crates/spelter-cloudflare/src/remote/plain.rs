@@ -8,10 +8,11 @@ use super::api::Api;
 
 /// A kind the API reference describes as a collection under the account:
 /// list, create, read one, update and delete by an ID Cloudflare assigns.
-/// Its attrs hold `name`, `account_id`, the ID, and every field an update
-/// can change, under Cloudflare's names, so drift shows; never a field every
-/// write changes.
-pub(crate) trait Plain: Resource {
+/// Its props are the request body, so a prop has Cloudflare's name. Its
+/// attrs hold `name`, `account_id`, the ID, and every field an update can
+/// change, under the same names, so drift shows; never a field every write
+/// changes.
+pub(crate) trait Plain: Resource<Props: Serialize> {
     const KIND: &'static str;
     const PATH: &'static str;
     const ID: &'static str;
@@ -29,11 +30,10 @@ pub(crate) trait Plain: Resource {
     /// Secret inputs Cloudflare never returns.
     const WRITE_ONLY: &'static [&'static str] = &[];
 
-    /// The name the program gives, if any.
-    fn named(props: &Self::Props) -> Option<&str>;
-
-    /// Every other field of the request body, under Cloudflare's names.
-    fn body(props: &Self::Props) -> Value;
+    /// What Cloudflare gives a field the request leaves out.
+    fn absent() -> Map<String, Value> {
+        Map::new()
+    }
 
     /// The secret inputs of the request body, under Cloudflare's names.
     fn secret_body(_: &Self::Secrets) -> Map<String, Value> {
@@ -80,15 +80,25 @@ fn path<R: Plain>(account: &str) -> String {
     format!("/accounts/{account}/{}", R::PATH)
 }
 
+fn named<R: Plain>(props: &R::Props) -> Option<String> {
+    json(props)["name"].as_str().map(str::to_owned)
+}
+
 pub(crate) fn name<R: Plain>(identity: Identity<'_>, props: &R::Props) -> String {
-    match R::named(props) {
-        Some(name) => name.to_owned(),
-        None => super::resources::generated(identity, R::LONGEST),
-    }
+    named::<R>(props).unwrap_or_else(|| super::resources::generated(identity, R::LONGEST))
 }
 
 pub(crate) fn generated<R: Plain>(props: &R::Props) -> bool {
-    R::named(props).is_none()
+    named::<R>(props).is_none()
+}
+
+pub(crate) fn same<R: Plain>(found: &PublicAttrs<R>, recorded: &PublicAttrs<R>) -> bool {
+    let id = json(recorded)[R::ID].clone();
+    !id.is_null() && json(found)[R::ID] == id
+}
+
+pub(crate) fn id<R: Plain>(found: &PublicAttrs<R>) -> String {
+    json(found)[R::ID].as_str().unwrap_or_default().to_owned()
 }
 
 /// A kind renamed in place keeps its address, so the engine sees an update.
@@ -157,10 +167,10 @@ pub(crate) async fn find<R: Plain>(
 }
 
 fn desired<R: Plain>(name: &str, props: &R::Props) -> Map<String, Value> {
-    let mut body: Map<String, Value> = match R::body(props) {
-        Value::Object(fields) => fields.into_iter().filter(|(_, v)| !v.is_null()).collect(),
-        _ => Map::new(),
-    };
+    let mut body = R::absent();
+    if let Value::Object(fields) = json(props) {
+        body.extend(fields.into_iter().filter(|(_, value)| !value.is_null()));
+    }
     body.insert("name".into(), json!(name));
     body
 }
@@ -255,7 +265,9 @@ pub(crate) fn forecast<R: Plain>(
     };
     let changes = request.changes;
     if (R::immutable_props().iter()).any(|prop| changes.prop(prop) || changes.unknown(prop)) {
-        if R::UNIQUE && R::named(props).is_some_and(|fixed| fixed == name) && !changes.prop("name")
+        if R::UNIQUE
+            && named::<R>(props).is_some_and(|fixed| fixed == name)
+            && !changes.prop("name")
         {
             return Forecast::replace_delete_first();
         }
@@ -274,10 +286,7 @@ pub(crate) fn forecast<R: Plain>(
 }
 
 pub(crate) fn local<R: Plain>(identity: Identity<'_>, props: &R::Props) -> Result<R::Attrs> {
-    let name = match R::named(props) {
-        Some(name) => name.to_owned(),
-        None => crate::local::name(identity),
-    };
+    let name = named::<R>(props).unwrap_or_else(|| crate::local::name(identity));
     let mut record = Value::Object(desired::<R>(&name, props));
     record[R::ID] = json!(crate::local::id(&name));
     R::local(&mut record);

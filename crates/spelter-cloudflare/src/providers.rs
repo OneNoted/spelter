@@ -283,7 +283,7 @@ macro_rules! lookup_provider {
 lookup_provider!(SearchInstance, crate::remote::find_search_instance);
 
 macro_rules! plain_provider {
-    ($resource:ty, $attrs:ty, $id:ident) => {
+    ($resource:ty, $attrs:ty) => {
         impl crate::remote::Remote for $resource {
             const KIND: &'static str = <$resource as crate::remote::plain::Plain>::KIND;
 
@@ -296,7 +296,7 @@ macro_rules! plain_provider {
             }
 
             fn same(found: &$attrs, recorded: &$attrs) -> bool {
-                found.$id == recorded.$id
+                crate::remote::plain::same::<Self>(found, recorded)
             }
 
             fn address(identity: spelter::Identity<'_>, props: &Self::Props) -> String {
@@ -337,7 +337,8 @@ macro_rules! plain_provider {
             }
 
             async fn delete(api: &crate::remote::Api, account: &str, found: &$attrs) -> Result<()> {
-                crate::remote::plain::delete::<Self>(api, account, &found.$id).await
+                let id = crate::remote::plain::id::<Self>(found);
+                crate::remote::plain::delete::<Self>(api, account, &id).await
             }
 
             fn forecast(
@@ -372,15 +373,13 @@ macro_rules! plain_provider {
 
 plain_provider!(
     crate::secrets_store::Store,
-    crate::secrets_store::StoreAttrs,
-    id
+    crate::secrets_store::StoreAttrs
 );
 plain_provider!(
     crate::turnstile::Widget,
-    crate::turnstile::PublicWidgetAttrs,
-    sitekey
+    crate::turnstile::PublicWidgetAttrs
 );
-plain_provider!(crate::mtls::Certificate, crate::mtls::CertificateAttrs, id);
+plain_provider!(crate::mtls::Certificate, crate::mtls::CertificateAttrs);
 
 impl Provider<Consumer> for Cloudflare {
     fn describe(&self, r: &spelter::Inspection<'_>) -> spelter::Description {

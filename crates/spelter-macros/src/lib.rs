@@ -379,7 +379,7 @@ fn expand_resource(arguments: ResourceArgs, mut item: DeriveInput) -> Result<Tok
         }
 
         #[doc = #props_doc]
-        #[derive(Clone, Debug, ::spelter::serde::Deserialize)]
+        #[derive(Clone, Debug, ::spelter::serde::Serialize, ::spelter::serde::Deserialize)]
         #[serde(crate = "::spelter::serde")]
         #visibility struct #props_name {
             #(#prop_fields,)*

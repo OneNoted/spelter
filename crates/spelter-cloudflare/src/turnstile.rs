@@ -85,19 +85,6 @@ impl crate::remote::plain::Plain for Widget {
     const PUT: bool = true;
     const ONE_ONLY: &'static [&'static str] = &["secret"];
 
-    fn named(props: &WidgetProps) -> Option<&str> {
-        props.name.as_deref()
-    }
-
-    fn body(props: &WidgetProps) -> serde_json::Value {
-        serde_json::json!({
-            "domains": props.domains,
-            "mode": props.mode,
-            "clearance_level": props.clearance_level,
-            "region": props.region,
-        })
-    }
-
     fn local(record: &mut serde_json::Value) {
         record["sitekey"] = "1x00000000000000000000AA".into();
         record["secret"] = "1x0000000000000000000000000000000AA".into();
