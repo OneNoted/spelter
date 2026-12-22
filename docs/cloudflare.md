@@ -594,7 +594,9 @@ gives a named client that reads only that variable.
 
 Without `CLOUDFLARE_API_TOKEN`, Spelter signs in with the Wrangler login,
 which it asks [`wrangler auth token`](https://developers.cloudflare.com/workers/wrangler/commands/general/)
-for, in Wrangler 4.57.0 or later, and says so in one line. Wrangler renews
+for, in Wrangler 4.152.0 or later, and says so in one line. Wrangler gets
+only what it needs from the environment: the settings a sign-in tool reads
+and the proxy settings, not the application's secrets. Wrangler renews
 an expired login when asked, so when Cloudflare answers a call with 401,
 or 403 with code 10000, Spelter asks once more and tries that call again.
 Spelter keeps the token only in memory. A token in the

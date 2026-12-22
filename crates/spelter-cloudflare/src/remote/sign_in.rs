@@ -47,7 +47,7 @@ pub(crate) fn sign_in(
     };
     let none = |why: String| {
         Error::invalid(format!(
-            "no Cloudflare sign-in: {variable} is not set, and {why}. Run `wrangler login` (Wrangler 4.57.0 or later), or set {variable} to an API token"
+            "no Cloudflare sign-in: {variable} is not set, and {why}. Run `wrangler login` (Wrangler 4.152.0 or later), or set {variable} to an API token"
         ))
     };
     let output = (ask(&mut command, within))
@@ -62,15 +62,27 @@ pub(crate) fn sign_in(
         let why = format!("`wrangler auth token` gave no login ({})", output.status);
         return Err(none(why));
     }
-    // `wrangler auth token --json` gives {"type": "oauth", "token": ...} for a login, since Wrangler 4.57.0.
+    // `wrangler auth token --json` gives {"type": "oauth", "token": ...} for a login, or the API
+    // key or token Wrangler holds, since 4.57.0; below the default WRANGLER_LOG, since 4.152.0.
     // https://developers.cloudflare.com/workers/wrangler/commands/general/
     // https://github.com/cloudflare/workers-sdk/releases/tag/wrangler@4.57.0
+    // https://raw.githubusercontent.com/cloudflare/workers-sdk/refs/heads/main/packages/wrangler/CHANGELOG.md
     #[derive(Deserialize)]
     struct Given {
         r#type: String,
         token: Option<String>,
     }
     match serde_json::from_slice(&output.stdout) {
+        _ if output.stdout.trim_ascii().is_empty() => Err(none(
+            "`wrangler auth token --json` printed nothing, as Wrangler before 4.152.0 does"
+                .to_owned(),
+        )),
+        Ok(Given { r#type, .. }) if r#type == "api_key" => Err(none(
+            "Wrangler gives an API key and email, which Spelter cannot use".to_owned(),
+        )),
+        Ok(Given { r#type, .. }) if r#type == "api_token" => Err(none(
+            "Wrangler gives an API token of its own, not a login".to_owned(),
+        )),
         Ok(Given {
             r#type,
             token: Some(token),
@@ -161,14 +173,26 @@ pub(crate) async fn only_account(api: &Api) -> Result<String> {
     }
 }
 
-// Wrangler logs at the level WRANGLER_LOG names, "log" by default.
-// https://developers.cloudflare.com/workers/wrangler/system-environment-variables/
 pub(crate) fn wrangler() -> Wrangler {
     let mut command = Command::new("wrangler");
+    spelter::tool_environment(&mut command);
+    spelter::login_environment(&mut command);
+    for proxy in [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "NO_PROXY",
+        "no_proxy",
+    ] {
+        if let Some(value) = std::env::var_os(proxy) {
+            command.env(proxy, value);
+        }
+    }
     command
         .args(["auth", "token", "--json"])
         .env("WRANGLER_SEND_METRICS", "false")
-        .env("WRANGLER_LOG", "log")
+        .env("WRANGLER_LOG", "error")
         .stdin(Stdio::null());
     Wrangler {
         command,
@@ -264,7 +288,7 @@ mod tests {
 
     #[test]
     fn no_login_no_answer_and_no_wrangler_each_say_both_ways_in() {
-        let ways = "Run `wrangler login` (Wrangler 4.57.0 or later), or set CLOUDFLARE_API_TOKEN to an API token";
+        let ways = "Run `wrangler login` (Wrangler 4.152.0 or later), or set CLOUDFLARE_API_TOKEN to an API token";
         let dir = tempfile::tempdir().unwrap();
         let failed = sign_in(TOKEN, None, Some(stand_in(dir.path(), "", 1)));
         assert_eq!(
@@ -273,16 +297,34 @@ mod tests {
                 "no Cloudflare sign-in: CLOUDFLARE_API_TOKEN is not set, and `wrangler auth token` gave no login (exit status: 1). {ways}"
             )
         );
-        for unexpected in [
-            "Not JSON",
-            r#"{"type":"api_key","key":"k","email":"e"}"#,
-            r#"{"type":"oauth","token":""}"#,
-        ] {
-            let given = sign_in(TOKEN, None, Some(stand_in(dir.path(), unexpected, 0)));
+        let answers = [
+            (
+                "Not JSON",
+                "`wrangler auth token --json` printed no Wrangler login",
+            ),
+            (
+                r#"{"type":"oauth","token":""}"#,
+                "`wrangler auth token --json` printed no Wrangler login",
+            ),
+            (
+                "",
+                "`wrangler auth token --json` printed nothing, as Wrangler before 4.152.0 does",
+            ),
+            (
+                r#"{"type":"api_key","key":"k","email":"e"}"#,
+                "Wrangler gives an API key and email, which Spelter cannot use",
+            ),
+            (
+                r#"{"type":"api_token","token":"t"}"#,
+                "Wrangler gives an API token of its own, not a login",
+            ),
+        ];
+        for (answer, why) in answers {
+            let given = sign_in(TOKEN, None, Some(stand_in(dir.path(), answer, 0)));
             assert_eq!(
                 refused(given),
                 format!(
-                    "no Cloudflare sign-in: CLOUDFLARE_API_TOKEN is not set, and `wrangler auth token --json` printed no Wrangler login. {ways}"
+                    "no Cloudflare sign-in: CLOUDFLARE_API_TOKEN is not set, and {why}. {ways}"
                 )
             );
         }
@@ -313,5 +355,37 @@ mod tests {
             refused(given),
             "no Cloudflare sign-in: CLOUDFLARE_API_TOKEN is not set, and `wrangler auth token` gave no answer within 0.5 seconds. Try again, or set CLOUDFLARE_API_TOKEN to an API token"
         );
+    }
+
+    #[test]
+    fn wrangler_is_given_only_what_it_needs() {
+        let dir = tempfile::tempdir().unwrap();
+        let seen = dir.path().join("seen");
+        let login = r#"{"type":"oauth","token":"t"}"#;
+        let asked = script(
+            dir.path(),
+            &format!("/usr/bin/env > '{}'\nprintf '%s' '{login}'", seen.display()),
+        );
+        sign_in(TOKEN, None, Some(asked)).unwrap();
+        let seen = std::fs::read_to_string(seen).unwrap();
+        let names: Vec<&str> = seen
+            .lines()
+            .filter_map(|line| line.split('=').next())
+            .collect();
+        assert!(
+            names.contains(&"PATH") && seen.contains("\nWRANGLER_LOG=error\n"),
+            "{seen}"
+        );
+        assert!(seen.contains("WRANGLER_SEND_METRICS=false"), "{seen}");
+        for inherited in [
+            "CARGO_MANIFEST_DIR",
+            "CARGO_PKG_NAME",
+            "CLOUDFLARE_API_TOKEN",
+        ] {
+            assert!(
+                !names.contains(&inherited),
+                "{inherited} reached wrangler: {seen}"
+            );
+        }
     }
 }
