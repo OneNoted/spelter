@@ -16,6 +16,7 @@ pub(crate) trait Plain: Resource<Props: Serialize> {
     const ONE_ONLY: &'static [&'static str] = &[];
     const WRITE_ONLY: &'static [&'static str] = &[];
     const INSIDE: Option<(&'static str, &'static str)> = None;
+    const MISSING: Option<(u16, u64)> = None;
 
     fn absent() -> Map<String, Value> {
         Map::new()
@@ -103,6 +104,17 @@ fn shown(value: &Value) -> String {
     }
 }
 
+async fn read_one<R: Plain>(api: &Api, account: &str, id: &str) -> Result<Option<Value>> {
+    let read = api.found(&one::<R>(account, id), R::MISSING).await;
+    read.map_err(|error| match error.kind() {
+        spelter::ErrorKind::NotReady => error,
+        _ => Error::conflict(format!(
+            "{error}. Spelter does not know that answer as {} {id} being there or gone, so it neither changes nor forgets it. If it is gone, or you will remove it by hand, declare it with .retain() and deploy: Spelter then forgets it without deleting it",
+            R::TYPE
+        )),
+    })
+}
+
 fn one<R: Plain>(account: &str, id: &str) -> String {
     format!("{}/{id}", path::<R>(account))
 }
@@ -149,7 +161,7 @@ pub(crate) async fn find<R: Plain>(
 ) -> Result<Option<PublicAttrs<R>>> {
     let recorded = hint.map(|hint| json(hint)[R::ID].clone());
     if let Some(id) = recorded.as_ref().and_then(Value::as_str)
-        && let Some(found) = api.found(&one::<R>(account, id)).await?
+        && let Some(found) = read_one::<R>(api, account, id).await?
     {
         return Ok(Some(read(found, account)?));
     }
@@ -257,13 +269,13 @@ pub(crate) async fn delete<R: Plain>(api: &Api, account: &str, id: &str) -> Resu
     let one = one::<R>(account, id);
     match api.delete(&one).await {
         Ok(()) => {}
-        Err(refused) if api.found(&one).await?.is_some() => return Err(refused),
+        Err(refused) if read_one::<R>(api, account, id).await?.is_some() => return Err(refused),
         Err(_) => return Ok(()),
     }
     const READS: u32 = 20;
     let pause = std::time::Duration::from_millis(if cfg!(test) { 1 } else { 500 });
     for _ in 0..READS {
-        if api.found(&one).await?.is_none() {
+        if read_one::<R>(api, account, id).await?.is_none() {
             return Ok(());
         }
         tokio::time::sleep(pause).await;
@@ -335,7 +347,7 @@ pub(crate) async fn drifted<R: Plain>(
     if (R::immutable_props().iter()).any(|prop| changes.prop(prop)) {
         return Ok(Vec::new());
     }
-    let Some(found) = api.found(&one::<R>(account, &id::<R>(prior.attrs))).await? else {
+    let Some(found) = read_one::<R>(api, account, &id::<R>(prior.attrs)).await? else {
         return Ok(Vec::new());
     };
     let notes = desired::<R>(name, props)

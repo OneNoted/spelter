@@ -14,11 +14,14 @@ fn objects<K: Plain>(account: &Shared) -> Vec<Value> {
 
 /// Every plain kind's lifecycle on the simulator: a create whose reply is
 /// lost, a plan with no changes, a replacement, a hand-named object found
-/// with and without `--adopt`, a refused delete and one already done.
+/// with and without `--adopt` and then, for a kind with a field that
+/// replaces it, replaced under that name, a refused delete and one already
+/// done.
 pub(super) async fn lifecycle<K, D>(
     id: &str,
     [initial, replaced, by_hand]: [fn() -> D; 3],
     name: &str,
+    by_hand_replaced: Option<fn() -> D>,
 ) where
     K: Plain,
     D: Declare<Resource = K> + Send + Sync + 'static,
@@ -89,7 +92,26 @@ pub(super) async fn lifecycle<K, D>(
     app(by_hand).deploy(&adopting).await.unwrap();
     let kept = objects::<K>(&account);
     assert!(kept.len() == 1 && kept[0][K::ID] == "theirs", "{kept:?}");
-    app(by_hand).destroy(&options).await.unwrap();
+    let last = match by_hand_replaced {
+        Some(declare) => {
+            let plan = app(declare).plan(&options).await.unwrap();
+            let change = plan.change(id).unwrap();
+            let order = format!("{:?}", change.removals[0].disposition);
+            assert_eq!(
+                (change.action, order.as_str()),
+                (Action::Replace, "BeforeReplacement")
+            );
+            app(declare).deploy(&options).await.unwrap();
+            let now = objects::<K>(&account);
+            assert!(
+                now.len() == 1 && now[0]["name"] == name && now[0][K::ID] != "theirs",
+                "{now:?}"
+            );
+            declare
+        }
+        None => by_hand,
+    };
+    app(last).destroy(&options).await.unwrap();
     assert!(objects::<K>(&account).is_empty());
 }
 
@@ -123,6 +145,7 @@ async fn a_secrets_store() {
             || Store::new("Keys").name("keys"),
         ],
         "keys",
+        None,
     )
     .await;
     let local = local::<Store, Store>(|| Store::new("Keys")).await;
@@ -154,6 +177,11 @@ async fn a_turnstile_widget() {
             },
         ],
         "signup",
+        Some(|| {
+            Widget::new("Signup", vec!["app.example.com".to_owned()], Mode::Managed)
+                .name("signup")
+                .region(Region::China)
+        }),
     )
     .await;
     let local = local::<Widget, Widget>(|| {
@@ -248,6 +276,11 @@ async fn an_mtls_certificate() {
             },
         ],
         "origin",
+        Some(|| {
+            Certificate::new("Origin", "PEM-2")
+                .private_key(Canary)
+                .name("origin")
+        }),
     )
     .await;
 }
@@ -754,4 +787,35 @@ async fn a_plan_that_repairs_drift_says_what_differs_and_what_it_sets() {
         text.contains("mode is \"invisible\" on Cloudflare; this deploy sets it to \"managed\""),
         "{text}"
     );
+}
+
+#[tokio::test]
+async fn a_read_cloudflare_answers_unknowingly_never_forgets_and_never_traps_the_stage() {
+    use crate::secrets_store::Store;
+    let (server, account) = simulator::account().await;
+    let state = MemoryState::new();
+    let app = |retain: bool| {
+        Stack::new("web")
+            .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+            .state(state.clone())
+            .program(move |cx| async move {
+                cx.add(spelter::ResourceExt::retain_if(Store::new("Keys"), retain));
+                Ok(())
+            })
+    };
+    let options = Options::stage("prod");
+    app(false).deploy(&options).await.unwrap();
+    account.lock().unwrap().reads_answer = Some((400, 9999));
+    let refused = app(false).destroy(&options).await.unwrap_err().to_string();
+    assert!(
+        refused.contains("returned 400 Bad Request (code 9999)"),
+        "{refused}"
+    );
+    assert!(
+        refused.contains("declare it with .retain() and deploy"),
+        "{refused}"
+    );
+    app(true).deploy(&options).await.unwrap();
+    app(true).destroy(&options).await.unwrap();
+    assert_eq!(objects::<Store>(&account).len(), 1);
 }

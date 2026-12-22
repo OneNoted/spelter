@@ -280,8 +280,13 @@ is a typed resource like the others.
   is refused, since Cloudflare cannot change a certificate in place; change
   the certificate with it.
 - A delete Cloudflare refuses counts as done only when a read of the
-  object then finds it gone. After a delete it accepts, Spelter reads the
-  object until it is gone and reports it not ready after ten seconds.
+  object then finds it gone: a 404, or what that kind answers instead, such
+  as 400 with code 1472 for an mTLS certificate. After a delete it accepts,
+  Spelter reads the object until it is gone and reports it not ready after
+  ten seconds.
+- A read Cloudflare answers in a way Spelter does not know changes and
+  forgets nothing. To let the stage move on, declare the object with
+  `.retain()` and deploy: Spelter forgets it without deleting it.
 - Local development keeps a stand-in record, with an ID made locally.
 - A Turnstile widget's secret is kept as private state, never in a plan.
   Drift on it is repaired with `deploy --force`. In local development the

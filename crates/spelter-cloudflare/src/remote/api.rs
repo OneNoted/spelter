@@ -334,12 +334,16 @@ impl Api {
         Ok(Ok(interpret(&path, status, envelope)?.0))
     }
 
-    /// `None` when Cloudflare answers 404.
-    pub(super) async fn found(&self, path: &str) -> Result<Option<Value>> {
+    pub(super) async fn found(
+        &self,
+        path: &str,
+        missing: Option<(u16, u64)>,
+    ) -> Result<Option<Value>> {
         let (status, envelope) = self
             .answer(self.request(Method::GET, path).build()?)
             .await?;
-        if status == StatusCode::NOT_FOUND {
+        let code = envelope["errors"][0]["code"].as_u64().unwrap_or_default();
+        if status == StatusCode::NOT_FOUND || missing == Some((status.as_u16(), code)) {
             return Ok(None);
         }
         Ok(Some(interpret(path, status, envelope)?.0))

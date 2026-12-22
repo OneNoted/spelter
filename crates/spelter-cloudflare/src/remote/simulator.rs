@@ -119,6 +119,8 @@ struct Service {
     created: u16,
     /// A delete of what is gone already.
     gone: (u16, u64),
+    /// A read of what is not there.
+    missing: (u16, u64),
     unique: bool,
     put: bool,
     /// Made on create, left out of a list.
@@ -135,6 +137,7 @@ const SERVICES: &[Service] = &[
         id: "id",
         created: 200,
         gone: (404, 1001),
+        missing: (404, 1001),
         unique: false,
         put: false,
         made: &[],
@@ -147,6 +150,7 @@ const SERVICES: &[Service] = &[
         id: "sitekey",
         created: 200,
         gone: (404, 10407),
+        missing: (404, 10407),
         unique: false,
         put: true,
         made: &["secret"],
@@ -159,6 +163,7 @@ const SERVICES: &[Service] = &[
         id: "id",
         created: 201,
         gone: (400, 1407),
+        missing: (400, 1472),
         unique: true,
         put: false,
         made: &[],
@@ -216,6 +221,8 @@ pub struct Account {
     pub per_page_cap: Option<usize>,
     /// A plain list answers every page with the first.
     pub ignores_page: bool,
+    /// Every read of one plain object gets this status and code.
+    pub reads_answer: Option<(u16, u64)>,
     next: u64,
 }
 
@@ -383,6 +390,7 @@ impl Account {
         let holding =
             service.holds_secrets && self.secrets.get(&one).is_some_and(|s| !s.is_empty());
         let cap = self.per_page_cap;
+        let reads_answer = self.reads_answer;
         let ignores_page = self.ignores_page;
         let shown = |mut item: Value, listed: bool| {
             let hidden = service
@@ -399,6 +407,10 @@ impl Account {
             .iter()
             .position(|item| item[service.id] == one.as_str());
         let (gone, code) = service.gone;
+        let (absent, unknown) = service.missing;
+        if let (Some((status, code)), "GET", false) = (reads_answer, method, one.is_empty()) {
+            return Some(fail(status, code));
+        }
         Some(match (method, one.as_str(), at) {
             ("GET", "", _) => {
                 let number = |key, default| {
@@ -443,7 +455,7 @@ impl Account {
                 let left = items[at]["lingering"].as_u64().unwrap_or_default();
                 if left == 0 {
                     items.remove(at);
-                    fail(404, code)
+                    fail(absent, unknown)
                 } else {
                     items[at]["lingering"] = json!(left - 1);
                     let mut item = shown(items[at].clone(), false);
@@ -453,7 +465,7 @@ impl Account {
                 }
             }
             ("GET", _, Some(at)) => ok(shown(items[at].clone(), false)),
-            ("GET", _, None) => fail(404, code),
+            ("GET", _, None) => fail(absent, unknown),
             ("PUT", _, Some(at)) if service.put => {
                 let item = &mut items[at];
                 for (field, value) in body.as_object().into_iter().flatten() {
