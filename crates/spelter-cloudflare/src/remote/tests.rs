@@ -271,6 +271,9 @@ impl Cloud {
         if req.url.path() == "/zones" {
             return ok(json!([{"id":ZONE,"name":HOST,"status":"active","account":{"id":ACCOUNT}}]));
         }
+        if req.url.path() == format!("/accounts/{ACCOUNT}/workflows") {
+            return ok(json!([]));
+        }
         let path = req
             .url
             .path()

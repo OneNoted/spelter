@@ -350,8 +350,8 @@ impl Cloudflare {
             .as_ref()
             .is_none_or(|a| a.digest.as_ref() != Some(&digest))
             || (given_changed && !secrets.is_empty());
-        let removed = crate::workflows::removed(props, prior);
-        self.delete_workflows(&service.name, &removed).await?;
+        self.delete_undeclared(&service.name, &props.workflows)
+            .await?;
         if stale {
             upload(current.is_none()).await?;
         }

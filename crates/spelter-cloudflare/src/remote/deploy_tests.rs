@@ -4286,7 +4286,7 @@ mod workflows {
         let plan = built(program(false).plan(&options)).await.unwrap();
         let text = plan.to_string();
         assert!(
-            text.contains("deletes the workflow Checkout") && !text.contains("instance:"),
+            text.contains("\n    makes the workflow Refund\n") && !text.contains("deletes the workflow"),
             "{plan}"
         );
         built(program(false).deploy(&options)).await.unwrap();
@@ -4433,5 +4433,159 @@ mod workflows {
             cx.add(shop.compatibility_date("2024-10-22"));
         });
         built(fine.plan(&options)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_workflow_registered_by_a_cut_short_update_goes_on_the_next_deploy_or_destroy() {
+        let (server, account) = simulator::account().await;
+        let state = MemoryState::new();
+        let (server, state) = (&server, &state);
+        let options = Options::stage("prod");
+        let program = move |gate: bool, destroy: bool| {
+            app(server, state, move |cx| {
+                let plain = Worker::new("Plain").handler(super::serve).runs::<Refund>();
+                let plain = if gate { plain.runs::<Gate>() } else { plain };
+                cx.add(if destroy { plain.destroy() } else { plain });
+            })
+        };
+        built(program(false, false).deploy(&options)).await.unwrap();
+        let plain = script(&account, "web-plain-prod-");
+        let gate = format!("{plain}-gate");
+        let (account, options) = (&account, &options);
+        let cut_short = |destroy: bool| {
+            let failing = format!("GET workers/scripts/{plain}/schedules");
+            let gate = gate.clone();
+            async move {
+                account.lock().unwrap().fail_once = Some(failing);
+                built(program(true, destroy).deploy(options))
+                    .await
+                    .unwrap_err();
+                instances(account, &gate, &[("waiting", 1)]);
+            }
+        };
+        cut_short(false).await;
+        let refused = built(program(false, false).deploy(options)).await;
+        let refused = refused.unwrap_err().to_string();
+        assert!(
+            refused.contains("its 1 instance: 1 waiting") && refused.contains(".destroy()"),
+            "{refused}"
+        );
+        let plan = built(program(false, true).plan(options)).await.unwrap();
+        assert!(
+            plan.to_string()
+                .contains("\n    deletes the workflow Gate and its instances\n"),
+            "{plan}"
+        );
+        built(program(false, true).deploy(options)).await.unwrap();
+        let refund = (
+            format!("{plain}-refund"),
+            "Refund".to_owned(),
+            plain.clone(),
+        );
+        assert_eq!(workflows(account), [refund]);
+        cut_short(true).await;
+        built(app(server, state, |_| {}).destroy(options))
+            .await
+            .unwrap();
+        assert!(account.lock().unwrap().scripts.is_empty());
+        assert_eq!(workflows(account), []);
+    }
+
+    #[tokio::test]
+    async fn a_workflow_of_another_worker_is_neither_taken_nor_deleted() {
+        let (server, account) = simulator::account().await;
+        let state = MemoryState::new();
+        let (server, state) = (&server, &state);
+        let options = Options::stage("prod");
+        let program = move |gate: bool| {
+            app(server, state, move |cx| {
+                let plain = Worker::new("Plain").handler(super::serve).runs::<Refund>();
+                cx.add(if gate { plain.runs::<Gate>() } else { plain }.destroy());
+            })
+        };
+        built(program(false).deploy(&options)).await.unwrap();
+        let plain = script(&account, "web-plain-prod-");
+        let gate = format!("{plain}-gate");
+        let theirs = simulator::Workflow {
+            class_name: "Gate".into(),
+            script_name: "someone-else".into(),
+            instances: [("i".to_owned(), "running".to_owned())].into(),
+        };
+        account
+            .lock()
+            .unwrap()
+            .workflows
+            .insert(gate.clone(), theirs);
+        let before = writes(&account).len();
+        let refused = built(program(true).deploy(&options)).await.unwrap_err();
+        assert!(
+            refused.to_string().contains(&format!("Cloudflare has a workflow {gate} that runs in the Worker someone-else, so the workflow Gate of this Worker cannot take its name: give it another NAME")),
+            "{refused}"
+        );
+        assert_eq!(writes(&account).len(), before);
+        built(app(server, state, |_| {}).destroy(&options))
+            .await
+            .unwrap();
+        let left = workflows(&account);
+        assert_eq!(left, [(gate, "Gate".to_owned(), "someone-else".to_owned())]);
+    }
+
+    #[tokio::test]
+    async fn a_saved_plan_does_not_delete_instances_that_appeared_after_it() {
+        let (server, account) = simulator::account().await;
+        let state = MemoryState::new();
+        let (server, state) = (&server, &state);
+        let options = Options::stage("prod");
+        let program = move |gate: bool| {
+            app(server, state, move |cx| {
+                let plain = Worker::new("Plain").handler(super::serve).runs::<Refund>();
+                cx.add(if gate { plain.runs::<Gate>() } else { plain });
+            })
+        };
+        built(program(true).deploy(&options)).await.unwrap();
+        let plain = script(&account, "web-plain-prod-");
+        let gate = format!("{plain}-gate");
+        let (_, saved) = built(program(false).save_plan(&options)).await.unwrap();
+        instances(&account, &gate, &[("waiting", 1)]);
+        let applied = built(program(false).apply_saved(&saved, saved.digest(), false)).await;
+        assert!(
+            applied.is_err(),
+            "deleted {gate} and its new instance: {:?}",
+            workflows(&account)
+        );
+        account
+            .lock()
+            .unwrap()
+            .workflows
+            .get_mut(&gate)
+            .unwrap()
+            .instances
+            .clear();
+        let (_, saved) = built(program(true).review_destroy(&options)).await.unwrap();
+        instances(&account, &gate, &[("running", 1)]);
+        let destroyed = built(program(true).apply_saved(&saved, saved.digest(), false)).await;
+        assert!(
+            destroyed.is_err(),
+            "destroyed {gate} and its new instance: {:?}",
+            workflows(&account)
+        );
+        account.lock().unwrap().scripts.remove(&plain);
+        account
+            .lock()
+            .unwrap()
+            .workflows
+            .get_mut(&gate)
+            .unwrap()
+            .instances
+            .clear();
+        let (_, saved) = built(program(true).review_destroy(&options)).await.unwrap();
+        instances(&account, &gate, &[("running", 1)]);
+        let gone = built(program(true).apply_saved(&saved, saved.digest(), false)).await;
+        assert!(
+            gone.is_err(),
+            "script gone: deleted {gate} and its new instance: {:?}",
+            workflows(&account)
+        );
+        assert_eq!(workflows(&account).len(), 2);
     }
 }

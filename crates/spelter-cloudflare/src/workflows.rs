@@ -935,27 +935,6 @@ mod deploy {
             named.len()
         ))
     }
-
-    /// The workflows `prior` ran that `props` does not.
-    pub(crate) fn removed<'a>(
-        props: &'a WorkerProps,
-        prior: Option<&'a WorkerProps>,
-    ) -> Vec<&'a String> {
-        let had: &[String] = prior.map_or(&[], |prior| &prior.workflows);
-        had.iter()
-            .filter(|workflow| !props.workflows.contains(workflow))
-            .collect()
-    }
-
-    pub(crate) fn notes(props: &WorkerProps, prior: Option<&WorkerProps>) -> Vec<String> {
-        let had: &[String] = prior.map_or(&[], |prior| &prior.workflows);
-        let made = (props.workflows.iter())
-            .filter(|workflow| !had.contains(workflow))
-            .map(|workflow| format!("makes the workflow {workflow}"));
-        let removed = (removed(props, prior).into_iter())
-            .map(|workflow| format!("deletes the workflow {workflow} and its instances"));
-        made.chain(removed).collect()
-    }
 }
 
 #[cfg(all(test, feature = "testing"))]

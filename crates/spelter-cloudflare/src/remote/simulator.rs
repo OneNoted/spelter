@@ -937,6 +937,22 @@ impl Account {
                 Some(_) => ok(Value::Null),
                 None => fail(404, 3000),
             },
+            ("GET", ["workflows"]) => {
+                let per_page: usize = query(req, "per_page").map_or(10, |n| n.parse().unwrap());
+                let page: usize = query(req, "page").map_or(1, |n| n.parse().unwrap());
+                if !(1..=100).contains(&per_page) || page == 0 {
+                    return refused();
+                }
+                let listed: Vec<Value> = (self.workflows.iter())
+                    .skip((page - 1) * per_page)
+                    .take(per_page)
+                    .map(|(name, w)| json!({"name": name, "class_name": w.class_name, "script_name": w.script_name}))
+                    .collect();
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "success": true, "errors": [], "messages": [], "result": listed,
+                    "result_info": {"count": listed.len(), "per_page": per_page, "page": page, "total_count": self.workflows.len()},
+                }))
+            }
             ("PUT", ["workflows", name]) => {
                 let workflow = self.workflows.entry(name.to_string()).or_default();
                 workflow.class_name = body["class_name"].as_str().unwrap_or_default().to_owned();

@@ -3,9 +3,10 @@ use std::collections::BTreeMap;
 use reqwest::Method;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use spelter::{Inside, Result};
+use spelter::{Error, Inside, Result};
 
 use super::Cloudflare;
+use crate::workflows::named;
 
 // A workflow that is gone answers 404, which the live account sent with this code.
 // https://developers.cloudflare.com/api/resources/workflows/methods/delete/
@@ -20,13 +21,85 @@ const LIVE: [&str; 6] = [
     "rollingBack",
 ];
 
+/// A workflow as Cloudflare lists it.
+#[derive(Clone, Deserialize)]
+pub(crate) struct Listed {
+    name: String,
+    class_name: String,
+    script_name: String,
+}
+
 impl Cloudflare {
-    fn workflow_path(&self, script: &str, workflow: &str) -> Result<String> {
-        let named = crate::workflows::named(script, workflow);
-        Ok(format!(
-            "/accounts/{}/workflows/{named}",
-            self.account_id()?
-        ))
+    /// The workflows on Cloudflare that run in `script`. A workflow of
+    /// `declared` whose name Cloudflare gives another script is refused.
+    pub(crate) async fn workflows_of(
+        &self,
+        script: &str,
+        declared: &[String],
+    ) -> Result<Vec<Listed>> {
+        let api = self.api().await?;
+        let path = format!("/accounts/{}/workflows", self.account_id()?);
+        let mut listed: Vec<Listed> = Vec::new();
+        for page in 1.. {
+            let request = api.request(Method::GET, &path);
+            let request =
+                request.query(&[("per_page", "100".to_owned()), ("page", page.to_string())]);
+            let (more, info): (Vec<Listed>, Value) = api.send_listing(request).await?;
+            let short = more.len() < 100;
+            listed.extend(more);
+            let total = info["total_count"].as_u64();
+            if short || total.is_none_or(|total| listed.len() as u64 >= total) {
+                break;
+            }
+        }
+        for workflow in declared {
+            let named = named(script, workflow);
+            if let Some(held) = (listed.iter()).find(|l| l.name == named && l.script_name != script)
+            {
+                return Err(Error::conflict(format!(
+                    "Cloudflare has a workflow {named} that runs in the Worker {}, so the workflow {workflow} of this Worker cannot take its name: give it another NAME",
+                    held.script_name
+                )));
+            }
+        }
+        listed.retain(|l| l.script_name == script);
+        Ok(listed)
+    }
+
+    /// What a deploy of `declared` does to the workflows of `script`: notes
+    /// for the plan, and the instances of each workflow it deletes.
+    pub(crate) async fn workflow_changes(
+        &self,
+        script: &str,
+        declared: &[String],
+    ) -> Result<(Vec<String>, Vec<Inside>)> {
+        let listed = self.workflows_of(script, declared).await?;
+        let made: Vec<String> = (declared.iter())
+            .filter(|w| !listed.iter().any(|l| l.name == named(script, w)))
+            .map(|w| format!("makes the workflow {w}"))
+            .collect();
+        let gone = undeclared(script, declared, listed);
+        let deleted = (gone.iter())
+            .map(|l| format!("deletes the workflow {} and its instances", l.class_name));
+        let notes = made.into_iter().chain(deleted).collect();
+        Ok((notes, self.instances(&gone).await?))
+    }
+
+    /// Deletes the workflows of `script` that `declared` does not name.
+    pub(crate) async fn delete_undeclared(&self, script: &str, declared: &[String]) -> Result<()> {
+        let listed = self.workflows_of(script, declared).await?;
+        let gone = undeclared(script, declared, listed);
+        if gone.is_empty() {
+            return Ok(());
+        }
+        let api = self.api().await?;
+        for workflow in gone {
+            let path = self.workflow_path(&workflow.name)?;
+            let _gone = api
+                .send_or_refused(api.request(Method::DELETE, &path), GONE)
+                .await?;
+        }
+        Ok(())
     }
 
     /// After an upload, so that the class is in the code Cloudflare runs.
@@ -41,7 +114,7 @@ impl Cloudflare {
         }
         let api = self.api().await?;
         for workflow in workflows {
-            let path = self.workflow_path(script, workflow)?;
+            let path = self.workflow_path(&named(script, workflow))?;
             let body = json!({"class_name": workflow, "script_name": script});
             let _: Value = api
                 .send(api.request(Method::PUT, &path).json(&body))
@@ -50,31 +123,11 @@ impl Cloudflare {
         Ok(())
     }
 
-    /// Cloudflare deletes a workflow's instances with it, and keeps a workflow
-    /// whose script is deleted, so a Worker deletes its own.
-    pub(crate) async fn delete_workflows(&self, script: &str, workflows: &[&String]) -> Result<()> {
-        if workflows.is_empty() {
-            return Ok(());
-        }
-        let api = self.api().await?;
-        for workflow in workflows {
-            let path = self.workflow_path(script, workflow)?;
-            let _gone = api
-                .send_or_refused(api.request(Method::DELETE, &path), GONE)
-                .await?;
-        }
-        Ok(())
-    }
-
     /// What deleting each workflow takes: its instances, running or finished
     /// and kept until their retention ends, counted by state.
-    pub(crate) async fn instances(
-        &self,
-        script: &str,
-        workflows: &[&String],
-    ) -> Result<Vec<Inside>> {
+    pub(crate) async fn instances(&self, workflows: &[Listed]) -> Result<Vec<Inside>> {
         #[derive(Deserialize)]
-        struct Listed {
+        struct Instance {
             status: String,
         }
         if workflows.is_empty() {
@@ -83,14 +136,7 @@ impl Cloudflare {
         let api = self.api().await?;
         let mut taken = Vec::new();
         for workflow in workflows {
-            let path = self.workflow_path(script, workflow)?;
-            if api
-                .send_or_refused(api.request(Method::GET, &path), GONE)
-                .await?
-                .is_err()
-            {
-                continue;
-            }
+            let path = self.workflow_path(&workflow.name)?;
             let mut states: BTreeMap<String, usize> = BTreeMap::new();
             let mut cursor: Option<String> = None;
             loop {
@@ -99,9 +145,9 @@ impl Cloudflare {
                 if let Some(cursor) = &cursor {
                     request = request.query(&[("cursor", cursor)]);
                 }
-                let (page, info): (Vec<Listed>, Value) = api.send_listing(request).await?;
-                for listed in &page {
-                    *states.entry(listed.status.clone()).or_default() += 1;
+                let (page, info): (Vec<Instance>, Value) = api.send_listing(request).await?;
+                for instance in &page {
+                    *states.entry(instance.status.clone()).or_default() += 1;
                 }
                 match info["cursor"].as_str().filter(|next| !next.is_empty()) {
                     Some(next) if !page.is_empty() && cursor.as_deref() != Some(next) => {
@@ -120,6 +166,21 @@ impl Cloudflare {
         }
         Ok(taken)
     }
+
+    fn workflow_path(&self, named: &str) -> Result<String> {
+        Ok(format!(
+            "/accounts/{}/workflows/{named}",
+            self.account_id()?
+        ))
+    }
+}
+
+fn undeclared(script: &str, declared: &[String], listed: Vec<Listed>) -> Vec<Listed> {
+    let declared: Vec<String> = declared.iter().map(|w| named(script, w)).collect();
+    listed
+        .into_iter()
+        .filter(|l| !declared.contains(&l.name))
+        .collect()
 }
 
 fn counted(states: &BTreeMap<String, usize>) -> Option<String> {
