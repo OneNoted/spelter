@@ -579,22 +579,29 @@ endpoints. See the [provider](../crates/spelter-cloudflare/src/remote/worker.rs)
 ## Check a token
 
 Run `cargo spelter auth status cloudflare` in a project linking the
-provider, with `CLOUDFLARE_API_TOKEN` in the process environment. Also set
-`CLOUDFLARE_ACCOUNT_ID` for an
-[account-owned token](https://developers.cloudflare.com/fundamentals/api/get-started/account-owned-tokens/).
-With an account configured, Spelter checks the account endpoint first. It
-can also verify a user token, and then reports only the public token ID. A
-successful check says nothing about a specific zone or Worker.
-`Cloudflare::with_token_env("SITE_TOKEN")` gives a named client that reads
-only that variable.
+provider. It says how Spelter signs in, `token:<id>` for an API token from
+`CLOUDFLARE_API_TOKEN` or `wrangler login` for the Wrangler login, and which
+account, `cloudflare:<id>`. It exits 0 only when a deploy could sign in and
+reach that account, and otherwise says what is missing. A token is checked
+at the account's endpoint first, for an
+[account-owned token](https://developers.cloudflare.com/fundamentals/api/get-started/account-owned-tokens/),
+then as a user token, and a successful check says nothing about a specific
+zone or Worker. The check sees only the environment, so an account named
+in the program with `.account(id)` needs `CLOUDFLARE_ACCOUNT_ID` here when
+the sign-in reaches several. `Cloudflare::with_token_env("SITE_TOKEN")`
+gives a named client that reads only that variable.
 
 Without `CLOUDFLARE_API_TOKEN`, Spelter signs in with the Wrangler login,
 which it asks [`wrangler auth token`](https://developers.cloudflare.com/workers/wrangler/commands/general/)
 for, in Wrangler 4.57.0 or later, and says so in one line. Wrangler renews
 the login itself, and Spelter keeps the token only in memory. A token in the
 environment always wins, and `Cloudflare::with_token_env` never uses the
-login. Pass each permission with `--scope` to
-`cargo spelter auth login cloudflare`. Spelter refuses an empty list
+login. A Wrangler login does not cover every product: a call Cloudflare
+refuses under it with 403 says so, and that an API token with the
+permission is needed. The provider, a `Website` and its D1 state share this
+sign-in. The GitHub publisher reads only `CLOUDFLARE_API_TOKEN`, and the
+state Worker is deployed with Wrangler's own sign-in. Pass each permission
+with `--scope` to `cargo spelter auth login cloudflare`. Spelter refuses an empty list
 because [Wrangler requests every scope by default](https://developers.cloudflare.com/workers/wrangler/commands/general/).
 
 ## Logs

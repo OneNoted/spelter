@@ -121,6 +121,31 @@ impl Cloudflare {
         super::sign_in::sign_in(variable, std::env::var(variable).ok(), wrangler)
     }
 
+    async fn checked(&self, environment: Option<String>) -> Result<spelter::AuthIdentity> {
+        let api = self.api().await?;
+        let cloud = self.clone();
+        let account =
+            tokio::task::spawn_blocking(move || cloud.account_from(environment)).await??;
+        let principal = match &api.by {
+            Signer::Wrangler => {
+                let reached = api.get::<Value>(&format!("/accounts/{account}")).await;
+                reached.map_err(|_| Error::invalid(format!(
+                    "the Wrangler login does not reach the Cloudflare account {account}. Set CLOUDFLARE_ACCOUNT_ID to an account it reaches, or set CLOUDFLARE_API_TOKEN to an API token for this one"
+                )))?;
+                "wrangler login".to_owned()
+            }
+            Signer::Token(_) => match self.verify_token(Some(&account)).await {
+                Ok(identity) => identity.principal,
+                Err(_) => self.verify_token(None).await?.principal,
+            },
+        };
+        let destination = Some(format!("cloudflare:{account}"));
+        Ok(spelter::AuthIdentity {
+            principal,
+            destination,
+        })
+    }
+
     pub(super) async fn api(&self) -> Result<&Api> {
         self.api
             .get_or_try_init(|| async {
@@ -189,21 +214,17 @@ fn login(scopes: &[String]) -> Result<()> {
 spelter::contribute!(spelter::AuthProvider {
     name: "cloudflare",
     environment: &["CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID"],
-    setup: "Set CLOUDFLARE_API_TOKEN. For an account token also set CLOUDFLARE_ACCOUNT_ID. Omit --profile.",
+    setup: "Run `wrangler login`, or set CLOUDFLARE_API_TOKEN to an API token. Set CLOUDFLARE_ACCOUNT_ID when the sign-in reaches several accounts.",
     profiles: None,
     login: Some(login),
     status: || Box::pin(async {
         if spelter::profile().is_some() {
-            return Err(Error::invalid("Cloudflare uses API tokens"));
+            return Err(Error::invalid(
+                "Cloudflare signs in with an API token or the Wrangler login, not a profile: omit --profile",
+            ));
         }
-        let cloud = Cloudflare::default();
-        if let Ok(account) = std::env::var("CLOUDFLARE_ACCOUNT_ID") {
-            super::validate_id(&account)?;
-            if let Ok(identity) = cloud.verify_token(Some(&account)).await {
-                return Ok(identity);
-            }
-        }
-        cloud.verify_token(None).await
+        let account = std::env::var("CLOUDFLARE_ACCOUNT_ID").ok();
+        Cloudflare::default().checked(account).await
     }),
 });
 
@@ -601,4 +622,58 @@ async fn several_accounts_or_none_are_refused_with_how_to_choose() {
         assert_eq!(refused.kind(), spelter::ErrorKind::Invalid);
         assert_eq!(refused.to_string(), says);
     }
+}
+
+#[tokio::test]
+async fn status_says_how_spelter_signed_in_and_which_account_and_refuses_what_would_not_deploy() {
+    use wiremock::matchers::{method, path};
+    let (a, b, z) = ("a".repeat(32), "b".repeat(32), "f".repeat(32));
+    let server = wiremock::MockServer::start().await;
+    let ok = |result: Value| {
+        wiremock::ResponseTemplate::new(200)
+            .set_body_json(serde_json::json!({"success": true, "errors": [], "result": result}))
+    };
+    let mounts = [
+        (
+            format!("/accounts/{a}"),
+            ok(serde_json::json!({"id": a, "name": "Alpha"})),
+        ),
+        (
+            format!("/accounts/{b}/tokens/verify"),
+            ok(serde_json::json!({"id": z, "status": "active"})),
+        ),
+    ];
+    for (route, answer) in mounts {
+        wiremock::Mock::given(method("GET"))
+            .and(path(route))
+            .respond_with(answer)
+            .mount(&server)
+            .await;
+    }
+    wiremock::Mock::given(path("/accounts"))
+        .respond_with(listing(&[(&a, "Alpha")], 1))
+        .mount(&server)
+        .await;
+    let checked = async |by: Signer, account: Option<&str>| {
+        let cloud = signed(server.uri(), by);
+        let checked = cloud.checked(account.map(str::to_owned)).await;
+        checked.map(|identity| serde_json::to_value(identity).unwrap())
+    };
+    assert_eq!(
+        checked(Signer::Wrangler, None).await.unwrap(),
+        serde_json::json!({"principal": "wrangler login", "destination": format!("cloudflare:{a}")})
+    );
+    let token = Signer::Token("CLOUDFLARE_API_TOKEN".into());
+    assert_eq!(
+        checked(token, Some(&b)).await.unwrap(),
+        serde_json::json!({"principal": format!("token:{z}"), "destination": format!("cloudflare:{b}")})
+    );
+    let unreached = checked(Signer::Wrangler, Some(&b)).await.unwrap_err();
+    assert_eq!(unreached.kind(), spelter::ErrorKind::Invalid);
+    assert_eq!(
+        unreached.to_string(),
+        format!(
+            "the Wrangler login does not reach the Cloudflare account {b}. Set CLOUDFLARE_ACCOUNT_ID to an account it reaches, or set CLOUDFLARE_API_TOKEN to an API token for this one"
+        )
+    );
 }
