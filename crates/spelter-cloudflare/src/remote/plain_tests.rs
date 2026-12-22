@@ -292,3 +292,40 @@ async fn an_mtls_certificate_named_by_hand_is_replaced_by_deleting_it_first() {
         "{refused}"
     );
 }
+
+#[tokio::test]
+async fn removing_a_key_cloudflare_never_shows_is_refused() {
+    use crate::mtls::Certificate;
+    use spelter::testing::{Canary, SECRET_CANARY};
+    let (server, account) = simulator::account().await;
+    let state = MemoryState::new();
+    let app = |key: bool| {
+        Stack::new("web")
+            .state_key(spelter::Secret::new([7; 32]))
+            .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+            .state(state.clone())
+            .program(move |cx| async move {
+                let certificate = Certificate::new("Origin", "PEM-1");
+                cx.add(if key {
+                    certificate.private_key(Canary)
+                } else {
+                    certificate
+                });
+                Ok(())
+            })
+    };
+    let options = Options::stage("prod");
+    app(true).deploy(&options).await.unwrap();
+    let writes = account.lock().unwrap().writes.len();
+    let refused = app(false).deploy(&options).await.unwrap_err().to_string();
+    assert!(
+        refused.contains("cannot be changed in place, and its private_key changed"),
+        "{refused}"
+    );
+    let account = account.lock().unwrap();
+    assert_eq!(account.writes.len(), writes);
+    assert_eq!(
+        account.plain["mtls_certificates"][0]["private_key"],
+        SECRET_CANARY
+    );
+}

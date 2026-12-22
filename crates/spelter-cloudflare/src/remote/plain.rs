@@ -182,15 +182,19 @@ pub(crate) async fn update<R: Plain>(
         .filter(|(field, value)| current.get(*field).is_some_and(|now| now != *value))
         .map(|(field, _)| field.clone())
         .collect();
-    let secrets: Map<String, Value> = R::secret_body(request.secrets)
-        .into_iter()
-        .filter(|(field, _)| request.prior.is_some() && request.changes.prop(field))
+    let mut sent = R::secret_body(request.secrets);
+    let unread: Vec<&str> = (R::WRITE_ONLY.iter().copied())
+        .filter(|field| request.prior.is_some() && request.changes.prop(field))
         .collect();
-    let differs: Vec<String> = differs.into_iter().chain(secrets.keys().cloned()).collect();
+    sent.retain(|field, _| unread.contains(&field.as_str()));
+    let removed = unread.iter().any(|field| !sent.contains_key(*field));
+    let differs: Vec<String> = (differs.into_iter())
+        .chain(unread.iter().map(|f| f.to_string()))
+        .collect();
     if differs.is_empty() {
         return read(complete::<R>(api, account, current).await?, account);
     }
-    if !R::PUT {
+    if !R::PUT || removed {
         return Err(Error::conflict(format!(
             "{} {name} cannot be changed in place, and its {} changed. Change something that replaces it as well",
             R::TYPE,
@@ -198,7 +202,7 @@ pub(crate) async fn update<R: Plain>(
         )));
     }
     wanted.retain(|field, _| !R::immutable_props().contains(&field.as_str()));
-    wanted.extend(secrets);
+    wanted.extend(sent);
     let one = format!(
         "{}/{}",
         path::<R>(account),

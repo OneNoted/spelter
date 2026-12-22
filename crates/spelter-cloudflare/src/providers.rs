@@ -311,7 +311,6 @@ macro_rules! plain_provider {
                 api: &crate::remote::Api,
                 account: &str,
                 name: &str,
-                _: &Self::Props,
                 hint: Option<&$attrs>,
             ) -> Result<Option<$attrs>> {
                 crate::remote::plain::find::<Self>(api, account, name, hint).await
