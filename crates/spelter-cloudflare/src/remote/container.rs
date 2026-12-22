@@ -358,26 +358,35 @@ async fn through(api: &Api, path: &str, name: &str, watched: Watched) -> Result<
     }
 }
 
-/// Deletes every image of ours but the one in use and the one the last
-/// completed rollout replaced, unless a rollout is under way.
+async fn rollouts(api: &Api, account: &str, id: &str) -> Result<Vec<Rollout>> {
+    api.get(&format!("{}/{id}/rollouts", applications(account)))
+        .await
+}
+
+/// The image containers ran before `image`. Cloudflare lists the latest
+/// rollout first, and one that changed only the size ran the same.
+fn before<'a>(rollouts: &'a [Rollout], image: &str) -> Option<&'a str> {
+    let ran = rollouts.iter();
+    let mut ran = ran.map(|rollout| &*rollout.current_configuration.image);
+    ran.find(|ran| *ran != image)
+}
+
+/// Deletes every image of ours but the one in use and the one before it,
+/// unless a rollout is under way.
 async fn clean(api: &Api, account: &str, id: &str, name: &str) -> Result<()> {
     let Some(record) = record(api, account, id).await? else {
         return Ok(());
     };
-    let path = format!("{}/{id}/rollouts", applications(account));
-    let rollouts: Vec<Rollout> = api.get(&path).await?;
-    if rollouts.iter().any(Rollout::under_way) {
+    let rollouts = rollouts(api, account, id).await?;
+    let running = &*record.configuration.image;
+    let completed = rollouts.iter().any(|one| one.status == "completed");
+    if !completed || rollouts.iter().any(Rollout::under_way) {
         return Ok(());
     }
-    let completed = |rollout: &&Rollout| rollout.status == "completed";
-    let Some(last) = rollouts.iter().find(completed) else {
+    let Some(before) = before(&rollouts, running) else {
         return Ok(());
     };
-    let kept = [
-        &*record.configuration.image,
-        &last.target_configuration.image,
-        &last.current_configuration.image,
-    ];
+    let kept = [running, before];
     let registry = registry(api, account, &["push", "pull"]).await?;
     let repository = format!("{account}/{name}");
     for digest in old(registry.tags(&repository).await?, &kept) {
@@ -609,9 +618,18 @@ impl Remote for Application {
             _ => "rolls out to its running containers, a part of them first: each stops, then starts again with an empty disk".to_owned(),
         });
         let old = async {
+            let running = &*record.configuration.image;
+            let rollouts = rollouts(api, account, &record.id).await?;
+            let kept = match running == wanted.image {
+                true => before(&rollouts, running),
+                false => Some(running),
+            };
+            let Some(kept) = kept else {
+                return Ok(0);
+            };
             let registry = registry(api, account, &["pull"]).await?;
             let tags = registry.tags(&format!("{account}/{name}")).await?;
-            Ok::<_, Error>(old(tags, &[&wanted.image, &record.configuration.image]).len())
+            Ok::<_, Error>(old(tags, &[&wanted.image, kept]).len())
         };
         match old.await {
             Ok(0) => {}

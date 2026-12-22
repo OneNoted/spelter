@@ -415,6 +415,30 @@ async fn opening_or_closing_the_internet_restarts_the_containers_even_after_a_st
 }
 
 #[tokio::test]
+async fn a_new_size_rolls_out_and_keeps_the_image_before_too() {
+    let (_server, live) = Live::new().await;
+    let options = Options::stage("prod");
+    let sized = |instance: InstanceType| {
+        let own = live.clone();
+        live.app(move || own.application("two").instance(instance))
+    };
+    live.deploy("one").await.unwrap();
+    live.deploy("two").await.unwrap();
+    for (instance, memory) in [(InstanceType::Basic, 1024), (InstanceType::Lite, 256)] {
+        let text = sized(instance).plan(&options).await.unwrap().to_string();
+        assert!(
+            text.contains("rolls out") && !text.contains("old image"),
+            "{text}"
+        );
+        sized(instance).deploy(&options).await.unwrap();
+        assert_eq!(live.runs()["configuration"]["memory_mib"], memory);
+        assert_eq!(live.kept(), sorted(&["one", "two"]));
+    }
+    live.deploy("three").await.unwrap();
+    assert_eq!(live.kept(), sorted(&["two", "three"]));
+}
+
+#[tokio::test]
 async fn a_change_by_hand_is_drift_and_repair_puts_it_back() {
     let (_server, live) = Live::new().await;
     let options = Options::stage("prod");
