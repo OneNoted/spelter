@@ -598,10 +598,9 @@ mod deploy {
         switch this throw true try typeof var void while with let static yield await enum \
         implements interface package private protected public arguments eval";
 
-    const BOUND: [&str; 5] = [
+    const BOUND: [&str; 4] = [
         "durable",
         "workflow",
-        "entrypoint",
         "WorkflowEntrypoint",
         "NonRetryableError",
     ];

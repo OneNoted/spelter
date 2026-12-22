@@ -1257,7 +1257,6 @@ mod tests {
             "default",
             "durable",
             "workflow",
-            "entrypoint",
             "WorkflowEntrypoint",
             "NonRetryableError",
             "let",
@@ -1280,6 +1279,26 @@ mod tests {
             );
         }
         let named = |name: &str| vec![name.to_owned()];
+        assert_eq!(
+            invalid(&named("entrypoint"), &[], false, "2026-01-01"),
+            None
+        );
+        assert_eq!(crate::durable::invalid(&named("entrypoint"), &[]), None);
+        let used =
+            "needs another name, since JavaScript or the Worker's module already uses entrypoint";
+        let answers = named("Accounts");
+        assert_eq!(
+            crate::worker::rpc::invalid(&answers, &named("entrypoint"), &[]),
+            Some(format!("the Durable Object class entrypoint {used}"))
+        );
+        assert_eq!(
+            crate::worker::rpc::invalid(&answers, &[], &named("entrypoint")),
+            Some(format!("the workflow entrypoint {used}"))
+        );
+        assert_eq!(
+            crate::worker::rpc::invalid(&named("entrypoint"), &[], &[]),
+            Some(format!("the Worker entrypoint entrypoint {used}"))
+        );
         assert_eq!(
             crate::worker::rpc::invalid(&named("Room"), &named("Room"), &[]).unwrap(),
             "the Worker exports Room both as a Durable Object class and as a Worker entrypoint; rename one of them"

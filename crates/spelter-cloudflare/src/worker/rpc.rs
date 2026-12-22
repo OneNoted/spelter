@@ -100,6 +100,20 @@ pub(crate) fn invalid(
     classes: &[String],
     workflows: &[String],
 ) -> Option<String> {
+    let exports = [
+        (entrypoints, "Worker entrypoint"),
+        (classes, "Durable Object class"),
+        (workflows, "workflow"),
+    ];
+    let bound = exports.iter().find_map(|(names, kind)| {
+        let taken = names.iter().any(|name| name == "entrypoint");
+        (taken && !entrypoints.is_empty()).then(|| format!(
+            "the {kind} entrypoint needs another name, since JavaScript or the Worker's module already uses entrypoint"
+        ))
+    });
+    if bound.is_some() {
+        return bound;
+    }
     for (index, entrypoint) in entrypoints.iter().enumerate() {
         if let Some(refusal) = crate::durable::unexportable("Worker entrypoint", entrypoint) {
             return Some(refusal);
