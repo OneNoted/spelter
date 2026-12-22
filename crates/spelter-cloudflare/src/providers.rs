@@ -61,6 +61,22 @@ impl Standing for crate::worker::Domain {
     }
 }
 
+impl Standing for crate::container::Application {
+    const KIND: &'static str = "containers";
+    fn local_attrs(
+        identity: spelter::Identity<'_>,
+        props: &Self::Props,
+    ) -> Result<crate::container::ApplicationAttrs> {
+        let name = local::name(identity);
+        Ok(crate::container::ApplicationAttrs {
+            id: local::id(&name),
+            name,
+            image: props.image.clone(),
+            account_id: None,
+        })
+    }
+}
+
 impl<T: 'static> Standing for Queue<T> {
     const KIND: &'static str = "queues";
     fn local_attrs(identity: spelter::Identity<'_>, props: &Self::Props) -> Result<QueueAttrs> {
@@ -146,10 +162,23 @@ impl Standing for Secret {
 }
 
 fn manages(r: &spelter::Inspection<'_>) -> spelter::Description {
-    spelter::Description {
-        access: Some(serde_json::json!({ "manages": r.props })),
-        ..Default::default()
+    let mut props = r.props.clone();
+    let mut description = spelter::Description::default();
+    for (key, digest) in [("executable", "/digest"), ("image", "")] {
+        if r.props["executable"].is_null() {
+            break;
+        }
+        let made = props.as_object_mut().and_then(|props| props.remove(key));
+        match made
+            .as_ref()
+            .and_then(|made| made.pointer(digest)?.as_str())
+        {
+            Some(digest) => drop(description.artifacts.insert(key.into(), digest.into())),
+            None => description.unpinned.push(key.into()),
+        }
     }
+    description.access = Some(serde_json::json!({ "manages": props }));
+    description
 }
 
 async fn local_plan<R: Standing>(request: Planning<'_, R>) -> Result<Forecast<R>> {
@@ -271,6 +300,7 @@ managed_provider!(Bucket; None::<&str>);
 managed_provider!(Database; Some("every table and row in it"));
 managed_provider!(Index; Some("every vector in it"));
 managed_provider!(crate::worker::Domain; None::<&str>);
+managed_provider!(crate::container::Application; Some("the disk of every container it runs"));
 
 macro_rules! lookup_provider {
     ($resource:ty, $find:path) => {

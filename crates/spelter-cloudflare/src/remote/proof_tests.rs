@@ -7,6 +7,7 @@ use spelter::{Artifact, Options};
 use super::simulator::ACCOUNT;
 use super::{Cloudflare, CustomDomain, WorkerScript};
 use crate::binding::{Binding, RateLimit};
+use crate::container::{Application, InstanceType};
 use crate::cron::Tick;
 use crate::durable::{Object, Objects, On, State};
 use crate::hyperdrive::{Caching, Origin};
@@ -257,6 +258,12 @@ async fn everything() -> spelter::Permissions {
                 cx.add(Signing);
                 cx.add(Watch);
                 cx.add(Api);
+                cx.add(
+                    Application::new("Echo", "api", "Room", "sha256:0", bundle.clone())
+                        .instance(InstanceType::Basic)
+                        .max_instances(3u32)
+                        .internet(true),
+                );
                 cx.add(Worker::new("Gateway").assets(directory).handler(front));
                 let script = cx.add(
                     WorkerScript::new("Script", ACCOUNT, "script", bundle, "2026-10-01")
@@ -418,9 +425,9 @@ def unknown : Statement → Bool
   | .unknown .. => true
   | _ => false
 
-theorem nothing_is_unknown :
+theorem only_a_container_application_is_unknown :
     stack.principals.filter (fun p => stack.grants.any fun g => g.id == p && unknown g.statement)
-      = [] := by decide
+      = ["Echo"] := by decide
 
 def disclosed (kind : String) : List String :=
   stack.report.resources.flatMap fun r =>

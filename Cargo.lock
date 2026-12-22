@@ -4075,6 +4075,7 @@ dependencies = [
  "spelter",
  "spelter-cloudflare-macros",
  "spelter-core",
+ "spelter-image",
  "tempfile",
  "tokio",
  "tokio-postgres",

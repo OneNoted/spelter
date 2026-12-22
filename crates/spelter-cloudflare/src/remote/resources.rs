@@ -129,6 +129,11 @@ pub(crate) trait Remote: Resource {
         found: &PublicAttrs<Self>,
     ) -> impl Future<Output = Result<()>> + Send;
 
+    /// Finishes a removal that stopped after the object itself was deleted.
+    fn gone(_: &Api, _: &str, _: &str) -> impl Future<Output = Result<()>> + Send {
+        async { Ok(()) }
+    }
+
     fn forecast(
         request: &Planning<'_, Self>,
         name: &str,
@@ -196,7 +201,8 @@ accounted!(
     BucketAttrs,
     DatabaseAttrs,
     IndexAttrs,
-    DomainAttrs
+    DomainAttrs,
+    crate::container::ApplicationAttrs
 );
 
 impl Cloudflare {
@@ -339,7 +345,7 @@ impl Cloudflare {
         let api = self.api().await?;
         let name = R::name(request.identity, request.props);
         let Some(found) = R::find(api, &account, &name, request.props, request.attrs).await? else {
-            return Ok(());
+            return R::gone(api, &account, &name).await;
         };
         let fresh = Self::evidence::<R>(
             api,

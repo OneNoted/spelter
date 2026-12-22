@@ -1,0 +1,477 @@
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use serde_json::{Value, json};
+use spelter::prelude::*;
+use spelter::testing::{ProviderFixture, Revision, check_approvals, check_provider};
+use spelter::{Action, Artifact, MemoryState, Options, Result};
+use spelter_image::{Architecture, Image};
+
+use super::Cloudflare;
+use super::simulator::{self, ACCOUNT, Account, ObjectNamespace};
+use crate::container::{Application, InstanceType};
+
+fn executable(says: &str) -> Vec<u8> {
+    let mut elf = vec![0; 64 + 56];
+    elf[..6].copy_from_slice(b"\x7fELF\x02\x01");
+    for (at, value) in [
+        (16, 2),
+        (18, 62),
+        (24, 0x40),
+        (32, 64),
+        (54, 56),
+        (56, 1),
+        (64, 1),
+    ] {
+        elf[at] = value;
+    }
+    elf.extend_from_slice(says.as_bytes());
+    elf
+}
+
+fn digest(says: &str) -> String {
+    let binary = executable(says);
+    let image = Image::pack(&binary, "/app", None, Architecture::Amd64, true).unwrap();
+    image.manifest.digest
+}
+
+#[derive(Clone)]
+struct Live {
+    base: String,
+    account: Arc<Mutex<Account>>,
+    dir: Arc<tempfile::TempDir>,
+    state: MemoryState,
+}
+
+impl Live {
+    async fn new() -> (wiremock::MockServer, Self) {
+        let (server, account) = simulator::account().await;
+        for (id, script) in [("n1", "web"), ("n2", "other")] {
+            let namespace = ObjectNamespace {
+                script: script.into(),
+                class: "Echo".into(),
+                use_sqlite: true,
+                use_containers: true,
+            };
+            let mut account = account.lock().unwrap();
+            account.namespaces.insert(id.into(), namespace);
+            account.containers.reads = Some(1);
+        }
+        let live = Live {
+            base: server.uri(),
+            account,
+            dir: Arc::new(tempfile::tempdir().unwrap()),
+            state: MemoryState::new(),
+        };
+        (server, live)
+    }
+
+    fn cloud(&self) -> Cloudflare {
+        Cloudflare::mock(self.base.clone()).account(ACCOUNT)
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Account> {
+        self.account.lock().unwrap()
+    }
+
+    fn application(&self, says: &str) -> Application {
+        self.made(says, ("web", "Echo"), digest(says))
+    }
+
+    fn made(&self, says: &str, (script, class): (&str, &str), image: String) -> Application {
+        let path = self.dir.path().join(says);
+        std::fs::write(&path, executable(says)).unwrap();
+        Application::new(
+            "Echo",
+            script,
+            class,
+            image,
+            Artifact::from_path(&path).unwrap(),
+        )
+    }
+
+    fn app(&self, declare: impl Fn() -> Application + Send + Sync + 'static) -> spelter::App {
+        Stack::new("shop")
+            .provide(self.cloud())
+            .state(self.state.clone())
+            .program(move |cx| {
+                cx.add(declare());
+                async { Ok(()) }
+            })
+    }
+
+    fn running(&self, says: &str) -> spelter::App {
+        let (live, says) = (self.clone(), says.to_owned());
+        self.app(move || live.application(&says).max_instances(3u32))
+    }
+
+    async fn deploy(&self, says: &str) -> Result<()> {
+        let deployed = self.running(says).deploy(&Options::stage("prod")).await;
+        deployed.map(drop)
+    }
+
+    fn runs(&self) -> Value {
+        self.lock().containers.applications[0].clone()
+    }
+
+    fn images(&self) -> BTreeMap<String, Vec<String>> {
+        let tags = self.lock().containers.registry.tags.clone();
+        tags.into_iter()
+            .map(|(repository, tags)| (repository, tags.into_values().collect()))
+            .collect()
+    }
+
+    fn kept(&self) -> Vec<String> {
+        let mut kept: Vec<_> = self.images().into_values().flatten().collect();
+        kept.sort();
+        kept
+    }
+}
+
+fn percentages(rollout: &Value) -> Vec<u64> {
+    let steps = rollout["steps"].as_array().unwrap().iter();
+    let percentage = |step: &Value| step["step_size"]["percentage"].as_u64().unwrap();
+    steps.map(percentage).collect()
+}
+
+fn sorted(says: &[&str]) -> Vec<String> {
+    let mut all: Vec<_> = says.iter().map(|says| digest(says)).collect();
+    all.sort();
+    all
+}
+
+#[derive(Clone)]
+struct Fixture(Live);
+
+impl ProviderFixture for Fixture {
+    type Resource = Application;
+
+    fn provider(&self) -> Cloudflare {
+        self.0.cloud()
+    }
+
+    fn resource(&self, revision: Revision) -> Application {
+        match revision {
+            Revision::Initial => self.0.application("one"),
+            Revision::Updated => self.0.application("two").instance(InstanceType::Basic),
+            Revision::Replaced => {
+                let moved = self.0.made("two", ("other", "Echo"), digest("two"));
+                moved.instance(InstanceType::Basic)
+            }
+        }
+    }
+
+    async fn check(&self, expected: Option<Revision>) -> Result<()> {
+        let account = self.0.lock();
+        let found = &account.containers.applications;
+        let Some(revision) = expected else {
+            assert!(found.is_empty(), "{found:?}");
+            assert!(
+                account
+                    .containers
+                    .registry
+                    .tags
+                    .values()
+                    .all(BTreeMap::is_empty)
+            );
+            return Ok(());
+        };
+        let [found] = found.as_slice() else {
+            panic!("expected one application, found {found:?}");
+        };
+        let (says, memory, namespace) = match revision {
+            Revision::Initial => ("one", 256, "n1"),
+            Revision::Updated => ("two", 1024, "n1"),
+            Revision::Replaced => ("two", 1024, "n2"),
+        };
+        let image = found["configuration"]["image"].as_str().unwrap();
+        assert!(image.ends_with(&digest(says)), "{image}");
+        assert_eq!(found["configuration"]["memory_mib"], memory);
+        assert_eq!(found["durable_objects"]["namespace_id"], namespace);
+        assert_eq!(found["max_instances"], 20);
+        Ok(())
+    }
+
+    async fn drift(&self) -> Result<()> {
+        let image = format!(
+            "registry.cloudflare.com/{ACCOUNT}/theirs@sha256:{}",
+            "0".repeat(64)
+        );
+        self.0.lock().containers.applications[0]["configuration"]["image"] = json!(image);
+        Ok(())
+    }
+
+    async fn remove(&self, _: Revision) -> Result<()> {
+        assert_eq!(self.0.lock().containers.applications.len(), 1);
+        self.0.lock().containers.applications.clear();
+        self.0.lock().containers.registry.tags.clear();
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn container_applications_conform() -> Result<()> {
+    let (_server, live) = Live::new().await;
+    check_provider(Fixture(live)).await
+}
+
+#[tokio::test]
+async fn approvals_of_container_applications_conform() -> Result<()> {
+    let (_server, live) = Live::new().await;
+    check_approvals(Fixture(live)).await
+}
+
+#[tokio::test]
+async fn a_new_image_rolls_out_and_the_one_before_it_is_kept() {
+    let (_server, live) = Live::new().await;
+    let options = Options::stage("prod");
+    live.lock().containers.running = 3;
+    live.deploy("one").await.unwrap();
+    let made = live.runs();
+    assert_eq!(
+        (&made["instances"], &made["max_instances"]),
+        (&json!(0), &json!(3))
+    );
+    live.deploy("two").await.unwrap();
+    assert_eq!(live.kept(), sorted(&["one", "two"]));
+
+    let (repository, _) = live.images().pop_first().unwrap();
+    let theirs = ("latest".to_owned(), format!("sha256:{}", "a".repeat(64)));
+    {
+        let mut account = live.lock();
+        let tags = account
+            .containers
+            .registry
+            .tags
+            .get_mut(&repository)
+            .unwrap();
+        tags.insert(theirs.0.clone(), theirs.1.clone());
+    }
+
+    let plan = live.running("three").plan(&options).await.unwrap();
+    assert_eq!(plan.change("Echo").unwrap().action, Action::Update);
+    let text = plan.render(false);
+    for line in [
+        "rolls out to its running containers, a part of them first: each stops, then starts again with an empty disk",
+        "deletes 1 old image once the rollout is through",
+    ] {
+        assert!(text.contains(line), "{text}");
+    }
+    for word in ["latest", "internet", "permissions"] {
+        assert!(!text.contains(word), "{text}");
+    }
+    live.deploy("three").await.unwrap();
+    let mut kept = sorted(&["two", "three"]);
+    kept.push(theirs.1);
+    kept.sort();
+    assert_eq!(live.kept(), kept);
+
+    let steps: Vec<_> = live
+        .lock()
+        .containers
+        .rollouts
+        .iter()
+        .map(percentages)
+        .collect();
+    assert_eq!(steps, [[34, 100], [34, 100]]);
+    live.lock().containers.running = 0;
+    let idle = live.running("four").plan(&options).await.unwrap();
+    let text = idle.render(false);
+    assert!(
+        text.contains("rolls out in one step, since no container runs"),
+        "{text}"
+    );
+    live.deploy("four").await.unwrap();
+    assert_eq!(percentages(&live.lock().containers.rollouts[2]), [100]);
+    let again = live.running("four").plan(&options).await.unwrap();
+    assert_eq!(again.change("Echo").unwrap().action, Action::Noop);
+}
+
+#[tokio::test]
+async fn an_unfinished_rollout_deletes_no_image_and_a_later_deploy_does() {
+    let (_server, live) = Live::new().await;
+    live.deploy("one").await.unwrap();
+    live.deploy("two").await.unwrap();
+    live.lock().containers.reads = None;
+    live.deploy("three").await.unwrap();
+    assert!(
+        live.runs()["configuration"]["image"]
+            .as_str()
+            .unwrap()
+            .ends_with(&digest("two"))
+    );
+    assert_eq!(live.kept(), sorted(&["one", "two", "three"]));
+
+    live.lock().containers.reads = Some(0);
+    live.lock().containers.hides_rollouts = true;
+    live.deploy("four").await.unwrap();
+    assert_eq!(live.kept(), sorted(&["one", "two", "three", "four"]));
+
+    live.lock().containers.hides_rollouts = false;
+    live.deploy("five").await.unwrap();
+    assert_eq!(live.kept(), sorted(&["four", "five"]));
+}
+
+#[derive(Default)]
+struct Heard(Mutex<Vec<String>>);
+
+impl spelter::Reporter for Heard {
+    fn event(&self, event: spelter::Event<'_>) {
+        if let spelter::Event::Waiting { reason, .. } = event {
+            self.0.lock().unwrap().push(reason.to_owned());
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_deploy_says_where_the_rollout_stands_once_for_each_change() {
+    let (_server, live) = Live::new().await;
+    live.lock().containers.running = 3;
+    live.deploy("one").await.unwrap();
+    live.lock().containers.reads = Some(3);
+    let (heard, options) = (Heard::default(), Options::stage("prod"));
+    let app = live.running("two");
+    app.deploy_with(&options, &heard, &spelter::ApproveAll)
+        .await
+        .unwrap();
+    let said = "the rollout is at step 1 of 2, 0 of 3 containers replaced";
+    assert_eq!(*heard.0.lock().unwrap(), [said]);
+}
+
+#[tokio::test]
+async fn a_reverted_rollout_fails_the_deploy_in_cloudflares_words() {
+    let (_server, live) = Live::new().await;
+    live.deploy("one").await.unwrap();
+    live.lock().containers.ends = Some(("reverted", "containers did not become healthy"));
+    let error = live.deploy("two").await.unwrap_err().to_string();
+    assert!(
+        error.contains("was reverted: containers did not become healthy"),
+        "{error}"
+    );
+    assert_eq!(live.kept(), sorted(&["one", "two"]));
+    live.deploy("two").await.unwrap();
+    assert!(
+        live.runs()["configuration"]["image"]
+            .as_str()
+            .unwrap()
+            .ends_with(&digest("two"))
+    );
+}
+
+#[tokio::test]
+async fn a_removal_deletes_the_application_before_its_images_and_finishes_after_a_stop() {
+    let (_server, live) = Live::new().await;
+    let options = Options::stage("prod");
+    live.deploy("one").await.unwrap();
+    live.deploy("two").await.unwrap();
+    live.lock().writes.clear();
+    live.lock().fail_once = Some("POST containers/registries".into());
+    let removed = live.running("two").destroy(&options).await;
+    assert!(removed.is_err());
+    assert!(live.lock().containers.applications.is_empty());
+    assert_eq!(live.kept().len(), 2);
+    live.running("two").destroy(&options).await.unwrap();
+    assert!(live.kept().is_empty());
+    let writes = live.lock().writes.clone();
+    let first = |what: &str| {
+        writes
+            .iter()
+            .position(|write| write.contains(what))
+            .unwrap()
+    };
+    assert!(
+        first("DELETE containers/applications") < first("DELETE /v2/"),
+        "{writes:?}"
+    );
+}
+
+#[tokio::test]
+async fn two_stages_never_see_each_others_images() {
+    let (_server, live) = Live::new().await;
+    live.deploy("one").await.unwrap();
+    let (other, says) = (live.clone(), "one");
+    let staging = live.app(move || other.made(says, ("other", "Echo"), digest(says)));
+    staging.deploy(&Options::stage("staging")).await.unwrap();
+    let repositories: Vec<_> = live.images().into_keys().collect();
+    let [prod, staging_repository] = repositories.as_slice() else {
+        panic!("{repositories:?}");
+    };
+    assert!(prod.contains("shop-echo-prod-"), "{prod}");
+    assert!(staging_repository.contains("shop-echo-staging-"));
+    staging.destroy(&Options::stage("staging")).await.unwrap();
+    assert_eq!(live.kept(), sorted(&["one"]));
+}
+
+#[tokio::test]
+async fn what_cannot_run_is_refused_in_words() {
+    let (_server, live) = Live::new().await;
+    let options = Options::stage("prod");
+    let refused = async |declare: Box<dyn Fn() -> Application + Send + Sync>| {
+        let app = live.app(declare);
+        match app.plan(&options).await {
+            Err(error) => error.to_string(),
+            Ok(_) => app
+                .deploy(&options)
+                .await
+                .map(drop)
+                .unwrap_err()
+                .to_string(),
+        }
+    };
+    let one = live.application("one");
+    let none = one.clone().max_instances(0u32);
+    let error = refused(Box::new(move || none.clone())).await;
+    assert!(
+        error.contains("runs at most 0 containers; give it at least 1"),
+        "{error}"
+    );
+    let swapped = live.made("one", ("web", "Echo"), digest("two"));
+    let error = refused(Box::new(move || swapped.clone())).await;
+    assert!(
+        error.contains("not the one its executable makes"),
+        "{error}"
+    );
+    let missing = live.made("one", ("web", "Room"), digest("one"));
+    let error = refused(Box::new(move || missing.clone())).await;
+    assert!(
+        error.contains("the Worker web has no Durable Object class Room"),
+        "{error}"
+    );
+
+    live.lock().containers.applications.push(json!({
+        "id": "theirs", "name": "by-hand", "max_instances": 1,
+        "configuration": {"image": "docker.io/library/alpine@sha256:0"},
+        "durable_objects": {"namespace_id": "n1"},
+    }));
+    let theirs = one.clone();
+    let error = refused(Box::new(move || theirs.clone())).await;
+    assert!(
+        error.contains(
+            "already has the container application by-hand, which this stack did not create"
+        ),
+        "{error}"
+    );
+    live.lock().containers.applications.clear();
+    live.lock().namespaces.get_mut("n1").unwrap().use_containers = false;
+    let error = refused(Box::new(move || one.clone())).await;
+    assert!(
+        error.contains("DURABLE_OBJECT_NOT_CONTAINER_ENABLED"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn a_plan_says_when_containers_may_reach_the_internet() {
+    let (_server, live) = Live::new().await;
+    let options = Options::stage("prod");
+    live.deploy("one").await.unwrap();
+    let open = live.clone();
+    let open = live.app(move || open.application("one").max_instances(3u32).internet(true));
+    let says = "its containers may reach the internet";
+    let text = open.plan(&options).await.unwrap().render(false);
+    assert!(text.contains(says), "{text}");
+    open.deploy(&options).await.unwrap();
+    assert!(live.lock().containers.rollouts.is_empty());
+    let text = open.plan(&options).await.unwrap().render(false);
+    assert!(!text.contains(says), "{text}");
+}
