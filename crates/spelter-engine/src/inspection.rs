@@ -24,15 +24,22 @@ pub struct AccessChange {
     pub requires_review: bool,
     /// Some inputs are known only after the upstream resource is applied.
     pub unresolved: bool,
+    /// While `unresolved`, which named credentials flow into which fields.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub secrets: BTreeSet<SecretUse>,
 }
 
 impl AccessChange {
     pub(crate) fn compare(
         before: Option<AccessReport>,
         after: Option<AccessReport>,
-        unresolved: bool,
+        unresolved: Option<BTreeSet<SecretUse>>,
         retargeted: bool,
     ) -> Option<Self> {
+        let (secrets, unresolved) = match unresolved {
+            Some(secrets) => (secrets, true),
+            None => (BTreeSet::new(), false),
+        };
         let empty = |a: &AccessReport| {
             a.bindings.is_empty()
                 && a.secrets.is_empty()
@@ -56,6 +63,7 @@ impl AccessChange {
             after,
             requires_review,
             unresolved,
+            secrets,
         })
     }
 }

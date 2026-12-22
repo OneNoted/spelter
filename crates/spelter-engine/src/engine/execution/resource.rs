@@ -324,7 +324,7 @@ impl Engine<'_> {
                         Some(resource),
                     )),
                     Some(crate::AccessReport::new(resource, &sealed, &description)),
-                    false,
+                    None,
                     now.action == Action::Replace,
                 );
                 now.removals = rows.claims.borrow().removals(
