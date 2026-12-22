@@ -76,6 +76,19 @@ fn new_projects_are_formatted_and_locked_after_name_substitution() {
             String::from_utf8_lossy(&output.stderr)
         );
         let path = dir.path().join(package);
+        let workspace: toml::Table = include_str!("../../../Cargo.toml").parse().unwrap();
+        let rust = workspace["workspace"]["package"]["rust-version"]
+            .as_str()
+            .unwrap();
+        let targets = match kind {
+            "worker" => "targets = [\"wasm32-unknown-unknown\"]\n",
+            _ => "",
+        };
+        assert_eq!(
+            std::fs::read_to_string(path.join("rust-toolchain.toml")).unwrap(),
+            format!("[toolchain]\nchannel = \"{rust}\"\n{targets}"),
+            "{kind} {name}"
+        );
         let manifest = std::fs::read_to_string(path.join("Cargo.toml")).unwrap();
         assert!(
             manifest.contains("[profile.dev.package.\"*\"]\ndebug = 0"),

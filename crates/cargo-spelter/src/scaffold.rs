@@ -115,6 +115,13 @@ pub fn new(template: Template) -> io::Result<ExitCode> {
     }
     fs::create_dir(root.join("src"))?;
     fs::write(root.join(".gitignore"), "/target\n/.spelter\n.env\n")?;
+    let targets = match template {
+        Template::Worker { .. } => "targets = [\"wasm32-unknown-unknown\"]\n",
+        _ => "",
+    };
+    let channel = super::sdk::minimum_rust();
+    let toolchain = format!("[toolchain]\nchannel = \"{channel}\"\n{targets}");
+    fs::write(root.join("rust-toolchain.toml"), toolchain)?;
     let commands = if let Template::Worker { ai, .. } = template {
         new_worker(root, &package, &sdk, ai)?;
         "cargo spelter permissions --json\n  cargo spelter dev"
