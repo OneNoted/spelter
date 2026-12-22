@@ -195,6 +195,14 @@ impl Request {
         self.0.uri().path()
     }
 
+    /// The client asks to open a WebSocket, which
+    /// [`State::accept`](crate::durable::State::accept) does. Cloudflare
+    /// refuses to answer any other request with one.
+    pub fn wants_websocket(&self) -> bool {
+        let upgrade = self.0.headers().get(header::UPGRADE);
+        upgrade.is_some_and(|to| to.as_bytes().eq_ignore_ascii_case(b"websocket"))
+    }
+
     /// Read to its end.
     pub async fn text(self) -> spelter::Result<String> {
         self.0.into_body().text().await
@@ -344,6 +352,11 @@ mod tests {
         assert_eq!(request.path(), "/notes/a");
         assert_eq!(block_on(request.text()).unwrap(), "milk");
         assert_eq!(block_on(Request::get("/").bytes()).unwrap(), Bytes::new());
+        assert!(!Request::get("/").wants_websocket());
+        let mut upgrade = Request::get("/");
+        let to = HeaderValue::from_static("WebSocket");
+        upgrade.headers_mut().insert(header::UPGRADE, to);
+        assert!(upgrade.wants_websocket());
         let response = Response::error("gone", 410);
         assert_eq!(response.status(), StatusCode::GONE);
         assert_eq!(

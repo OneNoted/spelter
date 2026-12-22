@@ -248,9 +248,9 @@ deleted.
   deletes nothing.
 - Moving a class from one Worker to another is not supported yet and is
   refused.
-- After a deploy, an object being called can answer with the old code for
-  up to a minute, on the same storage, while Cloudflare rolls out the new
-  code.
+- After a deploy, an object in use can go on with the old code for [up to
+  five minutes](https://developers.cloudflare.com/durable-objects/deployments/durable-objects-code-updates/),
+  on the same storage. It takes the new code when it starts again.
 
 Local Wrangler gets the live classes and no renames or deletions, so a
 class renamed in local development starts empty.
@@ -261,6 +261,100 @@ to a function with the object's ID; a named object's ID is its name.
 one object per ID, with calls going through the same JSON as on Cloudflare.
 A class that holds its `State` cannot be made outside Cloudflare yet, so
 test it in local Wrangler.
+
+### WebSockets
+
+An object can hold the WebSockets of many clients and pass on what each
+says. While nobody says anything, Cloudflare lets it
+[hibernate](https://developers.cloudflare.com/durable-objects/best-practices/websockets/):
+the clients stay connected, and the next message starts the object again.
+A chat room, at `/ROOM/NAME`:
+
+```rust
+use spelter::prelude::*;
+use spelter_cloudflare::durable::{self, Close, Message, Objects, Socket, State};
+use spelter_cloudflare::worker::{Request, Response, Worker};
+
+declare! {
+    pub Chat: Worker<ChatDeps> = Worker::new("Chat").handler(join).hosts::<Room>().public();
+}
+
+#[derive(Bindings)]
+pub struct ChatDeps {
+    rooms: Objects<Room>,
+}
+
+async fn join(deps: &ChatDeps, request: Request) -> Result<Response> {
+    if !request.wants_websocket() {
+        return Ok(Response::error("open a WebSocket at /ROOM/NAME", 426));
+    }
+    let room = request.path().split('/').nth(1).unwrap_or_default();
+    deps.rooms.named(room)?.fetch(request).await
+}
+
+pub struct Room(State);
+
+impl Room {
+    fn tell(&self, from: &Socket, said: &str) -> Result<()> {
+        let name: String = from.attached()?.unwrap_or_default();
+        for socket in self.0.sockets()? {
+            socket.send(format!("{name}: {said}"))?;
+        }
+        Ok(())
+    }
+}
+
+impl durable::Object for Room {
+    const CLASS: &'static str = "Room";
+    type Given = ChatDeps;
+
+    async fn start(state: State, _: &ChatDeps) -> Result<Self> {
+        Ok(Room(state))
+    }
+
+    async fn fetch(&self, _: &ChatDeps, request: Request) -> Result<Response> {
+        let name = request.path().rsplit('/').next().unwrap_or_default();
+        let (socket, response) = self.0.accept(&[name])?;
+        socket.attach(&name)?;
+        Ok(response)
+    }
+
+    async fn websocket_message(&self, _: &ChatDeps, from: Socket, said: Message) -> Result<()> {
+        match said {
+            Message::String(line) => self.tell(&from, &line),
+            Message::Binary(_) => from.close(&Close::new(4000, "this room takes only text")?),
+        }
+    }
+
+    async fn websocket_close(&self, _: &ChatDeps, from: Socket, close: Close) -> Result<()> {
+        self.tell(&from, &close.to_string())
+    }
+}
+```
+
+- `accept` gives the object's end of the WebSocket and the response that
+  gives the client its end. Return that response through the Worker as it
+  is. Tags beyond [what Cloudflare takes](https://developers.cloudflare.com/durable-objects/api/state/#acceptwebsocket),
+  10 of at most 256 characters, are an error.
+- What the object keeps in its fields is gone after it hibernated. `attach`
+  keeps up to 16 KB with one WebSocket, and `sockets_tagged` finds the ones
+  accepted with a tag. The object's storage keeps the rest.
+- `sockets` lists the WebSockets that are open, without one that is closing.
+- Spelter answers a client's close before `websocket_close` runs, so the
+  client never waits for it. A `Close` has the client's code and reason, and
+  can be given to `close` as it is. A client that vanished or broke the
+  protocol ends there too, and `is_lost` tells it from one that closed.
+- Clients should connect again when their connection ends. A room that
+  hibernates after a deploy takes the new code with everyone still
+  connected. One kept busy is started again [after five
+  minutes](https://developers.cloudflare.com/durable-objects/deployments/durable-objects-code-updates/):
+  its clients are cut off, and `websocket_close` does not run for them.
+- A class without `websocket_message` closes a WebSocket at its first
+  message, with the code 1003 and a reason that names the class.
+- An error a handler returns is in the Worker's log, and the WebSocket stays
+  open. Tell the client yourself if it should know.
+- `auto_reply("ping", "pong")` answers a client's ping without starting the
+  object.
 
 ## Calls between Workers
 
