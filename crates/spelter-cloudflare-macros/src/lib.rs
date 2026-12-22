@@ -1,10 +1,12 @@
-//! The `#[durable::object]` attribute of
+//! The `#[durable::object]` and `#[worker::entrypoint]` attributes of
 //! [spelter-cloudflare](https://docs.rs/spelter-cloudflare), used as
-//! `spelter_cloudflare::durable::object`.
+//! `spelter_cloudflare::durable::object` and
+//! `spelter_cloudflare::worker::entrypoint`.
 
 use proc_macro::TokenStream;
 use proc_macro2::{Span, TokenStream as TokenStream2};
 use quote::{ToTokens, format_ident, quote, quote_spanned};
+use syn::ext::IdentExt;
 use syn::spanned::Spanned;
 use syn::{
     Attribute, Error, FnArg, GenericArgument, Ident, ImplItem, ImplItemFn, ItemImpl, Pat,
@@ -15,11 +17,66 @@ use syn::{
 /// checked by the compiler on both sides. See `spelter_cloudflare::durable`.
 #[proc_macro_attribute]
 pub fn object(arguments: TokenStream, input: TokenStream) -> TokenStream {
-    match expand(arguments.into(), input.into()) {
+    attribute(Mode::Object, arguments, input)
+}
+
+/// Give a Worker entrypoint calls that another Worker makes through a
+/// binding, checked by the compiler on both sides. See
+/// `spelter_cloudflare::worker::Entrypoint`.
+#[proc_macro_attribute]
+pub fn entrypoint(arguments: TokenStream, input: TokenStream) -> TokenStream {
+    attribute(Mode::Entrypoint, arguments, input)
+}
+
+fn attribute(mode: Mode, arguments: TokenStream, input: TokenStream) -> TokenStream {
+    match expand(mode, arguments.into(), input.into()) {
         Ok(expanded) => expanded.into(),
         Err(Refused { kept, error }) => {
             let error = error.into_compile_error();
             quote!(#kept #error).into()
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Mode {
+    Object,
+    Entrypoint,
+}
+
+impl Mode {
+    fn attribute(self) -> &'static str {
+        match self {
+            Mode::Object => "#[durable::object]",
+            Mode::Entrypoint => "#[worker::entrypoint]",
+        }
+    }
+
+    fn block(self) -> &'static str {
+        match self {
+            Mode::Object => "durable::Object",
+            Mode::Entrypoint => "worker::Entrypoint",
+        }
+    }
+
+    fn noun(self) -> &'static str {
+        match self {
+            Mode::Object => "a class",
+            Mode::Entrypoint => "an entrypoint",
+        }
+    }
+
+    fn module(self) -> TokenStream2 {
+        match self {
+            Mode::Object => quote!(::spelter_cloudflare::durable),
+            Mode::Entrypoint => quote!(::spelter_cloudflare::worker),
+        }
+    }
+
+    fn given(self, name: &Ident) -> String {
+        match self {
+            Mode::Object => format!("async fn {name}(&self, given: &Given, …)"),
+            Mode::Entrypoint => format!("async fn {name}(given: &Given, …)"),
         }
     }
 }
@@ -44,13 +101,17 @@ struct Call {
     answer: Type,
 }
 
-fn expand(arguments: TokenStream2, input: TokenStream2) -> Result<TokenStream2, Refused> {
+fn expand(
+    mode: Mode,
+    arguments: TokenStream2,
+    input: TokenStream2,
+) -> Result<TokenStream2, Refused> {
     let renamed = match arguments.is_empty() {
         true => None,
-        false => Some(syn::parse2::<Renamed>(arguments)?.0),
+        false => Some(renamed(mode, arguments)?),
     };
     let mut object: ItemImpl = syn::parse2(input)?;
-    let class = class_of(&object)?;
+    let class = class_of(mode, &object)?;
     let mut errors: Vec<Error> = Vec::new();
     let mut calls = Vec::new();
     let mut kept = Vec::new();
@@ -58,7 +119,7 @@ fn expand(arguments: TokenStream2, input: TokenStream2) -> Result<TokenStream2, 
         match item {
             ImplItem::Fn(mut method) => match marked(&mut method.attrs) {
                 Ok(false) => kept.push(ImplItem::Fn(method)),
-                Ok(true) => match call(method) {
+                Ok(true) => match call(mode, method) {
                     Ok(call) => calls.push(call),
                     Err(error) => errors.push(error),
                 },
@@ -73,19 +134,29 @@ fn expand(arguments: TokenStream2, input: TokenStream2) -> Result<TokenStream2, 
             Error::new(
                 Span::call_site(),
                 format!(
-                    "#[durable::object] goes on the `impl durable::Object for {class}` block: put the calls there"
+                    "{} goes on the `impl {} for {class}` block: put the calls there",
+                    mode.attribute(),
+                    mode.block()
                 ),
             ),
         );
     } else if !object.generics.params.is_empty() {
-        let message = "a class with calls is not generic: give it a type of its own";
+        let message = match mode {
+            Mode::Object => "a class with calls is not generic: give it a type of its own",
+            Mode::Entrypoint => "an entrypoint is not generic: give it a type of its own",
+        };
         errors.insert(0, Error::new_spanned(&object.generics, message));
     } else if calls.is_empty() && errors.is_empty() {
         errors.push(Error::new(
             Span::call_site(),
-            format!(
-                "#[durable::object] gives a class calls, and {class} has none: mark a method with #[call], or remove the attribute"
-            ),
+            match mode {
+                Mode::Object => format!(
+                    "#[durable::object] gives a class calls, and {class} has none: mark a method with #[call], or remove the attribute"
+                ),
+                Mode::Entrypoint => format!(
+                    "#[worker::entrypoint] gives an entrypoint calls, and {class} has none: mark a method with #[call]"
+                ),
+            },
         ));
     }
     if let Some(first) = calls.first() {
@@ -99,26 +170,28 @@ fn expand(arguments: TokenStream2, input: TokenStream2) -> Result<TokenStream2, 
                 errors.push(Error::new_spanned(
                     &call.method.sig,
                     format!(
-                        "the calls of a class make one trait, so they share one visibility: write the same as on {}, {shown}, on {}",
-                        first.method.sig.ident, call.method.sig.ident
+                        "the calls of {} make one trait, so they share one visibility: write the same as on {}, {shown}, on {}",
+                        mode.noun(),
+                        first.method.sig.ident,
+                        call.method.sig.ident
                     ),
                 ));
             }
         }
     }
     object.items = kept;
-    let object_path = quote!(::spelter_cloudflare::durable);
-    let private = quote!(::spelter_cloudflare::durable::__private);
+    let module = mode.module();
+    let private = quote!(#module::__private);
     let fetches =
         (object.items.iter()).any(|item| matches!(item, ImplItem::Fn(f) if f.sig.ident == "fetch"));
-    if object.trait_.is_some() && !fetches {
+    if matches!(mode, Mode::Object) && object.trait_.is_some() && !fetches {
         object.items.push(syn::parse_quote! {
             fn fetch(
                 &self,
-                _: &<Self as #object_path::Object>::Given,
+                _: &<Self as #module::Object>::Given,
                 _: #private::Request,
             ) -> impl #private::Future<Output = #private::Result<#private::Response>> {
-                async { Err(#private::no_fetch(<Self as #object_path::Object>::CLASS)) }
+                async { Err(#private::no_fetch(<Self as #module::Object>::CLASS)) }
             }
         });
     }
@@ -144,8 +217,13 @@ fn expand(arguments: TokenStream2, input: TokenStream2) -> Result<TokenStream2, 
         let read = quote_spanned! {call.method.sig.inputs.span()=>
             #private::arguments::<(#(#types,)*)>(arguments)
         };
-        let answered = quote_spanned! {call.answer.span()=>
-            #private::answer(self.#method(given, #(#bound),*).await)
+        let answered = match mode {
+            Mode::Object => quote_spanned! {call.answer.span()=>
+                #private::answer(self.#method(given, #(#bound),*).await)
+            },
+            Mode::Entrypoint => quote_spanned! {call.answer.span()=>
+                #private::answer(Self::#method(given, #(#bound),*).await)
+            },
         };
         quote! {
             #name => match #read {
@@ -158,21 +236,36 @@ fn expand(arguments: TokenStream2, input: TokenStream2) -> Result<TokenStream2, 
         #[doc(hidden)]
         const CALLS: &'static [&'static str] = &[#(#names),*];
     });
-    object.items.push(syn::parse_quote! {
-        #[doc(hidden)]
-        fn __call<'a>(
-            &'a self,
-            given: &'a <Self as #object_path::Object>::Given,
-            name: &'a str,
-            arguments: &'a str,
-        ) -> impl #private::Future<Output = #private::Outcome> + 'a {
-            async move {
-                match name {
-                    #(#arms)*
-                    _ => #private::Outcome::Unknown,
-                }
+    let dispatch = quote! {
+        async move {
+            match name {
+                #(#arms)*
+                _ => #private::Outcome::Unknown,
             }
         }
+    };
+    object.items.push(match mode {
+        Mode::Object => syn::parse_quote! {
+            #[doc(hidden)]
+            fn __call<'a>(
+                &'a self,
+                given: &'a <Self as #module::Object>::Given,
+                name: &'a str,
+                arguments: &'a str,
+            ) -> impl #private::Future<Output = #private::Outcome> + 'a {
+                #dispatch
+            }
+        },
+        Mode::Entrypoint => syn::parse_quote! {
+            #[doc(hidden)]
+            fn __call<'a>(
+                given: &'a <Self as #module::Entrypoint>::Given,
+                name: &'a str,
+                arguments: &'a str,
+            ) -> impl #private::Future<Output = #private::Outcome> + 'a {
+                #dispatch
+            }
+        },
     });
     let signatures: Vec<TokenStream2> = (calls.iter())
         .map(|call| {
@@ -201,7 +294,24 @@ fn expand(arguments: TokenStream2, input: TokenStream2) -> Result<TokenStream2, 
             quote!(#signature { #private::call(self, #name, (#(#bound,)*)) })
         });
     let methods = calls.iter().map(|call| &call.method);
-    let doc = format!(" The calls of the Durable Object class [`{class}`], made through a stub.");
+    let (doc, made) = match mode {
+        Mode::Object => (
+            format!(" The calls of the Durable Object class [`{class}`], made through a stub."),
+            quote! {
+                impl #calls_trait for #module::Stub<#class> {
+                    #(#made)*
+                }
+            },
+        ),
+        Mode::Entrypoint => (
+            format!(" The calls of the Worker entrypoint [`{class}`], made through a binding."),
+            quote! {
+                impl<__Host> #calls_trait for #module::Calls<#class, __Host> {
+                    #(#made)*
+                }
+            },
+        ),
+    };
     Ok(quote! {
         #object
         impl #class {
@@ -211,27 +321,31 @@ fn expand(arguments: TokenStream2, input: TokenStream2) -> Result<TokenStream2, 
         #vis trait #calls_trait {
             #(#declared)*
         }
-        impl #calls_trait for #object_path::Stub<#class> {
-            #(#made)*
-        }
+        #made
     })
 }
 
-struct Renamed(Ident);
-
-impl syn::parse::Parse for Renamed {
-    fn parse(input: syn::parse::ParseStream) -> syn::Result<Self> {
-        let key: Ident = input.parse()?;
+fn renamed(mode: Mode, arguments: TokenStream2) -> syn::Result<Ident> {
+    let parser = |input: syn::parse::ParseStream| {
+        let key = Ident::parse_any(input)?;
         if key != "calls" {
-            let message = "#[durable::object] takes only the name of its calls trait: write #[durable::object(calls = RoomApi)]";
+            let message = match mode {
+                Mode::Object => {
+                    "#[durable::object] takes only the name of its calls trait: write #[durable::object(calls = RoomApi)]"
+                }
+                Mode::Entrypoint => {
+                    "#[worker::entrypoint] takes only the name of its calls trait: write #[worker::entrypoint(calls = AccountsApi)]"
+                }
+            };
             return Err(Error::new(key.span(), message));
         }
         input.parse::<Token![=]>()?;
-        Ok(Renamed(input.parse()?))
-    }
+        input.parse::<Ident>()
+    };
+    syn::parse::Parser::parse2(parser, arguments)
 }
 
-fn class_of(object: &ItemImpl) -> syn::Result<Ident> {
+fn class_of(mode: Mode, object: &ItemImpl) -> syn::Result<Ident> {
     if let Type::Path(path) = &*object.self_ty
         && path.qself.is_none()
         && let Some(last) = path.path.segments.last()
@@ -239,7 +353,10 @@ fn class_of(object: &ItemImpl) -> syn::Result<Ident> {
     {
         return Ok(last.ident.clone());
     }
-    let message = "a class with calls is a type named by a path: give it a type of its own";
+    let message = match mode {
+        Mode::Object => "a class with calls is a type named by a path: give it a type of its own",
+        Mode::Entrypoint => "an entrypoint is a type named by a path: give it a type of its own",
+    };
     Err(Error::new_spanned(&object.self_ty, message))
 }
 
@@ -257,13 +374,14 @@ fn marked(attrs: &mut Vec<Attribute>) -> syn::Result<bool> {
     Ok(true)
 }
 
-fn call(method: ImplItemFn) -> syn::Result<Call> {
+fn call(mode: Mode, method: ImplItemFn) -> syn::Result<Call> {
     let sig = &method.sig;
     let name = &sig.ident;
     let at = |message: String| Err(Error::new_spanned(sig, message));
     if sig.asyncness.is_none() {
         return at(format!(
-            "the call {name} is not async: write `async fn {name}(&self, given: &Given, …) -> Result<T>`"
+            "the call {name} is not async: write `{} -> Result<T>`",
+            mode.given(name)
         ));
     }
     if !sig.generics.params.is_empty() || sig.generics.where_clause.is_some() {
@@ -271,26 +389,41 @@ fn call(method: ImplItemFn) -> syn::Result<Call> {
             "the call {name} is generic: give its arguments and its answer concrete types"
         ));
     }
-    if name == "fetch" || name == "id" {
+    if matches!(mode, Mode::Object) && (name == "fetch" || name == "id") {
         return at(format!(
             "a stub already has `{name}`: give the call another name"
         ));
     }
-    let mut inputs = sig.inputs.iter();
+    let mut inputs = sig.inputs.iter().peekable();
     let by_reference = |input: Option<&FnArg>| {
         matches!(input, Some(FnArg::Receiver(r))
             if r.mutability.is_none() && matches!(r.kind, ReceiverKind::Reference(_, _, None)))
     };
-    if !by_reference(inputs.next()) {
-        return at(format!(
-            "the call {name} takes `&self` first: write `async fn {name}(&self, given: &Given, …)`"
-        ));
+    match mode {
+        Mode::Object if !by_reference(inputs.next()) => {
+            return at(format!(
+                "the call {name} takes `&self` first: write `{}`",
+                mode.given(name)
+            ));
+        }
+        Mode::Entrypoint if matches!(inputs.peek(), Some(FnArg::Receiver(_))) => {
+            return at(format!(
+                "the call {name} of an entrypoint takes no `self`, since an entrypoint keeps nothing between calls: write `{}`",
+                mode.given(name)
+            ));
+        }
+        _ => {}
     }
     let given = matches!(inputs.next(), Some(FnArg::Typed(t))
         if matches!(&*t.ty, Type::Reference(r) if r.mutability.is_none()));
     if !given {
+        let (whose, when) = match mode {
+            Mode::Object => ("class", "second"),
+            Mode::Entrypoint => ("Worker", "first"),
+        };
         return at(format!(
-            "the call {name} takes what its class is given second: write `async fn {name}(&self, given: &Given, …)`"
+            "the call {name} takes what its {whose} is given {when}: write `{}`",
+            mode.given(name)
         ));
     }
     let mut arguments = Vec::new();
@@ -407,21 +540,26 @@ impl durable::Object for Room {
 }
 "#;
 
-    fn expanded(arguments: &str, input: &str) -> syn::File {
+    fn expanded(mode: Mode, arguments: &str, input: &str) -> syn::File {
         let arguments = TokenStream2::from_str(arguments).unwrap();
-        let Ok(output) = expand(arguments, TokenStream2::from_str(input).unwrap()) else {
+        let Ok(output) = expand(mode, arguments, TokenStream2::from_str(input).unwrap()) else {
             panic!("refused");
         };
         syn::parse2(output).unwrap()
     }
 
-    fn refused(input: &str) -> (String, usize) {
+    fn refused_as(mode: Mode, arguments: &str, input: &str) -> (String, usize) {
+        let arguments = TokenStream2::from_str(arguments).unwrap();
         let input = TokenStream2::from_str(input).unwrap();
-        let Err(refused) = expand(TokenStream2::new(), input) else {
+        let Err(refused) = expand(mode, arguments, input) else {
             panic!("expanded");
         };
         let error = refused.error;
         (error.to_string(), error.span().start().line)
+    }
+
+    fn refused(input: &str) -> (String, usize) {
+        refused_as(Mode::Object, "", input)
     }
 
     fn names(items: &[syn::ImplItem]) -> Vec<String> {
@@ -437,7 +575,7 @@ impl durable::Object for Room {
 
     #[test]
     fn calls_move_to_the_class_and_get_a_dispatcher_and_a_trait_on_the_stub() {
-        let file = expanded("", ROOM);
+        let file = expanded(Mode::Object, "", ROOM);
         let [
             syn::Item::Impl(object),
             syn::Item::Impl(class),
@@ -486,14 +624,14 @@ impl durable::Object for Room {
             "    /// Say a line in the room.",
             "    async fn fetch(&self, _: &ChatDeps, _: Request) -> Result<Response> { todo!() }\n\n    /// Say a line in the room.",
         );
-        let [syn::Item::Impl(object), ..] = &expanded("", &fetching).items[..] else {
+        let [syn::Item::Impl(object), ..] = &expanded(Mode::Object, "", &fetching).items[..] else {
             panic!("no impl");
         };
         assert_eq!(
             names(&object.items),
             ["CLASS", "Given", "start", "fetch", "CALLS", "__call"]
         );
-        let renamed = expanded("calls = RoomApi", ROOM);
+        let renamed = expanded(Mode::Object, "calls = RoomApi", ROOM);
         assert!(matches!(&renamed.items[2], syn::Item::Trait(t) if t.ident == "RoomApi"));
     }
 
@@ -508,8 +646,11 @@ impl durable::Object for Room {
         let input = with_call(
             "pub fn say(&self, _: &ChatDeps) -> Result<u64> { Ok(1) }\n    #[call]\n    pub async fn said(&self) -> Result<u64> { Ok(1) }",
         );
-        let Err(refused) = expand(TokenStream2::new(), TokenStream2::from_str(&input).unwrap())
-        else {
+        let Err(refused) = expand(
+            Mode::Object,
+            TokenStream2::new(),
+            TokenStream2::from_str(&input).unwrap(),
+        ) else {
             panic!("expanded");
         };
         let kept: syn::ItemImpl = syn::parse2(refused.kept).unwrap();
@@ -601,6 +742,167 @@ impl durable::Object for Room {
         assert_eq!(
             refused(&argued),
             ("#[call] takes nothing: write #[call]".to_owned(), 3)
+        );
+    }
+
+    const ACCOUNTS: &str = r#"
+impl worker::Entrypoint for Accounts {
+    const NAME: &'static str = "Accounts";
+    type Given = ApiDeps;
+
+    /// Find an account.
+    #[call]
+    pub async fn find(given: &ApiDeps, id: u64) -> Result<Account> {
+        todo!()
+    }
+
+    #[call]
+    pub async fn open(_: &ApiDeps, name: String, mut balance: Option<u64>) -> spelter::Result<u64> {
+        Ok(1)
+    }
+}
+"#;
+
+    #[test]
+    fn entrypoint_calls_move_to_the_type_and_get_a_dispatcher_and_a_trait_on_the_binding() {
+        let file = expanded(Mode::Entrypoint, "", ACCOUNTS);
+        let [
+            syn::Item::Impl(entrypoint),
+            syn::Item::Impl(inherent),
+            syn::Item::Trait(calls),
+            syn::Item::Impl(binding),
+        ] = &file.items[..]
+        else {
+            panic!("{} items", file.items.len());
+        };
+        assert!(entrypoint.trait_.is_some());
+        assert_eq!(
+            names(&entrypoint.items),
+            ["NAME", "Given", "CALLS", "__call"]
+        );
+        let syn::ImplItem::Fn(dispatch) = &entrypoint.items[3] else {
+            panic!()
+        };
+        assert!(!matches!(
+            dispatch.sig.inputs.first(),
+            Some(syn::FnArg::Receiver(_))
+        ));
+        assert!(inherent.trait_.is_none());
+        assert_eq!(names(&inherent.items), ["find", "open"]);
+        let syn::ImplItem::Fn(find) = &inherent.items[0] else {
+            panic!()
+        };
+        assert!(find.attrs.iter().all(|a| !a.path().is_ident("call")));
+        assert!(find.attrs.iter().any(|a| a.path().is_ident("doc")));
+        assert_eq!(calls.ident, "AccountsCalls");
+        let signatures: Vec<String> = (calls.items.iter())
+            .map(|item| match item {
+                syn::TraitItem::Fn(f) => {
+                    let inputs = &f.sig.inputs;
+                    quote::quote!(#inputs).to_string()
+                }
+                _ => String::new(),
+            })
+            .collect();
+        assert_eq!(
+            signatures,
+            [
+                "& self , id : u64",
+                "& self , name : String , balance : Option < u64 >"
+            ]
+        );
+        let path = &binding.self_ty;
+        assert_eq!(
+            quote::quote!(#path).to_string(),
+            ":: spelter_cloudflare :: worker :: Calls < Accounts , __Host >"
+        );
+        let renamed = expanded(Mode::Entrypoint, "calls = AccountsApi", ACCOUNTS);
+        assert!(matches!(&renamed.items[2], syn::Item::Trait(t) if t.ident == "AccountsApi"));
+    }
+
+    fn with_entrypoint_call(call: &str) -> String {
+        format!(
+            "impl worker::Entrypoint for Accounts {{\n    const NAME: &'static str = \"Accounts\";\n    #[call]\n    {call}\n}}"
+        )
+    }
+
+    #[test]
+    fn each_entrypoint_refusal_points_at_the_call_and_says_what_to_write() {
+        let cases = [
+            (
+                "pub fn find(given: &ApiDeps, id: u64) -> Result<u64> { Ok(1) }",
+                "the call find is not async: write `async fn find(given: &Given, …) -> Result<T>`",
+            ),
+            (
+                "pub async fn find(&self, given: &ApiDeps) -> Result<u64> { Ok(1) }",
+                "the call find of an entrypoint takes no `self`, since an entrypoint keeps nothing between calls: write `async fn find(given: &Given, …)`",
+            ),
+            (
+                "pub async fn find(self) -> Result<u64> { Ok(1) }",
+                "the call find of an entrypoint takes no `self`, since an entrypoint keeps nothing between calls: write `async fn find(given: &Given, …)`",
+            ),
+            (
+                "pub async fn find(id: u64) -> Result<u64> { Ok(1) }",
+                "the call find takes what its Worker is given first: write `async fn find(given: &Given, …)`",
+            ),
+            (
+                "pub async fn find() -> Result<u64> { Ok(1) }",
+                "the call find takes what its Worker is given first: write `async fn find(given: &Given, …)`",
+            ),
+            (
+                "pub async fn find(given: &ApiDeps, name: &str) -> Result<u64> { Ok(1) }",
+                "the argument name of the call find is borrowed, and a call's arguments travel as values: write an owned type, such as String for &str",
+            ),
+            (
+                "pub async fn find(given: &ApiDeps) -> u64 { 1 }",
+                "the call find answers a value, not a Result: write `-> Result<u64>`",
+            ),
+            (
+                "pub async fn find(given: &ApiDeps) { }",
+                "the call find answers nothing: write `-> Result<()>`, or what it answers",
+            ),
+            (
+                "pub async fn find<T>(given: &ApiDeps, id: T) -> Result<u64> { Ok(1) }",
+                "the call find is generic: give its arguments and its answer concrete types",
+            ),
+        ];
+        for (call, says) in cases {
+            let (message, line) = refused_as(Mode::Entrypoint, "", &with_entrypoint_call(call));
+            assert_eq!((message.as_str(), line), (says, 4), "{call}");
+        }
+        let mixed = with_entrypoint_call(
+            "pub async fn find(given: &ApiDeps) -> Result<u64> { Ok(1) }\n    #[call]\n    async fn open(given: &ApiDeps) -> Result<u64> { Ok(1) }",
+        );
+        assert_eq!(
+            refused_as(Mode::Entrypoint, "", &mixed),
+            (
+                "the calls of an entrypoint make one trait, so they share one visibility: write the same as on find, `pub`, on open".to_owned(),
+                6
+            )
+        );
+        let none = "impl worker::Entrypoint for Accounts {\n    const NAME: &'static str = \"Accounts\";\n}";
+        assert_eq!(
+            refused_as(Mode::Entrypoint, "", none).0,
+            "#[worker::entrypoint] gives an entrypoint calls, and Accounts has none: mark a method with #[call]"
+        );
+        let inherent = "impl Accounts {\n    #[call]\n    pub async fn find(given: &ApiDeps) -> Result<u64> { Ok(1) }\n}";
+        assert_eq!(
+            refused_as(Mode::Entrypoint, "", inherent).0,
+            "#[worker::entrypoint] goes on the `impl worker::Entrypoint for Accounts` block: put the calls there"
+        );
+        let generic = "impl<T> worker::Entrypoint for Accounts {\n    #[call]\n    pub async fn find(given: &ApiDeps) -> Result<u64> { Ok(1) }\n}";
+        assert_eq!(
+            refused_as(Mode::Entrypoint, "", generic).0,
+            "an entrypoint is not generic: give it a type of its own"
+        );
+        let unnamed = "impl worker::Entrypoint for (Accounts, Ledger) {\n    #[call]\n    pub async fn find(given: &ApiDeps) -> Result<u64> { Ok(1) }\n}";
+        assert_eq!(
+            refused_as(Mode::Entrypoint, "", unnamed).0,
+            "an entrypoint is a type named by a path: give it a type of its own"
+        );
+        assert_eq!(
+            refused_as(Mode::Entrypoint, "trait = AccountsApi", ACCOUNTS).0,
+            "#[worker::entrypoint] takes only the name of its calls trait: write #[worker::entrypoint(calls = AccountsApi)]"
         );
     }
 }

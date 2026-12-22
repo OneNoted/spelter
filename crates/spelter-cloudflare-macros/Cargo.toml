@@ -1,6 +1,6 @@
 [package]
 name = "spelter-cloudflare-macros"
-description = "The #[durable::object] attribute of spelter-cloudflare: typed calls to a Durable Object class."
+description = "The #[durable::object] and #[worker::entrypoint] attributes of spelter-cloudflare: typed calls to a Durable Object class or a Worker entrypoint."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

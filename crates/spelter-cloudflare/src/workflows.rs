@@ -699,7 +699,7 @@ fn write<T: Serialize + ?Sized>(
     what: impl FnOnce() -> String,
     value: &T,
 ) -> spelter::Result<String> {
-    let written = match crate::durable::finite::finite(value) {
+    let written = match crate::calls::finite::finite(value) {
         true => serde_json::to_string(value).map_err(|error| error.to_string()),
         false => Err("it holds a number that is not finite, which JSON cannot carry".to_owned()),
     };

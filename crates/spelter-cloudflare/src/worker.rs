@@ -748,13 +748,13 @@ where
 
     fn given(&self, cx: &Scope) -> spelter::Result<Given> {
         #[cfg(not(spelter_function))]
-        let (handler, calling) = crate::durable::calling(|| Given::of::<Worker, B>(cx));
+        let (handler, calling) = crate::calls::calling(|| Given::of::<Worker, B>(cx));
         #[cfg(spelter_function)]
         let handler = Given::of::<Worker, B>(cx);
         let handler = handler?;
         #[cfg(not(spelter_function))]
         {
-            if let Some(refusal) = crate::durable::too_early(&calling, &self.compatibility_date) {
+            if let Some(refusal) = crate::calls::too_early(&calling, &self.compatibility_date) {
                 return Err(spelter::Error::invalid(refusal));
             }
             let known = handler.known_allow();
