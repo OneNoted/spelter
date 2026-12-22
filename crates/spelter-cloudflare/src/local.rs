@@ -438,6 +438,8 @@ struct StandIns {
     ai: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     media: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    private: Vec<String>,
     searches: Vec<String>,
     indexes: Vec<String>,
 }
@@ -446,6 +448,7 @@ impl StandIns {
     fn is_empty(&self) -> bool {
         self.ai.is_none()
             && self.media.is_none()
+            && self.private.is_empty()
             && self.searches.is_empty()
             && self.indexes.is_empty()
     }
@@ -609,6 +612,7 @@ impl LocalWorker {
                 }
                 Binding::Ai {} => stand_ins.ai = Some(name.clone()),
                 Binding::Media {} => stand_ins.media = Some(name.clone()),
+                Binding::VpcService { .. } => stand_ins.private.push(name.clone()),
                 Binding::AiSearch { .. } => stand_ins.searches.push(name.clone()),
                 Binding::Vectorize { .. } => stand_ins.indexes.push(name.clone()),
                 Binding::SecretsStoreSecret {
@@ -683,6 +687,10 @@ impl LocalWorker {
                 .media
                 .as_ref()
                 .map_or("", |_| include_str!("local/media.mjs"))
+                + match stand_ins.private.is_empty() {
+                    true => "",
+                    false => include_str!("local/private.mjs"),
+                }
                 + &crate::durable::class_exports(&serde_json::to_string(&imported)?, props);
             Main::ImportsModule {
                 path: config.with_file_name("entry.js"),

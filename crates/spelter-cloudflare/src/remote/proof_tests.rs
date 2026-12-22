@@ -11,6 +11,7 @@ use crate::container::{Image, InstanceType, Spec};
 use crate::cron::Tick;
 use crate::durable::{Object, Objects, On, State};
 use crate::hyperdrive::{Caching, Origin};
+use crate::private;
 use crate::secrets_store::{ManagedSecret, Read, SecretScope};
 use crate::tunnel::{Ingress, Rule, Tunnel};
 use crate::worker::{Calls, Entrypoint, Placement, Request, Response, Service, Worker};
@@ -141,6 +142,14 @@ spelter::declare! {
     pub Signing: mtls::Certificate = mtls::Certificate::new("Signing", "PEM")
         .private_key(Token)
         .name("signing");
+    pub Office: Tunnel = Tunnel::new("Office").name("office");
+    pub Wiki: private::Service = |cx: &Scope| {
+        private::Service::https("Wiki", "wiki.internal", &cx.resolve::<Office>().id)
+            .port(8443)
+            .verify(private::Verify::Issuer)
+            .authority("ca".to_owned())
+            .name("wiki")
+    };
 }
 
 #[allow(dead_code)]
@@ -251,7 +260,8 @@ async fn everything() -> spelter::Permissions {
                         .ca(true)
                         .name("origin"),
                 );
-                let office = cx.add(Tunnel::new("Office").name("office"));
+                cx.add(Wiki);
+                let office = cx.resolve::<Office>();
                 cx.add(
                     Ingress::new(
                         "OfficeRoutes",
@@ -361,6 +371,12 @@ fn script_bindings() -> BTreeMap<String, Binding> {
             },
         ),
         ("DB".into(), Binding::Hyperdrive { id: "db".into() }),
+        (
+            "WIKI".into(),
+            Binding::VpcService {
+                service_id: "wiki".into(),
+            },
+        ),
         (
             "ROOMS".into(),
             Binding::DurableObjectNamespace {

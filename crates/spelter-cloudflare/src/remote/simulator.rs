@@ -220,6 +220,31 @@ struct Service {
 
 const SERVICES: &[Service] = &[
     Service {
+        path: "connectivity/directory/services",
+        id: "service_id",
+        created: 200,
+        gone: (404, 5104),
+        missing: (404, 5104),
+        unique: Some((400, 5101)),
+        uuid: true,
+        soft: None,
+        document: None,
+        public_origin: false,
+        put: true,
+        patch: false,
+        many: false,
+        ready: None,
+        deleted: 200,
+        made: &[],
+        write_only: &[],
+        defaults: &[],
+        holds_secrets: false,
+        one_per_account: false,
+        emptied: &[],
+        sorted: &[],
+        orphaned: (404, 5104),
+    },
+    Service {
         path: "hyperdrive/configs",
         id: "id",
         created: 200,
@@ -453,6 +478,8 @@ pub struct Account {
     pub fail_once: Option<String>,
     pub mtls_busy: u32,
     pub containers: Containers,
+    /// Lists of this collection answer 403, code 10000.
+    pub hidden: Option<&'static str>,
     next: u64,
 }
 
@@ -654,6 +681,9 @@ impl Account {
         let reads_answer = self.reads_answer;
         let pending_reads = self.pending_reads;
         let ignores_page = self.ignores_page;
+        if method == "GET" && one.is_empty() && self.hidden == Some(service.path) {
+            return Some(fail(403, 10000));
+        }
         let shown = |mut item: Value, listed: bool| {
             let hidden = service
                 .write_only
@@ -1457,6 +1487,14 @@ impl Account {
                 let tails = metadata["tail_consumers"].as_array().into_iter().flatten();
                 if (tails.filter_map(|tail| tail["service"].as_str())).any(|tail| !self.scripts.contains_key(tail)) {
                     return fail(404, 10203);
+                }
+                let services = self.plain.get("connectivity/directory/services");
+                let services: Vec<&Value> = services.into_iter().flatten().collect();
+                let bound = metadata["bindings"].as_array().into_iter().flatten();
+                if (bound.filter(|binding| binding["type"] == "vpc_service"))
+                    .any(|binding| !services.iter().any(|s| s["service_id"] == binding["service_id"]))
+                {
+                    return fail(400, 10180);
                 }
                 let mut secrets = BTreeMap::new();
                 for binding in metadata["bindings"].as_array_mut().into_iter().flatten() {

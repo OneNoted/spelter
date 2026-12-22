@@ -149,7 +149,7 @@ pub(super) async fn lifecycle<K, D>(
 }
 
 /// The attrs local development gives the kind, as a JSON object.
-pub(super) async fn local<K, D>(declare: fn() -> D) -> Value
+pub(crate) async fn local<K, D>(declare: fn() -> D) -> Value
 where
     K: Plain,
     D: Declare<Resource = K> + Send + Sync + 'static,

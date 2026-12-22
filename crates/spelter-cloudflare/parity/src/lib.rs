@@ -5,6 +5,7 @@ use spelter_cloudflare::durable::{self, Close, Message, Objects, On, Socket, Sta
 use spelter_cloudflare::images::{self, Draw, Format, Image, Output, Resize, Turn};
 use spelter_cloudflare::loader::{self, Code};
 use spelter_cloudflare::media;
+use spelter_cloudflare::private;
 use spelter_cloudflare::worker::{Method, Request, Response, Service, StatusCode, Worker};
 use spelter_cloudflare::{d1, kv, queues, r2, tail};
 
@@ -30,6 +31,7 @@ spelter::declare! {
         .hosts::<Bare>()
         .tailed_by::<Watch>();
     pub Heard: kv::Namespace = kv::Namespace::new("Heard");
+    pub Wiki: private::Service = private::Service::http("Wiki", "127.0.0.1", "none").port(47391);
     pub Watch: Worker<WatchDeps> = Worker::new("Watch").handler(watch);
     pub Calls: Worker<CallsDeps> = Worker::new("Calls")
         .handler(calls)
@@ -238,6 +240,7 @@ pub struct CallsDeps {
     pub images: images::Edit,
     pub loader: loader::Load,
     pub media: media::Convert,
+    pub wiki: private::Client<Wiki>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -988,6 +991,13 @@ async fn calls(deps: &CallsDeps, request: Request) -> Result<Response> {
             return Ok(Response::ok(heard.unwrap_or_default()));
         }
         "/loader" => return Ok(Response::ok(load(deps).await?)),
+        "/wiki" => {
+            let answered = match deps.wiki.fetch(Request::get("/page?of=notes")).await {
+                Ok(response) => response.text_body().await?,
+                Err(error) => error.to_string(),
+            };
+            return Ok(Response::ok(answered));
+        }
         "/media" => {
             let refused = deps.media.frame("video", media::Frame::default()).await;
             return Ok(Response::ok(refused.unwrap_err().to_string()));

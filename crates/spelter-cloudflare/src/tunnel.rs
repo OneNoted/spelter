@@ -57,6 +57,7 @@ impl crate::remote::plain::Plain for Tunnel {
     const UPDATE: crate::remote::plain::Update = crate::remote::plain::Update::Patch;
     const GONE_WHEN: Option<&'static str> = Some("deleted_at");
     const LISTED: &'static [(&'static str, &'static str)] = &[("is_deleted", "false")];
+    const USED_BY: &'static [crate::remote::plain::User] = &[crate::private::REACHED_THROUGH];
     const SECRET_FROM: Option<(&'static str, &'static str)> = Some(("token", "token"));
     const FIXED: &'static [&'static str] = &["config_src"];
 

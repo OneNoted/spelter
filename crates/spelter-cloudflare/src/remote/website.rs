@@ -115,7 +115,7 @@ fn kind(binding: &Binding, label: &str) -> String {
         Binding::R2Bucket { .. } => "Bucket",
         Binding::Queue { .. } => "Queue",
         Binding::Service { .. } => "Service",
-        Binding::MtlsCertificate { .. } => "Client",
+        Binding::MtlsCertificate { .. } | Binding::VpcService { .. } => "Client",
         Binding::SecretsStoreSecret { .. } => "Secret",
         Binding::Hyperdrive { .. } => "Hyperdrive",
         Binding::DurableObjectNamespace { .. } => "Objects",

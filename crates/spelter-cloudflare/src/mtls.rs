@@ -26,7 +26,7 @@ use spelter::prelude::*;
 use spelter::{Bindings, Grant, Input, Secret};
 
 use crate::binding::{Allow, binding_name_of};
-use crate::worker::{Env, Request, Response, Target, Worker};
+use crate::worker::{Env, Request, Response, Target, Worker, unredirected};
 
 #[spelter::attrs]
 pub struct CertificateAttrs {
@@ -183,20 +183,6 @@ where
             certificate: PhantomData,
         })
     }
-}
-
-// A redirect the fetch followed would present the certificate to the host it names.
-// https://developers.cloudflare.com/workers/runtime-apis/request/
-async fn unredirected(fetcher: &::worker::Fetcher, request: Request) -> spelter::Result<Response> {
-    use ::worker::worker_sys::web_sys;
-    let request = ::worker::request_to_wasm(request.into_inner())?;
-    let init = web_sys::RequestInit::new();
-    init.set_redirect(web_sys::RequestRedirect::Manual);
-    let request = crate::js(web_sys::Request::new_with_request_and_init(&request, &init))?;
-    let response = fetcher
-        .fetch_request(::worker::Request::from(request))
-        .await?;
-    Ok(Response::from(response.map(crate::worker::Body::stream)))
 }
 
 impl<C: Declare> Client<C> {

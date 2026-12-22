@@ -130,8 +130,8 @@ async fn prebuilt<T>(future: impl std::future::Future<Output = T>) -> T {
 mod every_binding {
     use super::*;
     use crate::{
-        ai, analytics, assets, d1, kv, mtls, queues, r2, ratelimit, secrets_store, vectorize,
-        version, workflows,
+        ai, analytics, assets, d1, kv, mtls, private, queues, r2, ratelimit, secrets_store,
+        vectorize, version, workflows,
     };
 
     pub struct Refund;
@@ -205,6 +205,7 @@ mod every_binding {
         pub Help: ai::SearchInstance = ai::SearchInstance::new("Help", "help-center");
         pub Key: secrets_store::Secret = secrets_store::Secret::new("Key", "b".repeat(32), "stripe-key");
         pub Origin: mtls::Certificate = mtls::Certificate::new("Origin", "PEM");
+        pub Wiki: private::Service = private::Service::http("Wiki", "wiki.internal", "tunnel");
         pub Backend: Worker<()> = Worker::new("Backend").handler(serve).runs::<Refund>().answers::<Ledger>();
     }
 
@@ -233,6 +234,7 @@ mod every_binding {
         images: crate::images::Edit,
         browser: crate::browser::Run,
         origin: mtls::Client<Origin>,
+        wiki: private::Client<Wiki>,
     }
 
     async fn front(_: &Everything, _: Request) -> spelter::Result<Response> {
@@ -308,10 +310,12 @@ mod every_binding {
             let (orders, _) = account.databases.iter().next().unwrap();
             let docs = account.indexes.keys().next().unwrap().clone();
             let origin = account.plain["mtls_certificates"][0]["id"].clone();
+            let services = &account.plain["connectivity/directory/services"];
+            let wiki = services[0]["service_id"].clone();
             (
                 front.clone(),
                 script.uploaded(),
-                json!({"backend": backend, "notes": notes, "jobs": jobs, "files": files, "orders": orders, "docs": docs, "origin": origin}),
+                json!({"backend": backend, "notes": notes, "jobs": jobs, "files": files, "orders": orders, "docs": docs, "origin": origin, "wiki": wiki}),
             )
         };
 
@@ -322,7 +326,8 @@ mod every_binding {
             "name": front, "main": "index.js", "compatibility_date": crate::worker::COMPATIBILITY_DATE,
             "placement": {"region": "aws:us-east-1"},
             "compatibility_flags": ["nodejs_compat"],
-            "vars": {"GREETING": "hello", "SPELTER_BUILD": build, "SPELTER_FUNCTION": "Front", "SPELTER_STAGE": "prod"},
+            "vars": {"GREETING": "hello", "SPELTER_BUILD": build, "SPELTER_FUNCTION": "Front", "SPELTER_STAGE": "prod", "WIKI_URL": "http://wiki.internal"},
+            "vpc_services": [{"binding": "WIKI", "service_id": values["wiki"]}],
             "kv_namespaces": [{"binding": "NOTES", "id": values["notes"]}],
             "queues": {"producers": [{"binding": "JOBS", "queue": values["jobs"]}]},
             "r2_buckets": [{"binding": "FILES", "bucket_name": values["files"]}],
@@ -993,6 +998,133 @@ mod mtls_client {
             at("POST mtls_certificates") < at("PUT workers/scripts/")
                 && at("PUT workers/scripts/") < at("DELETE mtls_certificates"),
             "{writes:?}"
+        );
+    }
+}
+
+mod private {
+    use super::*;
+    use crate::private::{Client, Service};
+    use crate::tunnel::Tunnel;
+
+    spelter::declare! {
+        pub Office: Tunnel = Tunnel::new("Office");
+        pub Wiki: Service = |cx: &Scope| {
+            Service::http("Wiki", "wiki.internal", &cx.resolve::<Office>().id)
+        };
+    }
+
+    #[allow(dead_code)]
+    #[derive(spelter::Bindings)]
+    pub struct ApiDeps {
+        wiki: Client<Wiki>,
+    }
+
+    async fn api(_: &ApiDeps, _: Request) -> spelter::Result<Response> {
+        Ok(Response::ok(""))
+    }
+
+    async fn alone(_: &(), _: Request) -> spelter::Result<Response> {
+        Ok(Response::ok(""))
+    }
+
+    #[tokio::test]
+    async fn a_worker_is_given_one_service_and_lets_go_before_it_and_its_tunnel_go() {
+        use spelter::Bindings;
+        let (server, account) = simulator::account().await;
+        let dir = module();
+        let evidence = crate::build::evidence(&<ApiDeps as Bindings<Worker>>::CONTRACT);
+        fs::write(dir.path().join("index_bg.wasm"), evidence).unwrap();
+        let prebuilt = Artifact::from_path(dir.path()).unwrap();
+        let state = MemoryState::new();
+        let app = |program: fn(&mut Scope)| {
+            Stack::new("web")
+                .state_key(spelter::Secret::new([7; 32]))
+                .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+                .state(state.clone())
+                .program(move |mut cx| async move {
+                    program(&mut cx);
+                    Ok(())
+                })
+        };
+        let options = Options::stage("prod");
+        let built = &crate::build::PREBUILT;
+        let deploy = async |program| {
+            let before = account.lock().unwrap().writes.len();
+            let app = app(program);
+            let plan = built.scope(prebuilt.clone(), app.plan(&options)).await;
+            built
+                .scope(prebuilt.clone(), app.deploy(&options))
+                .await
+                .unwrap();
+            let writes = account.lock().unwrap().writes[before..].to_vec();
+            (plan.unwrap().to_string(), writes)
+        };
+        let order = |writes: &[String], expected: &[&str]| {
+            let at = |prefix: &&str| writes.iter().position(|w| w.starts_with(prefix));
+            let at: Vec<_> = expected.iter().map(at).collect();
+            assert!(
+                at.is_sorted() && at.iter().all(Option::is_some),
+                "{writes:?}"
+            );
+        };
+        let reading: fn(&mut Scope) = |cx| {
+            cx.add(Worker::new("Api").handler(api));
+        };
+
+        let (plan, writes) = deploy(reading).await;
+        assert!(
+            plan.contains("\n    + may send requests to Wiki\n"),
+            "{plan}"
+        );
+        order(
+            &writes,
+            &[
+                "POST cfd_tunnel",
+                "POST connectivity/",
+                "PUT workers/scripts/",
+            ],
+        );
+        {
+            let account = account.lock().unwrap();
+            let script = account.scripts.values().next().unwrap();
+            let bindings = script.metadata["bindings"].as_array().unwrap();
+            let named = |name| bindings.iter().find(|b| b["name"] == name).unwrap().clone();
+            let wiki = &account.plain["connectivity/directory/services"][0]["service_id"];
+            assert_eq!(
+                (named("WIKI"), named("WIKI_URL")),
+                (
+                    serde_json::json!({"name": "WIKI", "type": "vpc_service", "service_id": wiki}),
+                    serde_json::json!({"name": "WIKI_URL", "type": "plain_text", "text": "http://wiki.internal"})
+                )
+            );
+        }
+
+        let (plan, writes) = deploy(|cx| {
+            cx.add(Worker::new("Api").handler(alone));
+        })
+        .await;
+        assert!(
+            plan.contains("Cloudflare does not say which Workers use a private service"),
+            "{plan}"
+        );
+        order(
+            &writes,
+            &[
+                "PUT workers/scripts/",
+                "DELETE connectivity/",
+                "DELETE cfd_tunnel/",
+            ],
+        );
+        deploy(reading).await;
+        let (_, writes) = deploy(|_| {}).await;
+        order(
+            &writes,
+            &[
+                "DELETE workers/",
+                "DELETE connectivity/",
+                "DELETE cfd_tunnel/",
+            ],
         );
     }
 }

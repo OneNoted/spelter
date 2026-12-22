@@ -894,7 +894,7 @@ mod container_tests;
 #[cfg(test)]
 mod deploy_tests;
 #[cfg(test)]
-mod plain_tests;
+pub(crate) mod plain_tests;
 #[cfg(test)]
 mod proof_tests;
 #[cfg(test)]

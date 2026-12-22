@@ -688,6 +688,60 @@ mod certificates {
     }
 }
 
+mod private {
+    use super::*;
+    use crate::private::{Client, Service};
+    use crate::tunnel::Tunnel;
+
+    spelter::declare! {
+        pub Office: Tunnel = Tunnel::new("Office");
+        pub Wiki: Service = |cx: &Scope| {
+            Service::http("Wiki", "wiki.internal", &cx.resolve::<Office>().id)
+        };
+        pub Billing: Service = |cx: &Scope| {
+            Service::http("Billing", "billing.internal", &cx.resolve::<Office>().id)
+        };
+    }
+
+    #[allow(dead_code)]
+    #[derive(spelter::Bindings)]
+    pub struct ApiDeps {
+        wiki: Client<Wiki>,
+    }
+
+    async fn api(_: &ApiDeps, _: Request) -> spelter::Result<Response> {
+        Ok(Response::ok(""))
+    }
+
+    async fn other(_: &(), _: Request) -> spelter::Result<Response> {
+        Ok(Response::ok(""))
+    }
+
+    #[tokio::test]
+    #[ignore = "runs Lean. Use scripts/check proof"]
+    async fn a_worker_reaches_one_service_of_a_network_and_no_other() {
+        let app = Stack::new("edge").program(|cx| async move {
+            cx.add(Billing);
+            cx.add(Worker::new("Api").handler(api));
+            cx.add(Worker::new("Other").handler(other));
+            Ok(())
+        });
+        let permissions = report(app, "prod").await;
+        proves(
+            &permissions,
+            "the_api_reaches_the_wiki_alone",
+            r#"stack.bindsExactly "Api" [.privateService "Wiki"] ∧
+    stack.binders (.privateService "Wiki") = ["Api"] ∧
+    stack.binders (.privateService "Billing") = []"#,
+        );
+        refuses(
+            &permissions,
+            "nobody_reaches_the_wiki",
+            r#"stack.binders (.privateService "Wiki") = []"#,
+        );
+    }
+}
+
 mod without_a_resource {
     use super::*;
     use crate::{browser, images, loader, media, tail};

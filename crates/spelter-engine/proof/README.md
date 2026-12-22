@@ -93,7 +93,8 @@ false. `stack.confined p a none` is the same with no log group allowed.
 
 Name a target by the ID the program gives it: `.d1 "History"`, `.kv`,
 `.r2`, `.queue`, `.hyperdrive`, `.vectorize`, `.search`, `.secret
-"StripeKey"`, `.certificate "Origin"` for a client certificate, `.ai`,
+"StripeKey"`, `.certificate "Origin"` for a client certificate,
+`.privateService "Wiki"` for an HTTP service on a private network, `.ai`,
 `.browser`, `.images`, `.loader` and `.media` for the bindings that name no
 resource, `.service "Api"` for the HTTP handler of the Worker `Api`, and
 `.calls "Api" "Notebook"`, `.durable "Api" "Visits"` or

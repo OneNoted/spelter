@@ -66,8 +66,8 @@ pub use ::worker::js_sys;
 #[doc(hidden)]
 pub use rpc::__private;
 pub use rpc::{Calls, Entrypoint, entrypoint};
-pub(crate) use service::Target;
 pub use service::{SERVICE_ORIGIN, Service};
+pub(crate) use service::{Target, unredirected};
 
 use crate::binding::Allow;
 use crate::cron::Tick;
