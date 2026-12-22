@@ -751,8 +751,9 @@ mod without_a_resource {
 
 mod contained {
     use super::*;
-    use crate::container::{Image, Spec};
+    use crate::container::{Application, Image, Spec};
     use crate::durable::{Object, State};
+    use crate::r2::Bucket;
 
     const NGINX: Image = Image::registry(
         "docker.io/library/nginx@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
@@ -800,5 +801,24 @@ mod contained {
             r#"stack.online = some [("Api", "Open")] ∧ stack.binders (.durable "Api" "Shut") = ["Api"]"#,
         );
         refuses(&permissions, "nothing_is_online", "stack.online = some []");
+    }
+
+    #[tokio::test]
+    #[ignore = "runs Lean. Use scripts/check proof"]
+    async fn an_application_naming_a_bucket_might_run_any_workers_containers() {
+        let app = Stack::new("edge").program(|cx| async move {
+            cx.add(Worker::new("Api").handler(api).hosts::<Shut>());
+            let decoy = cx.add(Bucket::new("Decoy").name("api"));
+            let nginx = format!("docker.io/library/nginx@sha256:{}", "0".repeat(64));
+            cx.add(Application::new("Box", &decoy.name, "Shut", nginx).internet(true));
+            Ok(())
+        });
+        let permissions = report(app, "prod").await;
+        for (name, claim) in [
+            ("nothing_is_online", "stack.online = some []"),
+            ("something_is_known", "stack.online.isSome"),
+        ] {
+            refused(&permissions, name, claim);
+        }
     }
 }

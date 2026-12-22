@@ -408,6 +408,8 @@ def contained (props : String) (classes := "[\"Visits\"]") : Stack :=
 #guard (contained "" "[\"Visits\"],\"online\":[\"Visits\"]").online == some [("Api", "Visits")]
 #guard (contained ",\"internet\":true" "[\"Visits\"],\"online\":[\"Visits\"]").online == some [("Api", "Visits")]
 #guard (contained ",\"egress\":\"any\"").online == none
+#guard (stackOf [api, inert "Files" "Cloudflare.R2.Bucket",
+  inert "Box" "Cloudflare.Container.Application" r#"{"script":{"$ref":["Files","name"]},"class":"Visits","internet":false}"#]).online == none
 #guard (stackOf [api, inert "Box" "Cloudflare.Container.Application" r#"{"script":"other","class":"Visits","internet":true}"#]).online == none
 
 -- A WorkerScript in the same stack counts for the typed targets too.

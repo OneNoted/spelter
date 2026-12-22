@@ -304,7 +304,7 @@ private def Statement.claims : Statement → List (List String × String)
   | .allow _ resources => resources.flatMap fun
     | .exact t => t.claims
     | _ => []
-  | .route w => [(workers, w)]
+  | .route w | .container w _ _ => [(workers, w)]
   | .forwards queue target => [(["Cloudflare.Queue"], queue), (["Cloudflare.Queue"], target)]
   | _ => []
 
