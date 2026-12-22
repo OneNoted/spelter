@@ -98,12 +98,16 @@ fn new_projects_are_formatted_and_locked_after_name_substitution() {
             !manifest.contains("[profile.dev]\n"),
             "{kind} {name} should keep debug info for the project crate:\n{manifest}"
         );
-        for args in [
+        let checks = [
             &["fmt", "--all", "--", "--check"][..],
             &["tree", "--locked", "--offline", "--depth", "0", "--quiet"],
-        ] {
+            &["check", "--locked", "--offline", "--all-targets", "--quiet"],
+        ];
+        for args in checks.into_iter().take(if name == longest { 2 } else { 3 }) {
             let check = Command::new(env!("CARGO"))
                 .current_dir(&path)
+                .env("CARGO_TARGET_DIR", dir.path().join("target"))
+                .env("RUSTFLAGS", "-D warnings")
                 .args(args)
                 .output()
                 .unwrap();
