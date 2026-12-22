@@ -593,6 +593,49 @@ mod mtls_client {
         Ok(Response::ok(""))
     }
 
+    spelter::declare! {
+        pub Authority: Certificate = Certificate::new("Authority", "PEM").ca(true);
+    }
+
+    #[allow(dead_code)]
+    #[derive(spelter::Bindings)]
+    pub struct AuthorityDeps {
+        authority: Client<Authority>,
+    }
+
+    async fn authority(_: &AuthorityDeps, _: Request) -> spelter::Result<Response> {
+        Ok(Response::ok(""))
+    }
+
+    #[tokio::test]
+    async fn a_worker_presents_no_certificate_authority() {
+        let (server, account) = simulator::account().await;
+        let app = Stack::new("web")
+            .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+            .state(MemoryState::new())
+            .program(|cx| {
+                cx.add(Worker::new("Front").handler(authority));
+                async { Ok(()) }
+            });
+        let dir = module();
+        let contract = &<AuthorityDeps as spelter::Bindings<Worker>>::CONTRACT;
+        fs::write(
+            dir.path().join("index_bg.wasm"),
+            crate::build::evidence(contract),
+        )
+        .unwrap();
+        let prebuilt = Artifact::from_path(dir.path()).unwrap();
+        let options = Options::stage("prod");
+        let planned = app.plan(&options);
+        let refused = crate::build::PREBUILT.scope(prebuilt, planned).await;
+        let refused = refused.unwrap_err().to_string();
+        assert!(
+            refused.contains("the binding AUTHORITY presents the mTLS certificate Authority, which is declared a certificate authority with .ca(true), and a Worker presents only a client certificate: bind one declared without .ca(true)"),
+            "{refused}"
+        );
+        assert!(account.lock().unwrap().writes.is_empty());
+    }
+
     static NAMED_PEM: std::sync::Mutex<&'static str> = std::sync::Mutex::new("PEM-1");
     static NAME: std::sync::Mutex<&'static str> = std::sync::Mutex::new("origin");
 

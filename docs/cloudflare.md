@@ -449,7 +449,9 @@ Some of what an account keeps is configuration:
   is refused, since Cloudflare cannot change a certificate in place; change
   the certificate with it.
 - A Worker presents a certificate through an `mtls::Client<Origin>` field,
-  bound as `ORIGIN`, whose `fetch` sends a request with a full URL. A
+  bound as `ORIGIN`, whose `fetch` sends only https requests and follows no
+  redirect, so the certificate reaches no host the program did not name. A
+  certificate declared with `.ca(true)` cannot be presented and is refused. A
   changed certificate is replaced under a new ID, and the same deploy moves
   the binding to it. Under a name fixed by hand it cannot be: Cloudflare
   keeps names unique and deletes no certificate a Worker uses, so the plan

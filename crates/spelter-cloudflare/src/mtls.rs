@@ -135,8 +135,10 @@ pub(crate) fn replaced_in_use(
 /// `Client<Origin>` is `ORIGIN`. A certificate the program changes is
 /// replaced under a new ID, and the same deploy moves the binding to it.
 ///
-/// Local Wrangler cannot present a certificate: in local development a
-/// request through the binding fails and says so.
+/// [`Client::fetch`] sends only https requests and follows no redirect, so
+/// the certificate reaches no host the program did not name: a redirect
+/// comes back as the response. Local Wrangler cannot present a certificate:
+/// in local development a request through the binding fails and says so.
 pub struct Client<C> {
     target: Target,
     name: String,
@@ -152,6 +154,12 @@ where
     fn grant(cx: &Scope) -> spelter::Result<Grant<Worker, String>> {
         let name = binding_name_of::<C>();
         let certificate = cx.resolve::<C>();
+        let binding = name.clone();
+        cx.require(&certificate, "ca", move |id, ca| {
+            (ca == Some(&serde_json::Value::Bool(true))).then(|| format!(
+                "the binding {binding} presents the mTLS certificate {id}, which is declared a certificate authority with .ca(true), and a Worker presents only a client certificate: bind one declared without .ca(true)"
+            ))
+        });
         let fields = [
             ("certificate_id", Input::from(&certificate.id).erase()),
             ("certificate_name", Input::from(&certificate.name).erase()),
@@ -171,6 +179,20 @@ where
             certificate: PhantomData,
         })
     }
+}
+
+// A redirect the fetch followed would present the certificate to the host it names.
+// https://developers.cloudflare.com/workers/runtime-apis/request/
+async fn unredirected(fetcher: &::worker::Fetcher, request: Request) -> spelter::Result<Response> {
+    use ::worker::worker_sys::web_sys;
+    let request = ::worker::request_to_wasm(request.into_inner())?;
+    let init = web_sys::RequestInit::new();
+    init.set_redirect(web_sys::RequestRedirect::Manual);
+    let request = crate::js(web_sys::Request::new_with_request_and_init(&request, &init))?;
+    let response = fetcher
+        .fetch_request(::worker::Request::from(request))
+        .await?;
+    Ok(Response::from(response.map(crate::worker::Body::stream)))
 }
 
 impl<C: Declare> Client<C> {
@@ -196,12 +218,16 @@ impl<C> Client<C> {
     /// certificate.
     pub async fn fetch(&self, request: Request) -> spelter::Result<Response> {
         let name = &self.name;
-        if request.uri().scheme().is_none() {
+        if request.uri().scheme_str() != Some("https") {
             return Err(spelter::Error::invalid(format!(
-                "a request through the mTLS binding {name} needs a full URL that names its origin, such as https://origin.example.com/"
+                "a request through the mTLS binding {name} needs an https URL that names its origin, such as https://origin.example.com/, since a certificate is presented only over TLS"
             )));
         }
-        let fetched = self.target.fetch(request).await;
+        let fetched = match &self.target {
+            Target::Live(fetcher) => unredirected(fetcher, request).await,
+            #[cfg(all(feature = "testing", not(spelter_function)))]
+            Target::Answering(_) => self.target.fetch(request).await,
+        };
         fetched.map_err(|error| match error.to_string().contains("needs to be run remotely") {
             true => spelter::Error::invalid(format!(
                 "local Wrangler cannot present the client certificate of the mTLS binding {name}: a request through it works once deployed"
@@ -227,10 +253,13 @@ mod tests {
         let sent = client.fetch(Request::get("https://origin.example.com/a"));
         let sent = sent.await.unwrap().text_body().await.unwrap();
         assert_eq!(sent, "https://origin.example.com/a");
-        let refused = client.fetch(Request::get("/a")).await.unwrap_err();
-        assert_eq!(
-            refused.to_string(),
-            "a request through the mTLS binding ORIGIN needs a full URL that names its origin, such as https://origin.example.com/"
-        );
+        for url in ["/a", "http://origin.example.com/a"] {
+            let refused = client.fetch(Request::get(url)).await.unwrap_err();
+            assert_eq!(
+                refused.to_string(),
+                "a request through the mTLS binding ORIGIN needs an https URL that names its origin, such as https://origin.example.com/, since a certificate is presented only over TLS",
+                "{url}"
+            );
+        }
     }
 }
