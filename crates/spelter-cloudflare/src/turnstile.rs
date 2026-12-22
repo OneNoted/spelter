@@ -82,7 +82,7 @@ impl crate::remote::plain::Plain for Widget {
     const PATH: &'static str = "challenges/widgets";
     const ID: &'static str = "sitekey";
     const LONGEST: usize = 254;
-    const PUT: bool = true;
+    const UPDATE: crate::remote::plain::Update = crate::remote::plain::Update::Put;
     const ONE_ONLY: &'static [&'static str] = &["secret"];
 
     fn absent() -> serde_json::Map<String, serde_json::Value> {

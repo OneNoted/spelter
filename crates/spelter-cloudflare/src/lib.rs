@@ -156,6 +156,7 @@ spelter::manages!(
     ai::SearchInstance,
     secrets_store::Secret,
     secrets_store::Store,
+    secrets_store::ManagedSecret,
     turnstile::Widget,
     mtls::Certificate,
     worker::Domain,

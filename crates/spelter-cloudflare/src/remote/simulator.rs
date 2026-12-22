@@ -1,6 +1,6 @@
 //! A simulated Cloudflare account: the REST API of Worker scripts, queues
 //! and their consumers, KV namespaces, R2 buckets, D1 databases, Vectorize
-//! indexes, domains, AI Search instances and Secrets Store secrets, as
+//! indexes, domains, AI Search instances and the plain kinds, as
 //! Cloudflare's API reference describes them. Tests inspect and edit its
 //! state directly, as someone out of band would.
 //!
@@ -143,8 +143,16 @@ struct Service {
     gone: (u16, u64),
     /// A read of what is not there.
     missing: (u16, u64),
-    unique: bool,
+    /// Names are unique, a second refused with 400 and this code.
+    unique: Option<u64>,
     put: bool,
+    patch: bool,
+    /// Creates take and give an array of one.
+    many: bool,
+    /// The field that is `pending` after a write and `active` after the
+    /// next read of it.
+    ready: Option<&'static str>,
+    deleted: u16,
     /// Made on create, left out of a list.
     made: &'static [&'static str],
     write_only: &'static [&'static str],
@@ -160,12 +168,33 @@ const SERVICES: &[Service] = &[
         created: 200,
         gone: (404, 1001),
         missing: (404, 1001),
-        unique: false,
+        unique: None,
         put: false,
+        patch: false,
+        many: false,
+        ready: None,
+        deleted: 200,
         made: &[],
         write_only: &[],
         defaults: &[],
         holds_secrets: true,
+    },
+    Service {
+        path: "secrets_store/stores/{store_id}/secrets",
+        id: "id",
+        created: 200,
+        gone: (404, 1001),
+        missing: (404, 1001),
+        unique: Some(1003),
+        put: false,
+        patch: true,
+        many: true,
+        ready: Some("status"),
+        deleted: 202,
+        made: &[],
+        write_only: &["value"],
+        defaults: &[],
+        holds_secrets: false,
     },
     Service {
         path: "challenges/widgets",
@@ -173,8 +202,12 @@ const SERVICES: &[Service] = &[
         created: 200,
         gone: (404, 10407),
         missing: (404, 10407),
-        unique: false,
+        unique: None,
         put: true,
+        patch: false,
+        many: false,
+        ready: None,
+        deleted: 200,
         made: &["secret"],
         write_only: &[],
         defaults: &[("region", "world"), ("clearance_level", "no_clearance")],
@@ -186,8 +219,12 @@ const SERVICES: &[Service] = &[
         created: 201,
         gone: (400, 1407),
         missing: (400, 1472),
-        unique: true,
+        unique: Some(1481),
         put: false,
+        patch: false,
+        many: false,
+        ready: None,
+        deleted: 200,
         made: &[],
         write_only: &["private_key"],
         defaults: &[],
@@ -223,7 +260,6 @@ pub struct Account {
     /// property, and new type or `None` to remove it.
     pub pending_metadata: Vec<(String, String, Option<String>)>,
     pub search_instances: Vec<String>,
-    pub secrets: BTreeMap<String, Vec<String>>,
     /// As `METHOD path`.
     pub writes: Vec<String>,
     /// By path.
@@ -404,13 +440,20 @@ impl Account {
             let (collection, one) = collection(service.path, path)?;
             Some((service, collection, one))
         })?;
+        let parents: Vec<(String, Value)> = (service.path.split('/').zip(collection.split('/')))
+            .filter_map(|(hole, value)| {
+                let hole = hole.strip_prefix('{')?.strip_suffix('}')?;
+                Some((hole.to_owned(), json!(value)))
+            })
+            .collect();
         let id = (method == "POST").then(|| self.id(32));
         let lose = method == "POST" && std::mem::take(&mut self.lose_next_create);
         let deletion = (method == "DELETE")
             .then(|| self.next_delete.take())
             .flatten();
-        let holding =
-            service.holds_secrets && self.secrets.get(&one).is_some_and(|s| !s.is_empty());
+        let holding = service.holds_secrets
+            && (self.plain.get(&format!("{collection}/{one}/secrets")))
+                .is_some_and(|s| !s.is_empty());
         let cap = self.per_page_cap;
         let reads_answer = self.reads_answer;
         let ignores_page = self.ignores_page;
@@ -443,33 +486,55 @@ impl Account {
                 let (page, asked): (usize, usize) = (number("page", 1), number("per_page", 20));
                 let page = if ignores_page { 1 } else { page };
                 let per_page = cap.map_or(asked, |cap| asked.min(cap));
-                let listed: Vec<Value> = (items.iter().skip((page - 1) * per_page).take(per_page))
-                    .map(|item| shown(item.clone(), true))
+                let search = query(req, "search").unwrap_or_default();
+                let found: Vec<&Value> = (items.iter())
+                    .filter(|item| {
+                        item["name"]
+                            .as_str()
+                            .is_none_or(|name| name.contains(&search))
+                    })
                     .collect();
-                let info = json!({"page": page, "per_page": per_page, "count": listed.len(), "total_count": items.len(), "total_pages": items.len().div_ceil(per_page).max(1)});
+                let listed: Vec<Value> = (found.iter().skip((page - 1) * per_page).take(per_page))
+                    .map(|item| shown((*item).clone(), true))
+                    .collect();
+                let info = json!({"page": page, "per_page": per_page, "count": listed.len(), "total_count": found.len(), "total_pages": found.len().div_ceil(per_page).max(1)});
                 ResponseTemplate::new(200).set_body_json(json!({"success": true, "errors": [], "messages": [], "result": listed, "result_info": info}))
             }
+            ("POST", "", _) if service.many && body.as_array().is_none_or(|all| all.len() != 1) => {
+                panic!("a create of one in an array is all the simulator takes: {body}")
+            }
             ("POST", "", _)
-                if service.unique && items.iter().any(|item| item["name"] == body["name"]) =>
+                if let Some(code) = service.unique
+                    && items.iter().any(|item| {
+                        item["name"] == if service.many { &body[0] } else { body }["name"]
+                    }) =>
             {
-                fail(400, 1481)
+                fail(400, code)
             }
             ("POST", "", _) => {
-                let mut item = body.clone();
+                let mut item = if service.many { &body[0] } else { body }.clone();
+                if let Some(field) = service.ready {
+                    item[field] = json!("pending");
+                }
                 for (field, value) in service.defaults {
                     if item.get(*field).is_none_or(Value::is_null) {
                         item[*field] = json!(value);
                     }
                 }
                 item[service.id] = json!(id);
+                for (hole, value) in &parents {
+                    item[hole] = value.clone();
+                }
                 for field in service.made {
                     item[*field] = json!(format!("made-{}", id.as_deref().unwrap_or_default()));
                 }
                 items.push(item.clone());
+                let made = shown(item, false);
+                let made = if service.many { json!([made]) } else { made };
                 match lose {
                     true => fail(500, 10000),
                     false => ResponseTemplate::new(service.created).set_body_json(
-                        json!({"success": true, "errors": [], "messages": [], "result": shown(item, false)}),
+                        json!({"success": true, "errors": [], "messages": [], "result": made}),
                     ),
                 }
             }
@@ -486,12 +551,28 @@ impl Account {
                     ok(item)
                 }
             }
-            ("GET", _, Some(at)) => ok(shown(items[at].clone(), false)),
+            ("GET", _, Some(at)) => {
+                let item = shown(items[at].clone(), false);
+                if let Some(field) = service.ready {
+                    items[at][field] = json!("active");
+                }
+                ok(item)
+            }
             ("GET", _, None) => fail(absent, unknown),
             ("PUT", _, Some(at)) if service.put => {
                 let item = &mut items[at];
                 for (field, value) in body.as_object().into_iter().flatten() {
                     item[field] = value.clone();
+                }
+                ok(shown(item.clone(), false))
+            }
+            ("PATCH", _, Some(at)) if service.patch => {
+                let item = &mut items[at];
+                for (field, value) in body.as_object().into_iter().flatten() {
+                    item[field] = value.clone();
+                }
+                if let Some(field) = service.ready {
+                    item[field] = json!("pending");
                 }
                 ok(shown(item.clone(), false))
             }
@@ -506,11 +587,23 @@ impl Account {
                     items.remove(at);
                     fail(gone, code)
                 }
+                None if service.deleted == 202 => {
+                    items.remove(at);
+                    ResponseTemplate::new(202)
+                }
                 None => ok(json!({service.id: items.remove(at)[service.id]})),
             },
             ("DELETE", _, None) => fail(gone, code),
             _ => panic!("the simulator has no {method} for {path}"),
         })
+    }
+
+    /// One made by hand in a Secrets Store.
+    pub fn keep_secret(&mut self, store: &str, name: &str) {
+        let id = self.id(32);
+        let secret = json!({"id": id, "name": name, "store_id": store, "status": "active", "scopes": ["workers"]});
+        let secrets = format!("secrets_store/stores/{store}/secrets");
+        self.plain.entry(secrets).or_default().push(secret);
     }
 
     fn id(&mut self, width: usize) -> String {
@@ -1214,18 +1307,6 @@ impl Account {
             },
             ("GET", ["ai-search", "namespaces", "default", "instances"]) => {
                 let items = self.search_instances.iter().map(|id| json!({"id": id})).collect();
-                page(req, items, 20, (1, 100)).unwrap_or_else(refused)
-            }
-            ("GET", ["secrets_store", "stores", store, "secrets"]) => {
-                let search = query(req, "search").unwrap_or_default();
-                let items = self
-                    .secrets
-                    .get(*store)
-                    .into_iter()
-                    .flatten()
-                    .filter(|name| name.contains(&search))
-                    .map(|name| json!({"id": name, "name": name, "status": "active", "store_id": store}))
-                    .collect();
                 page(req, items, 20, (1, 100)).unwrap_or_else(refused)
             }
             _ => panic!("unexpected Cloudflare call {method} {path}"),

@@ -226,9 +226,7 @@ mod every_binding {
             let mut account = account.lock().unwrap();
             account.subdomain = Some("team".into());
             account.search_instances.push("help-center".into());
-            account
-                .secrets
-                .insert("b".repeat(32), vec!["stripe-key".into()]);
+            account.keep_secret(&"b".repeat(32), "stripe-key");
         }
         let dir = module();
         fs::write(

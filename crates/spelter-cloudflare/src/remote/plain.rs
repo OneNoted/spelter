@@ -6,13 +6,22 @@ use spelter::{Apply, Error, Forecast, Identity, Planning, PublicAttrs, Resource,
 
 use super::api::Api;
 
+#[derive(PartialEq, Eq)]
+pub(crate) enum Update {
+    Never,
+    Put,
+    Patch,
+}
+
 pub(crate) trait Plain: Resource<Props: Serialize> {
     const KIND: &'static str;
     const PATH: &'static str;
     const ID: &'static str;
     const LONGEST: usize;
     const HOLDS: Option<&'static str> = None;
-    const PUT: bool = false;
+    const UPDATE: Update = Update::Never;
+    const MANY: bool = false;
+    const READY: Option<(&'static str, &'static str)> = None;
     const ONE_ONLY: &'static [&'static str] = &[];
     const WRITE_ONLY: &'static [&'static str] = &[];
     const INSIDE: Option<(&'static str, &'static str, &'static str)> = None;
@@ -37,12 +46,12 @@ fn holes<R: Plain>() -> impl Iterator<Item = &'static str> {
     holes_in(R::PATH)
 }
 
-fn holes_in(path: &str) -> impl Iterator<Item = &str> {
+pub(super) fn holes_in(path: &str) -> impl Iterator<Item = &str> {
     path.split('/')
         .filter_map(|part| part.strip_prefix('{')?.strip_suffix('}'))
 }
 
-fn fill(path: &str, fields: &Value) -> std::result::Result<String, String> {
+pub(super) fn fill(path: &str, fields: &Value) -> std::result::Result<String, String> {
     let mut filled = path.to_owned();
     for hole in holes_in(path) {
         let value = fields[hole].as_str().filter(|value| !value.is_empty());
@@ -230,6 +239,43 @@ fn desired<R: Plain>(name: &str, props: &R::Props) -> Map<String, Value> {
     body
 }
 
+fn single(record: Value) -> Value {
+    match record {
+        Value::Array(mut records) if !records.is_empty() => records.swap_remove(0),
+        record => record,
+    }
+}
+
+async fn settled<R: Plain>(api: &Api, at: &Place, record: Value) -> Result<Value> {
+    let Some((field, ready)) = R::READY else {
+        return complete::<R>(api, at, record).await;
+    };
+    let id = record[R::ID].as_str().unwrap_or_default().to_owned();
+    let mut record = record;
+    for _ in 0..READS {
+        if record[field] == ready {
+            return complete::<R>(api, at, record).await;
+        }
+        tokio::time::sleep(pause()).await;
+        record = read_one::<R>(api, at, &id).await?.ok_or_else(|| {
+            Error::not_ready(format!(
+                "{} {id} went away before it became {ready}",
+                R::TYPE
+            ))
+        })?;
+    }
+    Err(Error::not_ready(format!(
+        "{} {id} is not {ready} yet. Deploy again in a moment",
+        R::TYPE
+    )))
+}
+
+const READS: u32 = 20;
+
+fn pause() -> std::time::Duration {
+    std::time::Duration::from_millis(if cfg!(test) { 1 } else { 500 })
+}
+
 async fn complete<R: Plain>(api: &Api, at: &Place, record: Value) -> Result<Value> {
     if R::ONE_ONLY.iter().all(|field| record.get(*field).is_some()) {
         return Ok(record);
@@ -247,10 +293,15 @@ pub(crate) async fn create<R: Plain>(
     let at = place::<R>(account, &json(request.props))?;
     let mut body = desired::<R>(name, request.props);
     body.extend(R::secret_body(request.secrets));
+    let body = if R::MANY {
+        json!([body])
+    } else {
+        Value::Object(body)
+    };
     let record: Value = api
         .send(api.request(Method::POST, &at.path).json(&body))
         .await?;
-    read(complete::<R>(api, &at, record).await?, &at.account)
+    read(settled::<R>(api, &at, single(record)).await?, &at.account)
 }
 
 pub(crate) async fn update<R: Plain>(
@@ -262,7 +313,7 @@ pub(crate) async fn update<R: Plain>(
 ) -> Result<R::Attrs> {
     let at = place::<R>(account, &json(request.props))?;
     let current = json(&found);
-    let mut wanted = desired::<R>(name, request.props);
+    let wanted = desired::<R>(name, request.props);
     let differs: Vec<String> = (wanted.iter())
         .filter(|(field, value)| current.get(*field).is_some_and(|now| !alike(now, value)))
         .map(|(field, _)| field.clone())
@@ -290,20 +341,23 @@ pub(crate) async fn update<R: Plain>(
     if differs.is_empty() {
         return read(complete::<R>(api, &at, current).await?, account);
     }
-    if !R::PUT || removed {
+    if R::UPDATE == Update::Never || removed {
         return Err(Error::conflict(format!(
             "{} {name} cannot be changed in place, and its {} changed. Change something that replaces it as well",
             R::TYPE,
             differs.join(", ")
         )));
     }
-    wanted.retain(|field, _| !R::immutable_props().contains(&field.as_str()));
-    wanted.extend(sent);
+    let (method, mut body) = match R::UPDATE {
+        Update::Patch => (Method::PATCH, wanted),
+        _ => (Method::PUT, wanted),
+    };
+    let differing = |field: &String| differs.contains(field) || R::UPDATE == Update::Put;
+    body.retain(|field, _| differing(field) && !R::immutable_props().contains(&field.as_str()));
+    body.extend(sent);
     let one = at.one(current[R::ID].as_str().unwrap_or_default());
-    let record: Value = api
-        .send(api.request(Method::PUT, &one).json(&wanted))
-        .await?;
-    read(complete::<R>(api, &at, record).await?, account)
+    let record: Value = api.send(api.request(method, &one).json(&body)).await?;
+    read(settled::<R>(api, &at, single(record)).await?, account)
 }
 
 pub(crate) async fn delete<R: Plain>(
@@ -317,13 +371,11 @@ pub(crate) async fn delete<R: Plain>(
         Err(refused) if read_one::<R>(api, &at, &id).await?.is_some() => return Err(refused),
         Err(_) => return Ok(()),
     }
-    const READS: u32 = 20;
-    let pause = std::time::Duration::from_millis(if cfg!(test) { 1 } else { 500 });
     for _ in 0..READS {
         if read_one::<R>(api, &at, &id).await?.is_none() {
             return Ok(());
         }
-        tokio::time::sleep(pause).await;
+        tokio::time::sleep(pause()).await;
     }
     Err(Error::not_ready(format!(
         "{} {id} is still there after Cloudflare accepted its delete. Deploy again in a moment",

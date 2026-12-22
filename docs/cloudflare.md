@@ -313,8 +313,8 @@ which value goes in which column, as Cloudflare needs.
 ## Account configuration
 
 Some of what an account keeps is configuration with no binding:
-`secrets_store::Store`, `turnstile::Widget` and `mtls::Certificate`. Each
-is a typed resource like the others.
+`secrets_store::Store`, `secrets_store::ManagedSecret`, `turnstile::Widget`
+and `mtls::Certificate`. Each is a typed resource like the others.
 
 - Spelter knows an object by the ID Cloudflare gave it, read directly.
   After a deploy that lost Cloudflare's reply it knows one by the name it
@@ -377,10 +377,20 @@ Equal held secrets share a binding. Use JavaScript identifiers, and for
 Wrangler keep secret names to ASCII letters, digits and underscores.
 Website releases cannot carry secrets.
 
-Spelter can only look up Secrets Store secrets, and there is no memory
-client. Declare one as a `secrets_store::Secret` with `cx.lookup` and read
-it through `secrets_store::Read<S>`, whose `get()` asks Cloudflare for the
-value at run time. Local development cannot read it.
+A Secrets Store secret is either kept by the program or looked up.
+
+- A `secrets_store::ManagedSecret` takes its value from a secret the
+  program declares, never in a plan or state. A new value updates it in
+  place. Its name is generated per stage unless fixed by hand, and is
+  unique in its store. It is readable by Workers unless `scopes` says
+  otherwise. Each create or update waits, for up to about ten seconds, for
+  Cloudflare to report it active.
+- A `secrets_store::Secret` made outside Spelter is declared with
+  `cx.lookup`.
+
+A Worker reads either through `secrets_store::Read<S>`, whose `get()` asks
+Cloudflare for the value at run time. There is no memory client, and local
+development cannot read it.
 
 ## Local development
 

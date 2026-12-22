@@ -523,9 +523,7 @@ async fn looked_up_resources_are_only_read() -> Result<()> {
     {
         let mut account = account.lock().unwrap();
         account.search_instances.push("help-center".into());
-        account
-            .secrets
-            .insert("b".repeat(32), vec!["stripe-key".into()]);
+        account.keep_secret(&"b".repeat(32), "stripe-key");
     }
     let app = |instance: &'static str| {
         let cloud = Cloudflare::mock(server.uri()).account(ACCOUNT);
