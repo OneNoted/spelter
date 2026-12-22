@@ -361,7 +361,7 @@ impl durable::Object for Room {
 A Durable Object class can run a [container](https://developers.cloudflare.com/containers/)
 beside each of its objects, a Linux image that does what a Worker cannot.
 `CONTAINER` on the class says what it is and all it may do, and the object
-drives it through a `container::Container`:
+drives it through the `container::Container` of its state:
 
 ```rust,ignore
 impl durable::Object for Echo {
@@ -371,7 +371,7 @@ impl durable::Object for Echo {
     type Given = WebDeps;
 
     async fn start(state: State, _: &WebDeps) -> Result<Self> {
-        Ok(Echo { container: Container::of::<Self>(&state)? })
+        Ok(Echo { container: state.container()? })
     }
 
     async fn fetch(&self, deps: &WebDeps, request: Request) -> Result<Response> {
@@ -422,7 +422,7 @@ version whose image is gone fails.
 
 Local Wrangler runs the same image with Docker, or with another engine
 whose socket `DOCKER_HOST` names. `dev` says when none answers, and then
-`Container::of` fails. In a native test, `Container::answering` stands in
+`state.container()` fails. In a native test, `Container::answering` stands in
 for a container.
 
 ## Calls between Workers

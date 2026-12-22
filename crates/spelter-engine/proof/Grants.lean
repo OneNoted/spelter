@@ -57,8 +57,8 @@ inductive Statement where
   | forwards (queue target : String)
   /-- A Cloudflare service outside the stack may read the subject's secret. -/
   | shares (service : String)
-  /-- A container runs beside each object of the class `name` of `worker`. Its
-  application says whether it may reach the internet, and the Worker does not. -/
+  /-- A container runs beside each object of the class `name` of `worker`, and may reach
+  the internet or not, or the subject does not say. -/
   | container (worker name : String) (internet : Option Bool)
   | unknown (field : Option String) (reason : String)
   deriving Lean.ToExpr
@@ -862,47 +862,6 @@ theorem publishedComplete {s : Stack} {ps : List (String × String)} (h : s.publ
   · rw [← Option.some.inj h]
     exact List.mem_filterMap.mpr ⟨g, mem, by rw [publishes]⟩
 
-private def Statement.opens (worker name : String) : Statement → Bool
-  | .container w n (some _) => w == worker && n == name
-  | _ => false
-
-/-- The classes, each after its Worker, whose containers may reach the internet, or
-`none` when a Cloudflare subject's additions are unknown or no application says it. -/
-def Stack.online (s : Stack) : Option (List (String × String)) :=
-  if s.grants.any (fun g => match g.statement with
-      | .routesAny => true
-      | .container worker name none => !s.grants.any fun o => o.statement.opens worker name
-      | _ => false) then none
-  else some (s.grants.filterMap fun g => match g.statement with
-    | .container worker name (some true) => some (worker, name)
-    | _ => none)
-
-/-- When `online` lists classes, every class whose containers may reach the internet is one. -/
-theorem onlineComplete {s : Stack} {ps : List (String × String)} (h : s.online = some ps)
-    {g : Grant} (mem : g ∈ s.grants) {worker name : String}
-    (may : g.statement = .container worker name (some true)) : (worker, name) ∈ ps := by
-  unfold Stack.online at h
-  split at h
-  · exact absurd h (by simp)
-  · rw [← Option.some.inj h]
-    exact List.mem_filterMap.mpr ⟨g, mem, by rw [may]⟩
-
-/-- When `online` lists classes, each class with a container has an application that says it. -/
-theorem onlineSaid {s : Stack} {ps : List (String × String)} (h : s.online = some ps)
-    {g : Grant} (mem : g ∈ s.grants) {worker name : String}
-    (has : g.statement = .container worker name none) :
-    s.grants.any (fun o => o.statement.opens worker name) = true := by
-  unfold Stack.online at h
-  split at h
-  · exact absurd h (by simp)
-  · rename_i none
-    cases said : s.grants.any (fun o => o.statement.opens worker name) with
-    | true => rfl
-    | false =>
-      refine absurd (List.any_eq_true.mpr ⟨g, mem, ?_⟩) none
-      rw [has]
-      simp only [said, Bool.not_false]
-
 theorem Grant.allowsWho {g : Grant} {who : String} {a : Action} {t : Target}
     (yes : g.allows who a t = true)
     (direct : (a == .invokeFunctionUrl || a == .invokeFunction) = false) : g.id = who := by
@@ -1098,6 +1057,47 @@ private theorem memDedup {α : Type} [BEq α] [LawfulBEq α] {t : α} :
     · exact List.mem_cons_of_mem _ (memDedup later)
 
 /-- When `bound` lists what a principal binds, it may bind nothing else. -/
+private def Statement.opens (worker name : String) : Statement → Bool
+  | .container w n (some _) => w == worker && n == name
+  | _ => false
+
+/-- The classes, each after its Worker, whose containers may reach the internet, or
+`none` when a Cloudflare subject's additions are unknown or no application says it. -/
+def Stack.online (s : Stack) : Option (List (String × String)) :=
+  if s.grants.any (fun g => match g.statement with
+      | .routesAny => true
+      | .container worker name none => !s.grants.any fun o => o.statement.opens worker name
+      | _ => false) then none
+  else some (dedup (s.grants.filterMap fun g => match g.statement with
+    | .container worker name (some true) => some (worker, name)
+    | _ => none))
+
+/-- When `online` lists classes, every class whose containers may reach the internet is one. -/
+theorem onlineComplete {s : Stack} {ps : List (String × String)} (h : s.online = some ps)
+    {g : Grant} (mem : g ∈ s.grants) {worker name : String}
+    (may : g.statement = .container worker name (some true)) : (worker, name) ∈ ps := by
+  unfold Stack.online at h
+  split at h
+  · exact absurd h (by simp)
+  · rw [← Option.some.inj h]
+    exact memDedup (List.mem_filterMap.mpr ⟨g, mem, by rw [may]⟩)
+
+/-- When `online` lists classes, each class with a container has an application that says it. -/
+theorem onlineSaid {s : Stack} {ps : List (String × String)} (h : s.online = some ps)
+    {g : Grant} (mem : g ∈ s.grants) {worker name : String}
+    (has : g.statement = .container worker name none) :
+    s.grants.any (fun o => o.statement.opens worker name) = true := by
+  unfold Stack.online at h
+  split at h
+  · exact absurd h (by simp)
+  · rename_i none
+    cases said : s.grants.any (fun o => o.statement.opens worker name) with
+    | true => rfl
+    | false =>
+      refine absurd (List.any_eq_true.mpr ⟨g, mem, ?_⟩) none
+      rw [has]
+      simp only [said, Bool.not_false]
+
 theorem boundComplete {s : Stack} {w : String} {ts : List Target} (h : s.bound w = some ts)
     {t : Target} (may : s.mayDo w .bind t) : t ∈ ts := by
   change (if s.report.resolved then none else

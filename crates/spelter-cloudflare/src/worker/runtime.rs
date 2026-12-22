@@ -11,7 +11,7 @@ use spelter::{App, Bindings, Error, Wired};
 use super::dispatch::{Dispatch, Ready};
 use super::{Body, Env, Handlers, Request, Worker};
 use crate::cron::Tick;
-use crate::durable::{Running, State};
+use crate::durable::Running;
 use crate::queues::Delivered;
 
 const FUNCTION: &str = "SPELTER_FUNCTION";
@@ -221,7 +221,7 @@ mod durable_export {
     use ::worker::worker_sys::{DurableObjectState, web_sys};
     use ::worker::{FromRequest, HttpRequest, IntoResponse};
 
-    use super::{Body, Env, Request, Running, State, ready, thrown};
+    use super::{Body, Env, Request, Running, ready, thrown};
     use crate::durable::{Close, Message, Socket};
     use crate::refusal;
 
@@ -245,7 +245,8 @@ mod durable_export {
     ) -> Result<SpelterObject, JsValue> {
         let ready = ready(&env).await.map_err(thrown)?;
         let build = super::text(&env, crate::binding::BUILD_VAR);
-        let running = ready.start(&class, State::from(state), build).await;
+        let online = super::text(&env, crate::binding::ONLINE_VAR);
+        let running = ready.start(&class, (state, online), build).await;
         Ok(SpelterObject(running.map_err(thrown)?))
     }
 

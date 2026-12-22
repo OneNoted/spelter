@@ -30,7 +30,7 @@ impl durable::Object for Echo {
     type Given = FrontDeps;
 
     async fn start(state: State, _: &FrontDeps) -> Result<Self> {
-        let container = Container::of::<Self>(&state)?;
+        let container = state.container()?;
         Ok(Echo { container })
     }
 

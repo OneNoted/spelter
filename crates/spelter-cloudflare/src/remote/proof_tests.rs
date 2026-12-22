@@ -442,7 +442,7 @@ def disclosed (kind : String) : List String :=
 
 #guard (Cloudflare.inert ++ Cloudflare.granting).all fun (kind, row) =>
   row.all (disclosed kind).contains
-#guard ["public", "crons", "events", "classes", "containers", "workflows", "entrypoints"].all (disclosed "Cloudflare.Worker").contains
+#guard ["public", "crons", "events", "classes", "containers", "online", "workflows", "entrypoints"].all (disclosed "Cloudflare.Worker").contains
 #guard ["resources", "logs", "workers_dev_subdomain"].all (disclosed "Cloudflare.WorkerScript").contains
 #guard ["publicHostname", "zone", "service"].all (disclosed "Cloudflare.CustomDomain").contains
 "#;

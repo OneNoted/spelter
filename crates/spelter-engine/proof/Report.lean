@@ -421,7 +421,7 @@ def worker (s : Subject) (j : Json) : Read (List Statement) := do
   return (← (← j.getArr?).toList.mapM (bound s.id)).flatten
 
 private def additions (s : Subject) (j : Json) : Read (List Statement) := do
-  fields j ["public", "crons", "events", "classes", "containers", "workflows", "entrypoints"]
+  fields j ["public", "crons", "events", "classes", "containers", "online", "workflows", "entrypoints"]
   let mut result := []
   if let some value := optional j "public" then
     if ← value.getBool? then result := .publicUrl :: result
@@ -442,6 +442,9 @@ private def additions (s : Subject) (j : Json) : Read (List Statement) := do
   if let some value := optional j "containers" then
     for name in ← Lean.fromJson? (α := List String) value do
       result := .container s.id name none :: result
+  if let some value := optional j "online" then
+    for name in ← Lean.fromJson? (α := List String) value do
+      result := .container s.id name (some true) :: result
   return result
 
 /-- Kinds that hold no permission and give none, with every field they may disclose. A

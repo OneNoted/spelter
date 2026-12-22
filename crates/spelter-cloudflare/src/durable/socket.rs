@@ -8,24 +8,17 @@ use wasm_bindgen::{JsCast, JsValue};
 use ::worker::worker_sys::{DurableObjectState, WebSocketRequestResponsePair};
 use ::worker::{WebSocket, WebSocketPair, web_sys};
 
+use crate::container::{Container, Declared};
 use crate::refusal;
 use crate::worker::{Response, StatusCode};
 
 /// What Cloudflare hands an object when it starts: its
-/// [storage](::worker::durable::State::storage), its ID and its WebSockets.
+/// [storage](::worker::durable::State::storage), its ID, its WebSockets and its
+/// [container](State::container).
 pub struct State {
     state: ::worker::durable::State,
     raw: DurableObjectState,
-}
-
-impl From<DurableObjectState> for State {
-    fn from(raw: DurableObjectState) -> Self {
-        let state = JsValue::clone(raw.as_ref()).unchecked_into::<DurableObjectState>();
-        State {
-            state: state.into(),
-            raw,
-        }
-    }
+    container: Declared,
 }
 
 impl Deref for State {
@@ -41,6 +34,22 @@ fn refused(error: JsValue) -> spelter::Error {
 }
 
 impl State {
+    pub(crate) fn new(raw: DurableObjectState, container: Declared) -> Self {
+        let state = JsValue::clone(raw.as_ref()).unchecked_into::<DurableObjectState>();
+        State {
+            state: state.into(),
+            raw,
+            container,
+        }
+    }
+
+    /// The container beside this object, as its class declares it in
+    /// [`Object::CONTAINER`](super::Object::CONTAINER). The one behind the
+    /// [`Deref`] follows no declaration.
+    pub fn container(&self) -> spelter::Result<Container> {
+        Container::new(self.container, self.state.container())
+    }
+
     /// Take part in a WebSocket. The response goes back to the client that
     /// [asked for one](crate::worker::Request::wants_websocket). What it sends
     /// comes to [`Object::websocket_message`](super::Object::websocket_message),

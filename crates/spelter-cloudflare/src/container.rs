@@ -2,7 +2,7 @@
 //! Durable Object class.
 //!
 //! A class says in [`Object::CONTAINER`] what its container is and what it may
-//! do, and drives it through a [`Container`]:
+//! do, and drives it through the [`Container`] its state gives it:
 //!
 //! ```no_run
 //! use spelter::prelude::*;
@@ -29,7 +29,7 @@
 //!     type Given = WebDeps;
 //!
 //!     async fn start(state: State, _: &WebDeps) -> Result<Self> {
-//!         Ok(Echo { container: Container::of::<Self>(&state)? })
+//!         Ok(Echo { container: state.container()? })
 //!     }
 //!
 //!     async fn fetch(&self, deps: &WebDeps, request: Request) -> Result<Response> {
@@ -55,7 +55,7 @@ use wasm_bindgen::{JsCast, prelude::*};
 
 use ::worker::js_sys::{Promise, futures::JsFuture};
 
-use crate::durable::{Object, State};
+use crate::durable::Object;
 use crate::worker::{Request, Response, Target};
 
 /// What each container gets of a machine, as Cloudflare [names it](https://developers.cloudflare.com/containers/platform-details/limits/).
@@ -187,7 +187,7 @@ pub struct Spec {
     instance: InstanceType,
     #[cfg_attr(spelter_function, allow(dead_code))]
     max_instances: u32,
-    internet: bool,
+    pub(crate) internet: bool,
     idle: Option<Duration>,
 }
 
@@ -462,24 +462,54 @@ enum Started {
     Ended(String),
 }
 
-/// The container beside one object.
+/// What an object may do with its container: what its class declares, but for
+/// the internet, which is open only where the deploy uploaded it so.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Declared {
+    class: &'static str,
+    spec: Option<Spec>,
+    online: bool,
+}
+
+impl Declared {
+    pub(crate) fn of<C: Object>(online: Option<&str>) -> Self {
+        let online = online.and_then(|all| serde_json::from_str::<Vec<String>>(all).ok());
+        Declared {
+            class: C::CLASS,
+            spec: C::CONTAINER,
+            online: online.is_some_and(|all| all.iter().any(|class| class == C::CLASS)),
+        }
+    }
+
+    fn options<'a>(&self, start: &'a Start) -> Options<'a> {
+        let env = start.env.iter().map(|(name, value)| (&**name, &**value));
+        Options {
+            enable_internet: self.online,
+            entrypoint: &start.arguments,
+            env: env.collect(),
+        }
+    }
+}
+
+/// The container beside one object, from [`State::container`](crate::durable::State::container).
 pub struct Container {
     runs: Runs,
     started: Rc<RefCell<Started>>,
-    class: &'static str,
-    spec: Spec,
+    declared: Declared,
 }
 
 impl Container {
-    /// The container of the object `state` belongs to, as `C` declares it.
-    pub fn of<C: Object>(state: &State) -> spelter::Result<Self> {
-        let class = C::CLASS;
-        let spec = C::CONTAINER.ok_or_else(|| {
-            Error::invalid(format!(
+    pub(crate) fn new(
+        declared: Declared,
+        container: Option<::worker::Container>,
+    ) -> spelter::Result<Self> {
+        let class = declared.class;
+        if declared.spec.is_none() {
+            return Err(Error::invalid(format!(
                 "the class {class} declares no container; say what it runs in its CONTAINER"
-            ))
-        })?;
-        let container = state.container().ok_or_else(|| {
+            )));
+        }
+        let container = container.ok_or_else(|| {
             Error::msg(format!(
                 "the class {class} was given no container; without Docker, local development runs none"
             ))
@@ -490,8 +520,7 @@ impl Container {
         Ok(Container {
             runs: Runs::Live(raw, container),
             started: Rc::default(),
-            class,
-            spec,
+            declared,
         })
     }
 
@@ -513,24 +542,16 @@ impl Container {
         {
             return Err(Error::invalid(format!(
                 "the variable {name} is too long for a container of the class {}: a name and its value take at most 16,000 bytes",
-                self.class
+                self.declared.class
             )));
         }
         match &self.runs {
             Runs::Live(raw, _) => {
                 if !raw.running() {
-                    let options = Options {
-                        enable_internet: self.spec.internet,
-                        entrypoint: &start.arguments,
-                        env: start
-                            .env
-                            .iter()
-                            .map(|(name, value)| (&**name, &**value))
-                            .collect(),
-                    };
                     let plain = serde_wasm_bindgen::Serializer::json_compatible();
-                    let options = serde::Serialize::serialize(&options, &plain)
-                        .map_err(|error| Error::msg(error.to_string()))?;
+                    let options =
+                        serde::Serialize::serialize(&self.declared.options(&start), &plain)
+                            .map_err(|error| Error::msg(error.to_string()))?;
                     crate::js(raw.start(&options))?;
                     // A container that cannot start says so only here.
                     // https://github.com/cloudflare/containers/blob/main/src/lib/container.ts
@@ -545,7 +566,7 @@ impl Container {
                         started.replace(Started::Ended(ended));
                     });
                 }
-                if let Some(idle) = self.spec.idle {
+                if let Some(idle) = self.declared.spec.and_then(|spec| spec.idle) {
                     settled(raw.set_inactivity_timeout(idle.as_millis() as f64)).await?;
                 }
             }
@@ -619,8 +640,11 @@ impl Container {
                 answer: Box::new(move |port, request| Box::pin(answer(port, request))),
             })),
             started: Rc::default(),
-            class: "Answering",
-            spec: Spec::new(Image::rust("answering")),
+            declared: Declared {
+                class: "Answering",
+                spec: None,
+                online: false,
+            },
         }
     }
 }
@@ -636,7 +660,7 @@ impl Port<'_> {
     /// Sends `request`, which may name a path alone. The container gets it as
     /// plain HTTP from the Worker, whatever host it names.
     pub async fn fetch(&self, mut request: Request) -> spelter::Result<Response> {
-        let (class, number) = (self.container.class, self.number);
+        let (class, number) = (self.container.declared.class, self.number);
         if !self.container.running() {
             return Err(Error::not_ready(format!(
                 "the container of the class {class} does not run; start it before a request to its port {number}"
@@ -655,7 +679,7 @@ impl Port<'_> {
     /// that cannot start, or stops before that, is an error that says why.
     pub async fn ready(&self) -> spelter::Result<()> {
         const PAUSE: Duration = Duration::from_millis(300);
-        let (class, number) = (self.container.class, self.number);
+        let (class, number) = (self.container.declared.class, self.number);
         for _ in 0..200 {
             let mut request = Request::get("/");
             *request.method_mut() = http::Method::HEAD;
@@ -712,6 +736,37 @@ mod tests {
         }
         container.destroy().await.unwrap();
         assert!(!container.running());
+    }
+
+    #[test]
+    fn the_internet_is_open_only_where_the_deploy_said_so() {
+        struct Open;
+        impl Object for Open {
+            const CLASS: &'static str = "Open";
+            const CONTAINER: Option<Spec> = Some(Spec::new(Image::rust("open")).open_internet());
+            type Given = ();
+            async fn start(_: crate::durable::State, _: &()) -> spelter::Result<Self> {
+                Ok(Open)
+            }
+            async fn fetch(&self, _: &(), _: Request) -> spelter::Result<Response> {
+                Ok(Response::ok(""))
+            }
+        }
+        for (online, open) in [
+            (None, false),
+            (Some(r#"["Other"]"#), false),
+            (Some("Open"), false),
+            (Some(r#"["Other","Open"]"#), true),
+        ] {
+            let start = Start::new().env("A", "b");
+            let options = Declared::of::<Open>(online).options(&start);
+            let expected = serde_json::json!({"enableInternet": open, "env": {"A": "b"}});
+            assert_eq!(
+                serde_json::to_value(options).unwrap(),
+                expected,
+                "{online:?}"
+            );
+        }
     }
 
     #[tokio::test]

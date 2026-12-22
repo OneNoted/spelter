@@ -8,7 +8,7 @@ use spelter::{Artifact, Error, Found, Identity, NameOptions, Result};
 
 use crate::ai::Fixtures;
 use crate::binding::{
-    Allow, Allowed, BUILD_VAR, Binding, Delivery, QUEUES_VAR, Secrets, queue_handlers,
+    Allow, Allowed, BUILD_VAR, Binding, Delivery, ONLINE_VAR, QUEUES_VAR, Secrets, queue_handlers,
     tail_consumers,
 };
 use crate::worker::WorkerProps;
@@ -515,6 +515,9 @@ impl LocalWorker {
         });
         if bound || !props.classes.is_empty() || !props.entrypoints.is_empty() {
             vars.insert(BUILD_VAR.to_owned(), props.module.digest.clone());
+        }
+        if !props.online.is_empty() {
+            vars.insert(ONLINE_VAR.to_owned(), serde_json::to_string(&props.online)?);
         }
         let (mut kv, mut d1, mut r2, mut producers, mut services, mut objects) =
             (vec![], vec![], vec![], vec![], vec![], vec![]);
@@ -1405,6 +1408,7 @@ mod tests {
             classes: Vec::new(),
             renamed_classes: Default::default(),
             containers: Vec::new(),
+            online: Vec::new(),
             workflows: Vec::new(),
             compatibility_flags: Vec::new(),
             entrypoints: Vec::new(),

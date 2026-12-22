@@ -518,10 +518,15 @@ impl<B: 'static, F, Q, S, T> Draft<B, F, Q, S, T> {
         if let Some(spec) = C::CONTAINER {
             let containers = &mut self.worker.containers;
             containers.push((C::CLASS, spec));
-            let classes = containers.iter().map(|(class, _)| (*class).to_owned());
-            let classes: Vec<String> = classes.collect();
+            let named = |(class, _): &(&str, _)| (*class).to_owned();
+            let all: Vec<String> = containers.iter().map(named).collect();
+            let online = containers.iter().filter(|(_, spec)| spec.internet);
+            let online: Vec<String> = online.map(named).collect();
             let declaration = &mut self.worker.declaration;
-            declaration.set::<Vec<String>>("containers", classes);
+            declaration.set::<Vec<String>>("containers", all);
+            if !online.is_empty() {
+                declaration.set::<Vec<String>>("online", online);
+            }
         }
         self
     }
@@ -915,6 +920,9 @@ pub struct WorkerProps {
     /// The hosted classes with a container beside each object.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub containers: Vec<String>,
+    /// Those whose containers may reach the internet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub online: Vec<String>,
     /// The workflows it runs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workflows: Vec<String>,

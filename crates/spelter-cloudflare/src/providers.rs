@@ -583,7 +583,7 @@ impl<B: Bindings<Worker>> Provider<Worker<B>> for Cloudflare {
         let mut description = crate::remote::worker_description(
             r,
             &crate::remote::disclosed!(crate::worker::WorkerProps {
-                public, crons, events, classes, containers, workflows, entrypoints;
+                public, crons, events, classes, containers, online, workflows, entrypoints;
                 module, compatibility_date, compatibility_flags, logs, cpu_ms, subrequests,
                 renamed_classes, assets, asset_handling, placement
             }),

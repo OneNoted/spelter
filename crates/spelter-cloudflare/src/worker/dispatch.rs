@@ -7,7 +7,7 @@ use spelter::futures::future::LocalBoxFuture;
 
 use super::{Handlers, Request, Response};
 use crate::cron::Tick;
-use crate::durable::{Running, State};
+use crate::durable::{Handed, Running};
 use crate::queues::Delivered;
 use crate::tail::Events;
 
@@ -20,7 +20,7 @@ pub(super) trait Dispatch {
     fn start(
         &self,
         class: &str,
-        state: State,
+        state: Handed,
         build: Option<String>,
     ) -> LocalBoxFuture<'static, spelter::Result<Rc<dyn Running>>>;
     fn workflow(
@@ -86,7 +86,7 @@ impl<B: 'static> Dispatch for Ready<B> {
     fn start(
         &self,
         class: &str,
-        state: State,
+        state: Handed,
         build: Option<String>,
     ) -> LocalBoxFuture<'static, spelter::Result<Rc<dyn Running>>> {
         let Some((_, start)) = self.handlers.classes.iter().find(|(c, _)| c == class) else {

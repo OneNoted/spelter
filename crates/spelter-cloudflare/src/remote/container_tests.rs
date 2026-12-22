@@ -572,11 +572,19 @@ async fn a_hosted_class_brings_the_application_of_its_container() {
         text.contains("its containers may reach the internet"),
         "{text}"
     );
+    let online = |account: &Account| {
+        let script = account.scripts.values().next().unwrap();
+        let mut bindings = script.metadata["bindings"].as_array().unwrap().iter();
+        let online = bindings.find(|binding| binding["name"] == "SPELTER_ONLINE");
+        online.map(|online| online["text"].clone())
+    };
+    assert_eq!(online(&account.lock().unwrap()), None);
     built(dir.path(), app(Some(true)).deploy(&options))
         .await
         .unwrap();
     {
         let account = account.lock().unwrap();
+        assert_eq!(online(&account), Some(json!(r#"["Loud"]"#)));
         let [renamed] = account.containers.applications.as_slice() else {
             panic!("{:?}", account.containers.applications);
         };
