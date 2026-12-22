@@ -456,7 +456,9 @@ Some of what an account keeps is configuration:
   the binding to it. Under a name fixed by hand it cannot be: Cloudflare
   keeps names unique and deletes no certificate a Worker uses, so the plan
   refuses before any write, and a new name in the same deploy makes the new
-  certificate first. Local Wrangler cannot present a certificate, so
+  certificate first. For a short while after a binding moves, Cloudflare
+  can still call the old certificate in use, so its delete is tried again
+  for about half a minute before the deploy stops and says why. Local Wrangler cannot present a certificate, so
   `cargo spelter dev` names each such binding, and a request through one
   fails there and says why.
 - A delete Cloudflare refuses counts as done only when a read of the

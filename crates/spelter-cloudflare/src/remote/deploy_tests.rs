@@ -636,6 +636,61 @@ mod mtls_client {
         assert!(account.lock().unwrap().writes.is_empty());
     }
 
+    static BUSY_PEM: std::sync::Mutex<&'static str> = std::sync::Mutex::new("PEM-1");
+
+    spelter::declare! {
+        pub Busy: Certificate = Certificate::new("Busy", *BUSY_PEM.lock().unwrap());
+    }
+
+    #[allow(dead_code)]
+    #[derive(spelter::Bindings)]
+    pub struct BusyDeps {
+        busy: Client<Busy>,
+    }
+
+    async fn busy(_: &BusyDeps, _: Request) -> spelter::Result<Response> {
+        Ok(Response::ok(""))
+    }
+
+    #[tokio::test]
+    async fn a_certificate_cloudflare_still_says_is_in_use_is_deleted_again_and_then_named() {
+        let (server, account) = simulator::account().await;
+        let dir = module();
+        let contract = &<BusyDeps as spelter::Bindings<Worker>>::CONTRACT;
+        fs::write(
+            dir.path().join("index_bg.wasm"),
+            crate::build::evidence(contract),
+        )
+        .unwrap();
+        let prebuilt = Artifact::from_path(dir.path()).unwrap();
+        let state = MemoryState::new();
+        let deploy = async |pem: &'static str| {
+            *BUSY_PEM.lock().unwrap() = pem;
+            let app = Stack::new("web")
+                .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+                .state(state.clone())
+                .program(|cx| {
+                    cx.add(Worker::new("Presenting").handler(busy));
+                    async { Ok(()) }
+                });
+            let options = Options::stage("prod");
+            crate::build::PREBUILT
+                .scope(prebuilt.clone(), app.deploy(&options))
+                .await
+        };
+        deploy("PEM-1").await.unwrap();
+        account.lock().unwrap().mtls_busy = 3;
+        deploy("PEM-2").await.unwrap();
+        assert_eq!(account.lock().unwrap().plain["mtls_certificates"].len(), 1);
+        account.lock().unwrap().mtls_busy = u32::MAX;
+        let refused = deploy("PEM-3").await.unwrap_err().to_string();
+        assert!(
+            refused.contains("Cloudflare.MtlsCertificate ")
+                && refused.contains(" is still in use after half a minute of deletes (code 1476): a Worker, in this stack or another, still presents it. Remove that binding, then deploy again"),
+            "{refused}"
+        );
+    }
+
     static NAMED_PEM: std::sync::Mutex<&'static str> = std::sync::Mutex::new("PEM-1");
     static NAME: std::sync::Mutex<&'static str> = std::sync::Mutex::new("origin");
 

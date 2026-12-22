@@ -49,6 +49,8 @@ pub(crate) trait Plain: Resource<Props: Serialize> {
 
     fn read_back(_: &mut Map<String, Value>) {}
 
+    const IN_USE: Option<(u64, &'static str)> = None;
+
     fn refusal(_: u64) -> Option<&'static str> {
         None
     }
@@ -657,10 +659,22 @@ pub(crate) async fn delete<R: Plain>(
             .json(&json!({ field: cleared }));
         return api.send::<Value>(put).await.map(drop);
     }
-    match api.delete(&at.one(&id)).await {
-        Ok(()) => {}
-        Err(refused) if read_one::<R>(api, &at, &id).await?.is_some() => return Err(refused),
-        Err(_) => return Ok(()),
+    let in_use = |code| R::IN_USE.is_some_and(|(busy, _)| busy == code);
+    for tried in 1.. {
+        let delete = api.request(Method::DELETE, &at.one(&id));
+        match api.send_unless(delete, in_use).await {
+            Ok(Ok(_)) => break,
+            Ok(Err(_)) if tried < READS / 2 => tokio::time::sleep(pause()).await,
+            Ok(Err(code)) => {
+                let (_, what) = R::IN_USE.unwrap_or_default();
+                return Err(Error::conflict(format!(
+                    "{} {id} is still in use after half a minute of deletes (code {code}): {what}. Remove that binding, then deploy again",
+                    R::TYPE
+                )));
+            }
+            Err(refused) if read_one::<R>(api, &at, &id).await?.is_some() => return Err(refused),
+            Err(_) => return Ok(()),
+        }
     }
     for _ in 0..READS {
         if read_one::<R>(api, &at, &id).await?.is_none() {

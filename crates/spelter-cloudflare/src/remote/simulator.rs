@@ -439,6 +439,7 @@ pub struct Account {
     pub workflows: BTreeMap<String, Workflow>,
     /// The next request whose `METHOD path` starts with this fails with a 500.
     pub fail_once: Option<String>,
+    pub mtls_busy: u32,
     next: u64,
 }
 
@@ -1014,6 +1015,10 @@ impl Account {
             req.headers["authorization"].to_str().unwrap(),
             "Bearer test-credential"
         );
+        if method == "DELETE" && path.starts_with("mtls_certificates/") && self.mtls_busy > 0 {
+            self.mtls_busy -= 1;
+            return fail(400, 1476);
+        }
         if method == "DELETE"
             && let Some(id) = path.strip_prefix("mtls_certificates/")
             && self
