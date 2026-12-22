@@ -412,6 +412,18 @@ impl<B: 'static, F, Q, S> Draft<B, F, Q, S> {
         self
     }
 
+    /// Turn on Cloudflare's [compatibility flags](https://developers.cloudflare.com/workers/configuration/compatibility-flags/)
+    /// beyond what the date gives, such as `nodejs_compat`, in local Wrangler
+    /// as on Cloudflare. A flag Cloudflare refuses fails the deploy by name.
+    pub fn compatibility_flags<T: Into<String>>(
+        mut self,
+        flags: impl IntoIterator<Item = T>,
+    ) -> Self {
+        let flags: Vec<String> = flags.into_iter().map(Into::into).collect();
+        (self.worker.declaration).set::<Vec<String>>("compatibility_flags", flags);
+        self
+    }
+
     /// In milliseconds, per invocation.
     pub fn cpu_ms(mut self, milliseconds: u32) -> Self {
         self.worker.declaration.set::<u32>("cpu_ms", milliseconds);
@@ -822,6 +834,8 @@ pub struct WorkerProps {
     /// The built module every Worker of the stack runs.
     pub module: spelter::Artifact,
     pub compatibility_date: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub compatibility_flags: Vec<String>,
     /// The kinds of event it handles.
     #[serde(default)]
     pub events: Vec<String>,

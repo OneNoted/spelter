@@ -1386,6 +1386,13 @@ impl Account {
                     .filter_map(|line| serde_json::from_str::<Value>(line).ok())
                     .find(|json| json.get("main_module").is_some())
                     .expect("the upload carries its metadata");
+                let flags = metadata["compatibility_flags"].as_array().into_iter().flatten();
+                if let Some(flag) = flags.filter_map(Value::as_str).find(|flag| *flag != "nodejs_compat") {
+                    return ResponseTemplate::new(400).set_body_json(json!({
+                        "success": false, "messages": [], "result": null,
+                        "errors": [{"code": 10021, "message": format!("No such compatibility flag: {flag}")}],
+                    }));
+                }
                 let mut secrets = BTreeMap::new();
                 for binding in metadata["bindings"].as_array_mut().into_iter().flatten() {
                     if binding["type"] == "secret_text" {

@@ -65,6 +65,10 @@ to write.
 
 - `.compatibility_date("2026-10-01")` pins the runtime's behavior. The
   default is the date this version of Spelter was checked against.
+  `.compatibility_flags(["nodejs_compat"])` turns on
+  [flags](https://developers.cloudflare.com/workers/configuration/compatibility-flags/)
+  beyond the date, in local Wrangler as on Cloudflare. A flag Cloudflare
+  refuses fails the deploy with its name.
 - `.placement(Placement::Smart)` runs the HTTP handler near what it reaches
   most, which Cloudflare learns from traffic for up to 15 minutes after a
   deploy. `Placement::Region("aws:us-east-1")`, `Hostname` and `Host` name

@@ -670,6 +670,9 @@ impl LocalWorker {
             "queues": {"producers": producers, "consumers": consumers},
             "services": services,
         });
+        if !props.compatibility_flags.is_empty() {
+            document["compatibility_flags"] = json!(props.compatibility_flags);
+        }
         if !objects.is_empty() {
             document["durable_objects"] = json!({"bindings": objects});
         }
@@ -1045,7 +1048,8 @@ mod tests {
         let digest = module.digest.clone();
         let store = LocalState::new(dir.path().join("state"));
         let app = Stack::new("bank").program(move |cx| async move {
-            cx.add(Worker::new("Front").handler(calls::front));
+            let front = Worker::new("Front").handler(calls::front);
+            cx.add(front.compatibility_flags(["nodejs_compat"]));
             Ok(())
         });
         let deployment = super::ROOT
@@ -1069,7 +1073,12 @@ mod tests {
             serde_json::json!([{"binding": "API_ACCOUNTS", "service": workers["Api"].name, "entrypoint": "Accounts"}])
         );
         assert_eq!(front["vars"]["SPELTER_BUILD"], serde_json::json!(digest));
+        assert_eq!(
+            front["compatibility_flags"],
+            serde_json::json!(["nodejs_compat"])
+        );
         let api = config("Api");
+        assert!(api.get("compatibility_flags").is_none(), "{api}");
         assert_eq!(api["vars"]["SPELTER_BUILD"], serde_json::json!(digest));
         assert!(api.get("exports").is_none(), "{api}");
         let main = std::fs::read_to_string(api["main"].as_str().unwrap()).unwrap();
@@ -1308,6 +1317,7 @@ mod tests {
             classes: Vec::new(),
             renamed_classes: Default::default(),
             workflows: Vec::new(),
+            compatibility_flags: Vec::new(),
             entrypoints: Vec::new(),
             assets: None,
             asset_handling: None,

@@ -262,6 +262,7 @@ mod every_binding {
                     cx.lookup(Help);
                     cx.lookup(Key);
                     let front = Worker::new("Front").assets(directory).handler(front);
+                    let front = front.compatibility_flags(["nodejs_compat"]);
                     cx.add(
                         front.placement(crate::worker::Placement::Region("aws:us-east-1".into())),
                     );
@@ -303,6 +304,7 @@ mod every_binding {
         let config = json!({
             "name": front, "main": "index.js", "compatibility_date": crate::worker::COMPATIBILITY_DATE,
             "placement": {"region": "aws:us-east-1"},
+            "compatibility_flags": ["nodejs_compat"],
             "vars": {"GREETING": "hello", "SPELTER_BUILD": build, "SPELTER_FUNCTION": "Front", "SPELTER_STAGE": "prod"},
             "kv_namespaces": [{"binding": "NOTES", "id": values["notes"]}],
             "queues": {"producers": [{"binding": "JOBS", "queue": values["jobs"]}]},
@@ -353,7 +355,12 @@ mod every_binding {
             }
         }
         assert_eq!(bindings(&ours), expected_bindings);
-        for field in ["main_module", "compatibility_date", "placement"] {
+        for field in [
+            "main_module",
+            "compatibility_date",
+            "placement",
+            "compatibility_flags",
+        ] {
             assert_eq!(ours[field], expected[field], "{field}");
         }
         // Wrangler keeps the secrets an upload leaves out.
@@ -459,6 +466,70 @@ mod placement {
             let refused = prebuilt(app.plan(&options)).await.unwrap_err().to_string();
             assert!(refused.contains(says), "{refused}");
         }
+    }
+}
+
+mod compatibility_flags {
+    use super::*;
+
+    fn app(
+        server: &wiremock::MockServer,
+        state: &MemoryState,
+        flags: &'static [&'static str],
+    ) -> spelter::App {
+        Stack::new("web")
+            .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+            .state(state.clone())
+            .program(move |cx| {
+                let api = Worker::new("Api").handler(serve);
+                cx.add(api.compatibility_flags(flags.iter().copied()));
+                async { Ok(()) }
+            })
+    }
+
+    async fn prebuilt<T>(future: impl std::future::Future<Output = T>) -> T {
+        static MODULE: std::sync::OnceLock<(tempfile::TempDir, Artifact)> =
+            std::sync::OnceLock::new();
+        let (_, module) = MODULE.get_or_init(|| {
+            let dir = module();
+            let artifact = Artifact::from_path(dir.path()).unwrap();
+            (dir, artifact)
+        });
+        crate::build::PREBUILT.scope(module.clone(), future).await
+    }
+
+    #[tokio::test]
+    async fn flags_are_planned_and_uploaded_and_one_cloudflare_refuses_is_named() {
+        let (server, account) = simulator::account().await;
+        let state = MemoryState::new();
+        let options = Options::stage("prod");
+        let uploaded = || {
+            let account = account.lock().unwrap();
+            account.scripts.values().next().unwrap().metadata["compatibility_flags"].clone()
+        };
+        let plan = prebuilt(app(&server, &state, &["nodejs_compat"]).plan(&options)).await;
+        let plan = plan.unwrap().to_string();
+        assert!(
+            plan.contains("compatibility_flags: [\"nodejs_compat\"]"),
+            "{plan}"
+        );
+        prebuilt(app(&server, &state, &["nodejs_compat"]).deploy(&options))
+            .await
+            .unwrap();
+        assert_eq!(uploaded(), serde_json::json!(["nodejs_compat"]));
+        let refused =
+            prebuilt(app(&server, &state, &["nodejs_compat", "no_such_flag"]).deploy(&options))
+                .await
+                .unwrap_err()
+                .to_string();
+        assert!(
+            refused.contains("Cloudflare refused the compatibility flag no_such_flag of this Worker (code 10021): No such compatibility flag: no_such_flag"),
+            "{refused}"
+        );
+        prebuilt(app(&server, &state, &[]).deploy(&options))
+            .await
+            .unwrap();
+        assert!(uploaded().is_null());
     }
 }
 
