@@ -317,7 +317,24 @@ pub(crate) const REACHED_THROUGH: User = User {
 };
 
 #[cfg(not(spelter_function))]
-const TAKEN: &str = "another private service on the account has that name";
+fn taken(code: u64, said: &str) -> Option<String> {
+    let why = match said.contains("already exists for port") {
+        true => {
+            "the tunnel already has a service for that host and port, and takes each once. Use that service, or remove it"
+        }
+        false if said.contains("Service name") => {
+            "another private service on the account has that name"
+        }
+        false => return None,
+    };
+    (code == 5101).then(|| why.to_owned())
+}
+
+#[cfg(not(spelter_function))]
+fn place(tunnel: &str, host: &str, port: u16) -> Option<String> {
+    let host = host.to_ascii_lowercase();
+    Some(format!("{tunnel}/{host}:{port}"))
+}
 
 #[cfg(not(spelter_function))]
 impl Plain for Service {
@@ -352,8 +369,16 @@ impl Plain for Service {
         shaped(body, ports, tls);
     }
 
-    fn refusal(code: u64, _: &str) -> Option<String> {
-        (code == 5101).then(|| TAKEN.to_owned())
+    fn claim(props: &ServiceProps) -> Option<String> {
+        let usual = match props.scheme {
+            Scheme::Http => 80,
+            Scheme::Https => 443,
+        };
+        place(&props.tunnel_id, &props.host, props.port.unwrap_or(usual))
+    }
+
+    fn refusal(code: u64, said: &str) -> Option<String> {
+        taken(code, said)
     }
 }
 
@@ -385,8 +410,12 @@ impl Plain for Postgres {
         shaped(body, ports, true);
     }
 
-    fn refusal(code: u64, _: &str) -> Option<String> {
-        (code == 5101).then(|| TAKEN.to_owned())
+    fn claim(props: &PostgresProps) -> Option<String> {
+        place(&props.tunnel_id, &props.host, props.port.unwrap_or(5432))
+    }
+
+    fn refusal(code: u64, said: &str) -> Option<String> {
+        taken(code, said)
     }
 }
 
@@ -893,6 +922,57 @@ mod tests {
             deleted(&account)[2..],
             ["configs", "services", "cfd_tunnel"]
         );
+    }
+
+    #[tokio::test]
+    async fn a_tunnel_takes_a_host_and_port_once() {
+        let (server, account) = simulator::account().await;
+        let both: Program = |cx| {
+            cx.add(Postgres::new("Db", "db.internal", "t").name("db"));
+            cx.add(Postgres::new("Copy", "DB.internal", "t").port(5432));
+        };
+        let refused = app(&server, &MemoryState::new(), both);
+        let refused = refused.plan(&options()).await.map(|_| ()).unwrap_err();
+        assert!(
+            refused.to_string().ends_with("Db and Copy claim the same physical object of type Cloudflare.Private.Postgres: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/private-services/t/db.internal:5432"),
+            "{refused}"
+        );
+        let named: Program = |cx| {
+            cx.add(Postgres::new("Db", "db.internal", "t").name("db"));
+            cx.add(Postgres::new("Copy", "copy.internal", "t").name("db"));
+        };
+        let refused = app(&server, &MemoryState::new(), named);
+        let refused = refused.plan(&options()).await.map(|_| ()).unwrap_err();
+        assert!(refused.to_string().contains("claim the same"), "{refused}");
+
+        let state = MemoryState::new();
+        let first: Program = |cx| {
+            cx.add(Postgres::new("Db", "db.internal", "t").name("db"));
+        };
+        app(&server, &state, first)
+            .deploy(&options())
+            .await
+            .unwrap();
+        let made = services(&account);
+        let other: Program = |cx| {
+            cx.add(Postgres::new("Copy", "db.internal", "t"));
+        };
+        let adopting = Options {
+            adopt: true,
+            ..options()
+        };
+        let other = app(&server, &MemoryState::new(), other);
+        for _ in 0..2 {
+            account.lock().unwrap().lose_next_create = true;
+            let refused = other.deploy(&adopting).await.map(|_| ()).unwrap_err();
+            assert!(
+                refused
+                    .to_string()
+                    .contains("the tunnel already has a service for that host and port"),
+                "{refused}"
+            );
+        }
+        assert_eq!(services(&account), made);
     }
 
     #[tokio::test]

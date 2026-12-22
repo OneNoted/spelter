@@ -59,6 +59,21 @@ impl Claims {
         Ok(())
     }
 
+    fn claim_both(
+        &mut self,
+        kind: &str,
+        config: &spelter_core::ProviderConfig,
+        (key, claimed): (String, String),
+        id: &str,
+    ) -> Result<()> {
+        if claimed != key {
+            let shared = claimed.clone();
+            (self.claim(kind, config, claimed, id))
+                .map_err(|error| Error::conflict(format!("{error}: {shared}")))?;
+        }
+        self.claim(kind, config, key, id)
+    }
+
     pub(super) fn address(&self, row: &Row, instance: &str) -> Option<String> {
         self.generations
             .get(&(row.id().to_owned(), instance.to_owned()))
@@ -169,7 +184,7 @@ impl Claims {
                 }
                 if !other {
                     let claimed = provider.claim(identity, props)?;
-                    claims.claim(row.kind(), config, claimed, row.id())?;
+                    claims.claim_both(row.kind(), config, (key, claimed), row.id())?;
                 }
             }
         }
@@ -197,7 +212,8 @@ impl Claims {
             }
             if !resource.lookup {
                 let claimed = provider.claim(identity, &inputs.props)?;
-                claims.claim(&resource.kind, &resource.provider, claimed, &resource.id)?;
+                let (kind, config) = (&resource.kind, &resource.provider);
+                claims.claim_both(kind, config, (key, claimed), &resource.id)?;
             }
         }
         Ok(claims)

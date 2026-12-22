@@ -397,6 +397,11 @@ macro_rules! plain_provider {
                 crate::remote::plain::address::<Self>(identity, props)
             }
 
+            fn claim(identity: spelter::Identity<'_>, props: &Self::Props) -> String {
+                <Self as crate::remote::plain::Plain>::claim(props)
+                    .unwrap_or_else(|| Self::address(identity, props))
+            }
+
             fn found_name(attrs: &$attrs) -> &str {
                 &attrs.name
             }

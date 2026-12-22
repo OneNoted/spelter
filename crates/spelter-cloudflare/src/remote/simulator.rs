@@ -750,6 +750,28 @@ impl Account {
             answer["source"] = json!("cloudflare");
             return Some(ok(answer));
         }
+        if service.path == "connectivity/directory/services" && ["POST", "PUT"].contains(&method) {
+            let place = |item: &Value| {
+                let host = &item["host"];
+                let named = ["hostname", "ipv4", "ipv6"].map(|field| host[field].clone());
+                let networks = ["network", "resolver_network"];
+                let tunnels = networks.map(|field| host[field]["tunnel_id"].clone());
+                let ports =
+                    ["http_port", "https_port", "tcp_port"].map(|field| item[field].clone());
+                (named, tunnels, ports)
+            };
+            let others = items.iter().filter(|item| item[service.id] != one.as_str());
+            let mut others = others.filter(|item| item["name"] != body["name"]);
+            if others.any(|item| place(item) == place(body)) {
+                let said = "request contained invalid parameters: Service already exists for port tcp:5432 on db.internal";
+                return Some(fail_saying(400, 5101, said));
+            }
+            let mut others = items.iter().filter(|item| item[service.id] != one.as_str());
+            if others.any(|item| item["name"] == body["name"]) {
+                let said = "request contained invalid parameters: Service name 'db' already exists";
+                return Some(fail_saying(400, 5101, said));
+            }
+        }
         let live = |item: &Value| service.soft.is_none_or(|field| item[field].is_null());
         let host = body["origin"]["host"]
             .as_str()

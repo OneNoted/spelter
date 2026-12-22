@@ -74,6 +74,11 @@ pub(crate) trait Plain: Resource<Props: Serialize> {
         None
     }
 
+    /// What only one object may have, beside its name.
+    fn claim(_: &Self::Props) -> Option<String> {
+        None
+    }
+
     /// Cloudflare refuses a write like this for a few seconds after it made
     /// something the object needs.
     fn passes(_: u64, _: &str) -> bool {
