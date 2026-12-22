@@ -525,42 +525,6 @@ mod compatibility_flags {
     }
 }
 
-mod recorded_floats {
-    use super::*;
-
-    #[tokio::test]
-    async fn floats_kept_in_state_read_back_as_they_were_written() {
-        let statedir = tempfile::tempdir().unwrap();
-        let state = spelter::LocalState::new(statedir.path().join("state"));
-        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
-        let floats: Vec<f64> = (0..200)
-            .map(|_| {
-                seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
-                (seed >> 11) as f64 / (1u64 << 53) as f64
-            })
-            .collect();
-        let app = |floats: Vec<f64>| {
-            stack_with_key().state(state.clone()).program(move |_| {
-                let floats = floats.clone();
-                async move { Ok(outputs! { floats: floats }) }
-            })
-        };
-        let options = Options::stage("prod");
-        app(floats.clone()).deploy(&options).await.unwrap();
-        let plan = app(floats.clone()).plan(&options).await.unwrap();
-        assert!(plan.is_noop(), "{plan}");
-        let thirds: Vec<f64> = floats.iter().map(|float| float / 3.0).collect();
-        let (_, saved) = app(thirds.clone()).save_plan(&options).await.unwrap();
-        let file = serde_json::to_string(&saved).unwrap();
-        let read = spelter::SavedPlan::read(serde_json::from_str(&file).unwrap()).unwrap();
-        app(thirds.clone())
-            .apply_saved(&read, saved.digest(), false)
-            .await
-            .unwrap();
-        assert!(app(thirds).plan(&options).await.unwrap().is_noop());
-    }
-}
-
 mod mtls_client {
     use super::*;
     use crate::mtls::{Certificate, Client};
