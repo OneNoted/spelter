@@ -545,3 +545,69 @@ async fn a_widget_renamed_in_place_is_updated() {
     let plan = app(Some("sign-up")).plan(&options).await.unwrap();
     assert_eq!(plan.change("Signup").unwrap().action, Action::Noop);
 }
+
+#[tokio::test]
+async fn adopting_an_object_whose_fixed_fields_differ_is_refused() {
+    use crate::mtls::Certificate;
+    use crate::turnstile::{Mode, Region, Widget};
+    let (server, account) = simulator::account().await;
+    {
+        let mut account = account.lock().unwrap();
+        account.plain.insert("challenges/widgets", vec![serde_json::json!({
+            "sitekey": "theirs", "name": "signup", "domains": ["app.example.com"], "mode": "managed",
+            "region": "china", "clearance_level": "no_clearance", "secret": "theirs"
+        })]);
+        account.plain.insert(
+            "mtls_certificates",
+            vec![serde_json::json!({
+                "id": "theirs", "name": "origin", "certificates": "OLD-PEM\n", "ca": false
+            })],
+        );
+    }
+    let adopting = Options {
+        adopt: true,
+        ..Options::stage("prod")
+    };
+    let deploy = async |program: fn(&spelter::Scope)| {
+        let app = Stack::new("web")
+            .state_key(spelter::Secret::new([7; 32]))
+            .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+            .state(MemoryState::new())
+            .program(move |cx| {
+                program(&cx);
+                async { Ok(()) }
+            });
+        app.deploy(&adopting)
+            .await
+            .map(drop)
+            .map_err(|e| e.to_string())
+    };
+    let writes = account.lock().unwrap().writes.len();
+    let widget = deploy(|cx| {
+        let widget = Widget::new("Signup", vec!["app.example.com".to_owned()], Mode::Managed);
+        cx.add(widget.name("signup").region(Region::World));
+    })
+    .await
+    .unwrap_err();
+    assert!(
+        widget.contains("has region \"china\" on Cloudflare, and the program declares \"world\""),
+        "{widget}"
+    );
+    let certificate = deploy(|cx| {
+        cx.add(Certificate::new("Origin", "NEW-PEM").name("origin"));
+    })
+    .await
+    .unwrap_err();
+    assert!(
+        certificate.contains(
+            "has certificates \"OLD-PEM\\n\" on Cloudflare, and the program declares \"NEW-PEM\""
+        ),
+        "{certificate}"
+    );
+    assert_eq!(account.lock().unwrap().writes.len(), writes);
+    deploy(|cx| {
+        cx.add(Certificate::new("Origin", "OLD-PEM").name("origin"));
+    })
+    .await
+    .unwrap();
+}

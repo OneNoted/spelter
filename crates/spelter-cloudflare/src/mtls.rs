@@ -26,6 +26,8 @@ pub struct CertificateAttrs {
     pub id: String,
     pub name: String,
     pub ca: bool,
+    /// In PEM, as Cloudflare keeps it.
+    pub certificates: String,
     pub issuer: Option<String>,
     pub expires_on: Option<String>,
     /// `None` in local development.

@@ -101,6 +101,23 @@ fn read<T: DeserializeOwned>(mut record: Value, account: &str) -> Result<T> {
         .map_err(|error| Error::msg(format!("unexpected Cloudflare record: {error}")))
 }
 
+fn alike(found: &Value, declared: &Value) -> bool {
+    match (found.as_str(), declared.as_str()) {
+        (Some(found), Some(declared)) => {
+            found.replace("\r\n", "\n").trim() == declared.replace("\r\n", "\n").trim()
+        }
+        _ => found == declared,
+    }
+}
+
+fn shown(value: &Value) -> String {
+    let text = value.to_string();
+    match text.char_indices().nth(80) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text,
+    }
+}
+
 fn one<R: Plain>(account: &str, id: &str) -> String {
     format!("{}/{id}", path::<R>(account))
 }
@@ -209,9 +226,20 @@ pub(crate) async fn update<R: Plain>(
     let current = json(&found);
     let mut wanted = desired::<R>(name, request.props);
     let differs: Vec<String> = (wanted.iter())
-        .filter(|(field, value)| current.get(*field).is_some_and(|now| now != *value))
+        .filter(|(field, value)| current.get(*field).is_some_and(|now| !alike(now, value)))
         .map(|(field, _)| field.clone())
         .collect();
+    if let Some(field) = differs
+        .iter()
+        .find(|f| R::immutable_props().contains(&f.as_str()))
+    {
+        return Err(Error::conflict(format!(
+            "{} {name} has {field} {} on Cloudflare, and the program declares {}. Cloudflare cannot change it in place: declare what is there, or remove the object and deploy again",
+            R::TYPE,
+            shown(&current[field]),
+            shown(&wanted[field])
+        )));
+    }
     let mut sent = R::secret_body(request.secrets);
     let unread: Vec<&str> = (R::WRITE_ONLY.iter().copied())
         .filter(|field| request.prior.is_some() && request.changes.prop(field))
