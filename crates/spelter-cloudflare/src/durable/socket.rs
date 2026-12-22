@@ -189,17 +189,27 @@ impl Close {
         }
     }
 
+    #[cfg_attr(not(all(target_arch = "wasm32", spelter_function)), allow(dead_code))]
+    pub(crate) fn lost(reason: String) -> Self {
+        Close {
+            code: None,
+            reason,
+            lost: true,
+        }
+    }
+
     /// `None` when the client gave none.
     pub fn code(&self) -> Option<u16> {
         self.code
     }
 
+    /// The client's own, or what Cloudflare says of a connection that was lost.
     pub fn reason(&self) -> &str {
         &self.reason
     }
 
-    /// The connection ended without a close, such as a client that lost its
-    /// network.
+    /// The connection ended without a close: the client lost its network, or
+    /// broke the protocol, such as with a message over [32 MiB](https://developers.cloudflare.com/workers/runtime-apis/websockets/#events).
     pub fn is_lost(&self) -> bool {
         self.lost
     }
@@ -239,6 +249,7 @@ mod tests {
         let lost = Close::received(1006, "no close".to_owned(), false);
         assert_eq!((lost.code(), lost.is_lost()), (None, true));
         assert_eq!(lost.to_string(), "the connection was lost");
+        assert_eq!(lost, Close::lost("no close".to_owned()));
         assert_eq!(Close::unsupported("é".repeat(62)).reason().len(), 122);
     }
 }

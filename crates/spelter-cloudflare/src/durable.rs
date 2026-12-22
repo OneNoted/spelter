@@ -118,26 +118,15 @@ pub trait Object: Sized + 'static {
         }
     }
 
-    /// The client closed a WebSocket, or is gone. Its close is already
-    /// answered, so nothing can be sent to it, and [`State::sockets`] leaves it
-    /// out.
+    /// A WebSocket ended: the client closed it, is gone, or broke the
+    /// protocol. A close is already answered, so nothing can be sent to it,
+    /// and [`State::sockets`] leaves it out. It does not run when Cloudflare
+    /// starts a busy object again [for a deploy](https://developers.cloudflare.com/durable-objects/deployments/durable-objects-code-updates/).
     fn websocket_close(
         &self,
         _given: &Self::Given,
         _socket: Socket,
         _close: Close,
-    ) -> impl Future<Output = spelter::Result<()>> {
-        async { Ok(()) }
-    }
-
-    /// The client broke the protocol, such as with a message over 32 MiB.
-    /// Cloudflare closes the WebSocket, and [`Object::websocket_close`] does
-    /// not run for it.
-    fn websocket_error(
-        &self,
-        _given: &Self::Given,
-        _socket: Socket,
-        _error: spelter::Error,
     ) -> impl Future<Output = spelter::Result<()>> {
         async { Ok(()) }
     }
@@ -447,11 +436,6 @@ pub(crate) trait Running {
     fn alarm(&self) -> LocalBoxFuture<'_, spelter::Result<()>>;
     fn message(&self, socket: Socket, message: Message) -> LocalBoxFuture<'_, spelter::Result<()>>;
     fn close(&self, socket: Socket, close: Close) -> LocalBoxFuture<'_, spelter::Result<()>>;
-    fn error(
-        &self,
-        socket: Socket,
-        error: spelter::Error,
-    ) -> LocalBoxFuture<'_, spelter::Result<()>>;
     fn call(
         &self,
         name: String,
@@ -479,13 +463,6 @@ impl<C: Object> Running for Live<C> {
     }
     fn close(&self, socket: Socket, close: Close) -> LocalBoxFuture<'_, spelter::Result<()>> {
         Box::pin(self.object.websocket_close(&self.given, socket, close))
-    }
-    fn error(
-        &self,
-        socket: Socket,
-        error: spelter::Error,
-    ) -> LocalBoxFuture<'_, spelter::Result<()>> {
-        Box::pin(self.object.websocket_error(&self.given, socket, error))
     }
     fn call(
         &self,

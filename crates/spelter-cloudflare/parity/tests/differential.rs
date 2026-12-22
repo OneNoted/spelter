@@ -312,9 +312,10 @@ fn two_clients_talk_through_an_object_that_hibernates_and_each_side_closes() {
     let mut gil = Client::open("/room/one/gil");
     let unknown_kind = 3;
     gil.send(unknown_kind, b"hi");
-    let failed = bob.next();
-    let named = matches!(&failed, Got::Text(line) if line.starts_with("gil failed: ") && line.contains("Unknown opcode 3"));
-    assert!(named, "{failed:?}");
+    let refused = closed(1002, "Unknown opcode 3");
+    all.push(("gil hears what is wrong", gil.next(), refused));
+    let lost = said("gil left: the connection was lost");
+    all.push(("bob hears that gil is gone", bob.next(), lost));
 
     bob.send(TEXT, b"leave");
     all.push(("the object closes bob", bob.next(), closed(4002, "bye")));

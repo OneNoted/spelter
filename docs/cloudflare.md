@@ -248,9 +248,9 @@ deleted.
   deletes nothing.
 - Moving a class from one Worker to another is not supported yet and is
   refused.
-- After a deploy, an object being called can answer with the old code for
-  up to a minute, on the same storage, while Cloudflare rolls out the new
-  code.
+- After a deploy, an object in use can go on with the old code for [up to
+  five minutes](https://developers.cloudflare.com/durable-objects/deployments/durable-objects-code-updates/),
+  on the same storage. It takes the new code when it starts again.
 
 Local Wrangler gets the live classes and no renames or deletions, so a
 class renamed in local development starts empty.
@@ -342,14 +342,17 @@ impl durable::Object for Room {
 - `sockets` lists the WebSockets that are open, without one that is closing.
 - Spelter answers a client's close before `websocket_close` runs, so the
   client never waits for it. A `Close` has the client's code and reason, and
-  can be given to `close` as it is. `is_lost` tells a client that vanished
-  from one that closed.
+  can be given to `close` as it is. A client that vanished or broke the
+  protocol ends there too, and `is_lost` tells it from one that closed.
+- Clients should connect again when their connection ends. A room that
+  hibernates after a deploy takes the new code with everyone still
+  connected. One kept busy is started again [after five
+  minutes](https://developers.cloudflare.com/durable-objects/deployments/durable-objects-code-updates/):
+  its clients are cut off, and `websocket_close` does not run for them.
 - A class without `websocket_message` closes a WebSocket at its first
   message, with the code 1003 and a reason that names the class.
 - An error a handler returns is in the Worker's log, and the WebSocket stays
   open. Tell the client yourself if it should know.
-- `websocket_error` runs when a client breaks the protocol, in place of
-  `websocket_close`.
 - `auto_reply("ping", "pong")` answers a client's ping without starting the
   object.
 

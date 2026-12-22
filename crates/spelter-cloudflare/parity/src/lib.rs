@@ -163,10 +163,6 @@ impl durable::Object for Room {
     async fn websocket_close(&self, _: &(), socket: Socket, close: Close) -> Result<()> {
         self.tell(&format!("{} left: {close}", name(&socket)?))
     }
-
-    async fn websocket_error(&self, _: &(), socket: Socket, error: spelter::Error) -> Result<()> {
-        self.tell(&format!("{} failed: {error}", name(&socket)?))
-    }
 }
 
 /// Accepts sockets and has no handler for what comes over them.

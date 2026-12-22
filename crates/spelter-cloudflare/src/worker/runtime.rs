@@ -223,6 +223,7 @@ mod durable_export {
 
     use super::{Body, Env, Request, Running, State, ready, thrown};
     use crate::durable::{Close, Message, Socket};
+    use crate::refusal;
 
     /// One object of a class the Worker hosts, as JavaScript holds it.
     #[wasm_bindgen(wasm_bindgen = ::worker::wasm_bindgen)]
@@ -288,18 +289,15 @@ mod durable_export {
             reason: String,
             clean: bool,
         ) -> Promise {
-            let running = self.0.clone();
-            let socket = Socket::from(socket);
-            let close = Close::received(code, reason, clean);
-            // A client waits for the answer to its close, and Cloudflare gives none here.
-            // https://developers.cloudflare.com/durable-objects/best-practices/websockets/#durable-objects-hibernation-websocket-api
-            if socket.close(&close).is_err() {
-                let _ = socket.close(&Close::default());
-            }
-            promise(async move {
-                let done = running.close(socket, close).await;
-                done.map(|()| JsValue::UNDEFINED)
-            })
+            self.ended(socket, Close::received(code, reason, clean))
+        }
+
+        // Cloudflare reports a client that broke the protocol here in local
+        // Wrangler, and as a close without a code when deployed.
+        // https://developers.cloudflare.com/durable-objects/api/base/#websocketerror
+        #[wasm_bindgen(js_name = webSocketError)]
+        pub fn web_socket_error(&self, socket: web_sys::WebSocket, error: JsValue) -> Promise {
+            self.ended(socket, Close::lost(refusal::message(&error)))
         }
 
         #[wasm_bindgen(js_name = spelterCall)]
@@ -307,13 +305,19 @@ mod durable_export {
             let running = self.0.clone();
             promise(async move { Ok(running.call(name, arguments, build).await.into()) })
         }
+    }
 
-        #[wasm_bindgen(js_name = webSocketError)]
-        pub fn web_socket_error(&self, socket: web_sys::WebSocket, error: JsValue) -> Promise {
+    impl SpelterObject {
+        fn ended(&self, socket: web_sys::WebSocket, close: Close) -> Promise {
             let running = self.0.clone();
-            let error = spelter::Error::from(::worker::Error::from(error));
+            let socket = Socket::from(socket);
+            // A client waits for the answer to its close, and Cloudflare gives none here.
+            // https://developers.cloudflare.com/durable-objects/best-practices/websockets/#durable-objects-hibernation-websocket-api
+            if socket.close(&close).is_err() {
+                let _ = socket.close(&Close::default());
+            }
             promise(async move {
-                let done = running.error(socket.into(), error).await;
+                let done = running.close(socket, close).await;
                 done.map(|()| JsValue::UNDEFINED)
             })
         }
