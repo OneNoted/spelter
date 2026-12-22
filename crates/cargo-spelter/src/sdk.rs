@@ -202,7 +202,8 @@ pub fn prepare(root: &Path) -> io::Result<PathBuf> {
         .as_bytes(),
     )?;
     for (name, contents) in SOURCES {
-        if !name.starts_with("crates/spelter-kubernetes/") {
+        let kubernetes = ["crates/spelter-image/", "crates/spelter-kubernetes/"];
+        if !kubernetes.iter().any(|only| name.starts_with(only)) {
             changed |= write_if_changed(&dir.join(name), contents)? && name.ends_with("Cargo.toml");
         }
     }

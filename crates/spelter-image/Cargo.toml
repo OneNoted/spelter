@@ -1,0 +1,17 @@
+[package]
+name = "spelter-image"
+description = "Builds a Rust binary into an OCI image for Spelter's providers."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+base64 = "0.22.1"
+flate2 = "1"
+memchr = "2.8"
+serde_json = "1"
+spelter.workspace = true
+tar = { version = "0.4", default-features = false }
+tokio = { version = "1", features = ["io-util", "macros", "process"] }
+webpki-root-certs = "1"

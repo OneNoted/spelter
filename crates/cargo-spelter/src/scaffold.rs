@@ -40,7 +40,7 @@ pub fn new(template: Template) -> io::Result<ExitCode> {
             &["spelter-cloudflare", "spelter-cloudflare-macros"],
         ),
         Template::Provider(project) => (project, &[]),
-        Template::Kubernetes(project) => (project, &["spelter-kubernetes"]),
+        Template::Kubernetes(project) => (project, &["spelter-image", "spelter-kubernetes"]),
     };
     let name = project.name.as_str();
     let source = project.sdk.as_deref();

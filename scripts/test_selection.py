@@ -15,6 +15,7 @@ for changed, suites in [
     (["crates/spelter-cloudflare/src/kv.rs"], ["core", "edge", "proof"]),
     (["crates/spelter-cloudflare/src/kv.rs", "docs/cloudflare.md"], ["core", "edge", "proof"]),
     (["crates/spelter-aws/src/lib.rs"], ["core", "aws", "proof"]),
+    (["crates/spelter-image/src/lib.rs"], ["core", "proof", "kubernetes"]),
     (["crates/spelter-kubernetes/fixture/src/lib.rs"], ["core", "proof", "kubernetes"]),
     (["crates/spelter-postgres/src/lib.rs"], ["core", "postgres", "proof"]),
     (["state-worker/index.js"], ["edge"]),

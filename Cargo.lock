@@ -4130,30 +4130,41 @@ dependencies = [
 ]
 
 [[package]]
+name = "spelter-image"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "flate2",
+ "memchr",
+ "serde_json",
+ "spelter",
+ "tar",
+ "tokio",
+ "webpki-root-certs",
+]
+
+[[package]]
 name = "spelter-kubernetes"
 version = "0.1.0"
 dependencies = [
  "axum",
- "base64 0.22.1",
- "flate2",
  "futures-util",
  "getrandom 0.4.4",
  "k8s-openapi",
  "kube",
  "kubernetes-fixture",
- "memchr",
  "serde",
  "serde_json",
  "serde_yaml_ng",
  "sha2",
  "socket2",
  "spelter",
+ "spelter-image",
  "tar",
  "tempfile",
  "tokio",
  "tower",
  "trybuild",
- "webpki-root-certs",
  "wiremock",
 ]
 
