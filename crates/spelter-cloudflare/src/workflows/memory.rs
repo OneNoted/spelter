@@ -9,7 +9,7 @@ use std::time::SystemTime;
 use serde::de::DeserializeOwned;
 use spelter::futures::future::LocalBoxFuture;
 
-use super::{Change, Event, Status, Step, Steps, Workflow, not_finite};
+use super::{Change, Event, Status, Step, Steps, Workflow, read, write};
 
 #[derive(Default)]
 pub(super) struct Mailbox {
@@ -25,7 +25,7 @@ impl Mailbox {
                 Some(at) => {
                     self.waiting.set(false);
                     let (_, event) = events.remove(at);
-                    Poll::Ready(serde_json::from_str(&event).map_err(spelter::Error::from))
+                    Poll::Ready(read(&event))
                 }
                 None => {
                     self.waiting.set(true);
@@ -84,17 +84,16 @@ impl<W: Workflow> Engine<W> {
             workflow: PhantomData,
         };
         let event = Event {
-            params: serde_json::from_str(&params)?,
+            params: read(&params)?,
             instance: id.to_owned(),
             started: SystemTime::now(),
         };
         let future = Box::pin(async move {
             let output = W::run(&given, event, &step).await?;
-            if !crate::durable::finite::finite(&output) {
-                let what = format!("the workflow {} cannot keep its output", W::NAME);
-                return Err(not_finite(what));
-            }
-            Ok(serde_json::to_string(&output)?)
+            write(
+                || format!("the workflow {} cannot keep its output", W::NAME),
+                &output,
+            )
         });
         Ok(Rc::new(Run {
             future: RefCell::new(Some(future)),
@@ -112,11 +111,7 @@ impl<W: Workflow> Engine<W> {
         })
     }
 
-    pub(super) async fn start(
-        &self,
-        id: Option<&str>,
-        params: &W::Params,
-    ) -> spelter::Result<String> {
+    pub(super) async fn start(&self, id: Option<&str>, params: String) -> spelter::Result<String> {
         let id = id.map_or_else(
             || {
                 self.made.set(self.made.get() + 1);
@@ -130,7 +125,7 @@ impl<W: Workflow> Engine<W> {
                 W::NAME
             )));
         }
-        let run = self.begin(&id, serde_json::to_string(params)?)?;
+        let run = self.begin(&id, params)?;
         self.runs.borrow_mut().insert(id.clone(), run.clone());
         drive(&run).await;
         Ok(id)
@@ -149,7 +144,7 @@ impl<W: Workflow> Engine<W> {
             State::Paused => Status::Paused,
             State::Terminated => Status::Terminated,
             State::Errored(error) => Status::Errored(error.clone()),
-            State::Complete(output) => Status::Complete(serde_json::from_str(output)?),
+            State::Complete(output) => Status::Complete(read(output)?),
         })
     }
 

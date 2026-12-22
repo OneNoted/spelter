@@ -209,8 +209,11 @@ the Worker `Api` runs, bound as `API_PUBLISH`. `start`, `start_with_id` and
 `terminate` and `restart`. An event is a type that implements
 `workflows::Signal`, and sending or waiting for one compiles only when the
 workflow implements `Accepts<Approval>`. Params, events, step values and
-output travel as JSON, and one that holds a number that is not finite is
-refused where it is written. [Edge Notes](../examples/edge/src/lib.rs)
+output travel as JSON text, the same in a native test, and one that JSON
+cannot carry, such as a number that is not finite, is refused where it is
+written. Params or an event given outside Spelter, from the dashboard or
+Wrangler, are read from their JSON, in which JavaScript has put keys that
+look like integers first, in ascending order. [Edge Notes](../examples/edge/src/lib.rs)
 saves a proposed note once someone with its token approves it.
 
 - Cloudflare knows the workflow as the Worker's script name, `-` and the

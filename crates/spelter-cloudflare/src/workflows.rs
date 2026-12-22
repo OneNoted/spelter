@@ -273,17 +273,17 @@ impl<W: Workflow> Step<W> {
                     });
                 let callback: &Function = callback.as_ref().unchecked_ref();
                 let started = match retries {
-                    Some(retries) => js.run_with(name, &to_js(&retries.config())?, callback),
+                    Some(retries) => js.run_with(name, &object(&retries.config())?, callback),
                     None => js.run(name, callback),
                 };
                 let mut done = JsFuture::from(crate::js(started)?);
                 loop {
                     match select(&mut done, asks.next()).await {
-                        Either::Left((kept, _)) => return from_js(crate::js(kept)?),
+                        Either::Left((kept, _)) => return read(&text(&crate::js(kept)?)),
                         Either::Right(((resolve, reject), _)) => {
-                            let ran = step().await.and_then(|value| keep(unkept, &value));
+                            let ran = step().await.and_then(|value| write(unkept, &value));
                             let _ = match ran {
-                                Ok(value) => resolve.call1(&JsValue::NULL, &value),
+                                Ok(value) => resolve.call1(&JsValue::NULL, &value.into()),
                                 Err(error) => {
                                     reject.call1(&JsValue::NULL, &thrown(non_retryable, &error))
                                 }
@@ -308,10 +308,7 @@ impl<W: Workflow> Step<W> {
                         Err(_) => {}
                     }
                 };
-                if !crate::durable::finite::finite(&value) {
-                    return Err(not_finite(unkept()));
-                }
-                Ok(serde_json::from_str(&serde_json::to_string(&value)?)?)
+                read(&write(unkept, &value)?)
             }
         }
     }
@@ -352,9 +349,9 @@ impl<W: Workflow> Step<W> {
             Steps::Live { step, .. } => {
                 let options =
                     serde_json::json!({"type": E::TYPE, "timeout": timeout.as_millis() as u64});
-                let event = settled(step.wait_for_event(name, &to_js(&options)?)).await?;
+                let event = settled(step.wait_for_event(name, &object(&options)?)).await?;
                 let payload = js_sys::Reflect::get(&event, &"payload".into()).map_err(js_error)?;
-                from_js(payload)
+                read(&text(&payload))
             }
             #[cfg(all(feature = "testing", not(spelter_function)))]
             Steps::Memory(mailbox) => mailbox.wait(E::TYPE).await,
@@ -527,19 +524,17 @@ impl<W: Workflow, H> Workflows<W, H> {
     }
 
     async fn create(&self, id: Option<&str>, params: &W::Params) -> spelter::Result<Instance<W>> {
-        if !crate::durable::finite::finite(params) {
-            return Err(not_finite(format!(
-                "the workflow {} cannot be started",
-                W::NAME
-            )));
-        }
+        let params = write(
+            || format!("the workflow {} cannot be started", W::NAME),
+            params,
+        )?;
         match &self.engine {
             Engine::Live(workflow, _) => {
                 let mut options = serde_json::json!({ "params": params });
                 if let Some(id) = id {
                     options["id"] = serde_json::json!(id);
                 }
-                let created = settled(workflow.create(&to_js(&options)?)).await?;
+                let created = settled(workflow.create(&object(&options)?)).await?;
                 Ok(Instance::live(created.unchecked_into()))
             }
             #[cfg(all(feature = "testing", not(spelter_function)))]
@@ -634,7 +629,7 @@ impl<W: Workflow> Instance<W> {
                 let error = error
                     .and_then(|message| message.as_string())
                     .unwrap_or_default();
-                status_of(&status, error, || from_js(field("output")))
+                status_of(&status, error, || read(&text(&field("output"))))
             }
             #[cfg(all(feature = "testing", not(spelter_function)))]
             Reached::Memory(engine) => engine.status(&self.id),
@@ -647,25 +642,22 @@ impl<W: Workflow> Instance<W> {
     where
         W: Accepts<E>,
     {
-        if !crate::durable::finite::finite(event) {
-            return Err(not_finite(format!(
+        let unsent = || {
+            format!(
                 "the event {} cannot be sent to the workflow {}",
                 E::TYPE,
                 W::NAME
-            )));
-        }
+            )
+        };
+        let event = write(unsent, event)?;
         match &self.inner {
             Reached::Live(instance, _) => {
                 let event = serde_json::json!({"type": E::TYPE, "payload": event});
-                settled(instance.send_event(&to_js(&event)?)).await?;
+                settled(instance.send_event(&object(&event)?)).await?;
                 Ok(())
             }
             #[cfg(all(feature = "testing", not(spelter_function)))]
-            Reached::Memory(engine) => {
-                engine
-                    .send(&self.id, E::TYPE, &serde_json::to_string(event)?)
-                    .await
-            }
+            Reached::Memory(engine) => engine.send(&self.id, E::TYPE, &event).await,
         }
     }
 
@@ -730,25 +722,32 @@ fn status_of<O>(
     })
 }
 
-fn not_finite(what: String) -> spelter::Error {
-    spelter::Error::invalid(format!(
-        "{what}: it holds a number that is not finite, which JSON cannot carry"
-    ))
+/// The JSON text every value crosses Cloudflare as, in a native test too.
+fn write<T: Serialize + ?Sized>(
+    what: impl FnOnce() -> String,
+    value: &T,
+) -> spelter::Result<String> {
+    let written = match crate::durable::finite::finite(value) {
+        true => serde_json::to_string(value).map_err(|error| error.to_string()),
+        false => Err("it holds a number that is not finite, which JSON cannot carry".to_owned()),
+    };
+    written.map_err(|why| spelter::Error::invalid(format!("{}: {why}", what())))
 }
 
-fn keep<T: Serialize>(unkept: impl FnOnce() -> String, value: &T) -> spelter::Result<JsValue> {
-    match crate::durable::finite::finite(value) {
-        true => to_js(value),
-        false => Err(not_finite(unkept())),
-    }
+fn read<T: DeserializeOwned>(text: &str) -> spelter::Result<T> {
+    Ok(serde_json::from_str(text)?)
 }
 
-fn to_js<T: Serialize + ?Sized>(value: &T) -> spelter::Result<JsValue> {
-    Ok(value.serialize(&serde_wasm_bindgen::Serializer::json_compatible())?)
+fn text(value: &JsValue) -> String {
+    let given = || js_sys::JSON::stringify(value).ok()?.as_string();
+    value
+        .as_string()
+        .or_else(given)
+        .unwrap_or_else(|| "null".to_owned())
 }
 
-fn from_js<T: DeserializeOwned>(value: JsValue) -> spelter::Result<T> {
-    Ok(serde_wasm_bindgen::from_value(value)?)
+fn object<T: Serialize>(value: &T) -> spelter::Result<JsValue> {
+    crate::js(js_sys::JSON::parse(&serde_json::to_string(value)?))
 }
 
 fn js_error(error: JsValue) -> spelter::Error {
@@ -851,7 +850,7 @@ pub(crate) fn run<W: Workflow>() -> Run<W::Given> {
                     |name: &str| js_sys::Reflect::get(&event, &name.into()).unwrap_or_default();
                 let started = js_sys::Date::from(field("timestamp")).get_time();
                 let event = Event {
-                    params: from_js(field("payload"))?,
+                    params: read(&text(&field("payload")))?,
                     instance: field("instanceId").as_string().unwrap_or_default(),
                     started: UNIX_EPOCH + Duration::from_millis(started.max(0.0) as u64),
                 };
@@ -863,10 +862,8 @@ pub(crate) fn run<W: Workflow>() -> Run<W::Given> {
                     workflow: PhantomData,
                 };
                 let output = W::run(&given, event, &step).await?;
-                keep(
-                    || format!("the workflow {} cannot keep its output", W::NAME),
-                    &output,
-                )
+                let unkept = || format!("the workflow {} cannot keep its output", W::NAME);
+                write(unkept, &output).map(JsValue::from)
             })
         },
     )
@@ -1213,6 +1210,56 @@ mod tests {
             let started = chain.get(id).await.unwrap().status().await.unwrap();
             assert!(matches!(started, Status::Complete(_)), "{started:?}");
         }
+    }
+
+    struct Ordered(Vec<(&'static str, u32)>);
+
+    impl serde::Serialize for Ordered {
+        fn serialize<S: serde::Serializer>(&self, to: S) -> Result<S::Ok, S::Error> {
+            to.collect_map(self.0.iter().map(|(key, value)| (*key, *value)))
+        }
+    }
+
+    #[test]
+    fn a_value_crosses_as_its_json_text_with_its_order_and_its_large_numbers() {
+        let what = || "the value".to_owned();
+        let ordered = Ordered(vec![("z", 1), ("a", 2)]);
+        assert_eq!(write(what, &ordered).unwrap(), r#"{"z":1,"a":2}"#);
+        let keyed = std::collections::BTreeMap::from([(10u32, u128::MAX), (2, 1 << 60)]);
+        let back: std::collections::BTreeMap<u32, u128> =
+            read(&write(what, &keyed).unwrap()).unwrap();
+        assert_eq!(back, keyed);
+        let refused = write(what, &[f32::NAN]).unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::Invalid);
+        assert_eq!(
+            refused.to_string(),
+            "the value: it holds a number that is not finite, which JSON cannot carry"
+        );
+    }
+
+    struct Tuples;
+
+    impl Workflow for Tuples {
+        const NAME: &'static str = "Tuples";
+        type Given = ();
+        type Params = std::collections::HashMap<(u8, u8), u8>;
+        type Output = ();
+
+        async fn run(_: &(), _: Event<Self::Params>, _: &Step<Self>) -> spelter::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn params_json_cannot_carry_are_refused_where_they_are_given() {
+        let tuples = Workflows::<Tuples>::running(());
+        let params = std::collections::HashMap::from([((1, 2), 3)]);
+        let refused = tuples.start(&params).await.map(|_| ()).unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::Invalid);
+        assert_eq!(
+            refused.to_string(),
+            "the workflow Tuples cannot be started: key must be a string"
+        );
     }
 
     #[test]
