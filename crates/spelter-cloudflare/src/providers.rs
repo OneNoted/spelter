@@ -72,6 +72,9 @@ impl Standing for crate::container::Application {
             id: local::id(&name),
             name,
             image: props.image.clone(),
+            instance: props.instance,
+            max_instances: props.max_instances,
+            namespace_id: None,
             account_id: None,
         })
     }

@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use serde_json::{Value, json};
 use spelter::prelude::*;
 use spelter::testing::{ProviderFixture, Revision, check_approvals, check_provider};
-use spelter::{Action, Artifact, MemoryState, Options, Result};
+use spelter::{Action, Artifact, Drift, MemoryState, Options, Result};
 use spelter_image::{Architecture, Image};
 
 use super::Cloudflare;
@@ -415,6 +415,38 @@ async fn opening_or_closing_the_internet_restarts_the_containers_even_after_a_st
 }
 
 #[tokio::test]
+async fn a_change_by_hand_is_drift_and_repair_puts_it_back() {
+    let (_server, live) = Live::new().await;
+    let options = Options::stage("prod");
+    live.deploy("one").await.unwrap();
+    let made = live.runs();
+    type Change = fn(&mut Account);
+    let changes: [Change; 3] = [
+        |account| account.containers.applications[0]["max_instances"] = json!(99),
+        |account| account.containers.applications[0]["configuration"]["memory_mib"] = json!(1024),
+        |account| {
+            let namespace = account.namespaces.remove("n1").unwrap();
+            account.namespaces.insert("n3".into(), namespace);
+        },
+    ];
+    for (number, change) in changes.into_iter().enumerate() {
+        let app = live.running("one");
+        assert_eq!(app.drift(&options).await.unwrap().exit_code(), 0);
+        change(&mut live.lock());
+        let drift = app.drift(&options).await.unwrap();
+        assert_eq!(drift.resources["Echo"], Drift::Changed, "{number}");
+        app.repair(&options).await.unwrap();
+        let runs = live.runs();
+        for field in ["max_instances", "configuration", "name"] {
+            assert_eq!(runs[field], made[field], "{number}");
+        }
+    }
+    assert_eq!(live.lock().containers.applications.len(), 1);
+    assert_eq!(live.runs()["durable_objects"]["namespace_id"], "n3");
+    assert_eq!(live.kept(), [digest("one")]);
+}
+
+#[tokio::test]
 async fn a_removal_deletes_the_application_before_its_images_and_finishes_after_a_stop() {
     let (_server, live) = Live::new().await;
     let options = Options::stage("prod");
@@ -649,6 +681,29 @@ async fn a_hosted_class_brings_the_application_of_its_container() {
         };
         assert_eq!(renamed["id"], first["id"]);
         assert_eq!(renamed["max_instances"], 20);
+    }
+
+    {
+        let mut account = account.lock().unwrap();
+        account.scripts.clear();
+        account.namespaces.clear();
+    }
+    let mut force = Options::stage("prod");
+    force.force = true;
+    let plan = built(dir.path(), app(Some(true)).plan(&force)).await;
+    let text = plan.unwrap().to_string();
+    assert!(text.contains("is made again for its class"), "{text}");
+    built(dir.path(), app(Some(true)).deploy(&force))
+        .await
+        .unwrap();
+    {
+        let account = account.lock().unwrap();
+        let [again] = account.containers.applications.as_slice() else {
+            panic!("{:?}", account.containers.applications);
+        };
+        let namespace = account.namespaces.keys().next().unwrap();
+        assert_eq!(again["durable_objects"]["namespace_id"], json!(namespace));
+        assert_ne!(again["id"], first["id"]);
     }
 
     built(dir.path(), app(None).deploy(&options)).await.unwrap();

@@ -88,6 +88,12 @@ pub struct ApplicationAttrs {
     pub name: String,
     /// What its containers run, or will when a rollout under way is through.
     pub image: String,
+    /// `None` for a size that is none of Cloudflare's names.
+    pub instance: Option<InstanceType>,
+    pub max_instances: Option<u32>,
+    /// The namespace of its class, `None` once that is gone, as when its
+    /// Worker was deleted, or in local development.
+    pub namespace_id: Option<String>,
     /// `None` in local development.
     pub account_id: Option<String>,
 }
@@ -106,6 +112,9 @@ pub struct Application {
     /// The Durable Object class.
     #[prop(required)]
     pub class: String,
+    /// The Worker's [owner tag](crate::worker::WorkerAttrs::owner), which is
+    /// new when the Worker was made again.
+    pub owner: Option<String>,
     /// The digest of the image made of `executable`, or a reference to one in
     /// a registry.
     #[prop(required)]
@@ -240,7 +249,7 @@ impl Spec {
     pub(crate) fn application(
         &self,
         worker: &str,
-        script: &spelter::Output<String>,
+        (script, owner): (&spelter::Output<String>, &spelter::Output<String>),
         class: &str,
         previous: Option<&str>,
     ) -> Application {
@@ -256,6 +265,7 @@ impl Spec {
             Source::Registry(reference) => Application::new(id(class), script, class, reference),
         };
         let application = application
+            .owner(owner)
             .instance(self.instance)
             .max_instances(self.max_instances)
             .internet(self.internet);

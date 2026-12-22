@@ -1088,7 +1088,7 @@ where
             let renamed = self.renamed.iter();
             let mut renamed = renamed.filter(|(now, _)| now.as_deref() == Some(*class));
             let previous = renamed.next().map(|(_, previous)| previous.as_str());
-            cx.add(spec.application(id, &this.name, class, previous));
+            cx.add(spec.application(id, (&this.name, &this.owner), class, previous));
         }
         if cx.is_runtime() {
             let _ = self

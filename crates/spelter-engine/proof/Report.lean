@@ -470,7 +470,7 @@ def granting : List (String × List String) := [
   ("Cloudflare.Worker.Domain", ["hostname", "worker", "owner"]),
   ("Cloudflare.Tunnel.Ingress", ["tunnel_id", "rules", "otherwise"]),
   ("Cloudflare.SecretsStore.ManagedSecret", ["store_id", "value", "name", "scopes", "comment"]),
-  ("Cloudflare.Container.Application", ["script", "class", "image", "instance", "max_instances", "internet"])]
+  ("Cloudflare.Container.Application", ["script", "class", "owner", "image", "instance", "max_instances", "internet"])]
 
 /-- The services a managed secret's scopes may name. `workers` reads it only through a binding. -/
 def scopes : List String := ["workers", "ai_gateway", "dex", "access", "containers", "websearch", "agents"]

@@ -35,6 +35,8 @@ struct Record {
     active_rollout_id: Option<String>,
     #[serde(default)]
     health: Value,
+    #[serde(default)]
+    durable_objects: Value,
 }
 
 impl Record {
@@ -103,6 +105,19 @@ impl Rollout {
 }
 
 impl InstanceType {
+    fn sized(runs: &Runs) -> Option<Self> {
+        let all = [
+            Self::Lite,
+            Self::Basic,
+            Self::Standard1,
+            Self::Standard2,
+            Self::Standard3,
+            Self::Standard4,
+        ];
+        let size = (runs.vcpu?, runs.memory_mib?);
+        all.into_iter().find(|instance| instance.size() == size)
+    }
+
     fn size(self) -> (f64, u64) {
         match self {
             Self::Lite => (0.0625, 256),
@@ -253,6 +268,12 @@ async fn record(api: &Api, account: &str, id: &str) -> Result<Option<Record>> {
     Ok(found.map(serde_json::from_value).transpose()?)
 }
 
+async fn remove(api: &Api, account: &str, id: &str) -> Result<()> {
+    let path = format!("{}/{id}", applications(account));
+    let request = api.request(Method::DELETE, &path);
+    api.send_or_refused(request, GONE).await.map(drop)
+}
+
 async fn under_way(api: &Api, account: &str, record: &Record) -> Result<Option<Rollout>> {
     let Some(rollout) = &record.active_rollout_id else {
         return Ok(None);
@@ -262,18 +283,26 @@ async fn under_way(api: &Api, account: &str, record: &Record) -> Result<Option<R
     Ok(rollout.under_way().then_some(rollout))
 }
 
-async fn attrs(api: &Api, account: &str, record: Record) -> Result<ApplicationAttrs> {
+async fn attrs(
+    api: &Api,
+    account: &str,
+    namespace: Option<String>,
+    record: Record,
+) -> Result<ApplicationAttrs> {
     let rollout = under_way(api, account, &record).await?;
     let runs = rollout.map_or(record.configuration, |rollout| rollout.target_configuration);
     Ok(ApplicationAttrs {
         id: record.id,
         name: record.name,
+        instance: InstanceType::sized(&runs),
         image: runs.image,
+        max_instances: record.max_instances,
+        namespace_id: namespace.filter(|id| record.durable_objects["namespace_id"] == **id),
         account_id: Some(account.to_owned()),
     })
 }
 
-async fn namespace(api: &Api, account: &str, props: &ApplicationProps) -> Result<String> {
+async fn namespace(api: &Api, account: &str, props: &ApplicationProps) -> Result<Option<String>> {
     #[derive(Deserialize)]
     struct Namespace {
         id: String,
@@ -285,15 +314,10 @@ async fn namespace(api: &Api, account: &str, props: &ApplicationProps) -> Result
     let path = format!("/accounts/{account}/workers/durable_objects/namespaces");
     let all: Vec<Namespace> = pages(api, &path, &[]).await?;
     let (script, class) = (Some(&props.script), Some(&props.class));
-    all.into_iter()
+    Ok(all
+        .into_iter()
         .find(|found| found.script.as_ref() == script && found.class.as_ref() == class)
-        .map(|found| found.id)
-        .ok_or_else(|| {
-            Error::not_found(format!(
-                "the Worker {} has no Durable Object class {} on Cloudflare. Plan again",
-                props.script, props.class
-            ))
-        })
+        .map(|found| found.id))
 }
 
 /// Waits for a rollout, answering not ready whenever it stands somewhere new,
@@ -395,14 +419,18 @@ impl Remote for Application {
         api: &Api,
         account: &str,
         name: &str,
-        _: &ApplicationProps,
+        props: &ApplicationProps,
         hint: Option<&ApplicationAttrs>,
     ) -> Result<Option<ApplicationAttrs>> {
         let mut all: Vec<Record> = api.get(&applications(account)).await?;
         let by_id = hint.and_then(|hint| all.iter().position(|one| one.id == hint.id));
         let found = by_id.or_else(|| all.iter().position(|one| one.name == name));
         match found {
-            Some(found) => Ok(Some(attrs(api, account, all.swap_remove(found)).await?)),
+            Some(found) => {
+                let namespace = namespace(api, account, props).await?;
+                let found = attrs(api, account, namespace, all.swap_remove(found));
+                Ok(Some(found.await?))
+            }
             None => Ok(None),
         }
     }
@@ -415,7 +443,12 @@ impl Remote for Application {
     ) -> Result<ApplicationAttrs> {
         let props = request.props;
         let image = pack(name, props)?;
-        let namespace = namespace(api, account, props).await?;
+        let namespace = namespace(api, account, props).await?.ok_or_else(|| {
+            Error::not_found(format!(
+                "the Worker {} has no Durable Object class {} on Cloudflare. Plan again",
+                props.script, props.class
+            ))
+        })?;
         push(api, account, name, image).await?;
         let wanted = Wanted::new(account, name, props);
         let body = json!({
@@ -444,7 +477,7 @@ impl Remote for Application {
                 )),
             }
         })?;
-        attrs(api, account, serde_json::from_value(made)?).await
+        attrs(api, account, Some(namespace), serde_json::from_value(made)?).await
     }
 
     async fn update(
@@ -454,6 +487,12 @@ impl Remote for Application {
         request: &Apply<'_, Self>,
         found: ApplicationAttrs,
     ) -> Result<ApplicationAttrs> {
+        if found.namespace_id.is_none() {
+            if namespace(api, account, request.props).await?.is_some() {
+                remove(api, account, &found.id).await?;
+            }
+            return Self::create(api, account, name, request).await;
+        }
         let wanted = Wanted::new(account, name, request.props);
         let path = format!("{}/{}", applications(account), found.id);
         let record = record(api, account, &found.id).await?.ok_or_else(|| {
@@ -512,14 +551,14 @@ impl Remote for Application {
         }
         Ok(ApplicationAttrs {
             image: wanted.image,
+            instance: Some(wanted.instance),
+            max_instances: Some(wanted.max_instances),
             ..found
         })
     }
 
     async fn delete(api: &Api, account: &str, found: &ApplicationAttrs) -> Result<()> {
-        let path = format!("{}/{}", applications(account), found.id);
-        let request = api.request(Method::DELETE, &path);
-        drop(api.send_or_refused(request, GONE).await?);
+        remove(api, account, &found.id).await?;
         Self::gone(api, account, &found.name).await
     }
 
@@ -552,6 +591,11 @@ impl Remote for Application {
         let Some(record) = record(api, account, &prior.attrs.id).await? else {
             return Ok(notes);
         };
+        let namespace = namespace(api, account, prior.props).await?;
+        if namespace.is_none_or(|id| record.durable_objects["namespace_id"] != id) {
+            notes.push("is made again for its class, which is new or gone".to_owned());
+            return Ok(notes);
+        }
         let wanted = Wanted::new(account, name, props);
         let active = under_way(api, account, &record).await?;
         let runs = (active.as_ref()).map_or(&record.configuration, |r| &r.target_configuration);
@@ -589,15 +633,11 @@ impl Remote for Application {
         let forecast = forecast
             .know(|a| &a.name, &name.to_owned())
             .know(|a| &a.account_id, &Some(account.to_owned()));
-        let forecast = match (request.props, request.changes.unknown("image")) {
+        match (request.props, request.changes.unknown("image")) {
             (Some(props), false) => {
                 forecast.know(|a| &a.image, &Wanted::new(account, name, props).image)
             }
             _ => forecast,
-        };
-        match request.prior {
-            Some(prior) => forecast.know(|a| &a.id, &prior.attrs.id),
-            None => forecast,
         }
     }
 }
