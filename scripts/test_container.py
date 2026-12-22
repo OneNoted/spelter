@@ -84,7 +84,7 @@ def main():
             print(f"{said}. Skipping the container check.")
             return
         env.update(SPELTER_DIR=str(Path(scratch) / "state"), SPELTER_STAGE="local", CONTAINER_API_KEY=KEY,
-                   STATE_PASSPHRASE=secrets.token_urlsafe(32))
+                   STATE_PASSPHRASE=secrets.token_urlsafe(32), CARGO_BUILD_WARNINGS="deny")
         env.pop("SPELTER_FUNCTION", None)
         subprocess.run(["cargo", "run", "--quiet", "--locked", "-p", "worker-container", "--bin", "worker-container",
                         "--", "dev", "--", sys.executable, __file__, "--probe"], cwd=ROOT, env=env, check=True)

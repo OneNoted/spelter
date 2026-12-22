@@ -117,6 +117,7 @@ pub(crate) const BUILD_VAR: &str = "SPELTER_BUILD";
 
 /// Lists the hosted classes whose containers the deploy opened the internet
 /// to.
+#[cfg_attr(all(spelter_function, not(target_arch = "wasm32")), allow(dead_code))]
 pub(crate) const ONLINE_VAR: &str = "SPELTER_ONLINE";
 
 #[cfg(not(spelter_function))]
