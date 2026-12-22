@@ -57,6 +57,9 @@ inductive Statement where
   | forwards (queue target : String)
   /-- A Cloudflare service outside the stack may read the subject's secret. -/
   | shares (service : String)
+  /-- A container runs beside each object of the class `name` of `worker`. Its
+  application says whether it may reach the internet, and the Worker does not. -/
+  | container (worker name : String) (internet : Option Bool)
   | unknown (field : Option String) (reason : String)
   deriving Lean.ToExpr
 
@@ -95,7 +98,8 @@ def Statement.allows (st : Statement) (a : Action) (t : Target) : Bool :=
   | .mount action source key => match t with
     | .key name k => action == a && source == name && (key.isNone || key == some k)
     | _ => false
-  | .publicUrl | .scheduled | .route _ | .publishes _ | .routesAny | .object .. | .exports .. | .forwards .. | .shares _ =>
+  | .publicUrl | .scheduled | .route _ | .publishes _ | .routesAny | .object .. | .exports .. | .forwards .. | .shares _
+  | .container .. =>
     false -- checked separately
 
 -- A public Lambda function URL allows callers outside the stack to invoke the function.
@@ -142,7 +146,7 @@ def Stack.confined (s : Stack) (who : String) (a : Action) (own : Option String)
       | .exact _ | .ofKind _ => true
     | .unknown .. => false
     | .publicUrl | .rule .. | .mount .. | .scheduled | .route _ | .publishes _ | .routesAny
-    | .object .. | .exports .. | .forwards .. | .shares _ => true
+    | .object .. | .exports .. | .forwards .. | .shares _ | .container .. => true
 
 private theorem physicalLogGroup {r : Subject} {group : String} {t : Target}
     (h : r.physical (.logGroup group) = some t) :
@@ -175,7 +179,7 @@ private theorem confinedGrant {s : Stack} {who : String} {a : Action} {own : Opt
         | .exact _ | .ofKind _ => true
       | .unknown .. => false
       | .publicUrl | .rule .. | .mount .. | .scheduled | .route _ | .publishes _ | .routesAny
-      | .object .. | .exports .. | .forwards .. | .shares _ => true) = true)
+      | .object .. | .exports .. | .forwards .. | .shares _ | .container .. => true) = true)
     {t : Target} (allowed : g.allows who a t = true)
     (shape : (∃ group, t = .logGroup group) ∨ ∃ kind name, t = .physical kind name false) :
     (∀ group, t = .logGroup group → own = some group) ∧
@@ -211,7 +215,8 @@ private theorem confinedGrant {s : Stack} {who : String} {a : Action} {own : Opt
         have each := List.all_eq_true.mp one.2 r rmem
         simpa [phys] using each
   | unknown field why => exact absurd checked Bool.false_ne_true
-  | publicUrl | scheduled | route _ | publishes _ | routesAny | object _ _ _ | exports _ _ | forwards _ _ | shares _ =>
+  | publicUrl | scheduled | route _ | publishes _ | routesAny | object _ _ _ | exports _ _ | forwards _ _ | shares _
+  | container _ _ _ =>
     exact absurd allowed Bool.false_ne_true
   | rule verbs groups resources names =>
     rcases shape with ⟨_, rfl⟩ | ⟨_, _, rfl⟩ <;> cases a <;> exact absurd allowed Bool.false_ne_true
@@ -664,7 +669,7 @@ private def Statement.boundExactly : Statement → Option (List Target)
     else some []
   | .mount action _ _ => if action == .bind then none else some []
   | .rule .. | .publicUrl | .scheduled | .route _ | .publishes _ | .routesAny | .object ..
-  | .exports .. | .forwards .. | .shares _ =>
+  | .exports .. | .forwards .. | .shares _ | .container .. =>
     some []
 
 private def dedup {α : Type} [BEq α] : List α → List α
@@ -857,6 +862,47 @@ theorem publishedComplete {s : Stack} {ps : List (String × String)} (h : s.publ
   · rw [← Option.some.inj h]
     exact List.mem_filterMap.mpr ⟨g, mem, by rw [publishes]⟩
 
+private def Statement.opens (worker name : String) : Statement → Bool
+  | .container w n (some _) => w == worker && n == name
+  | _ => false
+
+/-- The classes, each after its Worker, whose containers may reach the internet, or
+`none` when a Cloudflare subject's additions are unknown or no application says it. -/
+def Stack.online (s : Stack) : Option (List (String × String)) :=
+  if s.grants.any (fun g => match g.statement with
+      | .routesAny => true
+      | .container worker name none => !s.grants.any fun o => o.statement.opens worker name
+      | _ => false) then none
+  else some (s.grants.filterMap fun g => match g.statement with
+    | .container worker name (some true) => some (worker, name)
+    | _ => none)
+
+/-- When `online` lists classes, every class whose containers may reach the internet is one. -/
+theorem onlineComplete {s : Stack} {ps : List (String × String)} (h : s.online = some ps)
+    {g : Grant} (mem : g ∈ s.grants) {worker name : String}
+    (may : g.statement = .container worker name (some true)) : (worker, name) ∈ ps := by
+  unfold Stack.online at h
+  split at h
+  · exact absurd h (by simp)
+  · rw [← Option.some.inj h]
+    exact List.mem_filterMap.mpr ⟨g, mem, by rw [may]⟩
+
+/-- When `online` lists classes, each class with a container has an application that says it. -/
+theorem onlineSaid {s : Stack} {ps : List (String × String)} (h : s.online = some ps)
+    {g : Grant} (mem : g ∈ s.grants) {worker name : String}
+    (has : g.statement = .container worker name none) :
+    s.grants.any (fun o => o.statement.opens worker name) = true := by
+  unfold Stack.online at h
+  split at h
+  · exact absurd h (by simp)
+  · rename_i none
+    cases said : s.grants.any (fun o => o.statement.opens worker name) with
+    | true => rfl
+    | false =>
+      refine absurd (List.any_eq_true.mpr ⟨g, mem, ?_⟩) none
+      rw [has]
+      simp only [said, Bool.not_false]
+
 theorem Grant.allowsWho {g : Grant} {who : String} {a : Action} {t : Target}
     (yes : g.allows who a t = true)
     (direct : (a == .invokeFunctionUrl || a == .invokeFunction) = false) : g.id = who := by
@@ -942,7 +988,8 @@ private theorem reachesOf {st : Statement} {k w : String} {ws : List String}
       exact decide_eq_true aims
   | rule => simp [Statement.allows] at allowed
   | mount action source key => simp [Statement.allows] at allowed
-  | publicUrl | scheduled | route _ | publishes _ | routesAny | object _ _ _ | exports _ _ | forwards _ _ | shares _ =>
+  | publicUrl | scheduled | route _ | publishes _ | routesAny | object _ _ _ | exports _ _ | forwards _ _ | shares _
+  | container _ _ _ =>
     simp [Statement.allows] at allowed
 
 private theorem physicalBound {r : Subject} {k : String} {ws : List String} :
@@ -1033,7 +1080,8 @@ private theorem boundExactlyComplete {st : Statement} {ts : List Target} {t : Ta
       simp [Statement.boundExactly, allowed.1.1] at h
     · exact absurd allowed Bool.false_ne_true
   | rule => simp [Statement.allows] at allowed
-  | publicUrl | scheduled | route _ | publishes _ | routesAny | object _ _ _ | exports _ _ | forwards _ _ | shares _ =>
+  | publicUrl | scheduled | route _ | publishes _ | routesAny | object _ _ _ | exports _ _ | forwards _ _ | shares _
+  | container _ _ _ =>
     simp [Statement.allows] at allowed
 
 private theorem memDedup {α : Type} [BEq α] [LawfulBEq α] {t : α} :

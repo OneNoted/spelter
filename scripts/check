@@ -306,6 +306,7 @@ def proof():
         "addingGrant", "unknownAllows", "permitsMayDo",
         "bindersComplete", "boundComplete", "consumersComplete", "scheduledComplete",
         "publicComplete", "readersComplete", "bindsExactlyComplete", "publishedComplete",
+        "onlineComplete", "onlineSaid",
         "callersComplete", "watchersComplete",
     }, imports=("Approval", "Grants"))
     check_lean("spelter-cloudflare", "Worker", {
