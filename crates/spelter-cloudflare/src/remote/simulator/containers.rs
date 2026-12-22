@@ -54,7 +54,10 @@ fn sized(configuration: &Value) -> Value {
 impl Containers {
     fn check_image(&self, configuration: &Value) {
         let image = configuration["image"].as_str().unwrap();
-        let (repository, digest) = image.strip_prefix(HOST).unwrap().split_once('@').unwrap();
+        let Some(ours) = image.strip_prefix(HOST) else {
+            return;
+        };
+        let (repository, digest) = ours.split_once('@').unwrap();
         assert!(
             self.registry.holds(repository, digest),
             "{image} was not pushed"

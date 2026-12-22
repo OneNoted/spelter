@@ -123,7 +123,10 @@ struct Wanted {
 impl Wanted {
     fn new(account: &str, name: &str, props: &ApplicationProps) -> Self {
         Wanted {
-            image: format!("{REGISTRY}/{account}/{name}@{}", props.image),
+            image: match props.executable {
+                Some(_) => format!("{REGISTRY}/{account}/{name}@{}", props.image),
+                None => props.image.clone(),
+            },
             instance: props.instance.unwrap_or_default(),
             // https://developers.cloudflare.com/workers/wrangler/configuration/#containers
             max_instances: props.max_instances.unwrap_or(20),
@@ -152,13 +155,17 @@ fn paces(wanted: &Wanted, record: &Record) -> &'static [u32] {
     }
 }
 
-fn pack(name: &str, props: &ApplicationProps) -> Result<Image> {
+/// The image to push, unless Cloudflare pulls it from elsewhere.
+fn pack(name: &str, props: &ApplicationProps) -> Result<Option<Image>> {
     if props.max_instances == Some(0) {
         return Err(Error::invalid(format!(
             "the container application {name} runs at most 0 containers; give it at least 1"
         )));
     }
-    let executable = props.executable.read_file()?;
+    let Some(executable) = &props.executable else {
+        return Ok(None);
+    };
+    let executable = executable.read_file()?;
     spelter_image::inspect(&executable, Architecture::Amd64)?;
     let image = Image::pack(&executable, EXECUTABLE, None, Architecture::Amd64, true)?;
     if image.manifest.digest != props.image {
@@ -166,7 +173,7 @@ fn pack(name: &str, props: &ApplicationProps) -> Result<Image> {
             "the image of {name} is not the one its executable makes. Plan again"
         )));
     }
-    Ok(image)
+    Ok(Some(image))
 }
 
 fn tag(digest: &str) -> String {
@@ -220,10 +227,13 @@ async fn registry(api: &Api, account: &str, permissions: &[&str]) -> Result<Regi
     api.registry(REGISTRY, given.username, given.password)
 }
 
-async fn push(api: &Api, account: &str, name: &str, image: &Image) -> Result<()> {
+async fn push(api: &Api, account: &str, name: &str, image: Option<Image>) -> Result<()> {
+    let Some(image) = image else {
+        return Ok(());
+    };
     let registry = registry(api, account, &["push", "pull"]).await?;
     let (repository, tag) = (format!("{account}/{name}"), tag(&image.manifest.digest));
-    registry.push(&repository, &tag, image).await
+    registry.push(&repository, &tag, &image).await
 }
 
 async fn record(api: &Api, account: &str, id: &str) -> Result<Option<Record>> {
@@ -396,7 +406,7 @@ impl Remote for Application {
         let props = request.props;
         let image = pack(name, props)?;
         let namespace = namespace(api, account, props).await?;
-        push(api, account, name, &image).await?;
+        push(api, account, name, image).await?;
         let wanted = Wanted::new(account, name, props);
         let body = json!({
             "name": name,
@@ -456,7 +466,7 @@ impl Remote for Application {
         } else if wanted.is(runs) {
             active.map(|rollout| watched(rollout.id))
         } else {
-            push(api, account, name, &pack(name, request.props)?).await?;
+            push(api, account, name, pack(name, request.props)?).await?;
             let steps: Vec<_> = paces(&wanted, &record)
                 .iter()
                 .map(|percentage| json!({"step_size": {"percentage": percentage}, "description": format!("{percentage}%")}))

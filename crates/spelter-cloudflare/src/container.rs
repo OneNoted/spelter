@@ -106,12 +106,12 @@ pub struct Application {
     /// The Durable Object class.
     #[prop(required)]
     pub class: String,
-    /// The digest of the image made of `executable`.
+    /// The digest of the image made of `executable`, or a reference to one in
+    /// a registry.
     #[prop(required)]
     pub image: String,
     /// A static executable for Linux on x86-64.
-    #[prop(required)]
-    pub executable: Artifact,
+    pub executable: Option<Artifact>,
     /// `Lite` if omitted.
     pub instance: Option<InstanceType>,
     /// The most containers that run at once, 20 if omitted. Starting one more
@@ -123,17 +123,59 @@ pub struct Application {
 
 /// Where a container's image comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Image {
-    #[cfg_attr(spelter_function, allow(dead_code))]
-    binary: &'static str,
+pub struct Image(#[cfg_attr(spelter_function, allow(dead_code))] Source);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(spelter_function, allow(dead_code))]
+enum Source {
+    Rust(&'static str),
+    Registry(&'static str),
 }
 
 impl Image {
     /// A binary of this workspace, built for Linux on x86-64 and alone in its
     /// image, but for the system's root certificates.
     pub const fn rust(binary: &'static str) -> Self {
-        Image { binary }
+        Image(Source::Rust(binary))
     }
+
+    /// An image in [a registry Cloudflare pulls from](https://developers.cloudflare.com/containers/platform-details/image-management/#use-pre-built-container-images), by its full name and
+    /// digest: `docker.io/library/nginx@sha256:…`. A tag alone does not
+    /// compile, since what it names can change without a deploy.
+    ///
+    /// A private one needs `wrangler containers registries configure` once.
+    pub const fn registry(reference: &'static str) -> Self {
+        assert!(
+            pinned(reference.as_bytes()),
+            "name the image with its registry and digest, such as docker.io/library/nginx@sha256:<64 hex digits>"
+        );
+        Image(Source::Registry(reference))
+    }
+}
+
+const fn pinned(reference: &[u8]) -> bool {
+    const MARK: &[u8] = b"@sha256:";
+    let Some(name) = reference.len().checked_sub(MARK.len() + 64) else {
+        return false;
+    };
+    let (mut at, mut dots, mut slashes) = (0, 0, 0);
+    while at < reference.len() {
+        let byte = reference[at];
+        let fine = if at < name {
+            dots += (byte == b'.' && slashes == 0) as u32;
+            slashes += (byte == b'/') as u32;
+            byte.is_ascii_graphic() && byte != b'@' && (byte != b':' || slashes > 0)
+        } else if at < name + MARK.len() {
+            byte == MARK[at - name]
+        } else {
+            matches!(byte, b'0'..=b'9' | b'a'..=b'f')
+        };
+        if !fine {
+            return false;
+        }
+        at += 1;
+    }
+    dots > 0 && slashes > 0
 }
 
 /// What the containers of a class are and may do.
@@ -204,12 +246,16 @@ impl Spec {
     ) -> Application {
         use spelter::ResourceExt;
         let id = |class: &str| format!("{worker}{class}Container");
-        let built = spelter::Output::shared(build::Build(self.image.binary));
-        let (image, executable) = (
-            built.map(|built| built.image),
-            built.map(|built| built.executable),
-        );
-        let application = Application::new(id(class), script, class, image, executable)
+        let application = match self.image.0 {
+            Source::Rust(binary) => {
+                let built = spelter::Output::shared(build::Build(binary));
+                let image = built.map(|built| built.image);
+                Application::new(id(class), script, class, image)
+                    .executable(built.map(|built| built.executable))
+            }
+            Source::Registry(reference) => Application::new(id(class), script, class, reference),
+        };
+        let application = application
             .instance(self.instance)
             .max_instances(self.max_instances)
             .internet(self.internet);

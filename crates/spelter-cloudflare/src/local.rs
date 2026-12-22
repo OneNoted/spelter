@@ -888,7 +888,8 @@ pub(crate) fn deliver(props: &crate::queues::ConsumerProps) -> Result<()> {
     write_atomic(&config, &serde_json::to_vec_pretty(&document)?)
 }
 
-/// Holds the path of the Dockerfile the class's containers run.
+/// Holds what the class's containers run: the path of a Dockerfile, or an
+/// image in a registry.
 fn container_path(script: &str, class: &str) -> Result<PathBuf> {
     Ok(std::path::absolute(root())?
         .join("local")
@@ -914,10 +915,16 @@ pub(crate) fn contain(props: &crate::container::ApplicationProps) -> Result<()> 
             "the Worker {script} hosts no class {class} with a container in local development. Plan again"
         )));
     };
-    let image = props.executable.path.with_file_name("Dockerfile");
+    let image = match &props.executable {
+        Some(executable) => {
+            let dockerfile = executable.path.with_file_name("Dockerfile");
+            dockerfile.to_string_lossy().into_owned()
+        }
+        None => props.image.clone(),
+    };
     entry["image"] = json!(image);
     let kept = container_path(script, class)?;
-    write_atomic(&kept, image.to_string_lossy().as_bytes())?;
+    write_atomic(&kept, image.as_bytes())?;
     write_atomic(&config, &serde_json::to_vec_pretty(&document)?)
 }
 

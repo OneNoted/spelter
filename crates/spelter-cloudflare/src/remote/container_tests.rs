@@ -83,13 +83,8 @@ impl Live {
     fn made(&self, says: &str, (script, class): (&str, &str), image: String) -> Application {
         let path = self.dir.path().join(says);
         std::fs::write(&path, executable(says)).unwrap();
-        Application::new(
-            "Echo",
-            script,
-            class,
-            image,
-            Artifact::from_path(&path).unwrap(),
-        )
+        Application::new("Echo", script, class, image)
+            .executable(Artifact::from_path(&path).unwrap())
     }
 
     fn app(&self, declare: impl Fn() -> Application + Send + Sync + 'static) -> spelter::App {
@@ -628,4 +623,29 @@ async fn a_local_worker_is_given_the_image_of_its_class() {
     let changed = deploy("2026-10-02").await;
     assert_eq!(changed["compatibility_date"], "2026-10-02");
     assert_eq!(changed["containers"], config["containers"]);
+}
+
+#[tokio::test]
+async fn an_image_of_another_registry_is_run_and_not_pushed() {
+    const NGINX: &str = "docker.io/library/nginx@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const _: Runs = Runs::registry(NGINX);
+    let (_server, live) = Live::new().await;
+    live.deploy("one").await.unwrap();
+    let app = live.app(|| Application::new("Echo", "web", "Echo", NGINX));
+    let options = Options::stage("prod");
+    let text = app.plan(&options).await.unwrap().to_string();
+    assert!(text.contains(NGINX), "{text}");
+    app.deploy(&options).await.unwrap();
+    assert_eq!(live.runs()["configuration"]["image"], NGINX);
+    assert_eq!(live.kept(), [digest("one")]);
+    assert!(app.plan(&options).await.unwrap().is_noop());
+    for loose in [
+        "nginx@sha256:",
+        "docker.io/library/nginx:1",
+        &NGINX[10..],
+        &NGINX[..90],
+    ] {
+        let refused = std::panic::catch_unwind(|| Runs::registry(loose.to_owned().leak()));
+        assert!(refused.is_err(), "{loose}");
+    }
 }

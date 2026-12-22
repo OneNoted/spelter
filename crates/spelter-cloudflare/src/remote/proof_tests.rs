@@ -259,7 +259,8 @@ async fn everything() -> spelter::Permissions {
                 cx.add(Watch);
                 cx.add(Api);
                 cx.add(
-                    Application::new("Echo", "api", "Room", "sha256:0", bundle.clone())
+                    Application::new("Echo", "api", "Room", "sha256:0")
+                        .executable(bundle.clone())
                         .instance(InstanceType::Basic)
                         .max_instances(3u32)
                         .internet(true),
