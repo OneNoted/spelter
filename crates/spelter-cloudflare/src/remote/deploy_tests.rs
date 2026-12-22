@@ -3911,6 +3911,7 @@ mod workflows {
     pub struct Odd;
     pub struct Gate;
     pub struct Lengthy;
+    pub struct Shout;
 
     impl Workflow for Checkout {
         const NAME: &'static str = "Checkout";
@@ -3949,6 +3950,16 @@ mod workflows {
         type Output = ();
         async fn run(_: &(), _: Event<()>, _: &Step<Self>) -> Result<()> {
             Ok(())
+        }
+    }
+
+    impl Workflow for Shout {
+        const NAME: &'static str = "REFUND";
+        type Given = ();
+        type Params = String;
+        type Output = String;
+        async fn run(_: &(), event: Event<String>, _: &Step<Self>) -> Result<String> {
+            Ok(event.params)
         }
     }
 
@@ -4286,7 +4297,8 @@ mod workflows {
         let plan = built(program(false).plan(&options)).await.unwrap();
         let text = plan.to_string();
         assert!(
-            text.contains("\n    makes the workflow Refund\n") && !text.contains("deletes the workflow"),
+            text.contains("\n    makes the workflow Refund\n")
+                && !text.contains("deletes the workflow"),
             "{plan}"
         );
         built(program(false).deploy(&options)).await.unwrap();
@@ -4394,6 +4406,13 @@ mod workflows {
                     cx.add(twice.runs::<Refund>());
                 }),
                 "the Worker runs two workflows named Refund",
+            ),
+            (
+                app(&server, &MemoryState::new(), |cx| {
+                    let twin = Worker::new("Twin").handler(super::serve).runs::<Refund>();
+                    cx.add(twin.runs::<Shout>());
+                }),
+                "the Worker runs the workflows Refund and REFUND, which Cloudflare would give one name, since it names a workflow in lower case: rename one of them",
             ),
             (
                 app(&server, &MemoryState::new(), |cx| {

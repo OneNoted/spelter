@@ -909,8 +909,15 @@ mod deploy {
                     "the workflow {workflow:?} needs a name of letters, digits and '_', not starting with a digit"
                 ));
             }
-            if workflows[..index].contains(workflow) {
-                return Some(format!("the Worker runs two workflows named {workflow}"));
+            if let Some(twin) =
+                (workflows[..index].iter()).find(|w| w.eq_ignore_ascii_case(workflow))
+            {
+                return Some(match twin == workflow {
+                    true => format!("the Worker runs two workflows named {workflow}"),
+                    false => format!(
+                        "the Worker runs the workflows {twin} and {workflow}, which Cloudflare would give one name, since it names a workflow in lower case: rename one of them"
+                    ),
+                });
             }
             if classes.contains(workflow) {
                 return Some(format!(
