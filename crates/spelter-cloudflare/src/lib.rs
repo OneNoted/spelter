@@ -60,6 +60,7 @@ pub mod ai;
 pub mod analytics;
 pub mod assets;
 mod binding;
+mod calls;
 pub mod cron;
 pub mod d1;
 pub mod durable;

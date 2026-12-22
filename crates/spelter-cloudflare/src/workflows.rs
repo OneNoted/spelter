@@ -699,9 +699,9 @@ fn write<T: Serialize + ?Sized>(
     what: impl FnOnce() -> String,
     value: &T,
 ) -> spelter::Result<String> {
-    let written = match crate::durable::finite::finite(value) {
-        true => serde_json::to_string(value).map_err(|error| error.to_string()),
-        false => Err("it holds a number that is not finite, which JSON cannot carry".to_owned()),
+    let written = match crate::calls::finite::unwritable(value) {
+        None => serde_json::to_string(value).map_err(|error| error.to_string()),
+        Some(why) => Err(format!("it holds {why}")),
     };
     written.map_err(|why| spelter::Error::invalid(format!("{}: {why}", what())))
 }
@@ -1090,6 +1090,20 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_value_json_would_read_back_as_another_is_refused_where_it_is_written() {
+        let collapsed = write(|| "the value".to_owned(), &Some(None::<u64>)).unwrap_err();
+        assert_eq!(
+            collapsed.to_string(),
+            "the value: it holds Some of a value JSON writes as null, such as Some(None), which reads back as None"
+        );
+        let float = 0.985_690_694_632_869_5;
+        assert_eq!(
+            read::<f64>(&write(String::new, &float).unwrap()).unwrap(),
+            float
+        );
+    }
+
     #[tokio::test]
     async fn a_number_that_is_not_finite_is_refused_where_it_is_written() {
         let checkouts = Workflows::<Checkout>::running(());
@@ -1238,7 +1252,7 @@ mod tests {
     }
 
     #[test]
-    fn a_name_javascript_or_the_module_already_uses_is_refused_for_a_workflow_and_a_class() {
+    fn a_name_javascript_or_the_module_already_uses_is_refused_for_every_export() {
         let names = [
             "default",
             "durable",
@@ -1258,7 +1272,41 @@ mod tests {
                 class,
                 Some(format!("the Durable Object class {name} {said}"))
             );
+            let entrypoint = crate::worker::rpc::invalid(&[name.to_owned()], &[], &[]);
+            assert_eq!(
+                entrypoint,
+                Some(format!("the Worker entrypoint {name} {said}"))
+            );
         }
+        let named = |name: &str| vec![name.to_owned()];
+        assert_eq!(
+            invalid(&named("entrypoint"), &[], false, "2026-01-01"),
+            None
+        );
+        assert_eq!(crate::durable::invalid(&named("entrypoint"), &[]), None);
+        let used =
+            "needs another name, since JavaScript or the Worker's module already uses entrypoint";
+        let answers = named("Accounts");
+        assert_eq!(
+            crate::worker::rpc::invalid(&answers, &named("entrypoint"), &[]),
+            Some(format!("the Durable Object class entrypoint {used}"))
+        );
+        assert_eq!(
+            crate::worker::rpc::invalid(&answers, &[], &named("entrypoint")),
+            Some(format!("the workflow entrypoint {used}"))
+        );
+        assert_eq!(
+            crate::worker::rpc::invalid(&named("entrypoint"), &[], &[]),
+            Some(format!("the Worker entrypoint entrypoint {used}"))
+        );
+        assert_eq!(
+            crate::worker::rpc::invalid(&named("Room"), &named("Room"), &[]).unwrap(),
+            "the Worker exports Room both as a Durable Object class and as a Worker entrypoint; rename one of them"
+        );
+        assert_eq!(
+            crate::worker::rpc::invalid(&named("Checkout"), &[], &named("Checkout")).unwrap(),
+            "the Worker exports Checkout both as a workflow and as a Worker entrypoint; rename one of them"
+        );
     }
 
     #[test]

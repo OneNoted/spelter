@@ -406,13 +406,8 @@ impl Api {
         request: RequestBuilder,
         code: u64,
     ) -> Result<std::result::Result<Value, Vec<Value>>> {
-        let request = request.build()?;
-        let path = request.url().path().to_owned();
-        let (status, mut envelope) = self.answer(request).await?;
-        if !status.is_success() && envelope["errors"][0]["code"] == code {
-            return Ok(Err(serde_json::from_value(envelope["errors"].take())?));
-        }
-        Ok(Ok(interpret(&path, status, envelope, &self.by)?.0))
+        self.send_or_errors(request, |errors| errors[0]["code"] == code)
+            .await
     }
 
     pub(super) async fn send_unless(
@@ -420,12 +415,21 @@ impl Api {
         request: RequestBuilder,
         refused: impl Fn(u64) -> bool,
     ) -> Result<std::result::Result<Value, u64>> {
+        let code = |errors: &Value| errors[0]["code"].as_u64().unwrap_or_default();
+        let sent = self.send_or_errors(request, |errors| refused(code(errors)));
+        Ok(sent.await?.map_err(|errors| code(&Value::Array(errors))))
+    }
+
+    pub(super) async fn send_or_errors(
+        &self,
+        request: RequestBuilder,
+        refused: impl Fn(&Value) -> bool,
+    ) -> Result<std::result::Result<Value, Vec<Value>>> {
         let request = request.build()?;
         let path = request.url().path().to_owned();
-        let (status, envelope) = self.answer(request).await?;
-        let code = envelope["errors"][0]["code"].as_u64().unwrap_or_default();
-        if !status.is_success() && refused(code) {
-            return Ok(Err(code));
+        let (status, mut envelope) = self.answer(request).await?;
+        if !status.is_success() && refused(&envelope["errors"]) {
+            return Ok(Err(serde_json::from_value(envelope["errors"].take())?));
         }
         Ok(Ok(interpret(&path, status, envelope, &self.by)?.0))
     }

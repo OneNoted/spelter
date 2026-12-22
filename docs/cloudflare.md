@@ -61,6 +61,22 @@ in place, so the queue always delivers. A deploy that finds the queue
 delivering to another Worker of the stack says which, and which of the two
 to write.
 
+## Compatibility and placement
+
+- `.compatibility_date("2026-10-01")` pins the runtime's behavior. The
+  default is the date this version of Spelter was checked against.
+  `.compatibility_flags(["nodejs_compat"])` turns on
+  [flags](https://developers.cloudflare.com/workers/configuration/compatibility-flags/)
+  beyond the date, in local Wrangler as on Cloudflare. A flag Cloudflare
+  refuses fails the deploy with its name.
+- `.placement(Placement::Smart)` runs the HTTP handler near what it reaches
+  most, which Cloudflare learns from traffic for up to 15 minutes after a
+  deploy. `Placement::Region("aws:us-east-1")`, `Hostname` and `Host` name
+  the place instead. [Placement](https://developers.cloudflare.com/workers/configuration/placement/)
+  moves only the HTTP handler, so only a Worker with one takes it. A region
+  without its cloud, or a host without its port, is refused before
+  anything is planned.
+
 ## Testing handlers
 
 Use the `testing` feature from the same SDK source as the application.
@@ -150,7 +166,10 @@ method, its arguments and its answer where the call is made.
 - A call is an `async fn` that takes `&self`, then what the class is given,
   then its arguments, and answers a `Result`. Arguments and answer travel
   as JSON over [Workers RPC](https://developers.cloudflare.com/workers/runtime-apis/rpc/),
-  so they are owned types that serde writes and reads, at most 32 MiB.
+  so they are owned types that serde writes and reads, at most 32 MiB. A
+  float arrives as it was sent, and a value JSON would read back as another,
+  a number that is not finite or `Some(None)`, is refused where it is
+  written.
 - A panic in a call, or in a class's `fetch` or `alarm`, reaches the caller
   as an error that names the class and the event and says the Worker's code
   panicked. Every event then running in that Worker ends the same way, since
@@ -161,15 +180,18 @@ method, its arguments and its answer where the call is made.
   `Result<Result<Paid, Declined>>`.
 - During a rollout, an object can run the code of another deploy. Each call
   and each answer carry the digest of their module, which a Worker that
-  hosts or binds a class gets as `SPELTER_BUILD`. When the two differ, a
-  call the class does not know, or arguments or an answer one side cannot
-  read, fails with `ErrorKind::NotReady`, so a caller can match on it and
-  try again. Within one build the same failure is a defect and fails with
+  hosts or binds a class gets as `SPELTER_BUILD`, and each call carries its
+  arguments' names and types and its answer's type as the caller's build
+  has them. When the builds differ, a call the class does not know, a call
+  whose arguments or answer changed, or arguments or an answer one side
+  cannot read, fails with `ErrorKind::NotReady`, so a caller can match on it
+  and try again. Within one build the same failure is a defect and fails with
   `ErrorKind::Other`.
 - A Worker that binds a class with calls needs a compatibility date of
   2024-04-03 or later, when [stubs gained RPC](https://developers.cloudflare.com/workers/configuration/compatibility-flags/).
-  The default is later, and an earlier one is refused before anything is
-  planned.
+  The default is later. An earlier one is refused before anything is
+  planned unless the Worker turns on the compatibility flag `rpc`, and a
+  Worker that turns on `no_rpc` is refused.
 - A class with calls needs no `fetch`.
 
 A deploy writes the classes as Cloudflare's
@@ -205,6 +227,43 @@ one object per ID, with calls going through the same JSON as on Cloudflare.
 A class that holds its `State` cannot be made outside Cloudflare yet, so
 test it in local Wrangler.
 
+## Calls between Workers
+
+A Worker can answer calls from another Worker, with types the compiler
+checks on both sides. An entrypoint is a type that implements
+`worker::Entrypoint`, and its Worker answers it with
+`.answers::<Accounts>()`. `#[worker::entrypoint]` on its
+`impl worker::Entrypoint` block makes each method marked `#[call]` a call.
+A Worker that binds it with `Calls<Accounts, On<Api>>`, bound as
+`API_ACCOUNTS`, makes the calls as methods from the trait `AccountsCalls`:
+`deps.accounts.balance(name).await?`.
+
+- A call is an `async fn` that takes what its Worker is given, then its
+  arguments, and answers a `Result`. It takes no `self`, since an entrypoint
+  keeps nothing between calls.
+- The binding reaches that entrypoint's calls and nothing else, neither the
+  Worker's HTTP handler nor its other entrypoints, which is least privilege
+  by construction and narrower than a `Service<Api>`, which reaches the
+  Worker's whole HTTP handler.
+- A Worker that only answers calls needs no handler. Binding an entrypoint
+  the named Worker does not answer is refused before anything is planned.
+- Calls travel as the calls of a Durable Object class do: arguments and
+  answer as JSON over Workers RPC, an error with its kind and message, a
+  panic as an error that names the entrypoint and the call, and during a
+  rollout a call one side cannot follow as `ErrorKind::NotReady`. A Worker
+  that binds an entrypoint needs RPC as a Worker that binds a class does.
+- A call to an entrypoint its Worker does not export, not yet or no
+  longer, reaches no code of Spelter's: Cloudflare answers it with
+  `internal error; reference = …`, which names nothing, and the caller gets
+  that error as it is. It can happen while an entrypoint is being removed,
+  between the upload of the Worker that drops it and the upload of a Worker
+  that still called it.
+- With the `testing` feature, `Calls::answering(given)` runs the
+  entrypoint's own calls in a native test, through the same encoding.
+- Local development runs both Workers in local Wrangler, where the binding
+  reaches the same entrypoint. [Edge Notes](../examples/edge/src/lib.rs)
+  reads a note through one, and a missing note keeps its kind.
+
 ## Workflows
 
 A [workflow](https://developers.cloudflare.com/workflows/) is a Rust type
@@ -216,7 +275,7 @@ saves a proposed note once someone with its token approves it.
 
 - Params, events, step values and output travel as JSON text, the same in
   a native test, and one that JSON cannot carry, such as a number that is
-  not finite, is refused where it is written. Params or an event given
+  not finite or `Some(None)`, is refused where it is written. Params or an event given
   outside Spelter, from the dashboard or Wrangler, are read from their
   JSON, in which JavaScript has put keys that look like integers first, in
   ascending order.
@@ -361,7 +420,7 @@ it is, and Spelter says it is in the way.
 
 ## Account configuration
 
-Some of what an account keeps is configuration with no binding:
+Some of what an account keeps is configuration:
 `secrets_store::Store`, `secrets_store::ManagedSecret`, `turnstile::Widget`,
 `mtls::Certificate`, `hyperdrive::Config`, `tunnel::Tunnel` and
 `tunnel::Ingress`. Each is a typed resource like the others.
@@ -395,6 +454,19 @@ Some of what an account keeps is configuration with no binding:
   state, and never returned by Cloudflare. A changed or removed key alone
   is refused, since Cloudflare cannot change a certificate in place; change
   the certificate with it.
+- A Worker presents a certificate through an `mtls::Client<Origin>` field,
+  bound as `ORIGIN`, whose `fetch` sends only https requests and follows no
+  redirect, so the certificate reaches no host the program did not name. A
+  certificate declared with `.ca(true)` cannot be presented and is refused. A
+  changed certificate is replaced under a new ID, and the same deploy moves
+  the binding to it. Under a name fixed by hand it cannot be: Cloudflare
+  keeps names unique and deletes no certificate a Worker uses, so the plan
+  refuses before any write, and a new name in the same deploy makes the new
+  certificate first. For a short while after a binding moves, Cloudflare
+  can still call the old certificate in use, so its delete is tried again
+  for about half a minute before the deploy stops and says why. Local Wrangler cannot present a certificate, so
+  `cargo spelter dev` names each such binding, and a request through one
+  fails there and says why.
 - A delete Cloudflare refuses counts as done only when a read of the
   object then finds it gone: a 404, or what that kind answers instead, such
   as 400 with code 1472 for an mTLS certificate. After a delete it accepts,

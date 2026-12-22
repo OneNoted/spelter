@@ -117,11 +117,21 @@ async fn several_workers_a_schedule_and_a_domain_below_the_apex() {
     assert!(account.databases.is_empty() && account.kv.is_empty());
 }
 
+async fn prebuilt<T>(future: impl std::future::Future<Output = T>) -> T {
+    static MODULE: std::sync::OnceLock<(tempfile::TempDir, Artifact)> = std::sync::OnceLock::new();
+    let (_, module) = MODULE.get_or_init(|| {
+        let dir = module();
+        let artifact = Artifact::from_path(dir.path()).unwrap();
+        (dir, artifact)
+    });
+    crate::build::PREBUILT.scope(module.clone(), future).await
+}
+
 mod every_binding {
     use super::*;
     use crate::{
-        ai, analytics, assets, d1, kv, queues, r2, ratelimit, secrets_store, vectorize, version,
-        workflows,
+        ai, analytics, assets, d1, kv, mtls, queues, r2, ratelimit, secrets_store, vectorize,
+        version, workflows,
     };
 
     pub struct Refund;
@@ -137,6 +147,19 @@ mod every_binding {
             _: &workflows::Step<Self>,
         ) -> spelter::Result<()> {
             Ok(())
+        }
+    }
+
+    pub struct Ledger;
+
+    #[crate::worker::entrypoint]
+    impl crate::worker::Entrypoint for Ledger {
+        const NAME: &'static str = "Ledger";
+        type Given = ();
+
+        #[call]
+        async fn total(_: &()) -> spelter::Result<u64> {
+            Ok(0)
         }
     }
 
@@ -181,7 +204,8 @@ mod every_binding {
         pub Docs: vectorize::Index = vectorize::Index::new("Docs", 2u32, vectorize::Metric::Cosine);
         pub Help: ai::SearchInstance = ai::SearchInstance::new("Help", "help-center");
         pub Key: secrets_store::Secret = secrets_store::Secret::new("Key", "b".repeat(32), "stripe-key");
-        pub Backend: Worker<()> = Worker::new("Backend").handler(serve).runs::<Refund>();
+        pub Origin: mtls::Certificate = mtls::Certificate::new("Origin", "PEM");
+        pub Backend: Worker<()> = Worker::new("Backend").handler(serve).runs::<Refund>().answers::<Ledger>();
     }
 
     #[allow(dead_code)]
@@ -203,6 +227,8 @@ mod every_binding {
         visits: analytics::Write<Visits>,
         site: assets::Files,
         refunds: workflows::Workflows<Refund, workflows::On<Backend>>,
+        ledger: worker::Calls<Ledger, worker::On<Backend>>,
+        origin: mtls::Client<Origin>,
     }
 
     async fn front(_: &Everything, _: Request) -> spelter::Result<Response> {
@@ -235,6 +261,7 @@ mod every_binding {
         )
         .unwrap();
         let prebuilt = Artifact::from_path(dir.path()).unwrap();
+        let build = prebuilt.digest.clone();
         let public = tempfile::tempdir().unwrap();
         fs::write(public.path().join("index.html"), "<p>home</p>").unwrap();
         let directory = public.path().to_path_buf();
@@ -246,7 +273,11 @@ mod every_binding {
                 async move {
                     cx.lookup(Help);
                     cx.lookup(Key);
-                    cx.add(Worker::new("Front").assets(directory).handler(front));
+                    let front = Worker::new("Front").assets(directory).handler(front);
+                    let front = front.compatibility_flags(["nodejs_compat"]);
+                    cx.add(
+                        front.placement(crate::worker::Placement::Region("aws:us-east-1".into())),
+                    );
                     Ok(())
                 }
             });
@@ -272,10 +303,11 @@ mod every_binding {
             let files = account.buckets.keys().next().unwrap().clone();
             let (orders, _) = account.databases.iter().next().unwrap();
             let docs = account.indexes.keys().next().unwrap().clone();
+            let origin = account.plain["mtls_certificates"][0]["id"].clone();
             (
                 front.clone(),
                 script.uploaded(),
-                json!({"backend": backend, "notes": notes, "jobs": jobs, "files": files, "orders": orders, "docs": docs}),
+                json!({"backend": backend, "notes": notes, "jobs": jobs, "files": files, "orders": orders, "docs": docs, "origin": origin}),
             )
         };
 
@@ -284,12 +316,17 @@ mod every_binding {
         fs::write(path.join("index.js"), "export default {};").unwrap();
         let config = json!({
             "name": front, "main": "index.js", "compatibility_date": crate::worker::COMPATIBILITY_DATE,
-            "vars": {"GREETING": "hello", "SPELTER_FUNCTION": "Front", "SPELTER_STAGE": "prod"},
+            "placement": {"region": "aws:us-east-1"},
+            "compatibility_flags": ["nodejs_compat"],
+            "vars": {"GREETING": "hello", "SPELTER_BUILD": build, "SPELTER_FUNCTION": "Front", "SPELTER_STAGE": "prod"},
             "kv_namespaces": [{"binding": "NOTES", "id": values["notes"]}],
             "queues": {"producers": [{"binding": "JOBS", "queue": values["jobs"]}]},
             "r2_buckets": [{"binding": "FILES", "bucket_name": values["files"]}],
             "d1_databases": [{"binding": "ORDERS", "database_id": values["orders"], "database_name": "orders"}],
-            "services": [{"binding": "BACKEND", "service": values["backend"]}],
+            "services": [
+                {"binding": "BACKEND", "service": values["backend"]},
+                {"binding": "BACKEND_LEDGER", "service": values["backend"], "entrypoint": "Ledger"},
+            ],
             "workflows": [{
                 "binding": "BACKEND_REFUND",
                 "name": format!("{}-refund", values["backend"].as_str().unwrap()),
@@ -297,6 +334,7 @@ mod every_binding {
                 "script_name": values["backend"],
             }],
             "secrets_store_secrets": [{"binding": "KEY", "store_id": "b".repeat(32), "secret_name": "stripe-key"}],
+            "mtls_certificates": [{"binding": "ORIGIN", "certificate_id": values["origin"]}],
             "ai": {"binding": "AI"},
             "ai_search": [{"binding": "HELP", "instance_name": "help-center"}],
             "vectorize": [{"binding": "DOCS", "index_name": values["docs"]}],
@@ -331,7 +369,12 @@ mod every_binding {
             }
         }
         assert_eq!(bindings(&ours), expected_bindings);
-        for field in ["main_module", "compatibility_date"] {
+        for field in [
+            "main_module",
+            "compatibility_date",
+            "placement",
+            "compatibility_flags",
+        ] {
             assert_eq!(ours[field], expected[field], "{field}");
         }
         // Wrangler keeps the secrets an upload leaves out.
@@ -341,6 +384,409 @@ mod every_binding {
             json!(["secret_text", "secret_key"])
         );
         assert!(ours.get("keep_bindings").is_none());
+    }
+}
+
+mod placement {
+    use super::*;
+    use crate::worker::Placement;
+
+    fn app(
+        server: &wiremock::MockServer,
+        state: &MemoryState,
+        placement: Option<Placement>,
+    ) -> spelter::App {
+        Stack::new("web")
+            .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+            .state(state.clone())
+            .program(move |cx| {
+                let api = Worker::new("Api").handler(serve);
+                cx.add(match placement.clone() {
+                    Some(placement) => api.placement(placement),
+                    None => api,
+                });
+                async { Ok(()) }
+            })
+    }
+
+    #[tokio::test]
+    async fn a_placement_is_planned_uploaded_and_taken_away_again() {
+        let (server, account) = simulator::account().await;
+        let state = MemoryState::new();
+        let options = Options::stage("prod");
+        let uploaded = || {
+            let account = account.lock().unwrap();
+            account.scripts.values().next().unwrap().metadata["placement"].clone()
+        };
+        let cases = [
+            (
+                Some(Placement::Smart),
+                "+ placement: \"smart\"",
+                serde_json::json!({"mode": "smart"}),
+            ),
+            (
+                Some(Placement::Hostname("api.example.com".into())),
+                "placement: \"smart\" → {\"hostname\":\"api.example.com\"}",
+                serde_json::json!({"mode": "targeted", "hostname": "api.example.com"}),
+            ),
+            (
+                Some(Placement::Host("db.example.com:5432".into())),
+                "+ placement.host: \"db.example.com:5432\"",
+                serde_json::json!({"mode": "targeted", "host": "db.example.com:5432"}),
+            ),
+            (
+                None,
+                "- placement: {\"host\":\"db.example.com:5432\"}",
+                serde_json::Value::Null,
+            ),
+        ];
+        for (placement, planned, sent) in cases {
+            let app = || app(&server, &state, placement.clone());
+            let plan = prebuilt(app().plan(&options)).await.unwrap().to_string();
+            assert!(plan.contains(planned), "{plan}");
+            prebuilt(app().deploy(&options)).await.unwrap();
+            assert_eq!(uploaded(), sent);
+            assert!(prebuilt(app().plan(&options)).await.unwrap().is_noop());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_region_names_its_cloud_and_a_host_its_port() {
+        let (server, _account) = simulator::account().await;
+        let options = Options::stage("prod");
+        let refusals = [
+            (
+                Placement::Region("us-east-1".into()),
+                "the placement region \"us-east-1\" needs a cloud and a region: write aws:us-east-1, gcp:us-east4 or azure:eastus",
+            ),
+            (
+                Placement::Host("db.example.com".into()),
+                "the placement host \"db.example.com\" needs a port: write db.example.com:5432",
+            ),
+        ];
+        for (placement, says) in refusals {
+            let app = app(&server, &MemoryState::new(), Some(placement));
+            let refused = prebuilt(app.plan(&options)).await.unwrap_err().to_string();
+            assert!(refused.contains(says), "{refused}");
+        }
+    }
+}
+
+mod compatibility_flags {
+    use super::*;
+
+    fn app(
+        server: &wiremock::MockServer,
+        state: &MemoryState,
+        flags: &'static [&'static str],
+    ) -> spelter::App {
+        Stack::new("web")
+            .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+            .state(state.clone())
+            .program(move |cx| {
+                let api = Worker::new("Api").handler(serve);
+                cx.add(api.compatibility_flags(flags.iter().copied()));
+                async { Ok(()) }
+            })
+    }
+
+    #[tokio::test]
+    async fn flags_are_planned_and_uploaded_and_one_cloudflare_refuses_is_named() {
+        let (server, account) = simulator::account().await;
+        let state = MemoryState::new();
+        let options = Options::stage("prod");
+        let uploaded = || {
+            let account = account.lock().unwrap();
+            account.scripts.values().next().unwrap().metadata["compatibility_flags"].clone()
+        };
+        let plan = prebuilt(app(&server, &state, &["nodejs_compat"]).plan(&options)).await;
+        let plan = plan.unwrap().to_string();
+        assert!(
+            plan.contains("compatibility_flags: [\"nodejs_compat\"]"),
+            "{plan}"
+        );
+        prebuilt(app(&server, &state, &["nodejs_compat"]).deploy(&options))
+            .await
+            .unwrap();
+        assert_eq!(uploaded(), serde_json::json!(["nodejs_compat"]));
+        let refused =
+            prebuilt(app(&server, &state, &["nodejs_compat", "no_such_flag"]).deploy(&options))
+                .await
+                .unwrap_err()
+                .to_string();
+        assert!(
+            refused.contains("Cloudflare refused the compatibility flag no_such_flag of this Worker (code 10021): No such compatibility flag: no_such_flag"),
+            "{refused}"
+        );
+        prebuilt(app(&server, &state, &[]).deploy(&options))
+            .await
+            .unwrap();
+        assert!(uploaded().is_null());
+    }
+}
+
+mod mtls_client {
+    use super::*;
+    use crate::mtls::{Certificate, Client};
+
+    static PEM: std::sync::Mutex<&'static str> = std::sync::Mutex::new("PEM-1");
+
+    spelter::declare! {
+        pub Origin: Certificate = Certificate::new("Origin", *PEM.lock().unwrap());
+    }
+
+    #[allow(dead_code)]
+    #[derive(spelter::Bindings)]
+    pub struct CallerDeps {
+        origin: Client<Origin>,
+    }
+
+    async fn caller(_: &CallerDeps, _: Request) -> spelter::Result<Response> {
+        Ok(Response::ok(""))
+    }
+
+    spelter::declare! {
+        pub Authority: Certificate = Certificate::new("Authority", "PEM").ca(true);
+    }
+
+    #[allow(dead_code)]
+    #[derive(spelter::Bindings)]
+    pub struct AuthorityDeps {
+        authority: Client<Authority>,
+    }
+
+    async fn authority(_: &AuthorityDeps, _: Request) -> spelter::Result<Response> {
+        Ok(Response::ok(""))
+    }
+
+    #[tokio::test]
+    async fn a_worker_presents_no_certificate_authority() {
+        let (server, account) = simulator::account().await;
+        let app = Stack::new("web")
+            .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+            .state(MemoryState::new())
+            .program(|cx| {
+                cx.add(Worker::new("Front").handler(authority));
+                async { Ok(()) }
+            });
+        let dir = module();
+        let contract = &<AuthorityDeps as spelter::Bindings<Worker>>::CONTRACT;
+        fs::write(
+            dir.path().join("index_bg.wasm"),
+            crate::build::evidence(contract),
+        )
+        .unwrap();
+        let prebuilt = Artifact::from_path(dir.path()).unwrap();
+        let options = Options::stage("prod");
+        let planned = app.plan(&options);
+        let refused = crate::build::PREBUILT.scope(prebuilt, planned).await;
+        let refused = refused.unwrap_err().to_string();
+        assert!(
+            refused.contains("the binding AUTHORITY presents the mTLS certificate Authority, which is declared a certificate authority with .ca(true), and a Worker presents only a client certificate: bind one declared without .ca(true)"),
+            "{refused}"
+        );
+        assert!(account.lock().unwrap().writes.is_empty());
+    }
+
+    static BUSY_PEM: std::sync::Mutex<&'static str> = std::sync::Mutex::new("PEM-1");
+
+    spelter::declare! {
+        pub Busy: Certificate = Certificate::new("Busy", *BUSY_PEM.lock().unwrap());
+    }
+
+    #[allow(dead_code)]
+    #[derive(spelter::Bindings)]
+    pub struct BusyDeps {
+        busy: Client<Busy>,
+    }
+
+    async fn busy(_: &BusyDeps, _: Request) -> spelter::Result<Response> {
+        Ok(Response::ok(""))
+    }
+
+    #[tokio::test]
+    async fn a_certificate_cloudflare_still_says_is_in_use_is_deleted_again_and_then_named() {
+        let (server, account) = simulator::account().await;
+        let dir = module();
+        let contract = &<BusyDeps as spelter::Bindings<Worker>>::CONTRACT;
+        fs::write(
+            dir.path().join("index_bg.wasm"),
+            crate::build::evidence(contract),
+        )
+        .unwrap();
+        let prebuilt = Artifact::from_path(dir.path()).unwrap();
+        let state = MemoryState::new();
+        let deploy = async |pem: &'static str| {
+            *BUSY_PEM.lock().unwrap() = pem;
+            let app = Stack::new("web")
+                .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+                .state(state.clone())
+                .program(|cx| {
+                    cx.add(Worker::new("Presenting").handler(busy));
+                    async { Ok(()) }
+                });
+            let options = Options::stage("prod");
+            crate::build::PREBUILT
+                .scope(prebuilt.clone(), app.deploy(&options))
+                .await
+        };
+        deploy("PEM-1").await.unwrap();
+        account.lock().unwrap().mtls_busy = 3;
+        deploy("PEM-2").await.unwrap();
+        assert_eq!(account.lock().unwrap().plain["mtls_certificates"].len(), 1);
+        account.lock().unwrap().mtls_busy = u32::MAX;
+        let refused = deploy("PEM-3").await.unwrap_err().to_string();
+        assert!(
+            refused.contains("Cloudflare.MtlsCertificate ")
+                && refused.contains(" is still in use after half a minute of deletes (code 1476): a Worker, in this stack or another, still presents it. Remove that binding, then deploy again"),
+            "{refused}"
+        );
+    }
+
+    static NAMED_PEM: std::sync::Mutex<&'static str> = std::sync::Mutex::new("PEM-1");
+    static NAME: std::sync::Mutex<&'static str> = std::sync::Mutex::new("origin");
+
+    spelter::declare! {
+        pub Named: Certificate = Certificate::new("Named", *NAMED_PEM.lock().unwrap())
+            .name(*NAME.lock().unwrap());
+    }
+
+    #[allow(dead_code)]
+    #[derive(spelter::Bindings)]
+    pub struct PresenterDeps {
+        origin: Client<Named>,
+    }
+
+    async fn presenter(_: &PresenterDeps, _: Request) -> spelter::Result<Response> {
+        Ok(Response::ok(""))
+    }
+
+    #[tokio::test]
+    async fn a_certificate_named_by_hand_that_a_worker_presents_is_replaced_only_under_a_new_name()
+    {
+        use spelter::Bindings;
+        let (server, account) = simulator::account().await;
+        let dir = module();
+        let evidence = crate::build::evidence(&<PresenterDeps as Bindings<Worker>>::CONTRACT);
+        fs::write(dir.path().join("index_bg.wasm"), evidence).unwrap();
+        let prebuilt = Artifact::from_path(dir.path()).unwrap();
+        let state = MemoryState::new();
+        let app = || {
+            Stack::new("web")
+                .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+                .state(state.clone())
+                .program(|cx| {
+                    cx.add(Worker::new("Presenter").handler(presenter));
+                    async { Ok(()) }
+                })
+        };
+        let options = Options::stage("prod");
+        let deploy = async || {
+            let app = app();
+            crate::build::PREBUILT
+                .scope(prebuilt.clone(), app.deploy(&options))
+                .await
+        };
+        let certificates = || {
+            let account = account.lock().unwrap();
+            let all = account.plain["mtls_certificates"].iter();
+            let named = |c: &serde_json::Value| (c["id"].to_string(), c["name"].to_string());
+            all.map(named).collect::<Vec<_>>()
+        };
+        deploy().await.unwrap();
+        let first = certificates();
+        *NAMED_PEM.lock().unwrap() = "PEM-2";
+        let writes = account.lock().unwrap().writes.len();
+        let refused = deploy().await.unwrap_err().to_string();
+        assert!(
+            refused.contains("the binding NAMED presents the mTLS certificate origin, which the changed certificate replaces under the same name, and Cloudflare keeps names unique and deletes no certificate a Worker uses, so the old one cannot go first: give the certificate another name in the same deploy, and the new one is made first and the binding moves to it"),
+            "{refused}"
+        );
+        assert_eq!(account.lock().unwrap().writes.len(), writes);
+        assert_eq!(certificates(), first);
+        *NAME.lock().unwrap() = "origin-2";
+        let before = account.lock().unwrap().writes.len();
+        deploy().await.unwrap();
+        let now = certificates();
+        assert!(
+            now.len() == 1 && now[0].1 == "\"origin-2\"" && now[0].0 != first[0].0,
+            "{now:?}"
+        );
+        let writes = account.lock().unwrap().writes[before..].to_vec();
+        let at = |prefix: &str| writes.iter().position(|w| w.starts_with(prefix)).unwrap();
+        assert!(
+            at("POST mtls_certificates") < at("PUT workers/scripts/")
+                && at("PUT workers/scripts/") < at("DELETE mtls_certificates"),
+            "{writes:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_changed_certificate_moves_the_binding_in_the_same_deploy() {
+        use spelter::Bindings;
+        let (server, account) = simulator::account().await;
+        let dir = module();
+        let evidence = crate::build::evidence(&<CallerDeps as Bindings<Worker>>::CONTRACT);
+        fs::write(dir.path().join("index_bg.wasm"), evidence).unwrap();
+        let prebuilt = Artifact::from_path(dir.path()).unwrap();
+        let state = MemoryState::new();
+        let app = || {
+            Stack::new("web")
+                .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+                .state(state.clone())
+                .program(|cx| {
+                    cx.add(Worker::new("Caller").handler(caller));
+                    async { Ok(()) }
+                })
+        };
+        let options = Options::stage("prod");
+        let bound = || {
+            let account = account.lock().unwrap();
+            let script = account.scripts.values().next().unwrap();
+            let mut bindings = script.metadata["bindings"].as_array().unwrap().iter();
+            bindings.find(|b| b["name"] == "ORIGIN").unwrap().clone()
+        };
+        let certificates = || {
+            let account = account.lock().unwrap();
+            let all = account.plain["mtls_certificates"].iter();
+            all.map(|c| c["id"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        let plan = crate::build::PREBUILT
+            .scope(prebuilt.clone(), app().plan(&options))
+            .await;
+        let plan = plan.unwrap().to_string();
+        assert!(plan.contains("\n    + may present Origin\n"), "{plan}");
+        crate::build::PREBUILT
+            .scope(prebuilt.clone(), app().deploy(&options))
+            .await
+            .unwrap();
+        let first = certificates();
+        assert_eq!(
+            bound(),
+            serde_json::json!({"name": "ORIGIN", "type": "mtls_certificate", "certificate_id": first[0]})
+        );
+        *PEM.lock().unwrap() = "PEM-2";
+        let plan = crate::build::PREBUILT
+            .scope(prebuilt.clone(), app().plan(&options))
+            .await;
+        let plan = plan.unwrap();
+        assert_eq!(plan.change("Origin").unwrap().action, Action::Replace);
+        let before = account.lock().unwrap().writes.len();
+        crate::build::PREBUILT
+            .scope(prebuilt.clone(), app().deploy(&options))
+            .await
+            .unwrap();
+        let now = certificates();
+        assert!(now.len() == 1 && now[0] != first[0], "{now:?}");
+        assert_eq!(bound()["certificate_id"], serde_json::json!(now[0]));
+        let writes = account.lock().unwrap().writes[before..].to_vec();
+        let at = |prefix: &str| writes.iter().position(|w| w.starts_with(prefix)).unwrap();
+        assert!(
+            at("POST mtls_certificates") < at("PUT workers/scripts/")
+                && at("PUT workers/scripts/") < at("DELETE mtls_certificates"),
+            "{writes:?}"
+        );
     }
 }
 
@@ -383,19 +829,6 @@ mod consumers {
                 async { Ok(()) }
             })
     }
-
-    async fn prebuilt<T>(future: impl Future<Output = T>) -> T {
-        static MODULE: std::sync::OnceLock<(tempfile::TempDir, Artifact)> =
-            std::sync::OnceLock::new();
-        let (_, module) = MODULE.get_or_init(|| {
-            let dir = module();
-            let artifact = Artifact::from_path(dir.path()).unwrap();
-            (dir, artifact)
-        });
-        crate::build::PREBUILT.scope(module.clone(), future).await
-    }
-
-    use std::future::Future;
 
     #[tokio::test]
     async fn a_worker_is_uploaded_with_its_four_marks() {
@@ -3921,6 +4354,243 @@ mod durable_objects {
                     cx.add(chat.class_renamed_from("Old").class_renamed_from("Older"));
                 }),
                 "the Durable Object class Room is renamed from both Old and Older, and a class keeps the objects of one: keep one .class_renamed_from() after its .hosts()",
+            ),
+        ];
+        for (app, says) in refusals {
+            let refused = built(app.plan(&options)).await.unwrap_err().to_string();
+            assert!(refused.contains(says), "{refused}");
+        }
+    }
+}
+
+mod entrypoints {
+    use super::*;
+    use crate::worker::{Calls, Entrypoint, On, entrypoint};
+    use std::future::Future;
+    use std::sync::Mutex;
+
+    pub struct Accounts;
+
+    #[entrypoint]
+    impl Entrypoint for Accounts {
+        const NAME: &'static str = "Accounts";
+        type Given = ();
+
+        #[call]
+        async fn balance(_: &(), account: String) -> spelter::Result<u64> {
+            Ok(account.len() as u64)
+        }
+    }
+
+    pub struct Ledger;
+
+    #[entrypoint]
+    impl Entrypoint for Ledger {
+        const NAME: &'static str = "Ledger";
+        type Given = ();
+
+        #[call]
+        async fn total(_: &()) -> spelter::Result<u64> {
+            Ok(0)
+        }
+    }
+
+    pub struct Reserved;
+
+    #[entrypoint]
+    impl Entrypoint for Reserved {
+        const NAME: &'static str = "entrypoint";
+        type Given = ();
+
+        #[call]
+        async fn noop(_: &()) -> spelter::Result<()> {
+            Ok(())
+        }
+    }
+
+    spelter::declare! {
+        pub Api: Worker<()> = Worker::new("Api").answers::<Accounts>();
+        pub Bare: Worker<()> = Worker::new("Bare").handler(super::serve).answers::<Ledger>();
+    }
+
+    #[allow(dead_code)]
+    #[derive(spelter::Bindings)]
+    pub struct FrontDeps {
+        accounts: Calls<Accounts, On<Api>>,
+    }
+
+    #[allow(dead_code)]
+    #[derive(spelter::Bindings)]
+    pub struct LostDeps {
+        accounts: Calls<Accounts, On<Bare>>,
+    }
+
+    async fn front(_: &FrontDeps, _: Request) -> spelter::Result<Response> {
+        Ok(Response::ok(""))
+    }
+
+    async fn lost(_: &LostDeps, _: Request) -> spelter::Result<Response> {
+        Ok(Response::ok(""))
+    }
+
+    fn app(
+        server: &wiremock::MockServer,
+        state: &MemoryState,
+        program: impl Fn(Scope) + Send + Sync + 'static,
+    ) -> spelter::App {
+        let program = std::sync::Arc::new(program);
+        Stack::new("web")
+            .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+            .state(state.clone())
+            .program(move |cx| {
+                program(cx);
+                async { Ok(()) }
+            })
+    }
+
+    async fn built<T>(future: impl Future<Output = T>) -> T {
+        static MODULE: std::sync::OnceLock<(tempfile::TempDir, Artifact)> =
+            std::sync::OnceLock::new();
+        let (_, module) = MODULE.get_or_init(|| {
+            use spelter::Bindings;
+            let dir = module();
+            let mut wasm = b"\0asm\x01\0\0\0".to_vec();
+            for contract in [
+                &<FrontDeps as Bindings<Worker>>::CONTRACT,
+                &<LostDeps as Bindings<Worker>>::CONTRACT,
+            ] {
+                wasm.extend_from_slice(&crate::build::evidence(contract)[8..]);
+            }
+            fs::write(dir.path().join("index_bg.wasm"), wasm).unwrap();
+            let artifact = Artifact::from_path(dir.path()).unwrap();
+            (dir, artifact)
+        });
+        crate::build::PREBUILT.scope(module.clone(), future).await
+    }
+
+    fn script(account: &Mutex<simulator::Account>, prefix: &str) -> String {
+        let account = account.lock().unwrap();
+        let mut names = account.scripts.keys();
+        names.find(|name| name.starts_with(prefix)).unwrap().clone()
+    }
+
+    fn metadata(account: &Mutex<simulator::Account>, script: &str) -> serde_json::Value {
+        account.lock().unwrap().scripts[script].metadata.clone()
+    }
+
+    fn build(metadata: &serde_json::Value) -> Option<serde_json::Value> {
+        let mut bindings = metadata["bindings"].as_array().unwrap().iter();
+        let build = bindings.find(|binding| binding["name"] == "SPELTER_BUILD");
+        build.map(|binding| binding["text"].clone())
+    }
+
+    #[tokio::test]
+    async fn a_worker_that_only_answers_calls_exports_its_entrypoints_with_its_build() {
+        let (server, account) = simulator::account().await;
+        let state = MemoryState::new();
+        let options = Options::stage("prod");
+        let program = move |ledger: bool| {
+            app(&server, &state, move |cx| {
+                let api = Worker::new("Api").answers::<Accounts>();
+                cx.add(if ledger { api.answers::<Ledger>() } else { api });
+                cx.add(Worker::new("Plain").handler(super::serve));
+            })
+        };
+        built(program(false).deploy(&options)).await.unwrap();
+        let api = script(&account, "web-api-prod-");
+        let uploaded = metadata(&account, &api);
+        assert_eq!(uploaded["main_module"], "spelter.mjs");
+        assert!(uploaded.get("exports").is_none(), "{uploaded}");
+        let modules = account.lock().unwrap().scripts[&api].modules.clone();
+        assert!(modules.contains(&"spelter.mjs".to_owned()), "{modules:?}");
+        assert!(
+            build(&uploaded).is_some_and(|build| build.as_str().is_some_and(|b| b.len() == 64))
+        );
+        let plain = metadata(&account, &script(&account, "web-plain-prod-"));
+        assert_eq!(
+            (plain["main_module"].clone(), build(&plain)),
+            ("index.js".into(), None)
+        );
+        assert!(
+            built(program(false).plan(&options))
+                .await
+                .unwrap()
+                .is_noop()
+        );
+
+        let before = account.lock().unwrap().writes.len();
+        built(program(true).deploy(&options)).await.unwrap();
+        let writes = account.lock().unwrap().writes[before..].to_vec();
+        assert!(
+            writes.contains(&format!("PUT workers/scripts/{api}")),
+            "{writes:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_binding_reaches_one_entrypoint_of_the_worker_that_answers_it() {
+        let (server, account) = simulator::account().await;
+        let state = MemoryState::new();
+        let options = Options::stage("prod");
+        let program = || {
+            app(&server, &state, |cx| {
+                cx.add(Worker::new("Front").handler(front));
+            })
+        };
+        let plan = built(program().plan(&options)).await.unwrap().to_string();
+        assert!(
+            plan.contains("\n    + may call the entrypoint Accounts of Api\n"),
+            "{plan}"
+        );
+        built(program().deploy(&options)).await.unwrap();
+        let api = script(&account, "web-api-prod-");
+        let front = metadata(&account, &script(&account, "web-front-prod-"));
+        let mut bindings = front["bindings"].as_array().unwrap().iter();
+        let bound = bindings.find(|binding| binding["name"] == "API_ACCOUNTS");
+        assert_eq!(
+            bound.unwrap(),
+            &serde_json::json!({"name": "API_ACCOUNTS", "type": "service", "service": api, "entrypoint": "Accounts"})
+        );
+        assert_eq!(front["main_module"], "index.js");
+        assert!(build(&front).is_some());
+        assert_eq!(build(&front), build(&metadata(&account, &api)));
+        assert!(built(program().plan(&options)).await.unwrap().is_noop());
+    }
+
+    #[tokio::test]
+    async fn a_binding_to_an_entrypoint_its_worker_does_not_answer_is_refused() {
+        let (server, _account) = simulator::account().await;
+        let options = Options::stage("prod");
+        let lost = app(&server, &MemoryState::new(), |cx| {
+            cx.add(Worker::new("Lost").handler(lost));
+        });
+        let refused = built(lost.plan(&options)).await.unwrap_err().to_string();
+        assert!(
+            refused.contains("the binding BARE_ACCOUNTS reaches the Worker entrypoint Accounts of the Worker Bare, which does not answer it; answer it there with .answers(), or bind the Worker that does"),
+            "{refused}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_entrypoint_needs_a_name_of_its_own_in_its_worker() {
+        let (server, _account) = simulator::account().await;
+        let options = Options::stage("prod");
+        let refusals = [
+            (
+                app(&server, &MemoryState::new(), |cx| {
+                    cx.add(
+                        Worker::new("Api")
+                            .answers::<Accounts>()
+                            .answers::<Accounts>(),
+                    );
+                }),
+                "the Worker answers two entrypoints named Accounts",
+            ),
+            (
+                app(&server, &MemoryState::new(), |cx| {
+                    cx.add(Worker::new("Api").answers::<Reserved>());
+                }),
+                "the Worker entrypoint entrypoint needs another name, since JavaScript or the Worker's module already uses entrypoint",
             ),
         ];
         for (app, says) in refusals {

@@ -29,8 +29,15 @@ pub enum Binding {
     Queue {
         queue_name: String,
     },
+    MtlsCertificate {
+        certificate_id: String,
+        #[serde(default, skip_serializing)]
+        certificate_name: Option<String>,
+    },
     Service {
         service: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        entrypoint: Option<String>,
     },
     SecretsStoreSecret {
         store_id: String,

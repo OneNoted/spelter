@@ -167,6 +167,14 @@ async fn serve(app: &App, dev: Dev) -> Result<()> {
         DevTarget::Command { .. } => None,
     };
     let configs = prepare(app, &dev.stage, first.as_deref()).await?;
+    if !matches!(dev.target, DevTarget::Prepare { .. }) {
+        for config in &configs {
+            let config = serde_json::from_slice(&std::fs::read(config)?)?;
+            unpresented(&config)
+                .iter()
+                .for_each(|line| eprintln!("{line}"));
+        }
+    }
     let (program, args) = match dev.target {
         DevTarget::Prepare { .. } => {
             println!("{}", serde_json::to_string(&configs)?);
@@ -186,6 +194,21 @@ async fn serve(app: &App, dev: Dev) -> Result<()> {
     };
     stop(&mut server).await?;
     result
+}
+
+fn unpresented(config: &serde_json::Value) -> Vec<String> {
+    let worker = config["vars"]["SPELTER_FUNCTION"]
+        .as_str()
+        .unwrap_or_default();
+    let bindings = config["mtls_certificates"].as_array().into_iter().flatten();
+    bindings
+        .map(|binding| {
+            let name = binding["binding"].as_str().unwrap_or_default();
+            format!(
+                "local Wrangler cannot present the client certificate of the mTLS binding {name} of the Worker {worker}, so a request through it fails here and works once deployed"
+            )
+        })
+        .collect()
 }
 
 async fn run_command(
@@ -298,6 +321,24 @@ async fn stop(server: &mut Child) -> Result<()> {
     }
     server.kill().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod unpresented_tests {
+    #[test]
+    fn local_development_says_which_mtls_binding_it_cannot_present() {
+        let config = serde_json::json!({
+            "vars": {"SPELTER_FUNCTION": "Api"},
+            "mtls_certificates": [{"binding": "ORIGIN", "certificate_id": "abc"}],
+        });
+        assert_eq!(
+            super::unpresented(&config),
+            [
+                "local Wrangler cannot present the client certificate of the mTLS binding ORIGIN of the Worker Api, so a request through it fails here and works once deployed"
+            ]
+        );
+        assert!(super::unpresented(&serde_json::json!({"vars": {}})).is_empty());
+    }
 }
 
 #[cfg(test)]

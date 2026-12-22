@@ -275,6 +275,10 @@ managed_provider!(crate::worker::Domain; None::<&str>);
 macro_rules! lookup_provider {
     ($resource:ty, $find:path) => {
         impl Provider<$resource> for Cloudflare {
+            fn describe(&self, r: &spelter::Inspection<'_>) -> spelter::Description {
+                manages(r)
+            }
+
             async fn plan(&self, request: Planning<'_, $resource>) -> Result<Forecast<$resource>> {
                 local_plan(request).await
             }
@@ -410,7 +414,8 @@ macro_rules! plain_provider {
                 account: &str,
                 forecast: Forecast<Self>,
             ) -> Forecast<Self> {
-                crate::remote::plain::forecast::<Self>(request, name, account, forecast)
+                let forecast = crate::remote::plain::forecast::<Self>(request, name, account, forecast);
+                forecast.know(|attrs| &attrs.name, &name.to_owned())
             }
         }
 
@@ -537,12 +542,23 @@ lookup_provider!(Secret, crate::remote::find_secret);
 
 impl<B: Bindings<Worker>> Provider<Worker<B>> for Cloudflare {
     fn describe(&self, r: &spelter::Inspection<'_>) -> spelter::Description {
-        crate::remote::worker_description(
+        let mut description = crate::remote::worker_description(
             r,
-            &["public", "crons", "events"],
+            &crate::remote::disclosed!(crate::worker::WorkerProps {
+                public, crons, events, classes, workflows, entrypoints;
+                module, compatibility_date, compatibility_flags, logs, cpu_ms, subrequests,
+                renamed_classes, assets, asset_handling, placement
+            }),
             "module",
             Some("assets"),
-        )
+        );
+        if let Some(serde_json::Value::Object(access)) = &mut description.access {
+            let none = |value: &serde_json::Value| value.as_array().is_some_and(Vec::is_empty);
+            access.retain(|field, value| {
+                !(["classes", "workflows"].contains(&field.as_str()) && none(value))
+            });
+        }
+        description
     }
 
     fn observation(&self) -> spelter::Observation {
@@ -592,6 +608,11 @@ impl<B: Bindings<Worker>> Provider<Worker<B>> for Cloudflare {
                 .know(|w| &w.fixtures, &None)
                 .unknown(|w| &w.digest)
                 .unknown(|w| &w.version);
+            if let Some(prior) = request.prior
+                && let Some(refusal) = crate::mtls::replaced_in_use(request.given(), prior.given)
+            {
+                return Err(Error::invalid(refusal));
+            }
             if let Some(props) = request.props {
                 let prior = request.prior.map(|prior| prior.props);
                 if let Some(occupied) = crate::durable::occupied(props, prior) {

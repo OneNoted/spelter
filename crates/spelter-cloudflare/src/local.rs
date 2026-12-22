@@ -497,9 +497,17 @@ impl LocalWorker {
         if let Some(queues) = queue_handlers(&deliveries) {
             vars.insert(QUEUES_VAR.to_owned(), queues);
         }
-        let bound =
-            (bindings.values()).any(|b| matches!(b, Binding::DurableObjectNamespace { .. }));
-        if bound || !props.classes.is_empty() {
+        let bound = (bindings.values()).any(|b| {
+            matches!(
+                b,
+                Binding::DurableObjectNamespace { .. }
+                    | Binding::Service {
+                        entrypoint: Some(_),
+                        ..
+                    }
+            )
+        });
+        if bound || !props.classes.is_empty() || !props.entrypoints.is_empty() {
             vars.insert(BUILD_VAR.to_owned(), props.module.digest.clone());
         }
         let (mut kv, mut d1, mut r2, mut producers, mut services, mut objects) =
@@ -525,8 +533,15 @@ impl LocalWorker {
                 Binding::Queue { queue_name } => {
                     producers.push(json!({"binding": name, "queue": queue_name}));
                 }
-                Binding::Service { service } => {
-                    services.push(json!({"binding": name, "service": service}));
+                Binding::Service {
+                    service,
+                    entrypoint,
+                } => {
+                    let mut binding = json!({"binding": name, "service": service});
+                    if let Some(entrypoint) = entrypoint {
+                        binding["entrypoint"] = json!(entrypoint);
+                    }
+                    services.push(binding);
                 }
                 Binding::DurableObjectNamespace {
                     class_name,
@@ -559,6 +574,11 @@ impl LocalWorker {
                     &mut optional,
                     "ratelimits",
                     json!({"name": name, "namespace_id": namespace_id, "simple": simple}),
+                ),
+                Binding::MtlsCertificate { certificate_id, .. } => listed(
+                    &mut optional,
+                    "mtls_certificates",
+                    json!({"binding": name, "certificate_id": certificate_id}),
                 ),
                 Binding::AnalyticsEngine { dataset } => listed(
                     &mut optional,
@@ -655,6 +675,9 @@ impl LocalWorker {
             "queues": {"producers": producers, "consumers": consumers},
             "services": services,
         });
+        if !props.compatibility_flags.is_empty() {
+            document["compatibility_flags"] = json!(props.compatibility_flags);
+        }
         if !objects.is_empty() {
             document["durable_objects"] = json!({"bindings": objects});
         }
@@ -983,6 +1006,97 @@ mod tests {
         }
     }
 
+    mod calls {
+        use crate::worker::{Calls, Entrypoint, On, Request, Response, Worker, entrypoint};
+
+        pub struct Accounts;
+
+        #[entrypoint]
+        impl Entrypoint for Accounts {
+            const NAME: &'static str = "Accounts";
+            type Given = ();
+
+            #[call]
+            async fn balance(_: &(), account: String) -> spelter::Result<u64> {
+                Ok(account.len() as u64)
+            }
+        }
+
+        #[allow(dead_code)]
+        #[derive(spelter::Bindings)]
+        pub struct FrontDeps {
+            accounts: Calls<Accounts, On<Api>>,
+        }
+
+        pub async fn front(_: &FrontDeps, _: Request) -> spelter::Result<Response> {
+            Ok(Response::ok(""))
+        }
+
+        spelter::declare! {
+            pub Api: Worker<()> = Worker::new("Api").answers::<Accounts>();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_local_worker_exports_the_entrypoints_it_answers_and_binds_another_workers() {
+        use spelter::Bindings;
+        let dir = tempfile::tempdir().unwrap();
+        let module = dir.path().join("module");
+        std::fs::create_dir(&module).unwrap();
+        std::fs::write(module.join("index.js"), "export default {}").unwrap();
+        let mut wasm = b"\0asm\x01\0\0\0".to_vec();
+        let contract = &<calls::FrontDeps as Bindings<Worker>>::CONTRACT;
+        wasm.extend_from_slice(&crate::build::evidence(contract)[8..]);
+        std::fs::write(module.join("index_bg.wasm"), wasm).unwrap();
+        let imported = std::path::absolute(module.join("index.js")).unwrap();
+        let module = Artifact::from_path(&module).unwrap();
+        let digest = module.digest.clone();
+        let store = LocalState::new(dir.path().join("state"));
+        let app = Stack::new("bank").program(move |cx| async move {
+            let front = Worker::new("Front").handler(calls::front);
+            cx.add(front.compatibility_flags(["nodejs_compat"]));
+            Ok(())
+        });
+        let deployment = super::ROOT
+            .scope(
+                dir.path().to_path_buf(),
+                crate::build::PREBUILT.scope(
+                    module,
+                    app.deploy_dev("dev", crate::Cloudflare::local(), &store),
+                ),
+            )
+            .await
+            .unwrap();
+        let workers = deployment.resources_of::<Worker<()>>().unwrap();
+        let config = |id: &str| -> serde_json::Value {
+            let path = workers[id].config.clone().unwrap();
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+        };
+        let front = config("Front");
+        assert_eq!(
+            front["services"],
+            serde_json::json!([{"binding": "API_ACCOUNTS", "service": workers["Api"].name, "entrypoint": "Accounts"}])
+        );
+        assert_eq!(front["vars"]["SPELTER_BUILD"], serde_json::json!(digest));
+        assert_eq!(
+            front["compatibility_flags"],
+            serde_json::json!(["nodejs_compat"])
+        );
+        let api = config("Api");
+        assert!(api.get("compatibility_flags").is_none(), "{api}");
+        assert_eq!(api["vars"]["SPELTER_BUILD"], serde_json::json!(digest));
+        assert!(api.get("exports").is_none(), "{api}");
+        let main = std::fs::read_to_string(api["main"].as_str().unwrap()).unwrap();
+        let imported =
+            serde_json::to_string(&imported.to_string_lossy().replace('\\', "/")).unwrap();
+        assert_eq!(
+            main,
+            format!(
+                "export * from {imported};\nexport {{ default }} from {imported};\nimport {{ entrypoint }} from {imported};\nexport const Accounts = entrypoint(\"Accounts\");\n"
+            )
+        );
+    }
+
     mod flows {
         use crate::worker::{Request, Response, Worker};
         use crate::workflows::{Event, On, Step, Workflow, Workflows};
@@ -1208,8 +1322,11 @@ mod tests {
             classes: Vec::new(),
             renamed_classes: Default::default(),
             workflows: Vec::new(),
+            compatibility_flags: Vec::new(),
+            entrypoints: Vec::new(),
             assets: None,
             asset_handling: None,
+            placement: None,
         };
         let binding = |name: &str, binding| {
             Allow::Binding(Allowed {

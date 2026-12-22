@@ -36,6 +36,10 @@ export async function spelter_workflow_run(name, env, event, step, NonRetryable)
   if (event.payload === "panic") return hang();
   return name + " ran " + event.payload + " in " + env.SPELTER_FUNCTION + " with " + step + " and " + NonRetryable.name;
 }
+export async function spelter_worker_call(entrypoint, env, name, args, build) {
+  if (name === "hang") return hang();
+  return entrypoint + " " + name + " " + args + " in " + env.SPELTER_FUNCTION + " from " + build;
+}
 export async function spelter_durable_start() {
   calls.starts++;
   if (globalThis.startFails) throw new Error("the start failed");
@@ -124,4 +128,18 @@ test("a workflow's run reaches the code with its name, its Worker's env, the eve
     message: "the run of the workflow Checkout stopped because the Worker's code panicked; the instance fails and is not tried again, and the Worker's code starts again with its next event",
   });
   assert.equal(await flow.run({ payload: "o-2" }, "step"), "Checkout ran o-2 in Shop with step and NonRetryableError");
+});
+
+test("an entrypoint answers only its calls, with its name, its Worker's env and the caller's build", async () => {
+  const { entrypoint } = await import(pathToFileURL(join(dir, "entry.mjs")));
+  const { WorkerEntrypoint } = await import(pathToFileURL(join(dir, "workers.mjs")));
+  const Accounts = entrypoint("Accounts");
+  const accounts = new Accounts({}, { SPELTER_FUNCTION: "Api" });
+  assert.ok(accounts instanceof WorkerEntrypoint);
+  assert.deepEqual(Object.getOwnPropertyNames(Accounts.prototype).sort(), ["constructor", "spelterCall"]);
+  assert.equal(await accounts.spelterCall("balance", '["ada"]', "b1"), 'Accounts balance ["ada"] in Api from b1');
+  await assert.rejects(accounts.spelterCall("hang", "[]", null), {
+    message: "the call hang of the Worker entrypoint Accounts stopped because the Worker's code panicked; it starts again with its next event",
+  });
+  assert.equal(await accounts.spelterCall("balance", "[]", null), "Accounts balance [] in Api from null");
 });
