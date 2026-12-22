@@ -3,6 +3,7 @@ use spelter::prelude::*;
 use spelter_cloudflare::browser::{self, Page, Screenshot};
 use spelter_cloudflare::durable::{self, Objects, On, State};
 use spelter_cloudflare::images::{self, Draw, Format, Image, Output, Resize, Turn};
+use spelter_cloudflare::loader::{self, Code};
 use spelter_cloudflare::worker::{Method, Request, Response, Service, StatusCode, Worker};
 use spelter_cloudflare::{d1, kv, queues, r2, tail};
 
@@ -122,6 +123,7 @@ pub struct CallsDeps {
     pub echo: Service<Echo>,
     pub faults: Objects<Fault, On<Echo>>,
     pub images: images::Edit,
+    pub loader: loader::Load,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -733,6 +735,53 @@ async fn draw(deps: &CallsDeps) -> Result<String> {
     ))
 }
 
+async fn load(deps: &CallsDeps) -> Result<String> {
+    let echo = "import { path } from 'path.js'; export default { fetch(r, env) { return new Response(path(r) + JSON.stringify(env)); } }";
+    let path_of = "export const path = (r) => new URL(r.url).pathname;";
+    let mut said = Vec::new();
+    let asked = std::cell::Cell::new(0);
+    for path in ["/a", "/b"] {
+        let code = async || {
+            asked.set(asked.get() + 1);
+            (Code::new(echo).module("path.js", path_of)).give("KEY", deps.names.0.len())
+        };
+        let answer = deps.loader.get("echo", code, Request::get(path)).await?;
+        said.push(answer.text_body().await?);
+    }
+    said.push(format!("asked {}", asked.get()));
+    let (asked, never) = (std::cell::Cell::new(false), std::future::pending());
+    let hangs = async || {
+        asked.set(true);
+        never.await
+    };
+    let mut left = Box::pin(deps.loader.get("left", hangs, Request::get("/")));
+    let halfway = std::future::poll_fn(|cx| match left.as_mut().poll(cx) {
+        _ if asked.get() => std::task::Poll::Ready(()),
+        _ => std::task::Poll::Pending,
+    });
+    halfway.await;
+    drop(left);
+    let after = async || Ok(Code::new(echo).module("path.js", path_of));
+    let after = deps.loader.get("left", after, Request::get("/")).await;
+    let failed = async || Err(spelter::Error::msg("no such plugin"));
+    for refused in [
+        deps.loader.get("none", failed, Request::get("/")).await,
+        after,
+        deps.loader
+            .load(
+                Code::new("export default { fetch() { return fetch('https://example.com/'); } }"),
+                Request::get("/"),
+            )
+            .await,
+        deps.loader
+            .load(Code::new("export default {{{"), Request::get("/"))
+            .await,
+    ] {
+        said.push(refused.unwrap_err().to_string());
+    }
+    Ok(said.join("\n"))
+}
+
 async fn watch(deps: &WatchDeps, events: tail::Events) -> Result<()> {
     for run in events {
         match &run.cause {
@@ -817,6 +866,7 @@ async fn calls(deps: &CallsDeps, request: Request) -> Result<Response> {
             let heard = deps.heard.get(&path["/heard/".len()..]).await?;
             return Ok(Response::ok(heard.unwrap_or_default()));
         }
+        "/loader" => return Ok(Response::ok(load(deps).await?)),
         "/panic/handler" => panic!("the handler of Calls panics on purpose"),
         _ => {}
     }

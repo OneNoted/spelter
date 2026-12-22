@@ -593,6 +593,9 @@ impl LocalWorker {
                 Binding::Images {} => {
                     optional.insert("images".into(), json!({"binding": name}));
                 }
+                Binding::WorkerLoader {} => {
+                    listed(&mut optional, "worker_loaders", json!({"binding": name}))
+                }
                 Binding::VersionMetadata {} => {
                     optional.insert("version_metadata".into(), json!({"binding": name}));
                 }

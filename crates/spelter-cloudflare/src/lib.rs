@@ -68,6 +68,7 @@ pub mod durable;
 pub mod hyperdrive;
 pub mod images;
 pub mod kv;
+pub mod loader;
 pub mod mtls;
 pub mod queues;
 pub mod r2;

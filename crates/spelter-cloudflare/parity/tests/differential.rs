@@ -3,7 +3,7 @@ use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
 use spelter_cloudflare::worker::{Response, Service};
-use spelter_cloudflare::{browser, d1, durable, images, kv, queues, r2};
+use spelter_cloudflare::{browser, d1, durable, images, kv, loader, queues, r2};
 use worker_parity::{Answer, Call, CallsDeps, Delivery, Letters, echo};
 
 fn memory() -> CallsDeps {
@@ -18,6 +18,7 @@ fn memory() -> CallsDeps {
         letters: queues::Send::memory(),
         echo: Service::answering(|request| echo(&(), request)),
         faults: durable::Objects::answering(|_, _| async { Ok(Response::ok("")) }),
+        loader: loader::Load::answering(|_, _| async { Ok(Response::ok("")) }),
         images: images::Edit::answering(|_| unreachable!(), |_, _| unreachable!()),
     }
 }
@@ -216,6 +217,28 @@ fn an_alarm_says_when_it_was_due() {
     let now = std::time::SystemTime::now();
     let now = now.duration_since(std::time::UNIX_EPOCH).unwrap();
     assert!((now.as_secs_f64() - due / 1000.0).abs() < 60.0, "{due}");
+}
+
+#[test]
+#[ignore = "scripts/check edge runs it inside local Wrangler"]
+fn loaded_code_is_kept_by_its_id_and_reaches_no_network() {
+    let said = String::from_utf8(answer("/loader", Duration::from_secs(30)).1).unwrap();
+    let lines: Vec<&str> = said.lines().collect();
+    assert_eq!(
+        lines[..5],
+        [
+            r#"/a{"KEY":10}"#,
+            r#"/b{"KEY":10}"#,
+            "asked 1",
+            "no such plugin",
+            "the request that was loading this code ended before the code was there"
+        ]
+    );
+    assert!(
+        lines[5].contains("not permitted to access the internet"),
+        "{said}"
+    );
+    assert!(said.contains("SyntaxError"), "{said}");
 }
 
 #[tokio::test(flavor = "current_thread")]

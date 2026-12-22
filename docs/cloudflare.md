@@ -169,6 +169,7 @@ it does counts against the account:
 | `ai::Run` | `AI` | [runs models](workers-ai.md) |
 | `browser::Run` | `BROWSER` | [renders web pages](#browser) |
 | `images::Edit` | `IMAGES` | [transforms images](#images) it is handed |
+| `loader::Load` | `LOADER` | [runs code](#code-at-run-time) received at run time |
 
 A service binding names the script of the Worker its type settles on, which
 the permission report shows as `<Api.name>`. That Worker must have an HTTP
@@ -470,6 +471,28 @@ example.
 - It reaches no image kept in Cloudflare Images.
 - Local Wrangler uses a library of its own, so the bytes differ from
   Cloudflare's. `Edit::answering` answers in a native test.
+
+## Code at run time
+
+A `loader::Load` field runs JavaScript the program receives, in [an isolate
+of its own](https://developers.cloudflare.com/dynamic-workers/): a request
+in and a response out. `load` runs `Code` for one request. `get` keeps it
+under an ID and asks for it only when Cloudflare does not have it. The
+[`loader` module](../crates/spelter-cloudflare/src/loader.rs) has an
+example.
+
+- The code reaches no network and is given nothing. `allow_network` opens
+  the network and `give` hands it one value as `env.NAME`. Cloudflare's own
+  default lets loaded code reach whatever the Worker reaches.
+- An ID always means the same code. Put a version or a digest in it.
+- Code that does not start, or throws, is an error with its message. When
+  bringing the code of an ID fails, a request right after it can get the same
+  error once more; local Wrangler keeps it until it restarts.
+- `module` adds a JavaScript module by a name such as `lib.js`.
+- `cpu_ms` and `subrequests` limit each request on Cloudflare. Local
+  Wrangler does not enforce them.
+- `Load::answering` answers in a native test, given the code and the
+  request.
 
 ## Databases through Hyperdrive
 
