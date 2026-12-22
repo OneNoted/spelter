@@ -161,6 +161,8 @@ struct Service {
     holds_secrets: bool,
     /// A second create is refused with 400, code 1003.
     one_per_account: bool,
+    /// Read back as `null` when written empty.
+    emptied: &'static [&'static str],
 }
 
 const SERVICES: &[Service] = &[
@@ -181,6 +183,7 @@ const SERVICES: &[Service] = &[
         defaults: &[],
         holds_secrets: true,
         one_per_account: true,
+        emptied: &[],
     },
     Service {
         path: "secrets_store/stores/{store_id}/secrets",
@@ -199,6 +202,7 @@ const SERVICES: &[Service] = &[
         defaults: &[],
         holds_secrets: false,
         one_per_account: false,
+        emptied: &["comment"],
     },
     Service {
         path: "challenges/widgets",
@@ -217,6 +221,7 @@ const SERVICES: &[Service] = &[
         defaults: &[("region", "world"), ("clearance_level", "no_clearance")],
         holds_secrets: false,
         one_per_account: false,
+        emptied: &[],
     },
     Service {
         path: "mtls_certificates",
@@ -235,6 +240,7 @@ const SERVICES: &[Service] = &[
         defaults: &[],
         holds_secrets: false,
         one_per_account: false,
+        emptied: &[],
     },
 ];
 
@@ -523,6 +529,11 @@ impl Account {
                 if let Some(field) = service.ready {
                     item[field] = json!("pending");
                 }
+                for field in service.emptied {
+                    if item[*field] == "" {
+                        item[*field] = Value::Null;
+                    }
+                }
                 for (field, value) in service.defaults {
                     if item.get(*field).is_none_or(Value::is_null) {
                         item[*field] = json!(value);
@@ -576,7 +587,10 @@ impl Account {
             ("PATCH", _, Some(at)) if service.patch => {
                 let item = &mut items[at];
                 for (field, value) in body.as_object().into_iter().flatten() {
-                    item[field] = value.clone();
+                    item[field] = match service.emptied.contains(&field.as_str()) && value == "" {
+                        true => Value::Null,
+                        false => value.clone(),
+                    };
                 }
                 if let Some(field) = service.ready {
                     item[field] = json!("pending");

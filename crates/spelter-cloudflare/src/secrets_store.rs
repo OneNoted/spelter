@@ -133,6 +133,7 @@ pub struct ManagedSecret {
     pub name: Option<String>,
     /// `[Workers]` if omitted.
     pub scopes: Option<Vec<SecretScope>>,
+    /// Cleared if omitted.
     pub comment: Option<String>,
 }
 
@@ -148,7 +149,10 @@ impl crate::remote::plain::Plain for ManagedSecret {
     const WRITE_ONLY: &'static [&'static str] = &["value"];
 
     fn absent() -> serde_json::Map<String, serde_json::Value> {
-        serde_json::Map::from_iter([("scopes".to_owned(), serde_json::json!(["workers"]))])
+        serde_json::Map::from_iter([
+            ("scopes".to_owned(), serde_json::json!(["workers"])),
+            ("comment".to_owned(), "".into()),
+        ])
     }
 
     fn secret_body(secrets: &ManagedSecretSecrets) -> serde_json::Map<String, serde_json::Value> {

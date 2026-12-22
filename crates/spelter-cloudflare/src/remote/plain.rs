@@ -157,6 +157,10 @@ fn read<T: DeserializeOwned>(mut record: Value, account: &str) -> Result<T> {
 }
 
 fn alike(found: &Value, declared: &Value) -> bool {
+    let empty = |value: &Value| value.is_null() || value == "";
+    if empty(found) && empty(declared) {
+        return true;
+    }
     match (found.as_str(), declared.as_str()) {
         (Some(found), Some(declared)) => {
             found.replace("\r\n", "\n").trim() == declared.replace("\r\n", "\n").trim()

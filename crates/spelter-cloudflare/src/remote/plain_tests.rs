@@ -1257,3 +1257,51 @@ async fn a_managed_secret_taken_over_without_a_record_is_given_the_declared_valu
         "{made:?}"
     );
 }
+
+#[tokio::test]
+async fn a_comment_left_out_is_cleared_and_an_empty_one_is_no_drift() {
+    use crate::secrets_store::ManagedSecret;
+    use spelter::testing::Canary;
+    let (server, account) = simulator::account().await;
+    let state = MemoryState::new();
+    let app = |comment: Option<&'static str>| {
+        Stack::new("web")
+            .state_key(spelter::Secret::new([7; 32]))
+            .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+            .state(state.clone())
+            .program(move |cx| async move {
+                let secret = ManagedSecret::new("Key", STORE, Canary);
+                cx.add(match comment {
+                    Some(comment) => secret.comment(comment),
+                    None => secret,
+                });
+                Ok(())
+            })
+    };
+    let options = Options::stage("prod");
+    app(None).deploy(&options).await.unwrap();
+    assert_eq!(
+        objects::<ManagedSecret>(&account)[0]["comment"],
+        Value::Null
+    );
+    let plan = app(None).plan(&options).await.unwrap();
+    assert_eq!(
+        plan.change("Key").unwrap().action,
+        Action::Noop,
+        "{}",
+        plan.render(false)
+    );
+
+    app(Some("first")).deploy(&options).await.unwrap();
+    assert_eq!(objects::<ManagedSecret>(&account)[0]["comment"], "first");
+    let writes = account.lock().unwrap().writes.len();
+    app(None).deploy(&options).await.unwrap();
+    assert_eq!(
+        objects::<ManagedSecret>(&account)[0]["comment"],
+        Value::Null
+    );
+    let sent = account.lock().unwrap().writes[writes..].to_vec();
+    assert!(sent.len() == 1 && sent[0].starts_with("PATCH "), "{sent:?}");
+    let plan = app(None).plan(&options).await.unwrap();
+    assert_eq!(plan.change("Key").unwrap().action, Action::Noop);
+}
