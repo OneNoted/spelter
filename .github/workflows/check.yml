@@ -3,43 +3,73 @@ name: Check Spelter
 on:
   pull_request:
   push:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: read
+  checks: read
 
 concurrency:
-  group: check-${{ github.workflow }}-${{ github.ref }}
+  group: check-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
 env:
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_PROFILE_TEST_DEBUG: "0"
-  CARGO_BUILD_JOBS: "2"
   CARGO_INCREMENTAL: "0"
   AWS_EC2_METADATA_DISABLED: "true"
 
 jobs:
+  select:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      suites: ${{ steps.select.outputs.suites }}
+      as-committed: ${{ steps.select.outputs.as-committed }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Select the suites that the changes since the last passing commit can affect
+        id: select
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUSTUP_TOOLCHAIN: stable
+        run: |
+          base=
+          if [ "$GITHUB_EVENT_NAME" != workflow_dispatch ]; then base=$(scripts/ci-base); fi
+          if [ -n "$base" ]; then
+            suites=$(scripts/check --changed-since "$base")
+          else
+            suites='["core", "postgres", "aws", "edge", "proof", "kubernetes"]'
+          fi
+          echo "Since ${base:-the beginning}: $suites"
+          echo "suites=$suites" >> "$GITHUB_OUTPUT"
+          if [ "$GITHUB_EVENT_NAME" != pull_request ] || git diff --quiet HEAD^2 HEAD; then
+            echo "as-committed=true" >> "$GITHUB_OUTPUT"
+          fi
   check:
+    needs: select
+    if: needs.select.outputs.suites != '[]'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        suite: [core, postgres, aws, edge, proof, kubernetes]
+        suite: ${{ fromJSON(needs.select.outputs.suites) }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
-      # The core suite filled the runner's disk. These preinstalled kits are not used here:
-      # https://github.com/actions/runner-images/blob/main/images/ubuntu/Ubuntu2404-Readme.md
-      - name: Free disk space
-        run: |
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
-          df -h /
       - name: Set up Rust
         run: |
           rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.suite }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install the pinned Lean checker
         if: matrix.suite == 'proof' || matrix.suite == 'kubernetes' || matrix.suite == 'aws'
         run: scripts/ci-lean
@@ -79,7 +109,10 @@ jobs:
           echo "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a  zig.tar.xz" | sha256sum --check
           tar -xJf zig.tar.xz -C "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/zig-x86_64-linux-0.17.1" >> "$GITHUB_PATH"
-          cargo install --locked cargo-zigbuild --version 0.24.0
+          curl -fsSL --retry 3 https://github.com/rust-cross/cargo-zigbuild/releases/download/v0.24.0/cargo-zigbuild-x86_64-unknown-linux-gnu.tar.xz -o zigbuild.tar.xz
+          echo "3ca25ee4348f9abd0932ed4debe826d246e20fb616d0201de5bd05e7f965e9d9  zigbuild.tar.xz" | sha256sum --check
+          tar -xJf zigbuild.tar.xz -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/cargo-zigbuild-x86_64-unknown-linux-gnu" >> "$GITHUB_PATH"
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: matrix.suite == 'edge'
         with:
@@ -93,3 +126,17 @@ jobs:
       - name: Deploy production Lambda packages to a private emulator
         if: matrix.suite == 'aws'
         run: scripts/check lambda
+  passed:
+    needs: [select, check]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - run: test "${{ needs.select.result }}" = success && [[ "${{ needs.check.result }}" =~ ^(success|skipped)$ ]]
+  passed-as-committed:
+    needs: [select, passed]
+    if: needs.select.outputs.as-committed == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - run: echo "The files tested are the files of this commit"
