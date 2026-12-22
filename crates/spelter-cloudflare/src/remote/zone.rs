@@ -40,29 +40,27 @@ struct Record {
 }
 
 impl Cloudflare {
-    /// One active zone, optionally pinned by `CLOUDFLARE_ACCOUNT_ID` and
-    /// `CLOUDFLARE_ZONE_ID`. With both, zones are not listed.
+    /// One active zone, in the account the program or `CLOUDFLARE_ACCOUNT_ID`
+    /// names, if one does, and optionally pinned by `CLOUDFLARE_ZONE_ID`. With
+    /// both, zones are not listed.
     pub fn zone(&self, name: &str) -> Zone {
         let cloud = self.clone();
         let hostname = name.to_owned();
         let location = Output::compute(move || {
             let cloud = cloud.clone();
             let name = hostname.clone();
-            async move {
-                cloud
-                    .resolve_zone(
-                        &name,
-                        std::env::var("CLOUDFLARE_ACCOUNT_ID").ok(),
-                        std::env::var("CLOUDFLARE_ZONE_ID").ok(),
-                    )
-                    .await
-            }
+            async move { cloud.locate(&name).await }
         });
         Zone {
             name: name.to_owned(),
             account_id: location.map(|loc| loc.account),
             id: location.map(|loc| loc.zone),
         }
+    }
+
+    pub(super) async fn locate(&self, name: &str) -> Result<Location> {
+        let zone = std::env::var("CLOUDFLARE_ZONE_ID").ok();
+        self.resolve_zone(name, self.chosen(), zone).await
     }
 
     pub(super) async fn resolve_zone(
@@ -133,10 +131,20 @@ mod tests {
                     {"account":{"id":OTHER},"id":OTHER,"name":"example.org","status":"active"}
                 ]
             })))
-            .expect(3)
+            .expect(4)
             .mount(&server)
             .await;
         let cloud = Cloudflare::mock(server.uri());
+        let named = cloud
+            .clone()
+            .account(OTHER)
+            .locate("example.org")
+            .await
+            .unwrap();
+        assert_eq!(
+            (named.account.as_str(), named.zone.as_str()),
+            (OTHER, OTHER)
+        );
         assert!(cloud.resolve_zone("example.org", None, None).await.is_err());
         let found = cloud
             .resolve_zone("example.org", Some(ACCOUNT.into()), None)

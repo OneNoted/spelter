@@ -58,6 +58,10 @@ impl Cloudflare {
         self.account_from(std::env::var("CLOUDFLARE_ACCOUNT_ID").ok())
     }
 
+    pub(crate) fn chosen(&self) -> Option<String> {
+        (self.account.clone()).or_else(|| std::env::var("CLOUDFLARE_ACCOUNT_ID").ok())
+    }
+
     fn account_from(&self, environment: Option<String>) -> Result<String> {
         if let Some(id) = self.account.clone().or(environment) {
             super::validate_id(&id)?;

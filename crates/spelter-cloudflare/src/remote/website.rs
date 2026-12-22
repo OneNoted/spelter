@@ -241,8 +241,8 @@ impl Website {
         site
     }
 
-    /// Deploy a Worker without a domain, workers.dev or preview URLs. Remote
-    /// operations need `CLOUDFLARE_ACCOUNT_ID`.
+    /// Deploy a Worker without a domain, workers.dev or preview URLs, to the
+    /// account the provider chooses, as [`Cloudflare::account`] says.
     pub fn private<D, B>(stack: &str, worker: D) -> Self
     where
         D: Declare<Resource = Worker<B>> + Clone + Send + Sync + 'static,

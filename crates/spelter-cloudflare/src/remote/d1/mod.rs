@@ -58,16 +58,7 @@ impl Access {
                 let endpoint = path
                     .get_or_try_init(|| async {
                         let account = match zone {
-                            Some(zone) => {
-                                cloud
-                                    .resolve_zone(
-                                        zone,
-                                        std::env::var("CLOUDFLARE_ACCOUNT_ID").ok(),
-                                        std::env::var("CLOUDFLARE_ZONE_ID").ok(),
-                                    )
-                                    .await?
-                                    .account
-                            }
+                            Some(zone) => cloud.locate(zone).await?.account,
                             None => cloud.account_id()?,
                         };
                         let prefix = format!("/accounts/{account}/d1/database");
