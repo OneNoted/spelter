@@ -60,11 +60,6 @@
 //!     })
 //! }
 //! ```
-//!
-//! Removing a workflow, or the Worker that runs it, deletes the workflow and
-//! [its instances](https://developers.cloudflare.com/workflows/llms-full.txt). When Cloudflare lists any,
-//! finished ones kept for their retention included, the plan says how many
-//! and needs `.destroy()` on the Worker.
 
 use std::fmt;
 use std::future::Future;
@@ -157,60 +152,51 @@ enum Steps {
 /// [Cloudflare's default](https://developers.cloudflare.com/workflows/build/sleeping-and-retrying/).
 /// A step that fails with [`ErrorKind::Invalid`](spelter::ErrorKind::Invalid)
 /// is not tried again.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize)]
 pub struct Retries {
+    retries: Limit,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timeout: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+struct Limit {
     limit: u32,
-    delay: Duration,
+    delay: u64,
     backoff: &'static str,
-    timeout: Option<Duration>,
 }
 
 impl Retries {
     /// At most `limit` tries after the first, `delay` apart.
     pub fn new(limit: u32, delay: Duration) -> Self {
-        Retries {
+        let delay = delay.as_millis() as u64;
+        let retries = Limit {
             limit,
             delay,
             backoff: "constant",
+        };
+        Retries {
+            retries,
             timeout: None,
         }
     }
 
     /// Each delay is twice the one before.
-    pub fn exponential(self) -> Self {
-        Retries {
-            backoff: "exponential",
-            ..self
-        }
+    pub fn exponential(mut self) -> Self {
+        self.retries.backoff = "exponential";
+        self
     }
 
     /// Each delay grows by `delay`.
-    pub fn linear(self) -> Self {
-        Retries {
-            backoff: "linear",
-            ..self
-        }
+    pub fn linear(mut self) -> Self {
+        self.retries.backoff = "linear";
+        self
     }
 
     /// A try that runs longer fails.
-    pub fn timeout(self, timeout: Duration) -> Self {
-        Retries {
-            timeout: Some(timeout),
-            ..self
-        }
-    }
-
-    fn config(&self) -> serde_json::Value {
-        let retries = serde_json::json!({
-            "limit": self.limit,
-            "delay": self.delay.as_millis() as u64,
-            "backoff": self.backoff,
-        });
-        let mut config = serde_json::json!({ "retries": retries });
-        if let Some(timeout) = self.timeout {
-            config["timeout"] = serde_json::json!(timeout.as_millis() as u64);
-        }
-        config
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout.as_millis() as u64);
+        self
     }
 }
 
@@ -273,7 +259,7 @@ impl<W: Workflow> Step<W> {
                     });
                 let callback: &Function = callback.as_ref().unchecked_ref();
                 let started = match retries {
-                    Some(retries) => js.run_with(name, &object(&retries.config())?, callback),
+                    Some(retries) => js.run_with(name, &object(&retries)?, callback),
                     None => js.run(name, callback),
                 };
                 let mut done = JsFuture::from(crate::js(started)?);
@@ -294,7 +280,7 @@ impl<W: Workflow> Step<W> {
             }
             #[cfg(all(feature = "testing", not(spelter_function)))]
             Steps::Memory(_) => {
-                let tries = retries.map_or(TRIED_AGAIN, |retries| retries.limit) + 1;
+                let tries = retries.map_or(TRIED_AGAIN, |retries| retries.retries.limit) + 1;
                 let mut tried = 0;
                 let value = loop {
                     tried += 1;
@@ -405,12 +391,12 @@ impl Asks {
 /// With the `testing` feature, [`Workflows::running`] runs the workflow in
 /// the test itself.
 pub struct Workflows<W: Workflow, H = Here> {
-    engine: Engine<W>,
+    engine: Engine<JsWorkflow, W>,
     place: PhantomData<fn() -> H>,
 }
 
-enum Engine<W: Workflow> {
-    Live(JsWorkflow, PhantomData<fn() -> W>),
+enum Engine<J, W: Workflow> {
+    Live(J, PhantomData<fn() -> W>),
     #[cfg(all(feature = "testing", not(spelter_function)))]
     Memory(Rc<memory::Engine<W>>),
 }
@@ -460,17 +446,8 @@ where
     fn grant(cx: &Scope) -> spelter::Result<Grant<Worker, String>> {
         let name = format!("{}_{}", binding_name_of::<H>(), binding_name(W::NAME));
         let target = cx.resolve::<H>();
-        let binding = name.clone();
-        cx.require(&target, "workflows", move |id, workflows| {
-            let runs = (workflows.and_then(|workflows| workflows.as_array()))
-                .is_some_and(|workflows| workflows.iter().any(|w| w == W::NAME));
-            (!runs).then(|| {
-                format!(
-                    "the binding {binding} reaches the workflow {} of the Worker {id}, which does not run it; run it there with .runs(), or bind the Worker that does",
-                    W::NAME
-                )
-            })
-        });
+        let words = ["workflows", "the workflow", "run"];
+        crate::worker::exports(cx, &target, words, &name, W::NAME);
         let grant = Grant::new("Cloudflare.Workflow.Workflows", name.clone());
         let script = Input::from(&target.name).erase();
         Ok(grant
@@ -540,7 +517,7 @@ impl<W: Workflow, H> Workflows<W, H> {
             #[cfg(all(feature = "testing", not(spelter_function)))]
             Engine::Memory(engine) => engine.start(id, params).await.map(|id| Instance {
                 id,
-                inner: Reached::Memory(engine.clone()),
+                engine: Engine::Memory(engine.clone()),
             }),
         }
     }
@@ -555,7 +532,7 @@ impl<W: Workflow, H> Workflows<W, H> {
             #[cfg(all(feature = "testing", not(spelter_function)))]
             Engine::Memory(engine) => engine.get(id).map(|id| Instance {
                 id,
-                inner: Reached::Memory(engine.clone()),
+                engine: Engine::Memory(engine.clone()),
             }),
         }
     }
@@ -564,13 +541,7 @@ impl<W: Workflow, H> Workflows<W, H> {
 /// One instance of the workflow `W`.
 pub struct Instance<W: Workflow> {
     id: String,
-    inner: Reached<W>,
-}
-
-enum Reached<W: Workflow> {
-    Live(JsInstance, PhantomData<fn() -> W>),
-    #[cfg(all(feature = "testing", not(spelter_function)))]
-    Memory(Rc<memory::Engine<W>>),
+    engine: Engine<JsInstance, W>,
 }
 
 /// Where an instance is, as Cloudflare reports it.
@@ -610,7 +581,7 @@ impl<W: Workflow> Instance<W> {
     fn live(instance: JsInstance) -> Self {
         Instance {
             id: instance.id(),
-            inner: Reached::Live(instance, PhantomData),
+            engine: Engine::Live(instance, PhantomData),
         }
     }
 
@@ -619,8 +590,8 @@ impl<W: Workflow> Instance<W> {
     }
 
     pub async fn status(&self) -> spelter::Result<Status<W::Output>> {
-        match &self.inner {
-            Reached::Live(instance, _) => {
+        match &self.engine {
+            Engine::Live(instance, _) => {
                 let reported = settled(instance.status()).await?;
                 let field =
                     |name: &str| js_sys::Reflect::get(&reported, &name.into()).unwrap_or_default();
@@ -632,7 +603,7 @@ impl<W: Workflow> Instance<W> {
                 status_of(&status, error, || read(&text(&field("output"))))
             }
             #[cfg(all(feature = "testing", not(spelter_function)))]
-            Reached::Memory(engine) => engine.status(&self.id),
+            Engine::Memory(engine) => engine.status(&self.id),
         }
     }
 
@@ -650,14 +621,14 @@ impl<W: Workflow> Instance<W> {
             )
         };
         let event = write(unsent, event)?;
-        match &self.inner {
-            Reached::Live(instance, _) => {
+        match &self.engine {
+            Engine::Live(instance, _) => {
                 let event = serde_json::json!({"type": E::TYPE, "payload": event});
                 settled(instance.send_event(&object(&event)?)).await?;
                 Ok(())
             }
             #[cfg(all(feature = "testing", not(spelter_function)))]
-            Reached::Memory(engine) => engine.send(&self.id, E::TYPE, &event).await,
+            Engine::Memory(engine) => engine.send(&self.id, E::TYPE, &event).await,
         }
     }
 
@@ -679,8 +650,8 @@ impl<W: Workflow> Instance<W> {
     }
 
     async fn change(&self, change: Change) -> spelter::Result<()> {
-        match &self.inner {
-            Reached::Live(instance, _) => {
+        match &self.engine {
+            Engine::Live(instance, _) => {
                 settled(match change {
                     Change::Pause => instance.pause(),
                     Change::Resume => instance.resume(),
@@ -691,7 +662,7 @@ impl<W: Workflow> Instance<W> {
                 Ok(())
             }
             #[cfg(all(feature = "testing", not(spelter_function)))]
-            Reached::Memory(engine) => engine.change(&self.id, change).await,
+            Engine::Memory(engine) => engine.change(&self.id, change).await,
         }
     }
 }
@@ -1324,18 +1295,19 @@ mod tests {
 
     #[test]
     fn retries_are_written_as_cloudflare_reads_them() {
+        let config = |retries: Retries| serde_json::to_value(retries).unwrap();
         let plain = Retries::new(3, Duration::from_secs(2));
         assert_eq!(
-            plain.config(),
+            config(plain),
             serde_json::json!({"retries": {"limit": 3, "delay": 2000, "backoff": "constant"}})
         );
         let grown = plain.linear().timeout(Duration::from_secs(30));
         assert_eq!(
-            grown.config(),
+            config(grown),
             serde_json::json!({"retries": {"limit": 3, "delay": 2000, "backoff": "linear"}, "timeout": 30000})
         );
         assert_eq!(
-            plain.exponential().config()["retries"]["backoff"],
+            config(plain.exponential())["retries"]["backoff"],
             "exponential"
         );
     }

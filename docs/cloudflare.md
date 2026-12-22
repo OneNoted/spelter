@@ -189,35 +189,19 @@ test it in local Wrangler.
 
 A [workflow](https://developers.cloudflare.com/workflows/) is a Rust type
 that implements `workflows::Workflow`, run by one Worker with
-`.runs::<Publish>()` and given what that Worker is given. Its `run` gets
-the instance's params and a `Step`:
-
-- `step.run(name, || ...)` runs once and keeps its value, which a run that
-  resumes gets without running it again. Code between steps runs again, so
-  a step's name must come out the same each time. A step that fails is
-  [tried again](https://developers.cloudflare.com/workflows/build/sleeping-and-retrying/),
-  five times by default or as `run_with(name, Retries::new(..), ..)` says,
-  and one that fails with `ErrorKind::Invalid` is not.
-- `step.sleep` and `step.sleep_until` sleep without holding the instance.
-- `step.wait::<Approval>(name, timeout)` waits for an event, which can
-  arrive before the wait does.
-- A panic during a run fails the instance without trying it again, as
-  local Wrangler shows.
-
-A Worker reaches a workflow only through a field: `Workflows<Publish>` for
-one it runs, bound as `PUBLISH`, and `Workflows<Publish, On<Api>>` for one
-the Worker `Api` runs, bound as `API_PUBLISH`. `start`, `start_with_id` and
-`get` give an `Instance` with `status`, `send`, `pause`, `resume`,
-`terminate` and `restart`. An event is a type that implements
-`workflows::Signal`, and sending or waiting for one compiles only when the
-workflow implements `Accepts<Approval>`. Params, events, step values and
-output travel as JSON text, the same in a native test, and one that JSON
-cannot carry, such as a number that is not finite, is refused where it is
-written. Params or an event given outside Spelter, from the dashboard or
-Wrangler, are read from their JSON, in which JavaScript has put keys that
-look like integers first, in ascending order. [Edge Notes](../examples/edge/src/lib.rs)
+`.runs::<Publish>()` and reached through a `Workflows` field. The
+[`workflows` module](../crates/spelter-cloudflare/src/workflows.rs) shows
+its parts with an example, and [Edge Notes](../examples/edge/src/lib.rs)
 saves a proposed note once someone with its token approves it.
 
+- Params, events, step values and output travel as JSON text, the same in
+  a native test, and one that JSON cannot carry, such as a number that is
+  not finite, is refused where it is written. Params or an event given
+  outside Spelter, from the dashboard or Wrangler, are read from their
+  JSON, in which JavaScript has put keys that look like integers first, in
+  ascending order.
+- A panic during a run fails the instance without trying it again, as
+  local Wrangler shows.
 - Cloudflare knows the workflow as the Worker's script name, `-` and the
   workflow's name in lower case, at most 64 characters. The workflow's
   name is letters, digits and `_`, not starting with a digit, and is not

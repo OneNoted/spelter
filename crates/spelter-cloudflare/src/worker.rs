@@ -578,6 +578,24 @@ impl<B: 'static, F, Q> Draft<B, F, Q, slot::Taken> {
     }
 }
 
+pub(crate) fn exports<R: spelter::Resource, S>(
+    cx: &Scope,
+    target: &spelter::Handle<R, S>,
+    [prop, noun, verb]: [&'static str; 3],
+    binding: &str,
+    name: &'static str,
+) {
+    let binding = binding.to_owned();
+    cx.require(target, prop, move |id, listed| {
+        let listed = listed.and_then(|listed| listed.as_array());
+        (!listed.is_some_and(|listed| listed.iter().any(|export| export == name))).then(|| {
+            format!(
+                "the binding {binding} reaches {noun} {name} of the Worker {id}, which does not {verb} it; {verb} it there with .{verb}s(), or bind the Worker that does"
+            )
+        })
+    });
+}
+
 impl<B> Worker<B> {
     fn crons_push(&mut self, schedule: &str) {
         self.crons.push(schedule.to_owned());
@@ -763,23 +781,26 @@ where
                 return Err(spelter::Error::invalid(refusal));
             }
             for statement in known.values().flatten() {
-                let workflow = statement["workflow_name"].as_str();
-                if statement["type"] == "workflow"
-                    && statement.get("script_name").is_none()
-                    && let Some(workflow) = workflow.filter(|w| !workflows.iter().any(|r| r == w))
+                let (field, exported, [noun, verb, module]) = match statement["type"].as_str() {
+                    Some("durable_object_namespace") => (
+                        "class_name",
+                        &classes,
+                        ["the Durable Object class", "host", "durable"],
+                    ),
+                    Some("workflow") => (
+                        "workflow_name",
+                        &workflows,
+                        ["the workflow", "run", "workflows"],
+                    ),
+                    _ => continue,
+                };
+                let elsewhere = statement.get("script_name").is_some();
+                if let Some(name) = statement[field]
+                    .as_str()
+                    .filter(|name| !elsewhere && !exported.iter().any(|e| e == name))
                 {
                     return Err(spelter::Error::invalid(format!(
-                        "the binding {} reaches the workflow {workflow}, which this Worker does not run; run it with .runs(), or bind it with workflows::On<W> from the Worker that does",
-                        statement["name"].as_str().unwrap_or_default()
-                    )));
-                }
-                let class = statement["class_name"].as_str();
-                if statement["type"] == "durable_object_namespace"
-                    && statement.get("script_name").is_none()
-                    && let Some(class) = class.filter(|class| !classes.iter().any(|c| c == class))
-                {
-                    return Err(spelter::Error::invalid(format!(
-                        "the binding {} reaches the Durable Object class {class}, which this Worker does not host; host it with .hosts(), or bind it with durable::On<W> from the Worker that does",
+                        "the binding {} reaches {noun} {name}, which this Worker does not {verb}; {verb} it with .{verb}s(), or bind it with {module}::On<W> from the Worker that does",
                         statement["name"].as_str().unwrap_or_default()
                     )));
                 }

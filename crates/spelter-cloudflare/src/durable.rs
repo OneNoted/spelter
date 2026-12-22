@@ -265,18 +265,8 @@ where
         let name = format!("{}_{}", binding_name_of::<W>(), binding_name(C::CLASS));
         calls::<C>(&name);
         let target = cx.resolve::<W>();
-        let binding = name.clone();
-        cx.require(&target, "classes", move |id, classes| {
-            let hosted = classes
-                .and_then(|classes| classes.as_array())
-                .is_some_and(|classes| classes.iter().any(|class| class == C::CLASS));
-            (!hosted).then(|| {
-                format!(
-                    "the binding {binding} reaches the Durable Object class {} of the Worker {id}, which does not host it; host it there with .hosts(), or bind the Worker that does",
-                    C::CLASS
-                )
-            })
-        });
+        let words = ["classes", "the Durable Object class", "host"];
+        crate::worker::exports(cx, &target, words, &name, C::CLASS);
         let grant = Grant::new("Cloudflare.DurableObject.Objects", name.clone());
         Ok(grant
             .may("reach the objects of", &target)

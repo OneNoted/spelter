@@ -42,6 +42,10 @@ struct Ready<B> {
     handlers: Handlers<B>,
 }
 
+fn thrown(error: impl std::fmt::Display) -> JsValue {
+    ::worker::js_sys::Error::new(&error.to_string()).into()
+}
+
 fn missing<T>(kind: &str) -> LocalBoxFuture<'static, spelter::Result<T>> {
     let message = format!("this Worker has no {kind} handler");
     Box::pin(async move { Err(Error::msg(message)) })
@@ -240,23 +244,19 @@ mod scheduled_export {
 mod durable_export {
     use std::rc::Rc;
 
-    use ::worker::js_sys::{Error as JsError, Promise, Uint8Array};
+    use ::worker::js_sys::{Promise, Uint8Array};
     use ::worker::wasm_bindgen::JsValue;
     use ::worker::wasm_bindgen::prelude::wasm_bindgen;
     use ::worker::wasm_bindgen_futures::future_to_promise;
     use ::worker::worker_sys::{DurableObjectState, web_sys};
     use ::worker::{FromRequest, HttpRequest, IntoResponse};
 
-    use super::{Body, Env, Request, Running, State, ready};
+    use super::{Body, Env, Request, Running, State, ready, thrown};
     use crate::durable::Message;
 
     /// One object of a class the Worker hosts, as JavaScript holds it.
     #[wasm_bindgen(wasm_bindgen = ::worker::wasm_bindgen)]
     pub struct SpelterObject(Rc<dyn Running>);
-
-    fn thrown(error: impl std::fmt::Display) -> JsValue {
-        JsError::new(&error.to_string()).into()
-    }
 
     fn promise(run: impl Future<Output = spelter::Result<JsValue>> + 'static) -> Promise {
         future_to_promise(async move { run.await.map_err(thrown) })
@@ -344,11 +344,11 @@ mod durable_export {
 }
 
 mod workflow_export {
-    use ::worker::js_sys::{Error as JsError, Function};
+    use ::worker::js_sys::Function;
     use ::worker::wasm_bindgen::JsValue;
     use ::worker::wasm_bindgen::prelude::wasm_bindgen;
 
-    use super::{Env, ready};
+    use super::{Env, ready, thrown};
 
     #[wasm_bindgen(
         wasm_bindgen = ::worker::wasm_bindgen,
@@ -362,7 +362,6 @@ mod workflow_export {
         step: JsValue,
         non_retryable: Function,
     ) -> Result<JsValue, JsValue> {
-        let thrown = |error: spelter::Error| JsValue::from(JsError::new(&error.to_string()));
         let ready = ready(&env).await.map_err(thrown)?;
         let run = ready.workflow(&name, event, step, non_retryable);
         run.await.map_err(thrown)
