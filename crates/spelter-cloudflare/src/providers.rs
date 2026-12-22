@@ -18,6 +18,14 @@ trait Standing: spelter::Resource {
     const KIND: &'static str;
     const LOOKUP: bool = false;
     fn local_attrs(identity: spelter::Identity<'_>, props: &Self::Props) -> Result<Self::Attrs>;
+
+    fn kept_locally(_: &Apply<'_, Self>, _: &Self::Attrs) -> Result<()> {
+        Ok(())
+    }
+
+    fn forgotten_locally(_: &Self::Attrs) -> Result<()> {
+        Ok(())
+    }
 }
 
 fn public<R: spelter::Resource>(attrs: &R::Attrs) -> Result<PublicAttrs<R>> {
@@ -153,7 +161,7 @@ async fn local_plan<R: Standing>(request: Planning<'_, R>) -> Result<Forecast<R>
 }
 
 fn local_observe<R: Standing>(request: Observe<'_, R>) -> Result<Option<Found<PublicAttrs<R>>>> {
-    if R::LOOKUP {
+    if R::LOOKUP || request.identity.instance == "lookup" {
         let attrs = public::<R>(&R::local_attrs(request.identity, request.props)?)?;
         return Ok(Some(Found::new(attrs, spelter::Evidence::default())));
     }
@@ -168,6 +176,7 @@ fn local_apply<R: Standing>(request: Apply<'_, R>) -> Result<R::Attrs> {
         )));
     }
     let attrs = R::local_attrs(request.identity, request.props)?;
+    R::kept_locally(&request, &attrs)?;
     local::apply(R::KIND, request.identity, &attrs)?;
     Ok(attrs)
 }
@@ -235,6 +244,8 @@ macro_rules! managed_provider {
 
             async fn delete(&self, request: Delete<'_, $resource>) -> Result<()> {
                 if self.is_local() {
+                    let attrs = <$resource as Standing>::local_attrs(request.identity, request.props)?;
+                    <$resource as Standing>::forgotten_locally(&attrs)?;
                     return local::delete(<$resource as Standing>::KIND, request.identity);
                 }
                 self.remote_delete(request).await
@@ -304,6 +315,15 @@ macro_rules! plain_provider {
                 crate::remote::plain::drifted::<Self>(api, account, request, name).await
             }
 
+            async fn not_looked_up(
+                api: &crate::remote::Api,
+                account: &str,
+                name: &str,
+                props: &Self::Props,
+            ) -> Result<()> {
+                crate::remote::plain::alone::<Self>(api, account, name, props).await
+            }
+
             fn name(identity: spelter::Identity<'_>, props: &Self::Props) -> String {
                 crate::remote::plain::name::<Self>(identity, props)
             }
@@ -324,13 +344,18 @@ macro_rules! plain_provider {
                 &attrs.name
             }
 
+            fn object_id(attrs: &$attrs) -> String {
+                crate::remote::plain::id::<Self>(attrs)
+            }
+
             async fn find(
                 api: &crate::remote::Api,
                 account: &str,
                 name: &str,
+                props: &Self::Props,
                 hint: Option<&$attrs>,
             ) -> Result<Option<$attrs>> {
-                crate::remote::plain::find::<Self>(api, account, name, hint).await
+                crate::remote::plain::find::<Self>(api, account, name, props, hint).await
             }
 
             async fn create(
@@ -361,8 +386,7 @@ macro_rules! plain_provider {
             }
 
             async fn delete(api: &crate::remote::Api, account: &str, found: &$attrs) -> Result<()> {
-                let id = crate::remote::plain::id::<Self>(found);
-                crate::remote::plain::delete::<Self>(api, account, &id).await
+                crate::remote::plain::delete::<Self>(api, account, found).await
             }
 
             fn unsettled(request: &Planning<'_, Self>, forecast: Forecast<Self>) -> Forecast<Self> {
@@ -393,6 +417,14 @@ macro_rules! plain_provider {
             ) -> Result<Self::Attrs> {
                 crate::remote::plain::local::<Self>(identity, props)
             }
+
+            fn kept_locally(request: &Apply<'_, Self>, attrs: &Self::Attrs) -> Result<()> {
+                <Self as crate::remote::plain::Plain>::kept_locally(request, attrs)
+            }
+
+            fn forgotten_locally(attrs: &Self::Attrs) -> Result<()> {
+                <Self as crate::remote::plain::Plain>::forgotten_locally(attrs)
+            }
         }
 
         managed_provider!($resource; <$resource as crate::remote::plain::Plain>::HOLDS);
@@ -408,6 +440,10 @@ plain_provider!(
     crate::turnstile::PublicWidgetAttrs
 );
 plain_provider!(crate::mtls::Certificate, crate::mtls::CertificateAttrs);
+plain_provider!(
+    crate::secrets_store::ManagedSecret,
+    crate::secrets_store::ManagedSecretAttrs
+);
 
 impl Provider<Consumer> for Cloudflare {
     fn describe(&self, r: &spelter::Inspection<'_>) -> spelter::Description {

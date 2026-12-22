@@ -134,6 +134,38 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+fn kept_secret_in(root: &Path, store: &str, name: &str) -> Result<PathBuf> {
+    for part in [store, name] {
+        if part.is_empty() || part.contains(['/', '\\']) || part.starts_with('.') {
+            return Err(Error::invalid(format!(
+                "{part:?} cannot name a Secrets Store secret in local development"
+            )));
+        }
+    }
+    Ok(std::path::absolute(root)?
+        .join("local")
+        .join("secrets-store")
+        .join(store)
+        .join(name))
+}
+
+pub(crate) fn keep_secret(store: &str, name: &str, value: &str) -> Result<()> {
+    if value.contains(['\n', '\r']) {
+        return Err(Error::invalid(format!(
+            "the Secrets Store secret {name} holds a line break, and local Wrangler takes a value only up to the first; local development cannot give the Worker this value exactly"
+        )));
+    }
+    write_private(&kept_secret_in(&root(), store, name)?, value.as_bytes())
+}
+
+pub(crate) fn forget_secret(store: &str, name: &str) -> Result<()> {
+    remove(&kept_secret_in(&root(), store, name)?)
+}
+
+pub(crate) fn kept_secret(root: &Path, store: &str, name: &str) -> Result<Option<Vec<u8>>> {
+    read_if_present(&kept_secret_in(root, store, name)?)
+}
+
 pub(crate) fn name(identity: Identity<'_>) -> String {
     identity.physical_name_with(&NameOptions::default().lowercase().max_length(60))
 }
@@ -427,10 +459,20 @@ impl LocalWorker {
                 Binding::Ai {} => stand_ins.ai = Some(name.clone()),
                 Binding::AiSearch { .. } => stand_ins.searches.push(name.clone()),
                 Binding::Vectorize { .. } => stand_ins.indexes.push(name.clone()),
-                Binding::SecretsStoreSecret { .. } => {
-                    return Err(Error::invalid(format!(
-                        "local development cannot read the Secrets Store secret {name}; give the Worker a plain variable in its local stage instead"
-                    )));
+                Binding::SecretsStoreSecret {
+                    store_id,
+                    secret_name,
+                } => {
+                    if kept_secret(&root(), store_id, secret_name)?.is_none() {
+                        return Err(Error::invalid(format!(
+                            "local development cannot read the Secrets Store secret {name}, which the program looks up; give the Worker a plain variable in its local stage instead, or keep the secret as a ManagedSecret"
+                        )));
+                    }
+                    listed(
+                        &mut optional,
+                        "secrets_store_secrets",
+                        json!({"binding": name, "store_id": store_id, "secret_name": secret_name}),
+                    );
                 }
             }
         }

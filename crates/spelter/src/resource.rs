@@ -362,6 +362,15 @@ pub trait Declare {
 
     /// `stack` gives the stack and stage, to vary props by stage.
     fn declare(self, stack: &StackInfo) -> Self::Resource;
+
+    /// In the scope it is added in, so a prop can name another declared
+    /// resource's output through [`Scope::resolve`](crate::Scope::resolve).
+    fn declare_in(self, cx: &crate::Scope) -> Self::Resource
+    where
+        Self: Sized,
+    {
+        self.declare(cx.info())
+    }
 }
 
 impl<R: Resource> Declare for R {
@@ -382,11 +391,39 @@ impl<R: Resource> Declare for R {
 ///
 ///     /// Kept when the stack is destroyed, but only in production.
 ///     pub Archive: s3::Bucket = |stack| s3::Bucket::new("Archive").retain_if(stack.stage == "prod");
+///
+///     /// Copies of the notes, named after the bucket they come from.
+///     pub Copies: s3::Bucket = |cx: &Scope| s3::Bucket::new("Copies").tags([("from", cx.resolve::<Notes>().name.clone())]);
 /// }
 /// ```
 #[macro_export]
 macro_rules! declare {
     () => {};
+    ($(#[$meta:meta])* $vis:vis $name:ident : $resource:ty = |$cx:ident : &Scope| $value:expr ; $($rest:tt)*) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, Debug, Default)]
+        $vis struct $name;
+
+        impl $crate::key::Keyed for $name {
+            type Key = $crate::__declaration_key!($name);
+        }
+
+        impl $crate::Declare for $name {
+            type Resource = $resource;
+            const NAME: &'static str = ::core::stringify!($name);
+
+            fn declare(self, stack: &$crate::StackInfo) -> $resource {
+                self.declare_in(&$crate::Scope::detached(&stack.name, &stack.stage))
+            }
+
+            #[allow(clippy::useless_conversion)]
+            fn declare_in(self, $cx: &$crate::Scope) -> $resource {
+                ::core::convert::Into::into($value)
+            }
+        }
+
+        $crate::declare! { $($rest)* }
+    };
     ($(#[$meta:meta])* $vis:vis $name:ident : $resource:ty = |$stack:ident| $value:expr ; $($rest:tt)*) => {
         $(#[$meta])*
         #[derive(Clone, Copy, Debug, Default)]

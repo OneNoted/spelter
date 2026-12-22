@@ -38,7 +38,11 @@ fn declare_at_root<D: Declare + Default + 'static>(root: &Scope) -> String {
 }
 
 fn local_id<D: Declare + Default>(stack: &StackInfo) -> String {
-    D::default().declare(stack).declaration().id.clone()
+    D::default()
+        .declare_in(&Scope::detached(&stack.name, &stack.stage))
+        .declaration()
+        .id
+        .clone()
 }
 
 fn place(path: &[String]) -> String {

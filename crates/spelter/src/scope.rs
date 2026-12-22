@@ -542,7 +542,7 @@ impl Scope {
     /// deletes it. Capabilities that name `D` in this scope and below use it.
     #[track_caller]
     pub fn lookup<D: Declare + 'static>(&self, declaration: D) -> Handle<D::Resource> {
-        let mut resource = declaration.declare(self.info());
+        let mut resource = declaration.declare_in(&self.declaring());
         resource.declaration_mut().lookup = true;
         self.insert(TypeId::of::<D>(), resource)
     }
@@ -555,8 +555,18 @@ impl Scope {
     /// [`Scope::resolve`].
     #[track_caller]
     pub fn add<D: Declare + 'static>(&self, declaration: D) -> Handle<D::Resource> {
-        let resource = declaration.declare(self.info());
+        let resource = declaration.declare_in(&self.declaring());
         self.insert(TypeId::of::<D>(), resource)
+    }
+
+    #[track_caller]
+    fn declaring(&self) -> Scope {
+        Scope {
+            #[cfg(not(spelter_function))]
+            origin: Some(self.origin.unwrap_or(std::panic::Location::caller())),
+            parent: None,
+            ..self.clone()
+        }
     }
 
     #[track_caller]

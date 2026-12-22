@@ -226,6 +226,12 @@ pub(crate) struct Api {
     pub(super) base: String,
     token: String,
     cache: PassCache,
+    /// What this deploy wrote, by kind, address and instance, to the ID.
+    wrote: Mutex<BTreeMap<String, String>>,
+}
+
+pub(crate) fn written_key(kind: &str, address: &str, instance: &str) -> String {
+    format!("{kind}/{address}/{instance}")
 }
 
 impl Api {
@@ -240,7 +246,18 @@ impl Api {
             base,
             token,
             cache: Mutex::default(),
+            wrote: Mutex::default(),
         })
+    }
+
+    pub(super) fn wrote(&self, key: String, id: &str) {
+        let mut wrote = self.wrote.lock().unwrap_or_else(|e| e.into_inner());
+        wrote.insert(key, id.to_owned());
+    }
+
+    pub(super) fn written(&self, key: &str) -> Option<String> {
+        let wrote = self.wrote.lock().unwrap_or_else(|e| e.into_inner());
+        wrote.get(key).cloned()
     }
 
     pub(super) fn request(&self, method: Method, path: &str) -> RequestBuilder {
@@ -334,19 +351,30 @@ impl Api {
         Ok(Ok(interpret(&path, status, envelope)?.0))
     }
 
-    pub(super) async fn found(
-        &self,
-        path: &str,
-        missing: Option<(u16, u64)>,
-    ) -> Result<Option<Value>> {
+    pub(super) async fn found(&self, path: &str, missing: &[(u16, u64)]) -> Result<Option<Value>> {
         let (status, envelope) = self
             .answer(self.request(Method::GET, path).build()?)
             .await?;
         let code = envelope["errors"][0]["code"].as_u64().unwrap_or_default();
-        if status == StatusCode::NOT_FOUND || missing == Some((status.as_u16(), code)) {
+        if status == StatusCode::NOT_FOUND || missing.contains(&(status.as_u16(), code)) {
             return Ok(None);
         }
         Ok(Some(interpret(path, status, envelope)?.0))
+    }
+
+    pub(super) async fn listing_unless(
+        &self,
+        request: RequestBuilder,
+        gone: &[(u16, u64)],
+    ) -> Result<Option<(Value, Value)>> {
+        let request = request.build()?;
+        let path = request.url().path().to_owned();
+        let (status, envelope) = self.answer(request).await?;
+        let code = envelope["errors"][0]["code"].as_u64().unwrap_or_default();
+        if gone.contains(&(status.as_u16(), code)) {
+            return Ok(None);
+        }
+        interpret(&path, status, envelope).map(Some)
     }
 
     async fn answer(&self, request: reqwest::Request) -> Result<(StatusCode, Value)> {

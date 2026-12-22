@@ -7,9 +7,42 @@ use super::simulator::{self, ACCOUNT, Account, Deletion};
 
 type Shared = std::sync::Arc<std::sync::Mutex<Account>>;
 
+const STORE: &str = "5ec0e75000000000000000000000000a";
+
+/// Under the parent [`STORE`].
+fn collection<K: Plain>() -> String {
+    let parents: serde_json::Map<String, Value> = super::plain::holes_in(K::PATH)
+        .map(|hole| (hole.to_owned(), STORE.into()))
+        .collect();
+    super::plain::fill(K::PATH, &parents.into()).unwrap()
+}
+
+/// With [`STORE`] made, as every parent a kind's path names.
+async fn with_parents<K: Plain>() -> (wiremock::MockServer, Shared) {
+    let (server, account) = simulator::account().await;
+    let parents: Vec<String> = super::plain::holes_in(K::PATH)
+        .map(|hole| K::PATH[..K::PATH.find(&format!("/{{{hole}}}")).unwrap()].to_owned())
+        .collect();
+    for parent in parents {
+        let made = serde_json::json!({"id": STORE, "name": "default_secrets_store"});
+        account
+            .lock()
+            .unwrap()
+            .plain
+            .entry(parent)
+            .or_default()
+            .push(made);
+    }
+    (server, account)
+}
+
 fn objects<K: Plain>(account: &Shared) -> Vec<Value> {
     let account = account.lock().unwrap();
-    account.plain.get(K::PATH).cloned().unwrap_or_default()
+    account
+        .plain
+        .get(&collection::<K>())
+        .cloned()
+        .unwrap_or_default()
 }
 
 /// Every plain kind's lifecycle on the simulator: a create whose reply is
@@ -26,7 +59,7 @@ pub(super) async fn lifecycle<K, D>(
     K: Plain,
     D: Declare<Resource = K> + Send + Sync + 'static,
 {
-    let (server, account) = simulator::account().await;
+    let (server, account) = with_parents::<K>().await;
     let state = MemoryState::new();
     let app = |declare: fn() -> D| {
         Stack::new("web")
@@ -80,7 +113,7 @@ pub(super) async fn lifecycle<K, D>(
         .lock()
         .unwrap()
         .plain
-        .entry(K::PATH)
+        .entry(collection::<K>())
         .or_default()
         .push(theirs);
     let refused = app(by_hand).plan(&options).await.unwrap_err().to_string();
@@ -363,28 +396,44 @@ async fn removing_a_key_cloudflare_never_shows_is_refused() {
     );
 }
 
-fn stores(account: &Shared, count: usize) {
+fn widgets(account: &Shared, count: usize) {
     let mut account = account.lock().unwrap();
-    let stores = account.plain.entry("secrets_store/stores").or_default();
-    stores
-        .extend((0..count).map(
-            |n| serde_json::json!({"id": format!("other-{n}"), "name": format!("other-{n}")}),
-        ));
+    let widgets = account
+        .plain
+        .entry("challenges/widgets".to_owned())
+        .or_default();
+    widgets.extend((0..count).map(|n| {
+        serde_json::json!({
+            "sitekey": format!("other-{n}"),
+            "name": format!("other-{n}"),
+            "domains": ["app.example.com"],
+            "mode": "managed",
+            "region": "world",
+            "clearance_level": "no_clearance",
+            "secret": "made",
+        })
+    }));
+}
+
+fn signup(name: &'static str) -> crate::turnstile::Widget {
+    use crate::turnstile::{Mode, Widget};
+    Widget::new("Signup", vec!["app.example.com".to_owned()], Mode::Managed).name(name)
 }
 
 #[tokio::test]
 async fn an_object_on_a_later_page_is_found_and_never_forgotten_on_a_refused_delete() {
-    use crate::secrets_store::Store;
+    use crate::turnstile::Widget;
     let (server, account) = simulator::account().await;
     account.lock().unwrap().per_page_cap = Some(25);
-    stores(&account, 30);
+    widgets(&account, 30);
     let state = MemoryState::new();
     let app = |name: &'static str| {
         Stack::new("web")
+            .state_key(spelter::Secret::new([7; 32]))
             .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
             .state(state.clone())
             .program(move |cx| async move {
-                cx.add(Store::new("Keys").name(name));
+                cx.add(signup(name));
                 Ok(())
             })
     };
@@ -398,30 +447,30 @@ async fn an_object_on_a_later_page_is_found_and_never_forgotten_on_a_refused_del
     app("keys").deploy(&options).await.unwrap();
     account.lock().unwrap().next_delete = Some(Deletion::Refused);
     assert!(app("keys").destroy(&options).await.is_err());
-    let names: Vec<Value> = objects::<Store>(&account)
+    let names: Vec<Value> = objects::<Widget>(&account)
         .iter()
         .map(|s| s["name"].clone())
         .collect();
     assert!(names.contains(&"keys".into()));
     app("keys").destroy(&options).await.unwrap();
-    assert_eq!(objects::<Store>(&account).len(), 30);
+    assert_eq!(objects::<Widget>(&account).len(), 30);
 }
 
 #[tokio::test]
 async fn a_list_that_repeats_a_page_is_an_error_not_an_end() {
-    use crate::secrets_store::Store;
     let (server, account) = simulator::account().await;
     {
         let mut account = account.lock().unwrap();
         account.per_page_cap = Some(25);
         account.ignores_page = true;
     }
-    stores(&account, 30);
+    widgets(&account, 30);
     let app = Stack::new("web")
+        .state_key(spelter::Secret::new([7; 32]))
         .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
         .state(MemoryState::new())
         .program(|cx| async move {
-            cx.add(Store::new("Keys").name("other-27"));
+            cx.add(signup("other-27"));
             Ok(())
         });
     let error = app
@@ -462,8 +511,11 @@ async fn a_delete_cloudflare_accepts_is_waited_for_before_the_replacement() {
 
     account.lock().unwrap().next_delete = Some(Deletion::Accepted(1000));
     let cloud = Cloudflare::mock(server.uri()).account(ACCOUNT);
-    let id = now[0]["id"].as_str().unwrap();
-    let waited = super::plain::delete::<Certificate>(cloud.api().await.unwrap(), ACCOUNT, id).await;
+    let mut found = now[0].clone();
+    found["account_id"] = ACCOUNT.into();
+    let found: crate::mtls::CertificateAttrs = serde_json::from_value(found).unwrap();
+    let waited =
+        super::plain::delete::<Certificate>(cloud.api().await.unwrap(), ACCOUNT, &found).await;
     let error = waited.unwrap_err();
     assert_eq!(error.kind(), spelter::ErrorKind::NotReady);
     assert!(
@@ -586,12 +638,12 @@ async fn adopting_an_object_whose_fixed_fields_differ_is_refused() {
     let (server, account) = simulator::account().await;
     {
         let mut account = account.lock().unwrap();
-        account.plain.insert("challenges/widgets", vec![serde_json::json!({
+        account.plain.insert("challenges/widgets".to_owned(), vec![serde_json::json!({
             "sitekey": "theirs", "name": "signup", "domains": ["app.example.com"], "mode": "managed",
             "region": "china", "clearance_level": "no_clearance", "secret": "theirs"
         })]);
         account.plain.insert(
-            "mtls_certificates",
+            "mtls_certificates".to_owned(),
             vec![serde_json::json!({
                 "id": "theirs", "name": "origin", "certificates": "OLD-PEM\n", "ca": false
             })],
@@ -730,11 +782,7 @@ async fn a_store_that_holds_secrets_is_never_removed_and_nothing_else_goes_first
         .as_str()
         .unwrap()
         .to_owned();
-    account
-        .lock()
-        .unwrap()
-        .secrets
-        .insert(store.clone(), vec!["BY_HAND".into()]);
+    account.lock().unwrap().keep_secret(&store, "BY_HAND");
     let writes = account.lock().unwrap().writes.len();
     let refused = app(false).deploy(&options).await.unwrap_err().to_string();
     assert!(refused.contains("cannot be deleted while"), "{refused}");
@@ -744,7 +792,7 @@ async fn a_store_that_holds_secrets_is_never_removed_and_nothing_else_goes_first
     let plan = app(true).plan(&options).await.unwrap().render(false);
     assert!(!plan.contains("every secret in it"), "{plan}");
 
-    account.lock().unwrap().secrets.clear();
+    (account.lock().unwrap().plain).remove(&format!("secrets_store/stores/{store}/secrets"));
     app(false).deploy(&options).await.unwrap();
     assert!(objects::<Store>(&account).is_empty());
 }
@@ -818,4 +866,662 @@ async fn a_read_cloudflare_answers_unknowingly_never_forgets_and_never_traps_the
     app(true).deploy(&options).await.unwrap();
     app(true).destroy(&options).await.unwrap();
     assert_eq!(objects::<Store>(&account).len(), 1);
+}
+
+#[tokio::test]
+async fn a_managed_secret() {
+    use crate::secrets_store::ManagedSecret;
+    use spelter::testing::Canary;
+    lifecycle::<ManagedSecret, ManagedSecret>(
+        "Key",
+        [
+            || ManagedSecret::new("Key", STORE, Canary),
+            || ManagedSecret::new("Key", STORE, Canary).name("KEY_RENAMED"),
+            || ManagedSecret::new("Key", STORE, Canary).name("KEY"),
+        ],
+        "KEY",
+        None,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_managed_secrets_new_value_is_sent_alone_and_waited_on() {
+    use crate::secrets_store::ManagedSecret;
+    use spelter::testing::{Canary, SECRET_CANARY};
+    let (server, account) = with_parents::<crate::secrets_store::ManagedSecret>().await;
+    let state = MemoryState::new();
+    let app = |canary: bool, comment: &'static str| {
+        Stack::new("web")
+            .state_key(spelter::Secret::new([7; 32]))
+            .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+            .state(state.clone())
+            .program(move |cx| async move {
+                let secret = if canary {
+                    ManagedSecret::new("Key", STORE, Canary)
+                } else {
+                    ManagedSecret::new("Key", STORE, OtherKey)
+                };
+                cx.add(secret.comment(comment));
+                Ok(())
+            })
+    };
+    let options = Options::stage("prod");
+    app(true, "first").deploy(&options).await.unwrap();
+    let made = objects::<ManagedSecret>(&account);
+    assert_eq!(
+        (&made[0]["value"], &made[0]["scopes"], &made[0]["status"]),
+        (
+            &SECRET_CANARY.into(),
+            &serde_json::json!(["workers"]),
+            &"active".into()
+        )
+    );
+    let path = format!(
+        "secrets_store/stores/{STORE}/secrets/{}",
+        made[0]["id"].as_str().unwrap()
+    );
+    let writes = account.lock().unwrap().writes.len();
+
+    let plan = app(false, "first").plan(&options).await.unwrap();
+    assert_eq!(plan.change("Key").unwrap().action, Action::Update);
+    assert!(!plan.render(false).contains("another key"));
+    app(false, "first").deploy(&options).await.unwrap();
+    let now = objects::<ManagedSecret>(&account);
+    assert_eq!(
+        (&now[0]["value"], &now[0]["status"]),
+        (&"another key".into(), &"active".into())
+    );
+    assert_eq!(
+        account.lock().unwrap().writes[writes..],
+        [format!("PATCH {path}")]
+    );
+
+    app(false, "second").deploy(&options).await.unwrap();
+    let now = objects::<ManagedSecret>(&account);
+    assert_eq!(
+        (&now[0]["comment"], &now[0]["value"]),
+        (&"second".into(), &"another key".into())
+    );
+    assert_eq!(
+        app(false, "second")
+            .plan(&options)
+            .await
+            .unwrap()
+            .change("Key")
+            .unwrap()
+            .action,
+        Action::Noop
+    );
+    let state = app(false, "second").export_state(&options).await.unwrap();
+    assert!(
+        !serde_json::to_string(&state)
+            .unwrap()
+            .contains("another key")
+    );
+}
+
+#[tokio::test]
+async fn a_managed_secret_whose_name_is_taken_in_its_store_is_found_not_made_twice() {
+    use crate::secrets_store::ManagedSecret;
+    use spelter::testing::Canary;
+    let (server, account) = with_parents::<crate::secrets_store::ManagedSecret>().await;
+    account.lock().unwrap().keep_secret(STORE, "KEY");
+    let app = Stack::new("web")
+        .state_key(spelter::Secret::new([7; 32]))
+        .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+        .state(MemoryState::new())
+        .program(|cx| async move {
+            cx.add(ManagedSecret::new("Key", STORE, Canary).name("KEY"));
+            Ok(())
+        });
+    let refused = app
+        .plan(&Options::stage("prod"))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("--adopt"), "{refused}");
+    assert_eq!(objects::<ManagedSecret>(&account).len(), 1);
+}
+
+mod a_worker_reads_a_managed_secret {
+    use super::*;
+    use crate::secrets_store::{ManagedSecret, Read, Store};
+    use crate::worker::{Request, Response, Worker};
+    use spelter::testing::Canary;
+
+    spelter::declare! {
+        pub Keys: Store = Store::new("Keys");
+        pub Stripe: ManagedSecret = |cx: &Scope| {
+            ManagedSecret::new("Stripe", cx.resolve::<Keys>().id.clone(), Canary)
+        };
+    }
+
+    #[derive(spelter::Bindings)]
+    pub struct Billing {
+        stripe: Read<Stripe>,
+    }
+
+    async fn charge(billing: &Billing, _: Request) -> spelter::Result<Response> {
+        let _ = &billing.stripe;
+        Ok(Response::ok(""))
+    }
+
+    #[tokio::test]
+    async fn bound_by_its_store_and_name_after_both_are_made() {
+        use spelter::Bindings;
+        let (server, account) = simulator::account().await;
+        account.lock().unwrap().subdomain = Some("team".into());
+        let dir = tempfile::tempdir().unwrap();
+        for (file, text) in [
+            ("index.js", "import * as b from './bindings.js';"),
+            ("bindings.js", "export function fetch() {}"),
+        ] {
+            std::fs::write(dir.path().join(file), text).unwrap();
+        }
+        let evidence = crate::build::evidence(&<Billing as Bindings<Worker>>::CONTRACT);
+        std::fs::write(dir.path().join("index_bg.wasm"), evidence).unwrap();
+        let prebuilt = spelter::Artifact::from_path(dir.path()).unwrap();
+        let app = Stack::new("web")
+            .state_key(spelter::Secret::new([7; 32]))
+            .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+            .state(MemoryState::new())
+            .program(|cx| async move {
+                cx.add(Worker::new("Billing").handler(charge));
+                Ok(())
+            });
+        crate::build::PREBUILT
+            .scope(prebuilt, app.deploy(&Options::stage("prod")))
+            .await
+            .unwrap();
+        let account = account.lock().unwrap();
+        let store = &account.plain["secrets_store/stores"][0];
+        let secrets = &account.plain[&format!(
+            "secrets_store/stores/{}/secrets",
+            store["id"].as_str().unwrap()
+        )];
+        assert_eq!(secrets[0]["scopes"], serde_json::json!(["workers"]));
+        let script = account.scripts.values().next().unwrap();
+        let bound: Vec<&Value> = (script.metadata["bindings"].as_array().unwrap().iter())
+            .filter(|binding| binding["type"] == "secrets_store_secret")
+            .collect();
+        assert_eq!(
+            bound,
+            [&serde_json::json!({
+                "name": "STRIPE",
+                "type": "secrets_store_secret",
+                "store_id": store["id"],
+                "secret_name": secrets[0]["name"],
+            })]
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_accounts_one_store_is_looked_up_from_any_stage_and_a_second_is_refused_naming_it() {
+    use crate::secrets_store::Store;
+    let (server, account) = simulator::account().await;
+    let state = MemoryState::new();
+    let app = |lookup: bool, store: Store| {
+        Stack::new("web")
+            .state_key(spelter::Secret::new([7; 32]))
+            .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+            .state(state.clone())
+            .program(move |cx| {
+                let store = store.clone();
+                async move {
+                    let store = if lookup {
+                        cx.lookup(store)
+                    } else {
+                        cx.add(store)
+                    };
+                    Ok(spelter::outputs! { id: store.id })
+                }
+            })
+    };
+    let keys = || Store::new("Keys");
+    app(false, keys())
+        .deploy(&Options::stage("prod"))
+        .await
+        .unwrap();
+    let ours = objects::<Store>(&account)[0].clone();
+    let (id, name) = (ours["id"].as_str().unwrap(), ours["name"].as_str().unwrap());
+    let writes = account.lock().unwrap().writes.len();
+
+    let staging = Options::stage("staging");
+    let refused = app(false, keys())
+        .deploy(&staging)
+        .await
+        .unwrap_err()
+        .to_string();
+    let named = format!("already has a Cloudflare.SecretsStore.Store named {name} (ID \"{id}\")");
+    assert!(
+        refused.contains(&named)
+            && refused.contains("one per account")
+            && refused.contains(&format!("`cx.lookup` and `.name(\"{name}\")`"))
+            && refused.contains("--adopt"),
+        "{refused}"
+    );
+    let qa = Options::stage("qa");
+    let refused = app(true, keys()).plan(&qa).await.unwrap_err().to_string();
+    assert!(refused.contains(&named), "{refused}");
+    assert_eq!(account.lock().unwrap().writes.len(), writes);
+
+    let found = app(true, keys().name(name)).deploy(&qa).await.unwrap();
+    assert_eq!(found.output::<String>("id").unwrap(), id);
+    assert_eq!(account.lock().unwrap().writes.len(), writes);
+    assert_eq!(objects::<Store>(&account).len(), 1);
+}
+
+#[tokio::test]
+async fn a_store_looked_up_in_local_development_is_a_stand_in() {
+    use crate::secrets_store::Store;
+    let dir = tempfile::tempdir().unwrap();
+    let store = spelter::LocalState::new(dir.path().join("state"));
+    let app = Stack::new("web").program(|cx| async move {
+        let keys = cx.lookup(Store::new("Keys").name("default_secrets_store"));
+        Ok(spelter::outputs! { name: keys.name })
+    });
+    let deploy = app.deploy_dev("dev", Cloudflare::local(), &store);
+    let deployed = crate::local::ROOT
+        .scope(dir.path().to_path_buf(), deploy)
+        .await
+        .unwrap();
+    assert_eq!(
+        deployed.output::<String>("name").unwrap(),
+        "default_secrets_store"
+    );
+}
+
+fn keys_and_key(
+    server: &wiremock::MockServer,
+    state: &MemoryState,
+    declared: bool,
+) -> spelter::App {
+    use crate::secrets_store::{ManagedSecret, Store};
+    use spelter::testing::Canary;
+    Stack::new("web")
+        .state_key(spelter::Secret::new([7; 32]))
+        .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+        .state(state.clone())
+        .program(move |cx| async move {
+            if declared {
+                let keys = cx.add(Store::new("Keys").name("keys"));
+                cx.add(ManagedSecret::new("Key", keys.id.clone(), Canary));
+            }
+            Ok(())
+        })
+}
+
+fn deletes_and_creates(account: &Shared, from: usize) -> Vec<String> {
+    let account = account.lock().unwrap();
+    account.writes[from..]
+        .iter()
+        .filter(|write| !write.starts_with("PATCH"))
+        .cloned()
+        .collect()
+}
+
+#[tokio::test]
+async fn a_store_and_its_secret_removed_together_go_secret_first() {
+    use crate::secrets_store::Store;
+    let (server, account) = simulator::account().await;
+    let state = MemoryState::new();
+    let options = Options::stage("prod");
+    keys_and_key(&server, &state, true)
+        .deploy(&options)
+        .await
+        .unwrap();
+    let store = objects::<Store>(&account)[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let writes = account.lock().unwrap().writes.len();
+    keys_and_key(&server, &state, false)
+        .deploy(&options)
+        .await
+        .unwrap();
+    let done = deletes_and_creates(&account, writes);
+    assert_eq!(done.len(), 2, "{done:?}");
+    assert!(done[0].starts_with(&format!("DELETE secrets_store/stores/{store}/secrets/")));
+    assert_eq!(done[1], format!("DELETE secrets_store/stores/{store}"));
+    assert!(objects::<Store>(&account).is_empty());
+}
+
+#[tokio::test]
+async fn a_parent_id_that_is_not_one_is_refused_before_any_request() {
+    use crate::secrets_store::ManagedSecret;
+    use spelter::testing::Canary;
+    let (server, account) = simulator::account().await;
+    let app = Stack::new("web")
+        .state_key(spelter::Secret::new([7; 32]))
+        .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+        .state(MemoryState::new())
+        .program(|cx| async move {
+            cx.add(ManagedSecret::new(
+                "Key",
+                "../../challenges/widgets",
+                Canary,
+            ));
+            Ok(())
+        });
+    let refused = app
+        .plan(&Options::stage("prod"))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refused.contains("store_id \"../../challenges/widgets\" is not a Cloudflare ID"),
+        "{refused}"
+    );
+    let account = account.lock().unwrap();
+    assert!(
+        account.reads.is_empty() && account.writes.is_empty(),
+        "{:?}",
+        account.reads
+    );
+}
+
+#[tokio::test]
+async fn a_managed_secret_taken_over_without_a_record_is_given_the_declared_value() {
+    use crate::secrets_store::ManagedSecret;
+    use spelter::testing::{Canary, SECRET_CANARY};
+    let (server, account) = with_parents::<crate::secrets_store::ManagedSecret>().await;
+    let state = MemoryState::new();
+    let app = |canary: bool, name: Option<&'static str>| {
+        Stack::new("web")
+            .state_key(spelter::Secret::new([7; 32]))
+            .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+            .state(state.clone())
+            .program(move |cx| async move {
+                let secret = if canary {
+                    ManagedSecret::new("Key", STORE, Canary)
+                } else {
+                    ManagedSecret::new("Key", STORE, OtherKey)
+                };
+                cx.add(match name {
+                    Some(name) => secret.name(name),
+                    None => secret,
+                });
+                Ok(())
+            })
+    };
+    account.lock().unwrap().keep_secret(STORE, "EXISTING");
+    let adopting = Options {
+        adopt: true,
+        ..Options::stage("prod")
+    };
+    app(true, Some("EXISTING")).deploy(&adopting).await.unwrap();
+    assert_eq!(
+        objects::<ManagedSecret>(&account)[0]["value"],
+        SECRET_CANARY
+    );
+    let plan = app(true, Some("EXISTING"))
+        .plan(&Options::stage("prod"))
+        .await
+        .unwrap();
+    assert_eq!(plan.change("Key").unwrap().action, Action::Noop);
+    app(true, Some("EXISTING"))
+        .destroy(&Options::stage("prod"))
+        .await
+        .unwrap();
+
+    let options = Options::stage("staging");
+    account.lock().unwrap().lose_next_create = true;
+    assert!(app(true, None).deploy(&options).await.is_err());
+    app(false, None).deploy(&options).await.unwrap();
+    let made = objects::<ManagedSecret>(&account);
+    assert!(
+        made.len() == 1 && made[0]["value"] == "another key",
+        "{made:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_comment_left_out_is_cleared_and_an_empty_one_is_no_drift() {
+    use crate::secrets_store::ManagedSecret;
+    use spelter::testing::Canary;
+    let (server, account) = with_parents::<crate::secrets_store::ManagedSecret>().await;
+    let state = MemoryState::new();
+    let app = |comment: Option<&'static str>| {
+        Stack::new("web")
+            .state_key(spelter::Secret::new([7; 32]))
+            .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+            .state(state.clone())
+            .program(move |cx| async move {
+                let secret = ManagedSecret::new("Key", STORE, Canary);
+                cx.add(match comment {
+                    Some(comment) => secret.comment(comment),
+                    None => secret,
+                });
+                Ok(())
+            })
+    };
+    let options = Options::stage("prod");
+    app(None).deploy(&options).await.unwrap();
+    assert_eq!(
+        objects::<ManagedSecret>(&account)[0]["comment"],
+        Value::Null
+    );
+    let plan = app(None).plan(&options).await.unwrap();
+    assert_eq!(
+        plan.change("Key").unwrap().action,
+        Action::Noop,
+        "{}",
+        plan.render(false)
+    );
+
+    app(Some("first")).deploy(&options).await.unwrap();
+    assert_eq!(objects::<ManagedSecret>(&account)[0]["comment"], "first");
+    let writes = account.lock().unwrap().writes.len();
+    app(None).deploy(&options).await.unwrap();
+    assert_eq!(
+        objects::<ManagedSecret>(&account)[0]["comment"],
+        Value::Null
+    );
+    let sent = account.lock().unwrap().writes[writes..].to_vec();
+    assert!(sent.len() == 1 && sent[0].starts_with("PATCH "), "{sent:?}");
+    let plan = app(None).plan(&options).await.unwrap();
+    assert_eq!(plan.change("Key").unwrap().action, Action::Noop);
+}
+
+#[tokio::test]
+async fn scopes_are_a_set_sent_sorted_and_compared_in_any_order() {
+    use crate::secrets_store::{ManagedSecret, SecretScope};
+    use spelter::testing::Canary;
+    let (server, account) = with_parents::<crate::secrets_store::ManagedSecret>().await;
+    let state = MemoryState::new();
+    let app = |comment: &'static str| {
+        Stack::new("web")
+            .state_key(spelter::Secret::new([7; 32]))
+            .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+            .state(state.clone())
+            .program(move |cx| async move {
+                cx.add(
+                    ManagedSecret::new("Key", STORE, Canary)
+                        .scopes(vec![SecretScope::Workers, SecretScope::AiGateway])
+                        .comment(comment),
+                );
+                Ok(())
+            })
+    };
+    let options = Options::stage("prod");
+    app("first").deploy(&options).await.unwrap();
+    let scopes = || objects::<ManagedSecret>(&account)[0]["scopes"].clone();
+    assert_eq!(scopes(), serde_json::json!(["ai_gateway", "workers"]));
+    let plan = app("first").plan(&options).await.unwrap();
+    assert_eq!(plan.change("Key").unwrap().action, Action::Noop);
+
+    let secrets = collection::<ManagedSecret>();
+    account.lock().unwrap().plain.get_mut(&secrets).unwrap()[0]["scopes"] =
+        serde_json::json!(["workers", "ai_gateway"]);
+    let plan = app("second").plan(&options).await.unwrap().render(false);
+    assert!(!plan.contains("scopes is"), "{plan}");
+    app("second").deploy(&options).await.unwrap();
+    assert_eq!(scopes(), serde_json::json!(["workers", "ai_gateway"]));
+}
+
+#[tokio::test]
+async fn a_secret_whose_store_was_made_again_is_gone_and_made_in_the_new_store() {
+    use crate::secrets_store::{ManagedSecret, Store};
+    use spelter::testing::Canary;
+    let (server, account) = with_parents::<ManagedSecret>().await;
+    let state = MemoryState::new();
+    let app = || {
+        Stack::new("web")
+            .state_key(spelter::Secret::new([7; 32]))
+            .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+            .state(state.clone())
+            .program(|cx| async move {
+                let keys = cx.lookup(Store::new("Keys").name("default_secrets_store"));
+                cx.add(ManagedSecret::new("Key", keys.id.clone(), Canary));
+                Ok(())
+            })
+    };
+    let options = Options::stage("prod");
+    app().deploy(&options).await.unwrap();
+    assert_eq!(objects::<ManagedSecret>(&account).len(), 1);
+
+    let again = "0000000000000000000000000000beef";
+    {
+        let mut account = account.lock().unwrap();
+        account.plain.clear();
+        let store = serde_json::json!({"id": again, "name": "default_secrets_store"});
+        account
+            .plain
+            .insert("secrets_store/stores".to_owned(), vec![store]);
+    }
+    let plan = app().plan(&options).await.unwrap();
+    assert!(plan.change("Key").is_some(), "{}", plan.render(false));
+    app().deploy(&options).await.unwrap();
+    let secrets = format!("secrets_store/stores/{again}/secrets");
+    assert_eq!(account.lock().unwrap().plain[&secrets].len(), 1);
+    app().destroy(&options).await.unwrap();
+    assert!(account.lock().unwrap().plain[&secrets].is_empty());
+    app().deploy(&options).await.unwrap();
+    account.lock().unwrap().plain.clear();
+    app().destroy(&options).await.unwrap();
+}
+
+fn managed(
+    server: &wiremock::MockServer,
+    state: &MemoryState,
+    name: Option<&'static str>,
+    canary: bool,
+) -> spelter::App {
+    use crate::secrets_store::ManagedSecret;
+    use spelter::testing::Canary;
+    Stack::new("web")
+        .state_key(spelter::Secret::new([7; 32]))
+        .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+        .state(state.clone())
+        .program(move |cx| async move {
+            let secret = if canary {
+                ManagedSecret::new("Key", STORE, Canary)
+            } else {
+                ManagedSecret::new("Key", STORE, OtherKey)
+            };
+            cx.add(match name {
+                Some(name) => secret.name(name),
+                None => secret,
+            });
+            Ok(())
+        })
+}
+
+#[tokio::test]
+async fn a_write_still_pending_after_the_wait_is_finished_by_the_retry_and_sent_once() {
+    use crate::secrets_store::ManagedSecret;
+    for name in [None, Some("MY_SECRET")] {
+        let (server, account) = with_parents::<ManagedSecret>().await;
+        account.lock().unwrap().pending_reads = 150;
+        let state = MemoryState::new();
+        let options = Options::stage("prod");
+        managed(&server, &state, name, true)
+            .deploy(&options)
+            .await
+            .unwrap();
+        let made = objects::<ManagedSecret>(&account);
+        assert_eq!(
+            (made.len(), &made[0]["status"]),
+            (1, &"active".into()),
+            "{name:?}"
+        );
+        let writes: Vec<String> = account.lock().unwrap().writes.clone();
+        assert!(
+            writes.len() == 1 && writes[0].starts_with("POST "),
+            "{writes:?}"
+        );
+        let one = format!(
+            "{}/{}",
+            collection::<ManagedSecret>(),
+            made[0]["id"].as_str().unwrap()
+        );
+        let read = account
+            .lock()
+            .unwrap()
+            .reads
+            .iter()
+            .filter(|r| **r == one)
+            .count();
+        assert!(read > 150, "{read}");
+
+        managed(&server, &state, name, false)
+            .deploy(&options)
+            .await
+            .unwrap();
+        let now = objects::<ManagedSecret>(&account);
+        assert_eq!(
+            (&now[0]["value"], &now[0]["status"]),
+            (&"another key".into(), &"active".into())
+        );
+        let writes = account.lock().unwrap().writes[1..].to_vec();
+        assert!(
+            writes.len() == 1 && writes[0].starts_with("PATCH "),
+            "{writes:?}"
+        );
+        let plan = managed(&server, &state, name, false)
+            .plan(&options)
+            .await
+            .unwrap();
+        assert_eq!(plan.change("Key").unwrap().action, Action::Noop);
+    }
+}
+
+#[tokio::test]
+async fn a_deploy_stopped_while_a_write_is_pending_is_waited_for_by_the_next() {
+    use crate::secrets_store::ManagedSecret;
+    let (server, account) = with_parents::<ManagedSecret>().await;
+    account.lock().unwrap().pending_reads = 1_000_000;
+    let state = MemoryState::new();
+    let options = Options::stage("prod");
+    let first = managed(&server, &state, None, true);
+    let stopped = tokio::time::timeout(
+        std::time::Duration::from_millis(300),
+        first.deploy(&options),
+    );
+    assert!(stopped.await.is_err());
+    {
+        let mut account = account.lock().unwrap();
+        account.pending_reads = 3;
+        let secrets = collection::<ManagedSecret>();
+        account.plain.get_mut(&secrets).unwrap()[0]["settling"] = 3.into();
+    }
+    let reads = account.lock().unwrap().reads.len();
+    managed(&server, &state, None, true)
+        .deploy(&options)
+        .await
+        .unwrap();
+    let made = objects::<ManagedSecret>(&account);
+    assert_eq!((made.len(), &made[0]["status"]), (1, &"active".into()));
+    let one = format!(
+        "{}/{}",
+        collection::<ManagedSecret>(),
+        made[0]["id"].as_str().unwrap()
+    );
+    let read = account.lock().unwrap().reads[reads..]
+        .iter()
+        .filter(|r| **r == one)
+        .count();
+    assert!(read >= 4, "{read}");
 }

@@ -313,8 +313,8 @@ which value goes in which column, as Cloudflare needs.
 ## Account configuration
 
 Some of what an account keeps is configuration with no binding:
-`secrets_store::Store`, `turnstile::Widget` and `mtls::Certificate`. Each
-is a typed resource like the others.
+`secrets_store::Store`, `secrets_store::ManagedSecret`, `turnstile::Widget`
+and `mtls::Certificate`. Each is a typed resource like the others.
 
 - Spelter knows an object by the ID Cloudflare gave it, read directly.
   After a deploy that lost Cloudflare's reply it knows one by the name it
@@ -329,6 +329,12 @@ is a typed resource like the others.
 - A plan that repairs drift says which fields Cloudflare holds differently
   and what the deploy sets. A field the program leaves out is set to what
   Cloudflare gives it when left out.
+- An account has one Secrets Store, shared by every stack and stage.
+  Look it up by name with `cx.lookup`; one stack may declare and own it.
+  Looking one up by another name is refused at plan, and declaring one
+  while the account has a store is refused at its create, before it is
+  sent. Both name that store and say how to look it up or adopt it.
+  Replacing it deletes the old store first.
 - A store that holds secrets is not removed: the plan is refused before
   anything is deleted, naming each secret. Remove them or keep the store.
 - An mTLS certificate's private key is a secret input: never in a plan or
@@ -339,7 +345,7 @@ is a typed resource like the others.
   object then finds it gone: a 404, or what that kind answers instead, such
   as 400 with code 1472 for an mTLS certificate. After a delete it accepts,
   Spelter reads the object until it is gone and reports it not ready after
-  ten seconds.
+  a minute.
 - A read Cloudflare answers in a way Spelter does not know changes and
   forgets nothing. To let the stage move on, declare the object with
   `.retain()` and deploy: Spelter forgets it without deleting it.
@@ -377,16 +383,40 @@ Equal held secrets share a binding. Use JavaScript identifiers, and for
 Wrangler keep secret names to ASCII letters, digits and underscores.
 Website releases cannot carry secrets.
 
-Spelter can only look up Secrets Store secrets, and there is no memory
-client. Declare one as a `secrets_store::Secret` with `cx.lookup` and read
-it through `secrets_store::Read<S>`, whose `get()` asks Cloudflare for the
-value at run time. Local development cannot read it.
+A Secrets Store secret is either kept by the program or looked up.
+
+- A `secrets_store::ManagedSecret` takes its value from a secret the
+  program declares, never in a plan or state. A new value updates it in
+  place, and so does adopting one made by hand. Its name is generated per
+  stage unless fixed by hand, and is unique in its store. It is readable
+  by Workers unless `scopes` says otherwise. When its store is gone, so is
+  the secret: a store deleted and made again by its owner gets the secret
+  anew.
+- Each create or update waits up to a minute for Cloudflare to report the
+  secret active, which takes it about ten seconds. When the deploy tries
+  again, it waits for the secret it wrote and sends nothing twice. A
+  deploy that starts after one stopped waits for it too, and sends its
+  value again, having no record that it was sent.
+- A `secrets_store::Secret` made outside Spelter is declared with
+  `cx.lookup`.
+
+A Worker reads either through `secrets_store::Read<S>`, whose `get()` asks
+Cloudflare for the value at run time. There is no memory client.
+
+In local development a Worker reads a managed secret's declared value.
+Spelter keeps the value in a file only its owner can read, and `dev` puts
+it in local Wrangler's Secrets Store, which keeps it unencrypted in its
+local data directory; Spelter closes that directory to everyone but its
+owner. A value with a line break is refused, since local
+Wrangler takes a value only up to the first. A looked-up secret cannot be
+read locally.
 
 ## Local development
 
 - Wrangler keeps data under a local name and identifier for each KV
   namespace, D1 database, R2 bucket or queue. A declared secret is in a
-  `.dev.vars` file beside the Worker's configuration.
+  `.dev.vars` file beside the Worker's configuration, and a managed
+  Secrets Store secret in local Wrangler's Secrets Store.
 - Workers AI, AI Search and Vectorize answer from
   [recorded calls](workers-ai.md#local-fixture-format).
 - Wrangler serves the Worker named after `dev`, else a public one, on the

@@ -92,10 +92,15 @@ pub(crate) trait Remote: Resource {
 
     fn found_name(attrs: &PublicAttrs<Self>) -> &str;
 
+    fn object_id(attrs: &PublicAttrs<Self>) -> String {
+        Self::found_name(attrs).to_owned()
+    }
+
     fn find(
         api: &Api,
         account: &str,
         name: &str,
+        props: &Self::Props,
         hint: Option<&PublicAttrs<Self>>,
     ) -> impl Future<Output = Result<Option<PublicAttrs<Self>>>> + Send;
 
@@ -138,6 +143,15 @@ pub(crate) trait Remote: Resource {
         _: &str,
     ) -> impl Future<Output = Result<Vec<String>>> + Send {
         async { Ok(Vec::new()) }
+    }
+
+    fn not_looked_up(
+        _: &Api,
+        _: &str,
+        _: &str,
+        _: &Self::Props,
+    ) -> impl Future<Output = Result<()>> + Send {
+        async { Ok(()) }
     }
 
     fn contents(
@@ -214,10 +228,15 @@ impl Cloudflare {
             AsRecorded::Same => (None, None),
             _ => R::held(api, account, identity, props, found).await?,
         };
+        let address = R::address(identity, props);
+        let written = super::api::written_key(R::KIND, &address, identity.instance);
+        let ours = api
+            .written(&written)
+            .is_some_and(|id| id == R::object_id(found));
         Ok(Evidence {
             recorded,
-            named_for_instance: R::generated(props)
-                && R::found_name(found) == R::name(identity, props),
+            named_for_instance: ours
+                || R::generated(props) && R::found_name(found) == R::name(identity, props),
             parent,
             never_taken,
             ..Evidence::default()
@@ -235,7 +254,10 @@ impl Cloudflare {
         same_account(request.attrs.and_then(Accounted::account), &account)?;
         let api = self.api().await?;
         let name = R::name(request.identity, request.props);
-        let Some(found) = R::find(api, &account, &name, request.attrs).await? else {
+        let Some(found) = R::find(api, &account, &name, request.props, request.attrs).await? else {
+            if request.identity.instance == "lookup" {
+                R::not_looked_up(api, &account, &name, request.props).await?;
+            }
             return Ok(None);
         };
         let evidence = Self::evidence::<R>(
@@ -258,7 +280,7 @@ impl Cloudflare {
         same_account(request.attrs.and_then(Accounted::account), &account)?;
         let api = self.api().await?;
         let name = R::name(request.identity, request.props);
-        match R::find(api, &account, &name, request.attrs).await? {
+        match R::find(api, &account, &name, request.props, request.attrs).await? {
             None if request.prior.is_some() || request.adopting => Err(Error::not_found(format!(
                 "{name} no longer exists. Plan again to create it"
             ))),
@@ -298,7 +320,7 @@ impl Cloudflare {
         let account = self.account_id()?;
         let api = self.api().await?;
         let name = R::name(request.identity, request.props);
-        match R::find(api, &account, &name, request.attrs).await? {
+        match R::find(api, &account, &name, request.props, request.attrs).await? {
             Some(found) => R::contents(api, &account, &found).await,
             None => Ok(spelter::Contents::default()),
         }
@@ -312,7 +334,7 @@ impl Cloudflare {
         same_account(request.attrs.and_then(Accounted::account), &account)?;
         let api = self.api().await?;
         let name = R::name(request.identity, request.props);
-        let Some(found) = R::find(api, &account, &name, request.attrs).await? else {
+        let Some(found) = R::find(api, &account, &name, request.props, request.attrs).await? else {
             return Ok(());
         };
         let fresh = Self::evidence::<R>(
@@ -421,6 +443,7 @@ impl Remote for Namespace {
         api: &Api,
         account: &str,
         name: &str,
+        _: &Self::Props,
         hint: Option<&NamespaceAttrs>,
     ) -> Result<Option<NamespaceAttrs>> {
         let path = format!("/accounts/{account}/storage/kv/namespaces");
@@ -554,6 +577,7 @@ impl<T: 'static> Remote for Queue<T> {
         api: &Api,
         account: &str,
         name: &str,
+        _: &Self::Props,
         _: Option<&QueueAttrs>,
     ) -> Result<Option<QueueAttrs>> {
         let all: Vec<QueueRecord> = pages(
@@ -683,6 +707,7 @@ impl Remote for Bucket {
         api: &Api,
         account: &str,
         name: &str,
+        _: &Self::Props,
         _: Option<&BucketAttrs>,
     ) -> Result<Option<BucketAttrs>> {
         let path = format!("/accounts/{account}/r2/buckets");
@@ -819,6 +844,7 @@ impl Remote for Database {
         api: &Api,
         account: &str,
         name: &str,
+        _: &Self::Props,
         _: Option<&DatabaseAttrs>,
     ) -> Result<Option<DatabaseAttrs>> {
         let all: Vec<D1Record> = pages(
@@ -962,6 +988,7 @@ impl Remote for Index {
         api: &Api,
         account: &str,
         name: &str,
+        _: &Self::Props,
         _: Option<&IndexAttrs>,
     ) -> Result<Option<IndexAttrs>> {
         let all: Vec<IndexRecord> = api
@@ -1205,6 +1232,7 @@ impl Remote for Domain {
         api: &Api,
         account: &str,
         name: &str,
+        _: &Self::Props,
         _: Option<&DomainAttrs>,
     ) -> Result<Option<DomainAttrs>> {
         let request = api
