@@ -713,7 +713,9 @@ impl Account {
                 let page = if ignores_page { 1 } else { page };
                 let per_page = cap.map_or(asked, |cap| asked.min(cap));
                 let search = query(req, "search").unwrap_or_default();
+                let only_live = query(req, "is_deleted").as_deref() == Some("false");
                 let found: Vec<&Value> = (items.iter())
+                    .filter(|item| !only_live || live(item))
                     .filter(|item| {
                         item["name"]
                             .as_str()
@@ -740,6 +742,9 @@ impl Account {
             }
             ("POST", "", _) => {
                 let mut item = if service.many { &body[0] } else { body }.clone();
+                if let Some(field) = service.soft {
+                    item[field] = Value::Null;
+                }
                 if let Some(field) = service.ready {
                     item[field] = json!("pending");
                     item["settling"] = json!(pending_reads);

@@ -33,6 +33,7 @@ pub(crate) trait Plain: Resource<Props: Serialize> {
     const SECRET_FROM: Option<(&'static str, &'static str)> = None;
     const DOCUMENT: Option<(&'static str, &'static str)> = None;
     const LOOSE: &'static [&'static str] = &[];
+    const LISTED: &'static [(&'static str, &'static str)] = &[];
 
     fn absent() -> Map<String, Value> {
         Map::new()
@@ -299,18 +300,25 @@ async fn read_one<R: Plain>(api: &Api, at: &Place, id: &str) -> Result<Option<Va
 }
 
 async fn records<R: Plain>(api: &Api, at: &Place) -> Result<Vec<Value>> {
-    let all = listed(api, &at.path, R::ID, R::PARENT_GONE.as_slice()).await?;
+    let all = listed(api, &at.path, R::ID, R::PARENT_GONE.as_slice(), R::LISTED).await?;
     let gone = |record: &Value| R::GONE_WHEN.is_some_and(|field| !record[field].is_null());
     Ok(all.into_iter().filter(|record| !gone(record)).collect())
 }
 
-async fn listed(api: &Api, path: &str, id: &str, gone: &[(u16, u64)]) -> Result<Vec<Value>> {
+async fn listed(
+    api: &Api,
+    path: &str,
+    id: &str,
+    gone: &[(u16, u64)],
+    only: &[(&str, &str)],
+) -> Result<Vec<Value>> {
     const PER_PAGE: usize = 100;
     let mut all: Vec<Value> = Vec::new();
     for page in 1usize.. {
         let request = api
             .request(Method::GET, path)
-            .query(&[("page", page), ("per_page", PER_PAGE)]);
+            .query(&[("page", page), ("per_page", PER_PAGE)])
+            .query(only);
         let (items, info): (Vec<Value>, Value) = match gone {
             [] => api.send_listing(request).await?,
             gone => match api.listing_unless(request, gone).await? {
@@ -661,7 +669,7 @@ pub(crate) async fn contents<R: Plain>(
     };
     let (at, id) = (place::<R>(account, &json(found))?, id::<R>(found));
     let below = format!("{}/{below}", at.one(&id));
-    for item in listed(api, &below, "id", R::MISSING.as_slice()).await? {
+    for item in listed(api, &below, "id", R::MISSING.as_slice(), &[]).await? {
         let name = item["name"].as_str().unwrap_or_default();
         contents.waits.push(spelter::Inside {
             kind: Some(noun.to_owned()),

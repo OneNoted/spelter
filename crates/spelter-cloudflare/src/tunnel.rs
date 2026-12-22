@@ -53,6 +53,7 @@ impl crate::remote::plain::Plain for Tunnel {
     const LONGEST: usize = 64;
     const UPDATE: crate::remote::plain::Update = crate::remote::plain::Update::Patch;
     const GONE_WHEN: Option<&'static str> = Some("deleted_at");
+    const LISTED: &'static [(&'static str, &'static str)] = &[("is_deleted", "false")];
     const SECRET_FROM: Option<(&'static str, &'static str)> = Some(("token", "token"));
 
     fn absent() -> serde_json::Map<String, serde_json::Value> {
@@ -629,6 +630,28 @@ mod tests {
         assert_eq!(
             drift.resources.get("OfficeRoutes"),
             Some(&spelter::Drift::Unchanged)
+        );
+    }
+
+    #[tokio::test]
+    async fn tunnels_are_listed_without_the_deleted_and_made_with_none_deleted() {
+        let (server, account) = simulator::account().await;
+        let state = MemoryState::new();
+        let options = Options::stage("prod");
+        app(&server, &state, Tunnel::new("Office"), None)
+            .deploy(&options)
+            .await
+            .unwrap();
+        assert_eq!(tunnels(&account)[0].get("deleted_at"), Some(&Value::Null));
+        let requests = server.received_requests().await.unwrap();
+        let listed: Vec<String> = (requests.iter())
+            .filter(|r| r.method == "GET" && r.url.path().ends_with("/cfd_tunnel"))
+            .map(|r| r.url.query().unwrap_or_default().to_owned())
+            .collect();
+        assert!(!listed.is_empty());
+        assert!(
+            listed.iter().all(|q| q.contains("is_deleted=false")),
+            "{listed:?}"
         );
     }
 
