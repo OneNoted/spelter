@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 use reqwest::Method;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use spelter::{Apply, Error, ErrorKind, Forecast, Identity, Planning, Result};
+use spelter::{Apply, Changes, Error, ErrorKind, Forecast, Identity, Planning, Result};
 use spelter_image::{Architecture, Image, Registry};
 
 use super::api::Api;
@@ -120,6 +120,7 @@ struct Wanted {
     image: String,
     instance: InstanceType,
     max_instances: u32,
+    internet: bool,
 }
 
 impl Wanted {
@@ -132,6 +133,7 @@ impl Wanted {
             instance: props.instance.unwrap_or_default(),
             // https://developers.cloudflare.com/workers/wrangler/configuration/#containers
             max_instances: props.max_instances.unwrap_or(20),
+            internet: props.internet,
         }
     }
 
@@ -155,6 +157,13 @@ fn paces(wanted: &Wanted, record: &Record) -> &'static [u32] {
     } else {
         &[10, 100]
     }
+}
+
+/// A container keeps the access to the internet it was started with, and
+/// Cloudflare does not say which. State keeps the old one until the rollout is
+/// through or on its way.
+fn restarts(changes: &Changes) -> bool {
+    changes.prop("internet")
 }
 
 /// The image to push, unless Cloudflare pulls it from elsewhere.
@@ -466,7 +475,7 @@ impl Remote for Application {
         let own = api.watched(&path);
         let rollout = if let Some(own) = own.filter(|own| own.wanted == wanted) {
             Some(own)
-        } else if wanted.is(runs) {
+        } else if wanted.is(runs) && !restarts(request.changes) {
             active.map(|rollout| watched(rollout.id))
         } else {
             push(api, account, name, pack(name, request.props)?).await?;
@@ -546,7 +555,8 @@ impl Remote for Application {
         let wanted = Wanted::new(account, name, props);
         let active = under_way(api, account, &record).await?;
         let runs = (active.as_ref()).map_or(&record.configuration, |r| &r.target_configuration);
-        if wanted.is(runs) || request.changes.prop("script") {
+        let same = wanted.is(runs) && !restarts(request.changes);
+        if same || request.changes.prop("script") {
             return Ok(notes);
         }
         notes.push(match (record.idle(), paces(&wanted, &record).len()) {

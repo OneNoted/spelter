@@ -386,6 +386,35 @@ async fn a_deploy_never_takes_an_earlier_rollout_for_its_own() {
 }
 
 #[tokio::test]
+async fn opening_or_closing_the_internet_restarts_the_containers_even_after_a_stop() {
+    let (_server, live) = Live::new().await;
+    live.lock().containers.running = 1;
+    let options = Options::stage("prod");
+    let app = |open: bool| {
+        let own = live.clone();
+        live.app(move || own.application("one").internet(open))
+    };
+    let rollouts = || live.lock().containers.rollouts.len();
+    app(false).deploy(&options).await.unwrap();
+    let text = app(true).plan(&options).await.unwrap().to_string();
+    assert!(
+        text.contains("rolls out to its running containers"),
+        "{text}"
+    );
+    live.lock().fail_once = Some("POST containers/applications/".into());
+    app(true).deploy(&options).await.unwrap_err();
+    assert_eq!(rollouts(), 0);
+    live.lock().containers.ends = Some(("reverted", "unhealthy"));
+    app(true).deploy(&options).await.unwrap_err();
+    app(true).deploy(&options).await.unwrap();
+    assert_eq!(rollouts(), 2);
+    assert!(app(true).plan(&options).await.unwrap().is_noop());
+    app(false).deploy(&options).await.unwrap();
+    assert_eq!(rollouts(), 3);
+    assert_eq!(live.kept(), [digest("one")]);
+}
+
+#[tokio::test]
 async fn a_removal_deletes_the_application_before_its_images_and_finishes_after_a_stop() {
     let (_server, live) = Live::new().await;
     let options = Options::stage("prod");
@@ -498,7 +527,7 @@ async fn a_plan_says_when_containers_may_reach_the_internet() {
     let text = open.plan(&options).await.unwrap().render(false);
     assert!(text.contains(says), "{text}");
     open.deploy(&options).await.unwrap();
-    assert!(live.lock().containers.rollouts.is_empty());
+    assert_eq!(live.lock().containers.rollouts.len(), 1);
     let text = open.plan(&options).await.unwrap().render(false);
     assert!(!text.contains(says), "{text}");
 }

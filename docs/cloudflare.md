@@ -405,12 +405,13 @@ impl durable::Object for Echo {
 The application that runs the containers is a resource of its own, made
 after the Worker and gone before it. The API token needs `Containers Write`.
 
-A new image or instance type rolls out to the containers after the Worker's
-new code is live, so **new Worker code talks to old containers until the
-rollout is through**. Change what the two say to each other in two deploys.
-The plan says that containers restart, and the deploy says how far the
-rollout is and waits up to two minutes for it. A container is asked to stop
-with SIGTERM and [killed after 15 minutes](https://developers.cloudflare.com/containers/platform-details/rollouts/).
+A new image or instance type, and opening or closing the internet, rolls out
+to the containers after the Worker's new code is live, so **new Worker code
+talks to old containers until the rollout is through**. Change what the two
+say to each other in two deploys. The plan says that containers restart, and
+the deploy says how far the rollout is and waits up to two minutes for it. A
+container is asked to stop with SIGTERM and
+[killed after 15 minutes](https://developers.cloudflare.com/containers/platform-details/rollouts/).
 Linux ignores a signal the first process of a container does not handle, so
 handle SIGTERM in your server or a rollout waits for the kill.
 
