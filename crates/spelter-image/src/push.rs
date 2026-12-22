@@ -42,7 +42,7 @@ impl Registry {
             )
             .header(header::CONTENT_TYPE, manifest.media)
             .body(manifest.bytes.clone());
-        self.send(request, repository).await?;
+        self.send(request, repository, StatusCode::CREATED).await?;
         Ok(())
     }
 
@@ -84,7 +84,7 @@ impl Registry {
     async fn upload(&self, repository: &str, blob: &Blob) -> Result<()> {
         let held = self.at(repository, &format!("blobs/{}", blob.digest))?;
         let held = self.answer(self.request(Method::HEAD, held)).await?;
-        if held.status().is_success() {
+        if held.status() == StatusCode::OK {
             return Ok(());
         }
         if held.status() != StatusCode::NOT_FOUND {
@@ -92,7 +92,11 @@ impl Registry {
         }
         let open = self.request(Method::POST, self.at(repository, "blobs/uploads/")?);
         let opened = self
-            .send(open.header(header::CONTENT_LENGTH, 0), repository)
+            .send(
+                open.header(header::CONTENT_LENGTH, 0),
+                repository,
+                StatusCode::ACCEPTED,
+            )
             .await?;
         let mut session = self.session(&opened)?;
         // Cloudflare's registry takes at most this much in one request.
@@ -108,37 +112,36 @@ impl Registry {
                 .header(header::CONTENT_TYPE, "application/octet-stream")
                 .header(header::CONTENT_RANGE, format!("{start}-{}", end - 1))
                 .body(chunk.to_vec());
-            session = self.session(&self.send(request, repository).await?)?;
+            session = self.session(&self.send(request, repository, StatusCode::ACCEPTED).await?)?;
             start = end;
         }
         session
             .query_pairs_mut()
             .append_pair("digest", &blob.digest);
         let close = self.request(Method::PUT, session);
-        self.send(close.header(header::CONTENT_LENGTH, 0), repository)
-            .await?;
+        self.send(
+            close.header(header::CONTENT_LENGTH, 0),
+            repository,
+            StatusCode::CREATED,
+        )
+        .await?;
         Ok(())
     }
 
     fn at(&self, repository: &str, path: &str) -> Result<Url> {
-        self.join(&format!("/v2/{repository}/{path}"))
-    }
-
-    fn join(&self, location: &str) -> Result<Url> {
-        self.url
-            .join(location)
-            .map_err(|error| Error::invalid(format!("the registry address {location}: {error}")))
+        join(&self.url, &format!("/v2/{repository}/{path}"))
     }
 
     fn session(&self, answer: &Response) -> Result<Url> {
         let location = answer.headers().get(header::LOCATION);
         let location = location.and_then(|location| location.to_str().ok());
-        self.join(location.ok_or_else(|| {
+        let location = location.ok_or_else(|| {
             Error::msg(format!(
                 "the registry {} did not say where to upload",
                 self.host()
             ))
-        })?)
+        })?;
+        join(answer.url(), location)
     }
 
     fn host(&self) -> &str {
@@ -165,9 +168,15 @@ impl Registry {
         })
     }
 
-    async fn send(&self, request: RequestBuilder, repository: &str) -> Result<Response> {
+    /// `done` is the only answer the [specification](https://github.com/opencontainers/distribution-spec/blob/v1.1.1/spec.md#pushing-blobs) gives a request that worked.
+    async fn send(
+        &self,
+        request: RequestBuilder,
+        repository: &str,
+        done: StatusCode,
+    ) -> Result<Response> {
         let answer = self.answer(request).await?;
-        if answer.status().is_success() {
+        if answer.status() == done {
             Ok(answer)
         } else {
             Err(self.refusal(answer, repository).await)
@@ -192,11 +201,16 @@ impl Registry {
     }
 }
 
+fn join(url: &Url, location: &str) -> Result<Url> {
+    url.join(location)
+        .map_err(|error| Error::invalid(format!("the registry address {location}: {error}")))
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Mutex};
 
-    use wiremock::{Mock, MockServer, Request, matchers::any};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::any};
 
     use super::*;
     use crate::{Architecture, testing::StandIn};
@@ -288,11 +302,74 @@ mod tests {
     fn an_upload_sent_to_another_host_gets_no_password() {
         let registry = registry("https://registry.example.com", StandIn::PASSWORD);
         let signed = |url: &str| {
-            let request = registry.request(Method::PATCH, registry.join(url).unwrap());
+            let request = registry.request(Method::PATCH, join(&registry.url, url).unwrap());
             let request = request.build().unwrap();
             request.headers().contains_key("authorization")
         };
         assert!(signed("/v2/team/echo/blobs/uploads/1"));
         assert!(!signed("https://storage.example.net/uploads/1"));
+    }
+
+    #[tokio::test]
+    async fn a_relative_address_is_one_of_the_host_that_answered() {
+        let (server, storage) = (MockServer::start().await, MockServer::start().await);
+        let at = storage.uri();
+        Mock::given(any())
+            .respond_with(move |request: &Request| match request.method.as_str() {
+                "HEAD" => ResponseTemplate::new(404),
+                "POST" => ResponseTemplate::new(202)
+                    .insert_header("location", format!("{at}/uploads/1"))
+                    .insert_header("oci-chunk-max-length", "100"),
+                "PUT" if request.url.path() == "/v2/team/echo/manifests/one" => {
+                    ResponseTemplate::new(201)
+                }
+                _ => ResponseTemplate::new(404).set_body_string("not here"),
+            })
+            .mount(&server)
+            .await;
+        Mock::given(any())
+            .respond_with(|request: &Request| {
+                assert!(!request.headers.contains_key("authorization"));
+                assert_eq!(request.url.path(), "/uploads/1");
+                let put = request.method.as_str() == "PUT";
+                ResponseTemplate::new(if put { 201 } else { 202 })
+                    .insert_header("location", "/uploads/1?offset=100")
+            })
+            .mount(&storage)
+            .await;
+        let (registry, image) = (registry(&server.uri(), "a password"), image(b"one"));
+        registry.push("team/echo", "one", &image).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_page_that_answers_everything_is_no_registry() {
+        for (method, wrong) in [("HEAD", 204), ("POST", 200), ("PATCH", 200), ("PUT", 200)] {
+            let server = MockServer::start().await;
+            Mock::given(any())
+                .respond_with(move |request: &Request| {
+                    let asked = request.method.as_str();
+                    let status = match asked {
+                        _ if asked == method => wrong,
+                        "HEAD" => 404,
+                        "PUT" => 201,
+                        _ => 202,
+                    };
+                    ResponseTemplate::new(status)
+                        .insert_header("location", "/v2/team/echo/blobs/uploads/1")
+                        .set_body_string("sign in")
+                })
+                .mount(&server)
+                .await;
+            let (registry, image) = (registry(&server.uri(), "a password"), image(b"one"));
+            let error = registry
+                .push("team/echo", "one", &image)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains(&format!("team/echo, {wrong}")),
+                "{method}: {error}"
+            );
+        }
     }
 }
