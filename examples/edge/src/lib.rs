@@ -432,7 +432,7 @@ mod tests {
         };
         let proposal = |id: &str| gateway(&gateway_deps, Request::get(&format!("/proposal/{id}")));
         let id = text(gateway(&gateway_deps, Request::put("/propose/tea", "green")).await).await;
-        assert_eq!(text(proposal(&id).await).await, "waiting");
+        assert_eq!(text(proposal(&id).await).await, "running");
         let instance = gateway_deps.publishing.get(&id).await.unwrap();
         let approval = Approval { by: "ana".into() };
         instance.send(&approval).await.unwrap();
@@ -463,7 +463,7 @@ mod tests {
         let path = format!("/approve/{}", proposed.id());
         let guessed = fetch(&deps, put(&path, "ana", "guess")).await;
         assert_eq!(guessed.unwrap().status(), 401);
-        assert_eq!(proposed.status().await.unwrap(), Status::Waiting);
+        assert_eq!(proposed.status().await.unwrap(), Status::Running);
         assert_eq!(
             text(fetch(&deps, put(&path, "ana", "test-token")).await).await,
             "approved"

@@ -464,7 +464,9 @@ impl<W: Workflow, H> Workflows<W, H> {
     /// A workflow that runs in the test itself: a step that fails is tried
     /// again at once as on Cloudflare, a sleep returns at once, a wait takes
     /// an event sent with [`Instance::send`] and waits for one with no
-    /// timeout, and a step's timeout is not kept to.
+    /// timeout, and a step's timeout is not kept to. `start` runs the
+    /// instance at once up to its first wait, and code between steps runs
+    /// once.
     #[cfg(all(feature = "testing", not(spelter_function)))]
     pub fn running(given: W::Given) -> Self {
         Self::running_with(|_| given)
@@ -550,7 +552,6 @@ pub enum Status<O> {
     Queued,
     Running,
     Paused,
-    /// Sleeping or waiting for an event.
     Waiting,
     WaitingForPause,
     Terminated,
@@ -1024,9 +1025,9 @@ mod tests {
         HELD.with(|held| held.set(0));
         let checkouts = Workflows::<Checkout>::running(());
         let instance = checkouts.start(&1.5).await.unwrap();
-        assert_eq!(instance.status().await.unwrap(), Status::Waiting);
+        assert_eq!(instance.status().await.unwrap(), Status::Running);
         instance.send(&Noted).await.unwrap();
-        assert_eq!(instance.status().await.unwrap(), Status::Waiting);
+        assert_eq!(instance.status().await.unwrap(), Status::Running);
         instance.send(&Paid { amount: 7.5 }).await.unwrap();
         let done = Status::Complete(format!("{} held 3, paid 7.5", instance.id()));
         assert_eq!(instance.status().await.unwrap(), done);
@@ -1051,7 +1052,7 @@ mod tests {
             )
         );
         instance.restart().await.unwrap();
-        assert_eq!(instance.status().await.unwrap(), Status::Waiting);
+        assert_eq!(instance.status().await.unwrap(), Status::Running);
         assert_eq!(HELD.with(Cell::get), 2);
         let other = checkouts.start(&1.0).await.unwrap();
         assert_ne!(other.id(), instance.id());
@@ -1111,7 +1112,7 @@ mod tests {
             sent.to_string(),
             "the event paid cannot be sent to the workflow Checkout: it holds a number that is not finite, which JSON cannot carry"
         );
-        assert_eq!(waiting.status().await.unwrap(), Status::Waiting);
+        assert_eq!(waiting.status().await.unwrap(), Status::Running);
         TRIED.with(|tried| tried.set(0));
         let flaky = Flaky {
             fails: 1,

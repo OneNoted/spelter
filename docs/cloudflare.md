@@ -202,6 +202,9 @@ saves a proposed note once someone with its token approves it.
   ascending order.
 - A panic during a run fails the instance without trying it again, as
   local Wrangler shows.
+- An instance finishes with the code it started with: one that sleeps or
+  waits through a deploy runs its later steps with its first code, as
+  seen on Cloudflare. While it sleeps or waits it reports running.
 - Cloudflare knows the workflow as the Worker's script name, `-` and the
   workflow's name in lower case, at most 64 characters. The workflow's
   name is letters, digits and `_`, not starting with a digit, and is not
@@ -221,14 +224,15 @@ saves a proposed note once someone with its token approves it.
   next destroy. A Worker deleted outside Spelter leaves its workflows and
   their instances: `drift` reports it missing, `deploy --force` uploads it
   again and they run on, and a destroy deletes them.
-- A workflow removed and added back soon after can list its old instances
-  for a few seconds.
 
 In a native test, `Workflows::running(given)` runs the workflow in the test
 itself: a step that fails is tried again at once, a sleep returns at once,
 a wait takes an event sent with `send` and has no timeout, and a step's
 timeout is not kept to. `Workflows::running_with(|own| given)` gives a
-Worker that binds its own workflow that binding.
+Worker that binds its own workflow that binding. Code between steps runs
+once in a test, where on Cloudflare it runs again after each sleep and
+event, and `start` in a test runs the instance at once up to its first
+wait.
 
 ## Static assets
 
@@ -382,8 +386,7 @@ value at run time. Local development cannot read it.
   port. The others are reached through their service bindings.
 - No credentials, account, application `wrangler.toml` or `.dev.vars` are
   needed.
-- Wrangler runs workflows itself. It reports an instance that waits for
-  an event as running.
+- Wrangler runs workflows itself.
 
 Wrangler reloads once the native and Wasm builds succeed and the source
 still matches. Fixture-only edits reuse the last successful builds when
@@ -621,11 +624,13 @@ still need checking on Cloudflare:
   16,000 or 16,384 bytes. Spelter refuses more than 16,000.
 - Local Wrangler gives version metadata an empty tag. Check what Cloudflare
   gives a version uploaded without one.
-- Workflows from Wasm: steps, retries, a step refused with
-  `NonRetryableError`, sleeps and events, the status an instance that
-  sleeps or waits reports, and the refusal of a step value over 1 MiB.
-  Which code an instance that sleeps through a deploy resumes with, and
-  the instance counts a removal reads past 100 instances.
+- Workflows: retries and a step refused with `NonRetryableError` on
+  Cloudflare, which local Wrangler passes; the refusal of a step value
+  over 1 MiB; and the instance counts a removal reads past 100 instances.
+- A workflow removed and made again under the same name may not list or
+  reach its new instances for a while: they can start and then be neither
+  listed nor read, which also hides them from a removal. Until this is
+  understood, give a workflow that comes back another `NAME`.
 
 ## Website compatibility
 

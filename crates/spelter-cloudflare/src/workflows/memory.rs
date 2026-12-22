@@ -139,7 +139,6 @@ impl<W: Workflow> Engine<W> {
         let run = self.run(id)?;
         let state = run.state.borrow();
         Ok(match &*state {
-            State::Running if run.mailbox.waiting.get() => Status::Waiting,
             State::Running => Status::Running,
             State::Paused => Status::Paused,
             State::Terminated => Status::Terminated,
