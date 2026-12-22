@@ -633,15 +633,16 @@ fn custom_section(wasm: &mut Vec<u8>, name: &str, data: &[u8]) {
 pub(crate) fn pin(staging: tempfile::TempDir, cache: &Path) -> Result<Artifact> {
     let digest = Artifact::from_path(staging.path())?.digest;
     let path = std::path::absolute(cache.join(&digest))?;
+    let lock = fs::File::options()
+        .create(true)
+        .append(true)
+        .open(cache.join("pin.lock"))?;
+    lock.lock()?;
     let whole = || Artifact::from_path(&path).is_ok_and(|entry| entry.digest == digest);
     if !whole() {
         let damaged = tempfile::tempdir_in(cache)?;
         let _ = fs::rename(&path, damaged.path().join("entry"));
-        if let Err(error) = fs::rename(staging.path(), &path)
-            && !whole()
-        {
-            return Err(error.into());
-        }
+        fs::rename(staging.path(), &path)?;
     }
     Ok(Artifact { path, digest })
 }
@@ -861,7 +862,30 @@ mod tests {
             let again = build().unwrap();
             assert_eq!((&again.path, &again.digest), (&first.path, &first.digest));
             assert_eq!(again.read_dir().unwrap(), whole);
-            assert_eq!(fs::read_dir(cache.path()).unwrap().count(), 1);
+            let kept = fs::read_dir(cache.path()).unwrap();
+            assert_eq!(
+                kept.filter(|e| e.as_ref().unwrap().path().is_dir()).count(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn a_build_never_takes_away_the_entry_another_just_made() {
+        let cache = tempfile::tempdir().unwrap();
+        for round in 0..100 {
+            std::thread::scope(|scope| {
+                for _ in 0..8 {
+                    scope.spawn(|| {
+                        let staging = tempfile::tempdir_in(cache.path()).unwrap();
+                        fs::write(staging.path().join("index.js"), format!("{round};")).unwrap();
+                        let made = pin(staging, cache.path()).unwrap();
+                        for _ in 0..20 {
+                            made.read_dir().unwrap();
+                        }
+                    });
+                }
+            });
         }
     }
 
