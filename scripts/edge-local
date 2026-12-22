@@ -106,6 +106,14 @@ def smoke(api):
         time.sleep(0.25)
     if request("/tea") != b"green":
         raise SystemExit("The workflow's last step did not save the note.")
+    refused = request("/propose/long", b"x" * 4097).decode()
+    deadline = time.monotonic() + 8
+    while not request(f"/proposal/{refused}").startswith(b"errored"):
+        if time.monotonic() > deadline:
+            raise SystemExit("A step refused as invalid was tried again instead of failing the workflow.")
+        time.sleep(0.25)
+    if b"a note is at most 4096 bytes" not in request(f"/proposal/{refused}"):
+        raise SystemExit("The failed workflow does not say why.")
     print(json.dumps(urllib.parse.urlparse(url).port))
 
 
