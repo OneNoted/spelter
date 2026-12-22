@@ -31,6 +31,15 @@ impl Body {
         Body(Inner::Stream(body))
     }
 
+    /// The stream Cloudflare delivered, or the bytes in memory.
+    pub(crate) fn into_stream(self) -> Result<Option<::worker::web_sys::ReadableStream>, Bytes> {
+        match self.0 {
+            Inner::Empty => Ok(None),
+            Inner::Bytes(bytes) => Err(bytes),
+            Inner::Stream(body) => Ok(body.into_inner()),
+        }
+    }
+
     /// A streamed body is read to its end.
     pub async fn bytes(self) -> spelter::Result<Bytes> {
         match self.0 {

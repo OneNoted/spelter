@@ -436,13 +436,18 @@ pub(crate) fn fixtures_in(package: &Path) -> Result<Option<PathBuf>> {
 #[derive(Default, Serialize)]
 struct StandIns {
     ai: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    media: Option<String>,
     searches: Vec<String>,
     indexes: Vec<String>,
 }
 
 impl StandIns {
     fn is_empty(&self) -> bool {
-        self.ai.is_none() && self.searches.is_empty() && self.indexes.is_empty()
+        self.ai.is_none()
+            && self.media.is_none()
+            && self.searches.is_empty()
+            && self.indexes.is_empty()
     }
 }
 
@@ -600,6 +605,7 @@ impl LocalWorker {
                     optional.insert("version_metadata".into(), json!({"binding": name}));
                 }
                 Binding::Ai {} => stand_ins.ai = Some(name.clone()),
+                Binding::Media {} => stand_ins.media = Some(name.clone()),
                 Binding::AiSearch { .. } => stand_ins.searches.push(name.clone()),
                 Binding::Vectorize { .. } => stand_ins.indexes.push(name.clone()),
                 Binding::SecretsStoreSecret {
@@ -670,10 +676,11 @@ impl LocalWorker {
                         .to_string_lossy()
                 )?,
                 include_str!("local/ai.mjs").replace("./handler.js", &imported)
-            ) + &crate::durable::class_exports(
-                &serde_json::to_string(&imported)?,
-                props,
-            );
+            ) + stand_ins
+                .media
+                .as_ref()
+                .map_or("", |_| include_str!("local/media.mjs"))
+                + &crate::durable::class_exports(&serde_json::to_string(&imported)?, props);
             Main::ImportsModule {
                 path: config.with_file_name("entry.js"),
                 source,

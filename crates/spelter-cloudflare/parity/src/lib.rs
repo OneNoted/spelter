@@ -4,6 +4,7 @@ use spelter_cloudflare::browser::{self, Page, Screenshot};
 use spelter_cloudflare::durable::{self, Objects, On, State};
 use spelter_cloudflare::images::{self, Draw, Format, Image, Output, Resize, Turn};
 use spelter_cloudflare::loader::{self, Code};
+use spelter_cloudflare::media;
 use spelter_cloudflare::worker::{Method, Request, Response, Service, StatusCode, Worker};
 use spelter_cloudflare::{d1, kv, queues, r2, tail};
 
@@ -124,6 +125,7 @@ pub struct CallsDeps {
     pub faults: Objects<Fault, On<Echo>>,
     pub images: images::Edit,
     pub loader: loader::Load,
+    pub media: media::Convert,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -867,6 +869,10 @@ async fn calls(deps: &CallsDeps, request: Request) -> Result<Response> {
             return Ok(Response::ok(heard.unwrap_or_default()));
         }
         "/loader" => return Ok(Response::ok(load(deps).await?)),
+        "/media" => {
+            let refused = deps.media.frame("video", media::Frame::default()).await;
+            return Ok(Response::ok(refused.unwrap_err().to_string()));
+        }
         "/panic/handler" => panic!("the handler of Calls panics on purpose"),
         _ => {}
     }

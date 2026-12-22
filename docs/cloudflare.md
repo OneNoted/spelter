@@ -170,6 +170,7 @@ it does counts against the account:
 | `browser::Run` | `BROWSER` | [renders web pages](#browser) |
 | `images::Edit` | `IMAGES` | [transforms images](#images) it is handed |
 | `loader::Load` | `LOADER` | [runs code](#code-at-run-time) received at run time |
+| `media::Convert` | `MEDIA` | [transforms videos](#media) it is handed |
 
 A service binding names the script of the Worker its type settles on, which
 the permission report shows as `<Api.name>`. That Worker must have an HTTP
@@ -494,6 +495,23 @@ example.
 - `Load::answering` answers in a native test, given the code and the
   request.
 
+## Media
+
+A `media::Convert` field takes a video and makes [a clip, a frame or the
+sound](https://developers.cloudflare.com/stream/transform-videos/bindings/)
+of it: `clip` answers an MP4, `frame` a JPEG or a PNG, and `sound` an M4A,
+each with its content type. The
+[`media` module](../crates/spelter-cloudflare/src/media.rs) has an example.
+
+- A video goes in as bytes or as the body of a request or a response, and
+  what is made converts into a `Response`. Both stream through the Worker,
+  so its 128 MB of memory do not limit them. `bytes` reads all of what is
+  made into memory.
+- Cloudflare takes [a video of up to 100 MB and 10 minutes](https://developers.cloudflare.com/stream/transform-videos/#limitations).
+- It reaches no video kept in Cloudflare Stream.
+- Only Cloudflare converts media. In local development each method fails and
+  says so, and `Convert::answering` answers in a native test.
+
 ## Databases through Hyperdrive
 
 A `hyperdrive::Config` names a Postgres database by its origin and a
@@ -662,6 +680,7 @@ read locally.
 - Workers AI, AI Search and Vectorize answer from
   [recorded calls](workers-ai.md#local-fixture-format).
 - [Browser](#browser) needs Wrangler 4.162 or later.
+- Media Transformations run only on Cloudflare. A call fails and says so.
 - Wrangler serves the Worker named after `dev`, else a public one, on the
   port. The others are reached through their service bindings.
 - No credentials, account, application `wrangler.toml` or `.dev.vars` are

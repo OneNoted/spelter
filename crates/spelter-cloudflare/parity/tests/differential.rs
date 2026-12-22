@@ -3,7 +3,7 @@ use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
 use spelter_cloudflare::worker::{Response, Service};
-use spelter_cloudflare::{browser, d1, durable, images, kv, loader, queues, r2};
+use spelter_cloudflare::{browser, d1, durable, images, kv, loader, media, queues, r2};
 use worker_parity::{Answer, Call, CallsDeps, Delivery, Letters, echo};
 
 fn memory() -> CallsDeps {
@@ -19,6 +19,7 @@ fn memory() -> CallsDeps {
         echo: Service::answering(|request| echo(&(), request)),
         faults: durable::Objects::answering(|_, _| async { Ok(Response::ok("")) }),
         loader: loader::Load::answering(|_, _| async { Ok(Response::ok("")) }),
+        media: media::Convert::answering(|_, _| unreachable!()),
         images: images::Edit::answering(|_| unreachable!(), |_, _| unreachable!()),
     }
 }
@@ -239,6 +240,15 @@ fn loaded_code_is_kept_by_its_id_and_reaches_no_network() {
         "{said}"
     );
     assert!(said.contains("SyntaxError"), "{said}");
+}
+
+#[test]
+#[ignore = "scripts/check edge runs it inside local Wrangler"]
+fn converting_media_locally_fails_in_words() {
+    assert_eq!(
+        String::from_utf8(answer("/media", Duration::from_secs(30)).1).unwrap(),
+        "local Wrangler cannot convert media, which only Cloudflare does; this works once deployed"
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
