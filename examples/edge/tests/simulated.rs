@@ -147,6 +147,16 @@ async fn the_edge_stack_deploys_both_workers_and_what_they_are_given() {
             .unwrap();
         assert_eq!(service["type"], "service");
         assert_eq!(service["service"], json!(api));
+        let notebook = gateway.metadata["bindings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["name"] == "API_NOTEBOOK")
+            .unwrap();
+        assert_eq!(
+            notebook,
+            &json!({"name": "API_NOTEBOOK", "type": "service", "service": api, "entrypoint": "Notebook"})
+        );
         let publish = format!("{api}-publish");
         let reached = gateway.metadata["bindings"]
             .as_array()

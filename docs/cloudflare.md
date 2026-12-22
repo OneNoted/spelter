@@ -233,6 +233,9 @@ A Worker that binds it with `Calls<Accounts, On<Api>>`, bound as
   later.
 - With the `testing` feature, `Calls::answering(given)` runs the
   entrypoint's own calls in a native test, through the same encoding.
+- Local development runs both Workers in local Wrangler, where the binding
+  reaches the same entrypoint. [Edge Notes](../examples/edge/src/lib.rs)
+  reads a note through one, and a missing note keeps its kind.
 
 ## Workflows
 
