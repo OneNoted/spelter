@@ -82,6 +82,8 @@ pub trait Object: Sized + 'static {
     /// in its Worker. Changing it is a rename; see
     /// [`Draft::class_renamed_from`](crate::worker::Draft::class_renamed_from).
     const CLASS: &'static str;
+    /// The container that runs beside each object, if any.
+    const CONTAINER: Option<crate::container::Spec> = None;
     /// Its Worker's capabilities.
     type Given: Bindings<Worker>;
 
