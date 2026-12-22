@@ -58,7 +58,9 @@ pub struct AuthProvider {
     pub name: &'static str,
     pub environment: &'static [&'static str],
     /// Shown when the check fails. The underlying error is suppressed because
-    /// it can include a service response.
+    /// it can include a service response, unless the check refuses with
+    /// [`ErrorKind::Invalid`](crate::ErrorKind::Invalid): that message is
+    /// shown instead, so write it for the user.
     pub setup: &'static str,
     pub status: fn() -> BoxFuture<'static, Result<AuthIdentity>>,
     /// Never return credentials or file contents.
@@ -263,9 +265,13 @@ impl Catalog {
 
     pub async fn status(&self, name: &str) -> Result<Value> {
         let auth = self.auth(name)?;
-        let identity = (auth.status)()
-            .await
-            .ok()
+        let checked = (auth.status)().await;
+        if let Err(refused) = &checked
+            && refused.kind() == spelter_core::ErrorKind::Invalid
+        {
+            return Err(Error::invalid(refused.to_string()));
+        }
+        let identity = (checked.ok())
             .filter(|id| !id.principal.trim().is_empty())
             .ok_or_else(|| {
                 Error::msg(format!(
@@ -461,6 +467,18 @@ mod tests {
         assert!(error.contains(CHECK.setup));
         assert!(!error.contains("unfiltered"));
         assert!(catalog.status("unknown").await.is_err());
+        static REFUSING: AuthProvider = AuthProvider {
+            name: "refusing",
+            environment: &[],
+            setup: "Sign in.",
+            profiles: None,
+            login: None,
+            status: || Box::pin(async { Err(Error::invalid("choose one of two accounts")) }),
+        };
+        let refusing = Catalog::new([]).unwrap().with_auth([&REFUSING]).unwrap();
+        let refused = refusing.status("refusing").await.unwrap_err();
+        assert_eq!(refused.kind(), spelter_core::ErrorKind::Invalid);
+        assert_eq!(refused.to_string(), "choose one of two accounts");
         assert!(
             !catalog
                 .profiles("sample")
