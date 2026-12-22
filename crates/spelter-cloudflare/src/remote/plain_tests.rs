@@ -1305,3 +1305,39 @@ async fn a_comment_left_out_is_cleared_and_an_empty_one_is_no_drift() {
     let plan = app(None).plan(&options).await.unwrap();
     assert_eq!(plan.change("Key").unwrap().action, Action::Noop);
 }
+
+#[tokio::test]
+async fn scopes_are_a_set_sent_sorted_and_compared_in_any_order() {
+    use crate::secrets_store::{ManagedSecret, SecretScope};
+    use spelter::testing::Canary;
+    let (server, account) = simulator::account().await;
+    let state = MemoryState::new();
+    let app = |comment: &'static str| {
+        Stack::new("web")
+            .state_key(spelter::Secret::new([7; 32]))
+            .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+            .state(state.clone())
+            .program(move |cx| async move {
+                cx.add(
+                    ManagedSecret::new("Key", STORE, Canary)
+                        .scopes(vec![SecretScope::Workers, SecretScope::AiGateway])
+                        .comment(comment),
+                );
+                Ok(())
+            })
+    };
+    let options = Options::stage("prod");
+    app("first").deploy(&options).await.unwrap();
+    let scopes = || objects::<ManagedSecret>(&account)[0]["scopes"].clone();
+    assert_eq!(scopes(), serde_json::json!(["ai_gateway", "workers"]));
+    let plan = app("first").plan(&options).await.unwrap();
+    assert_eq!(plan.change("Key").unwrap().action, Action::Noop);
+
+    let secrets = collection::<ManagedSecret>();
+    account.lock().unwrap().plain.get_mut(&secrets).unwrap()[0]["scopes"] =
+        serde_json::json!(["workers", "ai_gateway"]);
+    let plan = app("second").plan(&options).await.unwrap().render(false);
+    assert!(!plan.contains("scopes is"), "{plan}");
+    app("second").deploy(&options).await.unwrap();
+    assert_eq!(scopes(), serde_json::json!(["workers", "ai_gateway"]));
+}

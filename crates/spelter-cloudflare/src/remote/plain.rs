@@ -27,6 +27,7 @@ pub(crate) trait Plain: Resource<Props: Serialize> {
     const INSIDE: Option<(&'static str, &'static str, &'static str)> = None;
     const MISSING: Option<(u16, u64)> = None;
     const ONE_PER_ACCOUNT: bool = false;
+    const SETS: &'static [&'static str] = &[];
 
     fn absent() -> Map<String, Value> {
         Map::new()
@@ -156,7 +157,16 @@ fn read<T: DeserializeOwned>(mut record: Value, account: &str) -> Result<T> {
         .map_err(|error| Error::msg(format!("unexpected Cloudflare record: {error}")))
 }
 
-fn alike(found: &Value, declared: &Value) -> bool {
+fn sorted(value: &Value) -> Value {
+    let mut items = value.as_array().cloned().unwrap_or_default();
+    items.sort_by_key(Value::to_string);
+    Value::Array(items)
+}
+
+fn alike<R: Plain>(field: &str, found: &Value, declared: &Value) -> bool {
+    if R::SETS.contains(&field) && found.is_array() {
+        return sorted(found) == sorted(declared);
+    }
     let empty = |value: &Value| value.is_null() || value == "";
     if empty(found) && empty(declared) {
         return true;
@@ -259,6 +269,11 @@ fn desired<R: Plain>(name: &str, props: &R::Props) -> Map<String, Value> {
                 .filter(|(field, value)| !value.is_null() && !hole(field)),
         );
     }
+    for field in R::SETS {
+        if let Some(set) = body.get_mut(*field) {
+            *set = sorted(set);
+        }
+    }
     body.insert("name".into(), json!(name));
     body
 }
@@ -353,7 +368,11 @@ pub(crate) async fn update<R: Plain>(
     let current = json(&found);
     let wanted = desired::<R>(name, request.props);
     let differs: Vec<String> = (wanted.iter())
-        .filter(|(field, value)| current.get(*field).is_some_and(|now| !alike(now, value)))
+        .filter(|(field, value)| {
+            current
+                .get(*field)
+                .is_some_and(|now| !alike::<R>(field, now, value))
+        })
         .map(|(field, _)| field.clone())
         .collect();
     if let Some(field) = differs
@@ -512,7 +531,7 @@ pub(crate) async fn drifted<R: Plain>(
         .filter_map(|(field, value)| {
             let held = found
                 .get(&field)
-                .filter(|held| !alike(held, &value) && !changes.prop(&field))?;
+                .filter(|held| !alike::<R>(&field, held, &value) && !changes.prop(&field))?;
             Some(format!(
                 "{field} is {} on Cloudflare; this deploy sets it to {}",
                 shown(held),

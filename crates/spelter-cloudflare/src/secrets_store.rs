@@ -131,7 +131,7 @@ pub struct ManagedSecret {
     /// replaces the secret.
     #[prop(immutable)]
     pub name: Option<String>,
-    /// `[Workers]` if omitted.
+    /// `[Workers]` if omitted. Their order does not matter.
     pub scopes: Option<Vec<SecretScope>>,
     /// Cleared if omitted.
     pub comment: Option<String>,
@@ -147,6 +147,7 @@ impl crate::remote::plain::Plain for ManagedSecret {
     const MANY: bool = true;
     const READY: Option<(&'static str, &'static str)> = Some(("status", "active"));
     const WRITE_ONLY: &'static [&'static str] = &["value"];
+    const SETS: &'static [&'static str] = &["scopes"];
 
     fn absent() -> serde_json::Map<String, serde_json::Value> {
         serde_json::Map::from_iter([

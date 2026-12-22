@@ -134,6 +134,18 @@ fn collection(template: &str, path: &str) -> Option<(String, String)> {
     Some((got[..want.len()].join("/"), one))
 }
 
+fn sort(service: &Service, item: &mut Value, written: &Value) {
+    for field in service
+        .sorted
+        .iter()
+        .filter(|field| written.get(**field).is_some())
+    {
+        if let Some(set) = item.get_mut(*field).and_then(Value::as_array_mut) {
+            set.sort_by_key(Value::to_string);
+        }
+    }
+}
+
 /// How a Cloudflare collection answers, as seen on the live service.
 struct Service {
     path: &'static str,
@@ -163,6 +175,8 @@ struct Service {
     one_per_account: bool,
     /// Read back as `null` when written empty.
     emptied: &'static [&'static str],
+    /// Read back sorted when written.
+    sorted: &'static [&'static str],
 }
 
 const SERVICES: &[Service] = &[
@@ -184,6 +198,7 @@ const SERVICES: &[Service] = &[
         holds_secrets: true,
         one_per_account: true,
         emptied: &[],
+        sorted: &[],
     },
     Service {
         path: "secrets_store/stores/{store_id}/secrets",
@@ -203,6 +218,7 @@ const SERVICES: &[Service] = &[
         holds_secrets: false,
         one_per_account: false,
         emptied: &["comment"],
+        sorted: &["scopes"],
     },
     Service {
         path: "challenges/widgets",
@@ -222,6 +238,7 @@ const SERVICES: &[Service] = &[
         holds_secrets: false,
         one_per_account: false,
         emptied: &[],
+        sorted: &[],
     },
     Service {
         path: "mtls_certificates",
@@ -241,6 +258,7 @@ const SERVICES: &[Service] = &[
         holds_secrets: false,
         one_per_account: false,
         emptied: &[],
+        sorted: &[],
     },
 ];
 
@@ -534,6 +552,8 @@ impl Account {
                         item[*field] = Value::Null;
                     }
                 }
+                let written = item.clone();
+                sort(service, &mut item, &written);
                 for (field, value) in service.defaults {
                     if item.get(*field).is_none_or(Value::is_null) {
                         item[*field] = json!(value);
@@ -592,6 +612,7 @@ impl Account {
                         false => value.clone(),
                     };
                 }
+                sort(service, item, body);
                 if let Some(field) = service.ready {
                     item[field] = json!("pending");
                 }
