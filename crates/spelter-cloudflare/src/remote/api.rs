@@ -128,12 +128,10 @@ impl Cloudflare {
         }
         let named = self.token_env.clone();
         Arc::new(move || {
-            if cfg!(test) {
-                return Err(Error::invalid("a unit test never signs in to Cloudflare"));
-            }
             let variable = named.as_deref().unwrap_or("CLOUDFLARE_API_TOKEN");
-            let wrangler = named.is_none().then(super::sign_in::wrangler);
-            super::sign_in::sign_in(variable, std::env::var(variable).ok(), wrangler)
+            let token = std::env::var(variable).ok();
+            let wrangler = (!cfg!(test)).then_some(super::sign_in::wrangler);
+            super::sign_in::sign_in_as(named.as_deref(), token, wrangler)
         })
     }
 
@@ -700,6 +698,13 @@ async fn several_accounts_or_none_are_refused_with_how_to_choose() {
             format!("the Wrangler login lists no Cloudflare account. {set}"),
         ),
         (
+            listing(&[(&a, "Alpha")], 2),
+            Signer::Wrangler,
+            format!(
+                "the Wrangler login reaches 2 Cloudflare accounts: Alpha ({a}), and 1 more. {choose}"
+            ),
+        ),
+        (
             wiremock::ResponseTemplate::new(403)
                 .set_body_json(serde_json::json!({"success": false, "errors": [{"code": 10000}]})),
             token,
@@ -901,4 +906,11 @@ async fn a_lapsed_login_is_asked_for_once_more_and_the_call_tried_again() {
             .is_err()
     );
     assert_eq!(asked.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn a_unit_test_signs_in_with_a_token_and_never_through_wrangler() {
+    let signed = Cloudflare::with_token_env("CARGO_PKG_NAME").signer()().unwrap();
+    assert_eq!(signed.by, Signer::Token("CARGO_PKG_NAME".into()));
+    assert_eq!(signed.token, env!("CARGO_PKG_NAME"));
 }

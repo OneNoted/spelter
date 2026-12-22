@@ -27,6 +27,16 @@ pub(crate) struct Wrangler {
     within: Duration,
 }
 
+pub(crate) fn sign_in_as(
+    named: Option<&str>,
+    token: Option<String>,
+    wrangler: Option<impl FnOnce() -> Wrangler>,
+) -> Result<SignedIn> {
+    let variable = named.unwrap_or("CLOUDFLARE_API_TOKEN");
+    let wrangler = wrangler.filter(|_| named.is_none());
+    sign_in(variable, token, wrangler.map(|ask| ask()))
+}
+
 pub(crate) fn sign_in(
     variable: &str,
     token: Option<String>,
@@ -387,5 +397,24 @@ mod tests {
                 "{inherited} reached wrangler: {seen}"
             );
         }
+    }
+
+    #[test]
+    fn a_named_token_never_asks_wrangler_and_the_default_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let login = r#"{"type":"oauth","token":"from-wrangler"}"#;
+        let named = sign_in_as(
+            Some("SITE_TOKEN"),
+            None,
+            Some(|| stand_in(dir.path(), login, 0)),
+        );
+        assert_eq!(
+            refused(named),
+            "the Cloudflare API token is not set. Set SITE_TOKEN to a token for the account"
+        );
+        assert_eq!(runs(dir.path()), "");
+        let default = sign_in_as(None, None, Some(|| stand_in(dir.path(), login, 0)));
+        assert_eq!(default.unwrap().by, Signer::Wrangler);
+        assert_eq!(runs(dir.path()), "auth token --json\n");
     }
 }
