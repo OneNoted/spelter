@@ -103,12 +103,11 @@ fn uuid(value: &str) -> bool {
 }
 
 fn flattened<R: Plain>(mut record: Value) -> Option<Value> {
-    let Some((field, cleared)) = R::DOCUMENT else {
+    let Some((field, _)) = R::DOCUMENT else {
         return Some(record);
     };
     let document = record.get_mut(field).map(Value::take).unwrap_or_default();
-    let cleared: Value = serde_json::from_str(cleared).unwrap_or_default();
-    if document.is_null() || alike_value(&document, &cleared) {
+    if document.is_null() {
         return None;
     }
     let fields = record.as_object_mut()?;
@@ -116,6 +115,14 @@ fn flattened<R: Plain>(mut record: Value) -> Option<Value> {
     fields.extend(document.as_object().cloned().unwrap_or_default());
     fields.insert("name".into(), json!(field));
     Some(record)
+}
+
+fn cleared<R: Plain>(record: &Value) -> bool {
+    let Some((_, cleared)) = R::DOCUMENT else {
+        return false;
+    };
+    let cleared: Map<String, Value> = serde_json::from_str(cleared).unwrap_or_default();
+    (cleared.iter()).all(|(field, value)| alike_value(&record[field], value))
 }
 
 fn place<R: Plain>(account: &str, fields: &Value) -> Result<Place> {
@@ -328,10 +335,10 @@ pub(crate) async fn find<R: Plain>(
 ) -> Result<Option<PublicAttrs<R>>> {
     let at = place::<R>(account, &json(props))?;
     if R::DOCUMENT.is_some() {
-        return read_one::<R>(api, &at, "")
-            .await?
-            .map(|found| read(found, account))
-            .transpose();
+        let found = read_one::<R>(api, &at, "").await?;
+        let free = |found: &Value| hint.is_none() && cleared::<R>(found);
+        let found = found.filter(|found| !free(found));
+        return found.map(|found| read(found, account)).transpose();
     }
     let recorded = hint.map(|hint| json(hint)[R::ID].clone());
     if let Some(id) = recorded.as_ref().and_then(Value::as_str)

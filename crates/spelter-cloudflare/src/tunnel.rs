@@ -428,6 +428,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_ingress_with_no_rules_is_written_kept_and_removed() {
+        let (server, account) = simulator::account().await;
+        let state = MemoryState::new();
+        let options = Options::stage("prod");
+        let none: Routes = |tunnel| Ingress::new("OfficeRoutes", tunnel.clone(), vec![]);
+        let office = || Tunnel::new("Office");
+        app(&server, &state, office(), Some(wiki))
+            .deploy(&options)
+            .await
+            .unwrap();
+        let tunnel = tunnels(&account)[0].clone();
+        app(&server, &state, office(), Some(none))
+            .deploy(&options)
+            .await
+            .unwrap();
+        let catch_all = json!({"ingress": [{"service": "http_status:404"}]});
+        assert_eq!(config(&account, &tunnel), catch_all);
+        let plan = app(&server, &state, office(), Some(none))
+            .plan(&options)
+            .await
+            .unwrap();
+        assert_eq!(plan.change("OfficeRoutes").unwrap().action, Action::Noop);
+        let drift = app(&server, &state, office(), Some(none))
+            .drift(&options)
+            .await
+            .unwrap();
+        assert_eq!(
+            drift.resources.get("OfficeRoutes"),
+            Some(&spelter::Drift::Unchanged)
+        );
+
+        app(&server, &state, office(), None)
+            .deploy(&options)
+            .await
+            .unwrap();
+        assert_eq!(config(&account, &tunnel), catch_all);
+        let plan = app(&server, &state, office(), None)
+            .plan(&options)
+            .await
+            .unwrap();
+        assert!(plan.change("OfficeRoutes").is_none());
+        app(&server, &state, office(), Some(none))
+            .deploy(&options)
+            .await
+            .unwrap();
+        assert_eq!(config(&account, &tunnel), catch_all);
+    }
+
+    #[tokio::test]
     async fn in_local_development_a_tunnel_is_a_stand_in() {
         let dir = tempfile::tempdir().unwrap();
         let store = spelter::LocalState::new(dir.path().join("state"));
