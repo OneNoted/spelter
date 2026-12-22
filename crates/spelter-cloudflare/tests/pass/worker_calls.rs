@@ -46,6 +46,11 @@ mod api {
         pub async fn total(_: &()) -> Result<()> {
             Ok(())
         }
+
+        #[call]
+        pub async fn named(_: &(), given: String, _: u64, argument0: u64) -> Result<u64> {
+            Ok(given.len() as u64 + argument0)
+        }
     }
 }
 
@@ -66,6 +71,7 @@ async fn front(deps: &FrontDeps, _: Request) -> Result<Response> {
     let opened: Result<Vec<String>, String> = deps.accounts.opened(10, Some(balance)).await?;
     drop(opened);
     deps.ledger.total().await?;
+    deps.ledger.named("given".to_owned(), 1, 2).await?;
     Ok(Response::ok(balance.to_string()))
 }
 

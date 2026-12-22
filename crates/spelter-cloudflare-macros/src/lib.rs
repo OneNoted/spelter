@@ -217,20 +217,20 @@ fn expand(
         let (bound, types): (Vec<_>, Vec<_>) = call.arguments.iter().cloned().unzip();
         let shape = &call.shape;
         let read = quote_spanned! {call.method.sig.inputs.span()=>
-            #private::arguments::<(#(#types,)*)>(arguments, #shape)
+            #private::arguments::<(#(#types,)*)>(__arguments, #shape)
         };
         let answered = match mode {
             Mode::Object => quote_spanned! {call.answer.span()=>
-                #private::answer(self.#method(given, #(#bound),*).await)
+                #private::answer(self.#method(__given, #(#bound),*).await)
             },
             Mode::Entrypoint => quote_spanned! {call.answer.span()=>
-                #private::answer(Self::#method(given, #(#bound),*).await)
+                #private::answer(Self::#method(__given, #(#bound),*).await)
             },
         };
         quote! {
             #name => match #read {
                 Ok((#(#bound,)*)) => #answered,
-                Err(unread) => unread,
+                Err(__unread) => __unread,
             },
         }
     });
@@ -240,7 +240,7 @@ fn expand(
     });
     let dispatch = quote! {
         async move {
-            match name {
+            match __name {
                 #(#arms)*
                 _ => #private::Outcome::Unknown,
             }
@@ -251,9 +251,9 @@ fn expand(
             #[doc(hidden)]
             fn __call<'a>(
                 &'a self,
-                given: &'a <Self as #module::Object>::Given,
-                name: &'a str,
-                arguments: &'a str,
+                __given: &'a <Self as #module::Object>::Given,
+                __name: &'a str,
+                __arguments: &'a str,
             ) -> impl #private::Future<Output = #private::Outcome> + 'a {
                 #dispatch
             }
@@ -261,9 +261,9 @@ fn expand(
         Mode::Entrypoint => syn::parse_quote! {
             #[doc(hidden)]
             fn __call<'a>(
-                given: &'a <Self as #module::Entrypoint>::Given,
-                name: &'a str,
-                arguments: &'a str,
+                __given: &'a <Self as #module::Entrypoint>::Given,
+                __name: &'a str,
+                __arguments: &'a str,
             ) -> impl #private::Future<Output = #private::Outcome> + 'a {
                 #dispatch
             }
@@ -437,11 +437,15 @@ fn call(mode: Mode, method: ImplItemFn) -> syn::Result<Call> {
         };
         let bound = match &*typed.pat {
             Pat::Ident(pat) if pat.by_ref.is_none() && pat.subpat.is_none() => pat.ident.clone(),
-            _ => format_ident!("argument{index}"),
+            _ => format_ident!("__argument{index}"),
         };
         if borrowed(&typed.ty) {
+            let argument = match &*typed.pat {
+                Pat::Ident(pat) => pat.ident.to_string(),
+                _ => format!("in position {}", index + 1),
+            };
             return at(format!(
-                "the argument {bound} of the call {name} is borrowed, and a call's arguments travel as values: write an owned type, such as String for &str"
+                "the argument {argument} of the call {name} is borrowed, and a call's arguments travel as values: write an owned type, such as String for &str"
             ));
         }
         let label = match &*typed.pat {
