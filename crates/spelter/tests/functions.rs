@@ -1434,3 +1434,143 @@ async fn a_companion_cannot_choose_its_own_policies_or_a_name_of_its_own() {
     });
     app.document(&options()).await.unwrap();
 }
+
+#[derive(Default)]
+struct Pantry;
+
+impl Declare for Pantry {
+    type Resource = Widget;
+
+    fn declare(self, _: &StackInfo) -> Widget {
+        Widget::new("Pantry").size(3u32)
+    }
+}
+
+spelter::declare! {
+    Labelled: Widget = |cx: &Scope| Widget::new("Labelled").label(cx.resolve::<Pantry>().name.clone());
+}
+
+#[tokio::test]
+async fn a_declaration_names_another_declared_resource_and_both_settle_in_one_round() {
+    let cloud = Cloud::default();
+    let state = MemoryState::new();
+    let app = stack(&cloud, &state).program(|cx| async move {
+        cx.add(Labelled);
+        Ok(())
+    });
+    let document = app.document(&options()).await.unwrap().write();
+    let resources = document["resources"].as_array().unwrap();
+    let ids: Vec<&Value> = resources.iter().map(|r| &r["id"]).collect();
+    assert_eq!(ids, [&json!("Pantry"), &json!("Labelled")]);
+    assert_eq!(
+        resources[1]["props"]["label"],
+        json!({"$ref": ["Pantry", "name"]})
+    );
+    app.deploy(&options()).await.unwrap();
+    let names = cloud.names();
+    let shelf = names.iter().find(|n| n.contains("Pantry")).unwrap();
+    let labelled = names.iter().find(|n| n.contains("Labelled")).unwrap();
+    assert_eq!(&cloud.get(labelled).unwrap().label, shelf);
+    assert!(app.plan(&options()).await.unwrap().is_noop());
+}
+
+#[derive(Bindings)]
+struct Kiosk {
+    labelled: ReadWidget<Labelled>,
+}
+
+async fn kiosk(kiosk: &Kiosk, text: Text) -> String {
+    format!("{}: {}", text.0, kiosk.labelled.describe())
+}
+
+#[tokio::test]
+async fn inside_the_function_a_declaration_that_names_another_settles_the_same_way() {
+    let cloud = Cloud::default();
+    let state = MemoryState::new();
+    let app = stack(&cloud, &state).program(|cx| async move {
+        let kiosk = cx.add(Func::new("Kiosk").handler(kiosk));
+        Ok(outputs! { wiring: kiosk.wiring })
+    });
+    let deployment = app.deploy(&options()).await.unwrap();
+    assert_eq!(cloud.names().len(), 2);
+    let wiring: BTreeMap<String, Value> = deployment.output("wiring").unwrap();
+    let replies = run(&app, "Kiosk", &wiring).await;
+    assert_eq!(
+        replies,
+        [format!(
+            "ping: widget {}",
+            wiring["labelled"].as_str().unwrap()
+        )]
+    );
+    assert_eq!(cloud.names().len(), 2);
+}
+
+spelter::declare! {
+    Hen: Widget = |cx: &Scope| Widget::new("Hen").label(cx.resolve::<Egg>().name.clone());
+    Egg: Widget = |cx: &Scope| Widget::new("Egg").label(cx.resolve::<Hen>().name.clone());
+}
+
+#[tokio::test]
+async fn declarations_that_name_each_other_are_refused_with_the_cycle() {
+    let app = Stack::new("test").program(|cx| async move {
+        cx.add(Hen);
+        Ok(())
+    });
+    let document = app.document(&options()).await.unwrap().write();
+    assert_eq!(document["resources"].as_array().unwrap().len(), 2);
+    let error = app.plan(&options()).await.unwrap_err().to_string();
+    assert!(error.contains("Egg") && error.contains("cycle"), "{error}");
+}
+
+static RACK_MOVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[derive(Default)]
+struct Rack;
+
+impl Declare for Rack {
+    type Resource = Widget;
+
+    fn declare(self, _: &StackInfo) -> Widget {
+        if RACK_MOVED.load(std::sync::atomic::Ordering::SeqCst) {
+            Widget::new("Rack").renamed_from("OldRack").size(1u32)
+        } else {
+            Widget::new("OldRack").size(1u32)
+        }
+    }
+}
+
+spelter::declare! {
+    Tagged: Widget = |cx: &Scope| Widget::new("Tagged").label(cx.resolve::<Rack>().name.clone());
+}
+
+#[tokio::test]
+async fn a_parents_rename_follows_through_to_the_reference_that_names_it() {
+    let cloud = Cloud::default();
+    let state = MemoryState::new();
+    let app = || {
+        stack(&cloud, &state).program(|cx| async move {
+            cx.add(Tagged);
+            Ok(())
+        })
+    };
+    app().deploy(&options()).await.unwrap();
+    RACK_MOVED.store(true, std::sync::atomic::Ordering::SeqCst);
+    let document = app().document(&options()).await.unwrap().write();
+    assert_eq!(
+        document["resources"][1]["props"]["label"],
+        json!({"$ref": ["Rack", "name"]})
+    );
+    let plan = app().plan(&options()).await.unwrap();
+    let rack = plan.change("Rack").unwrap();
+    assert_eq!(
+        (rack.action, rack.renamed_from.as_deref()),
+        (Action::Update, Some("OldRack"))
+    );
+    assert_eq!(
+        plan.change("Tagged").unwrap().action,
+        Action::Noop,
+        "{plan}"
+    );
+    app().deploy(&options()).await.unwrap();
+    assert_eq!(cloud.names().len(), 2);
+}
