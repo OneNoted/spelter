@@ -43,35 +43,6 @@ pub(crate) trait Plain: Resource<Props: Serialize> {
     fn local(_: &mut Value) {}
 }
 
-#[cfg(any(test, feature = "testing"))]
-pub(crate) struct Spec {
-    pub path: &'static str,
-    pub id: &'static str,
-    pub put: bool,
-    pub one_only: &'static [&'static str],
-    pub unique: bool,
-    pub write_only: &'static [&'static str],
-}
-
-#[cfg(any(test, feature = "testing"))]
-const fn spec<R: Plain>() -> Spec {
-    Spec {
-        path: R::PATH,
-        id: R::ID,
-        put: R::PUT,
-        one_only: R::ONE_ONLY,
-        unique: R::UNIQUE,
-        write_only: R::WRITE_ONLY,
-    }
-}
-
-#[cfg(any(test, feature = "testing"))]
-pub(crate) const KINDS: &[Spec] = &[
-    spec::<crate::secrets_store::Store>(),
-    spec::<crate::turnstile::Widget>(),
-    spec::<crate::mtls::Certificate>(),
-];
-
 fn json(value: &impl Serialize) -> Value {
     serde_json::to_value(value).unwrap_or_default()
 }

@@ -112,6 +112,57 @@ impl Script {
     }
 }
 
+/// How a Cloudflare collection answers, as seen on the live service.
+struct Service {
+    path: &'static str,
+    id: &'static str,
+    created: u16,
+    /// A delete of what is gone already.
+    gone: (u16, u64),
+    unique: bool,
+    put: bool,
+    /// Made on create, left out of a list.
+    made: &'static [&'static str],
+    write_only: &'static [&'static str],
+    defaults: &'static [(&'static str, &'static str)],
+}
+
+const SERVICES: &[Service] = &[
+    Service {
+        path: "secrets_store/stores",
+        id: "id",
+        created: 200,
+        gone: (404, 1001),
+        unique: false,
+        put: false,
+        made: &[],
+        write_only: &[],
+        defaults: &[],
+    },
+    Service {
+        path: "challenges/widgets",
+        id: "sitekey",
+        created: 200,
+        gone: (404, 10407),
+        unique: false,
+        put: true,
+        made: &["secret"],
+        write_only: &[],
+        defaults: &[("region", "world"), ("clearance_level", "no_clearance")],
+    },
+    Service {
+        path: "mtls_certificates",
+        id: "id",
+        created: 201,
+        gone: (400, 1407),
+        unique: true,
+        put: false,
+        made: &[],
+        write_only: &["private_key"],
+        defaults: &[],
+    },
+];
+
 #[derive(Clone, Copy, Debug)]
 pub enum Deletion {
     Refused,
@@ -154,6 +205,8 @@ pub struct Account {
     /// Answer the next plain delete with a refusal, the object kept, or
     /// gone already.
     pub next_delete: Option<Deletion>,
+    /// The most a plain list gives in one page, whatever it is asked.
+    pub per_page_cap: Option<usize>,
     next: u64,
 }
 
@@ -305,27 +358,35 @@ impl Account {
         req: &Request,
         body: &Value,
     ) -> Option<ResponseTemplate> {
-        let spec = super::plain::KINDS.iter().find(|spec| {
-            (path.strip_prefix(spec.path)).is_some_and(|rest| {
+        let service = SERVICES.iter().find(|service| {
+            (path.strip_prefix(service.path)).is_some_and(|rest| {
                 rest.is_empty() || rest.strip_prefix('/').is_some_and(|id| !id.contains('/'))
             })
         })?;
-        let one = path[spec.path.len()..].trim_start_matches('/').to_owned();
+        let one = path[service.path.len()..]
+            .trim_start_matches('/')
+            .to_owned();
         let id = (method == "POST").then(|| self.id(32));
         let lose = method == "POST" && std::mem::take(&mut self.lose_next_create);
-        let deletion = if method == "DELETE" {
-            self.next_delete.take()
-        } else {
-            None
-        };
-        let shown = |mut item: Value| {
-            for field in spec.write_only {
+        let deletion = (method == "DELETE")
+            .then(|| self.next_delete.take())
+            .flatten();
+        let cap = self.per_page_cap;
+        let shown = |mut item: Value, listed: bool| {
+            let hidden = service
+                .write_only
+                .iter()
+                .chain(if listed { service.made } else { &[] });
+            for field in hidden {
                 item.as_object_mut().map(|fields| fields.remove(*field));
             }
             item
         };
-        let items = self.plain.entry(spec.path).or_default();
-        let at = items.iter().position(|item| item[spec.id] == one.as_str());
+        let items = self.plain.entry(service.path).or_default();
+        let at = items
+            .iter()
+            .position(|item| item[service.id] == one.as_str());
+        let (gone, code) = service.gone;
         Some(match (method, one.as_str(), at) {
             ("GET", "", _) => {
                 let number = |key, default| {
@@ -333,60 +394,56 @@ impl Account {
                         .and_then(|n| n.parse().ok())
                         .unwrap_or(default)
                 };
-                let (page, per_page): (usize, usize) = (number("page", 1), number("per_page", 20));
-                let shown: Vec<Value> = items
-                    .iter()
-                    .skip((page - 1) * per_page)
-                    .take(per_page)
-                    .map(|item| {
-                        let mut item = item.clone();
-                        for field in spec.one_only.iter().chain(spec.write_only) {
-                            item.as_object_mut().map(|fields| fields.remove(*field));
-                        }
-                        item
-                    })
+                let (page, asked): (usize, usize) = (number("page", 1), number("per_page", 20));
+                let per_page = cap.map_or(asked, |cap| asked.min(cap));
+                let listed: Vec<Value> = (items.iter().skip((page - 1) * per_page).take(per_page))
+                    .map(|item| shown(item.clone(), true))
                     .collect();
-                let info = json!({"page": page, "per_page": per_page, "count": shown.len(), "total_count": items.len(), "total_pages": items.len().div_ceil(per_page).max(1)});
-                ResponseTemplate::new(200).set_body_json(json!({"success": true, "errors": [], "messages": [], "result": shown, "result_info": info}))
+                let info = json!({"page": page, "per_page": per_page, "count": listed.len(), "total_count": items.len(), "total_pages": items.len().div_ceil(per_page).max(1)});
+                ResponseTemplate::new(200).set_body_json(json!({"success": true, "errors": [], "messages": [], "result": listed, "result_info": info}))
             }
             ("POST", "", _)
-                if spec.unique && items.iter().any(|item| item["name"] == body["name"]) =>
+                if service.unique && items.iter().any(|item| item["name"] == body["name"]) =>
             {
                 fail(400, 1481)
             }
             ("POST", "", _) => {
                 let mut item = body.clone();
-                item[spec.id] = json!(id);
-                for field in spec.one_only {
-                    item[*field] = json!(format!(
-                        "made-{}",
-                        item[spec.id].as_str().unwrap_or_default()
-                    ));
+                for (field, value) in service.defaults {
+                    if item.get(*field).is_none_or(Value::is_null) {
+                        item[*field] = json!(value);
+                    }
+                }
+                item[service.id] = json!(id);
+                for field in service.made {
+                    item[*field] = json!(format!("made-{}", id.as_deref().unwrap_or_default()));
                 }
                 items.push(item.clone());
-                if lose {
-                    fail(500, 10000)
-                } else {
-                    ok(shown(item))
+                match lose {
+                    true => fail(500, 10000),
+                    false => ResponseTemplate::new(service.created).set_body_json(
+                        json!({"success": true, "errors": [], "messages": [], "result": shown(item, false)}),
+                    ),
                 }
             }
-            ("GET", _, Some(at)) => ok(shown(items[at].clone())),
-            ("PUT", _, Some(at)) if spec.put => {
+            ("GET", _, Some(at)) => ok(shown(items[at].clone(), false)),
+            ("GET", _, None) => fail(404, code),
+            ("PUT", _, Some(at)) if service.put => {
                 let item = &mut items[at];
                 for (field, value) in body.as_object().into_iter().flatten() {
                     item[field] = value.clone();
                 }
-                ok(item.clone())
+                ok(shown(item.clone(), false))
             }
             ("DELETE", _, Some(at)) => match deletion {
                 Some(Deletion::Refused) => fail(400, 1000),
                 Some(Deletion::GoneAlready) => {
                     items.remove(at);
-                    fail(404, 1001)
+                    fail(gone, code)
                 }
-                None => ok(items.remove(at)),
+                None => ok(json!({service.id: items.remove(at)[service.id]})),
             },
-            (_, _, None) => fail(404, 1001),
+            ("DELETE", _, None) => fail(gone, code),
             _ => panic!("the simulator has no {method} for {path}"),
         })
     }
