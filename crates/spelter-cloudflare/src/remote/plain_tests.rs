@@ -667,3 +667,51 @@ async fn unsetting_a_field_sends_what_cloudflare_gives_it() {
     app(None).deploy(&forced).await.unwrap();
     assert_eq!(clearance(), "no_clearance");
 }
+
+#[tokio::test]
+async fn a_store_that_holds_secrets_is_never_removed_and_nothing_else_goes_first() {
+    use crate::secrets_store::Store;
+    use crate::turnstile::{Mode, Widget};
+    let (server, account) = simulator::account().await;
+    let state = MemoryState::new();
+    let app = |keep: bool| {
+        Stack::new("web")
+            .state_key(spelter::Secret::new([7; 32]))
+            .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+            .state(state.clone())
+            .program(move |cx| async move {
+                if keep {
+                    cx.add(Widget::new(
+                        "Signup",
+                        vec!["app.example.com".to_owned()],
+                        Mode::Managed,
+                    ));
+                    cx.add(Store::new("Keys"));
+                }
+                Ok(())
+            })
+    };
+    let options = Options::stage("prod");
+    app(true).deploy(&options).await.unwrap();
+    let store = objects::<Store>(&account)[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    account
+        .lock()
+        .unwrap()
+        .secrets
+        .insert(store.clone(), vec!["BY_HAND".into()]);
+    let writes = account.lock().unwrap().writes.len();
+    let refused = app(false).deploy(&options).await.unwrap_err().to_string();
+    assert!(refused.contains("cannot be deleted while"), "{refused}");
+    assert!(refused.contains("BY_HAND"), "{refused}");
+    assert_eq!(account.lock().unwrap().writes.len(), writes);
+    assert_eq!(objects::<Widget>(&account).len(), 1);
+    let plan = app(true).plan(&options).await.unwrap().render(false);
+    assert!(!plan.contains("every secret in it"), "{plan}");
+
+    account.lock().unwrap().secrets.clear();
+    app(false).deploy(&options).await.unwrap();
+    assert!(objects::<Store>(&account).is_empty());
+}

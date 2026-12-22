@@ -26,6 +26,9 @@ pub(crate) trait Plain: Resource<Props: Serialize> {
     const ONE_ONLY: &'static [&'static str] = &[];
     /// Secret inputs Cloudflare never returns.
     const WRITE_ONLY: &'static [&'static str] = &[];
+    /// What Cloudflare keeps under one object and will not delete with it,
+    /// by the path below the object and a noun for one of them.
+    const INSIDE: Option<(&'static str, &'static str)> = None;
 
     /// What Cloudflare gives a field the request leaves out.
     fn absent() -> Map<String, Value> {
@@ -126,12 +129,15 @@ fn one<R: Plain>(account: &str, id: &str) -> String {
 /// for finding a name with no record: whether one object is there is a read
 /// of that object.
 async fn records<R: Plain>(api: &Api, account: &str) -> Result<Vec<Value>> {
+    listed(api, &path::<R>(account), R::ID).await
+}
+
+async fn listed(api: &Api, path: &str, id: &str) -> Result<Vec<Value>> {
     const PER_PAGE: usize = 100;
-    let path = path::<R>(account);
     let mut all: Vec<Value> = Vec::new();
     for page in 1usize.. {
         let request = api
-            .request(Method::GET, &path)
+            .request(Method::GET, path)
             .query(&[("page", page), ("per_page", PER_PAGE)]);
         let (items, info): (Vec<Value>, Value) = api.send_listing(request).await?;
         if items.is_empty() {
@@ -139,7 +145,7 @@ async fn records<R: Plain>(api: &Api, account: &str) -> Result<Vec<Value>> {
         }
         if items
             .iter()
-            .any(|item| all.iter().any(|seen| seen[R::ID] == item[R::ID]))
+            .any(|item| all.iter().any(|seen| seen[id] == item[id]))
         {
             return Err(Error::msg(format!(
                 "Cloudflare answered page {page} with objects it had already listed at {path}, so the list cannot be trusted. Try again"
@@ -287,6 +293,27 @@ pub(crate) async fn delete<R: Plain>(api: &Api, account: &str, id: &str) -> Resu
         "{} {id} is still there after Cloudflare accepted its delete. Deploy again in a moment",
         R::TYPE
     )))
+}
+
+/// What a deletion would leave behind and so waits for.
+pub(crate) async fn contents<R: Plain>(
+    api: &Api,
+    account: &str,
+    found: &PublicAttrs<R>,
+) -> Result<spelter::Contents> {
+    let mut contents = spelter::Contents::default();
+    let Some((below, noun)) = R::INSIDE else {
+        return Ok(contents);
+    };
+    let id = id::<R>(found);
+    for item in listed(api, &format!("{}/{below}", one::<R>(account, &id)), "id").await? {
+        let name = item["name"].as_str().unwrap_or_default();
+        contents.waits.push(spelter::Inside {
+            kind: Some(noun.to_owned()),
+            ..spelter::Inside::at(format!("{account}/{}/{id}/{below}/{name}", R::KIND))
+        });
+    }
+    Ok(contents)
 }
 
 pub(crate) fn forecast<R: Plain>(

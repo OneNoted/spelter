@@ -226,6 +226,13 @@ macro_rules! managed_provider {
                 self.remote_apply(request).await
             }
 
+            async fn contents(&self, request: Delete<'_, $resource>) -> Result<spelter::Contents> {
+                if self.is_local() {
+                    return Ok(spelter::Contents::default());
+                }
+                self.remote_contents(request).await
+            }
+
             async fn delete(&self, request: Delete<'_, $resource>) -> Result<()> {
                 if self.is_local() {
                     return local::delete(<$resource as Standing>::KIND, request.identity);
@@ -333,6 +340,14 @@ macro_rules! plain_provider {
                 found: $attrs,
             ) -> Result<Self::Attrs> {
                 crate::remote::plain::update::<Self>(api, account, name, request, found).await
+            }
+
+            async fn contents(
+                api: &crate::remote::Api,
+                account: &str,
+                found: &$attrs,
+            ) -> Result<spelter::Contents> {
+                crate::remote::plain::contents::<Self>(api, account, found).await
             }
 
             async fn delete(api: &crate::remote::Api, account: &str, found: &$attrs) -> Result<()> {

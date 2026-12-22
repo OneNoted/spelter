@@ -130,6 +130,14 @@ pub(crate) trait Remote: Resource {
     fn unsettled(_: &Planning<'_, Self>, forecast: Forecast<Self>) -> Forecast<Self> {
         forecast
     }
+
+    fn contents(
+        _: &Api,
+        _: &str,
+        _: &PublicAttrs<Self>,
+    ) -> impl Future<Output = Result<spelter::Contents>> + Send {
+        async { Ok(spelter::Contents::default()) }
+    }
 }
 
 fn same_account(recorded: Option<&String>, account: &str) -> Result<()> {
@@ -265,6 +273,19 @@ impl Cloudflare {
                 }
                 R::update(api, &account, &name, &request, found).await
             }
+        }
+    }
+
+    pub(crate) async fn remote_contents<R: Remote>(
+        &self,
+        request: Delete<'_, R>,
+    ) -> Result<spelter::Contents> {
+        let account = self.account_id()?;
+        let api = self.api().await?;
+        let name = R::name(request.identity, request.props);
+        match R::find(api, &account, &name, request.attrs).await? {
+            Some(found) => R::contents(api, &account, &found).await,
+            None => Ok(spelter::Contents::default()),
         }
     }
 

@@ -125,6 +125,8 @@ struct Service {
     made: &'static [&'static str],
     write_only: &'static [&'static str],
     defaults: &'static [(&'static str, &'static str)],
+    /// A delete is refused with 409, code 1005, while it holds secrets.
+    holds_secrets: bool,
 }
 
 const SERVICES: &[Service] = &[
@@ -138,6 +140,7 @@ const SERVICES: &[Service] = &[
         made: &[],
         write_only: &[],
         defaults: &[],
+        holds_secrets: true,
     },
     Service {
         path: "challenges/widgets",
@@ -149,6 +152,7 @@ const SERVICES: &[Service] = &[
         made: &["secret"],
         write_only: &[],
         defaults: &[("region", "world"), ("clearance_level", "no_clearance")],
+        holds_secrets: false,
     },
     Service {
         path: "mtls_certificates",
@@ -160,6 +164,7 @@ const SERVICES: &[Service] = &[
         made: &[],
         write_only: &["private_key"],
         defaults: &[],
+        holds_secrets: false,
     },
 ];
 
@@ -375,6 +380,8 @@ impl Account {
         let deletion = (method == "DELETE")
             .then(|| self.next_delete.take())
             .flatten();
+        let holding =
+            service.holds_secrets && self.secrets.get(&one).is_some_and(|s| !s.is_empty());
         let cap = self.per_page_cap;
         let ignores_page = self.ignores_page;
         let shown = |mut item: Value, listed: bool| {
@@ -454,6 +461,7 @@ impl Account {
                 }
                 ok(shown(item.clone(), false))
             }
+            ("DELETE", _, Some(_)) if holding => fail(409, 1005),
             ("DELETE", _, Some(at)) => match deletion {
                 Some(Deletion::Refused) => fail(400, 1000),
                 Some(Deletion::Accepted(lingering)) => {
