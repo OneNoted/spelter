@@ -18,6 +18,14 @@ trait Standing: spelter::Resource {
     const KIND: &'static str;
     const LOOKUP: bool = false;
     fn local_attrs(identity: spelter::Identity<'_>, props: &Self::Props) -> Result<Self::Attrs>;
+
+    fn kept_locally(_: &Apply<'_, Self>, _: &Self::Attrs) -> Result<()> {
+        Ok(())
+    }
+
+    fn forgotten_locally(_: &Self::Attrs) -> Result<()> {
+        Ok(())
+    }
 }
 
 fn public<R: spelter::Resource>(attrs: &R::Attrs) -> Result<PublicAttrs<R>> {
@@ -168,6 +176,7 @@ fn local_apply<R: Standing>(request: Apply<'_, R>) -> Result<R::Attrs> {
         )));
     }
     let attrs = R::local_attrs(request.identity, request.props)?;
+    R::kept_locally(&request, &attrs)?;
     local::apply(R::KIND, request.identity, &attrs)?;
     Ok(attrs)
 }
@@ -235,6 +244,8 @@ macro_rules! managed_provider {
 
             async fn delete(&self, request: Delete<'_, $resource>) -> Result<()> {
                 if self.is_local() {
+                    let attrs = <$resource as Standing>::local_attrs(request.identity, request.props)?;
+                    <$resource as Standing>::forgotten_locally(&attrs)?;
                     return local::delete(<$resource as Standing>::KIND, request.identity);
                 }
                 self.remote_delete(request).await
@@ -405,6 +416,14 @@ macro_rules! plain_provider {
                 props: &Self::Props,
             ) -> Result<Self::Attrs> {
                 crate::remote::plain::local::<Self>(identity, props)
+            }
+
+            fn kept_locally(request: &Apply<'_, Self>, attrs: &Self::Attrs) -> Result<()> {
+                <Self as crate::remote::plain::Plain>::kept_locally(request, attrs)
+            }
+
+            fn forgotten_locally(attrs: &Self::Attrs) -> Result<()> {
+                <Self as crate::remote::plain::Plain>::forgotten_locally(attrs)
             }
         }
 

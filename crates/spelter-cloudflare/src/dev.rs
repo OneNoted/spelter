@@ -80,7 +80,7 @@ async fn prepare(app: &App, stage: &str, first: Option<&str>) -> Result<Vec<Stri
     let directory = root.join("dev");
     let live = crate::local::ROOT
         .scope(
-            root,
+            root.clone(),
             crate::build::LOCAL.scope(
                 true,
                 app.deploy_dev_cached_in(stage, Cloudflare::local(), &directory, &keys),
@@ -101,14 +101,60 @@ async fn prepare(app: &App, stage: &str, first: Option<&str>) -> Result<Vec<Stri
     // https://developers.cloudflare.com/workers/local-development/multi-workers/#single-dev-command
     let mut ordered: Vec<_> = workers.into_iter().collect();
     ordered.sort_by_key(|(id, attrs)| (Some(*id) != first, !attrs.public, id.to_string()));
-    ordered
+    let configs = ordered
         .into_iter()
         .map(|(id, attrs)| {
             attrs.config.ok_or_else(|| {
                 Error::invalid(format!("the Worker {id} has no local configuration"))
             })
         })
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+    seed(&root, &configs).await?;
+    Ok(configs)
+}
+
+// Without --remote, Wrangler keeps the secret unencrypted in the project's local data directory.
+// https://developers.cloudflare.com/workers/wrangler/commands/secrets-store/
+async fn seed(root: &Path, configs: &[String]) -> Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let Some(dir) = configs.first().and_then(|first| Path::new(first).parent()) else {
+        return Ok(());
+    };
+    let home = tempfile::tempdir()?;
+    for config in configs {
+        let config: serde_json::Value = serde_json::from_slice(&std::fs::read(config)?)?;
+        for secret in config["secrets_store_secrets"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            let store = secret["store_id"].as_str().unwrap_or_default();
+            let name = secret["secret_name"].as_str().unwrap_or_default();
+            let Some(mut value) = crate::local::kept_secret(root, store, name)? else {
+                continue;
+            };
+            value.push(b'\n');
+            let mut wrangler = wrangler_in(dir, home.path());
+            wrangler
+                .args(["secrets-store", "secret", "create", store])
+                .args(["--name", name, "--scopes", "workers"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped());
+            let mut child = wrangler.spawn().map_err(wrangler_error)?;
+            let mut stdin = child.stdin.take().expect("piped");
+            stdin.write_all(&value).await?;
+            drop(stdin);
+            let done = child.wait_with_output().await?;
+            if !done.status.success() {
+                return Err(Error::msg(format!(
+                    "local Wrangler did not keep the Secrets Store secret {name}: {}",
+                    String::from_utf8_lossy(&done.stderr).trim()
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn serve(app: &App, dev: Dev) -> Result<()> {
@@ -179,8 +225,26 @@ pub(crate) fn wrangler_error(error: std::io::Error) -> Error {
 // https://developers.cloudflare.com/workers/wrangler/system-environment-variables/
 const ENVIRONMENT_WRANGLER_IS_GIVEN: [&str; 5] = ["PATH", "SYSTEMROOT", "TMP", "TEMP", "TMPDIR"];
 
-fn local_server(configs: &[String], port: u16, home: &Path) -> Result<Child> {
+fn wrangler_in(dir: &Path, home: &Path) -> Command {
     let mut wrangler = Command::new("wrangler");
+    let passed = ENVIRONMENT_WRANGLER_IS_GIVEN
+        .iter()
+        .filter_map(|key| Some((key, std::env::var_os(key)?)));
+    wrangler
+        .env_clear()
+        .envs(passed)
+        .env("HOME", home)
+        .current_dir(dir)
+        .env("NO_COLOR", "1")
+        .env("CLOUDFLARE_CF_FETCH_ENABLED", "false")
+        .env("WRANGLER_SEND_METRICS", "false")
+        .env("WRANGLER_HIDE_BANNER", "true")
+        .kill_on_drop(true);
+    wrangler
+}
+
+fn local_server(configs: &[String], port: u16, home: &Path) -> Result<Child> {
+    let mut wrangler = wrangler_in(Path::new(&configs[0]).parent().unwrap(), home);
     #[cfg(unix)]
     wrangler.process_group(0);
     wrangler
@@ -198,19 +262,6 @@ fn local_server(configs: &[String], port: u16, home: &Path) -> Result<Child> {
     for config in configs {
         wrangler.arg("--config").arg(config);
     }
-    let passed = ENVIRONMENT_WRANGLER_IS_GIVEN
-        .iter()
-        .filter_map(|key| Some((key, std::env::var_os(key)?)));
-    wrangler
-        .env_clear()
-        .envs(passed)
-        .env("HOME", home)
-        .current_dir(std::path::Path::new(&configs[0]).parent().unwrap())
-        .env("NO_COLOR", "1")
-        .env("CLOUDFLARE_CF_FETCH_ENABLED", "false")
-        .env("WRANGLER_SEND_METRICS", "false")
-        .env("WRANGLER_HIDE_BANNER", "true")
-        .kill_on_drop(true);
     wrangler.spawn().map_err(wrangler_error)
 }
 
@@ -247,7 +298,133 @@ async fn stop(server: &mut Child) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use spelter::{Options, Stack};
+    use spelter::testing::{Canary, SECRET_CANARY};
+    use spelter::{Artifact, LocalState, Options, Stack};
+
+    use crate::secrets_store::{ManagedSecret, Read, Store};
+    use crate::worker::{Request, Response, Worker};
+
+    spelter::declare! {
+        Keys: Store = Store::new("Keys").name("default_secrets_store");
+        Stripe: ManagedSecret = |cx: &Scope| {
+            ManagedSecret::new("Stripe", cx.resolve::<Keys>().id.clone(), Canary)
+        };
+    }
+
+    #[derive(spelter::Bindings)]
+    struct Billing {
+        stripe: Read<Stripe>,
+    }
+
+    async fn charge(billing: &Billing, _: Request) -> spelter::Result<Response> {
+        let key = billing.stripe.get().await?;
+        Ok(Response::ok(key.expose().clone()))
+    }
+
+    const READS_ITS_SECRET: &str =
+        "export default { async fetch(_, env) { return new Response(await env.STRIPE.get()); } }";
+
+    async fn deploy_locally(root: &std::path::Path, keep: bool) -> spelter::Deployment {
+        use spelter::Bindings;
+        let module = root.join("module");
+        std::fs::create_dir_all(&module).unwrap();
+        std::fs::write(module.join("index.js"), READS_ITS_SECRET).unwrap();
+        let evidence = crate::build::evidence(&<Billing as Bindings<Worker>>::CONTRACT);
+        std::fs::write(module.join("index_bg.wasm"), evidence).unwrap();
+        let module = Artifact::from_path(&module).unwrap();
+        let store = LocalState::new(root.join("state"));
+        let app = Stack::new("web").program(move |cx| async move {
+            cx.lookup(Keys);
+            if keep {
+                cx.add(Worker::new("Billing").handler(charge));
+            }
+            Ok(())
+        });
+        let deploy = app.deploy_dev("dev", crate::Cloudflare::local(), &store);
+        crate::local::ROOT
+            .scope(
+                root.to_path_buf(),
+                crate::build::PREBUILT.scope(module, deploy),
+            )
+            .await
+            .unwrap()
+    }
+
+    fn files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut all = Vec::new();
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            match path.is_dir() {
+                true => all.extend(files(&path)),
+                false => all.push(path),
+            }
+        }
+        all
+    }
+
+    #[tokio::test]
+    async fn a_worker_bound_to_a_managed_secret_runs_locally_with_its_value_kept_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let deployed = deploy_locally(dir.path(), true).await;
+        let workers = deployed.resources_of::<Worker<()>>().unwrap();
+        let config = workers["Billing"].config.clone().unwrap();
+        let config: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+        let secret = deployed.resources_of::<ManagedSecret>().unwrap()["Stripe"].clone();
+        assert_eq!(
+            config["secrets_store_secrets"],
+            serde_json::json!([{"binding": "STRIPE", "store_id": secret.store_id, "secret_name": secret.name}])
+        );
+        let holding: Vec<_> = files(dir.path())
+            .into_iter()
+            .filter(|path| {
+                std::fs::read(path)
+                    .unwrap()
+                    .windows(SECRET_CANARY.len())
+                    .any(|w| w == SECRET_CANARY.as_bytes())
+            })
+            .collect();
+        let kept = crate::local::kept_secret(dir.path(), &secret.store_id, &secret.name).unwrap();
+        assert_eq!(kept.as_deref(), Some(SECRET_CANARY.as_bytes()));
+        assert_eq!(holding.len(), 1, "{holding:?}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&holding[0]).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        deploy_locally(dir.path(), false).await;
+        let kept = crate::local::kept_secret(dir.path(), &secret.store_id, &secret.name).unwrap();
+        assert!(kept.is_none());
+    }
+
+    #[tokio::test]
+    #[ignore = "runs local Wrangler. Use scripts/check edge"]
+    async fn a_worker_reads_its_managed_secret_under_local_wrangler() {
+        let dir = tempfile::tempdir().unwrap();
+        let deployed = deploy_locally(dir.path(), true).await;
+        let workers = deployed.resources_of::<Worker<()>>().unwrap();
+        let configs = vec![workers["Billing"].config.clone().unwrap()];
+        super::seed(dir.path(), &configs).await.unwrap();
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let home = tempfile::tempdir().unwrap();
+        let mut server = super::local_server(&configs, port, home.path()).unwrap();
+        let url = format!("http://127.0.0.1:{port}/");
+        let mut read = None;
+        for _ in 0..120 {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            if let Ok(answer) = reqwest::get(&url).await {
+                read = Some(answer.text().await.unwrap());
+                break;
+            }
+        }
+        super::stop(&mut server).await.unwrap();
+        assert_eq!(read.as_deref(), Some(SECRET_CANARY));
+    }
 
     #[tokio::test]
     async fn a_stack_without_a_worker_has_nothing_to_build() {

@@ -39,6 +39,14 @@ pub(crate) trait Plain: Resource<Props: Serialize> {
     }
 
     fn local(_: &mut Value) {}
+
+    fn kept_locally(_: &Apply<'_, Self>, _: &Self::Attrs) -> Result<()> {
+        Ok(())
+    }
+
+    fn forgotten_locally(_: &Self::Attrs) -> Result<()> {
+        Ok(())
+    }
 }
 
 fn json(value: &impl Serialize) -> Value {
@@ -579,6 +587,10 @@ pub(crate) async fn drifted<R: Plain>(
 pub(crate) fn local<R: Plain>(identity: Identity<'_>, props: &R::Props) -> Result<R::Attrs> {
     let name = named::<R>(props).unwrap_or_else(|| crate::local::name(identity));
     let mut record = Value::Object(desired::<R>(&name, props));
+    let fields = json(props);
+    for hole in holes::<R>() {
+        record[hole] = fields[hole].clone();
+    }
     record[R::ID] = json!(crate::local::id(&name));
     R::local(&mut record);
     Ok(serde_json::from_value(record)?)

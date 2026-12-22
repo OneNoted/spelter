@@ -401,14 +401,21 @@ A Secrets Store secret is either kept by the program or looked up.
   `cx.lookup`.
 
 A Worker reads either through `secrets_store::Read<S>`, whose `get()` asks
-Cloudflare for the value at run time. There is no memory client, and local
-development cannot read it.
+Cloudflare for the value at run time. There is no memory client.
+
+In local development a Worker reads a managed secret's declared value.
+Spelter keeps the value in a file only its owner can read, and `dev` puts
+it in local Wrangler's Secrets Store, which keeps it unencrypted in its
+local data directory. A value with a line break is refused, since local
+Wrangler takes a value only up to the first. A looked-up secret cannot be
+read locally.
 
 ## Local development
 
 - Wrangler keeps data under a local name and identifier for each KV
   namespace, D1 database, R2 bucket or queue. A declared secret is in a
-  `.dev.vars` file beside the Worker's configuration.
+  `.dev.vars` file beside the Worker's configuration, and a managed
+  Secrets Store secret in local Wrangler's Secrets Store.
 - Workers AI, AI Search and Vectorize answer from
   [recorded calls](workers-ai.md#local-fixture-format).
 - Wrangler serves the Worker named after `dev`, else a public one, on the

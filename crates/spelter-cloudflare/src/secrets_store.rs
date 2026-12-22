@@ -158,6 +158,15 @@ impl crate::remote::plain::Plain for ManagedSecret {
         ])
     }
 
+    fn kept_locally(request: &spelter::Apply<'_, Self>, attrs: &ManagedSecretAttrs) -> Result<()> {
+        let value = request.secrets.value.expose();
+        crate::local::keep_secret(&attrs.store_id, &attrs.name, value)
+    }
+
+    fn forgotten_locally(attrs: &ManagedSecretAttrs) -> Result<()> {
+        crate::local::forget_secret(&attrs.store_id, &attrs.name)
+    }
+
     fn secret_body(secrets: &ManagedSecretSecrets) -> serde_json::Map<String, serde_json::Value> {
         serde_json::Map::from_iter([("value".to_owned(), secrets.value.expose().clone().into())])
     }
