@@ -9,6 +9,7 @@ use spelter::{Artifact, Error, Found, Identity, NameOptions, Result};
 use crate::ai::Fixtures;
 use crate::binding::{
     Allow, Allowed, BUILD_VAR, Binding, Delivery, QUEUES_VAR, Secrets, queue_handlers,
+    tail_consumers,
 };
 use crate::worker::WorkerProps;
 
@@ -623,7 +624,11 @@ impl LocalWorker {
         }
         let consumers: Vec<Value> = deliveries
             .iter()
-            .map(|Delivery::QueueConsumer { queue_name, .. }| {
+            .filter_map(|delivery| match delivery {
+                Delivery::QueueConsumer { queue_name, .. } => Some(queue_name),
+                Delivery::TailConsumer { .. } => None,
+            })
+            .map(|queue_name| {
                 Ok(read_delivery(queue_name)?
                     .unwrap_or_else(|| json!({"queue": queue_name, "max_batch_timeout": 1})))
             })
@@ -677,6 +682,11 @@ impl LocalWorker {
         });
         if !props.compatibility_flags.is_empty() {
             document["compatibility_flags"] = json!(props.compatibility_flags);
+        }
+        let tails = tail_consumers(&deliveries);
+        if !tails.is_empty() {
+            let tails = tails.iter().map(|service| json!({"service": service}));
+            document["tail_consumers"] = tails.collect();
         }
         if !objects.is_empty() {
             document["durable_objects"] = json!({"bindings": objects});

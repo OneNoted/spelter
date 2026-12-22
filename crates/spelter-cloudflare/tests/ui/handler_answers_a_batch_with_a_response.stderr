@@ -5,12 +5,17 @@ error[E0277]: a handler of `Batch<Jobs>` cannot return `Result<Response, spelter
   |                                                      ^^^^^^^ not an answer to this event
   |
   = help: the trait `Answer<Batch<Jobs>>` is not implemented for `Result<Response, spelter::Error>`
-  = note: a handler returns `spelter::Result<T>`: an HTTP handler `spelter::Result<Response>`, and a queue or scheduled handler `spelter::Result<()>`
+  = note: a handler returns `spelter::Result<T>`: an HTTP handler `spelter::Result<Response>`, and every other handler `spelter::Result<()>`
 help: the following other types implement trait `Answer<E>`
  --> src/worker.rs
   |
   |   impl<T: Into<Response>> Answer<Request> for spelter::Result<T> {
   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Result<T, spelter::Error>` implements `Answer<spelter_cloudflare::worker::Request>`
+  |
+ ::: src/tail.rs
+  |
+  |   impl Answer<Events> for spelter::Result<()> {
+  |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Result<(), spelter::Error>` implements `Answer<Events>`
   |
  ::: src/cron.rs
   |
@@ -24,12 +29,12 @@ help: the following other types implement trait `Answer<E>`
   | |     Q: Declare<Resource = Queue<T>> + Default + 'static,
   | |     T: 'static,
   | |_______________^ `Result<(), spelter::Error>` implements `Answer<Batch<Q>>`
-note: required by a bound in `Draft::<B, F, Q, S>::handler`
+note: required by a bound in `Draft::<B, F, Q, S, T>::handler`
  --> src/worker.rs
   |
-  | impl<B: 'static, F, Q, S> Draft<B, F, Q, S> {
+  | impl<B: 'static, F, Q, S, T> Draft<B, F, Q, S, T> {
 ...
   |     pub fn handler<E, H, O>(self, handler: H) -> <Self as Fill<E::Slot>>::Then
 ...
   |         O: Answer<E> + 'static,
-  |            ^^^^^^^^^ required by this bound in `Draft::<B, F, Q, S>::handler`
+  |            ^^^^^^^^^ required by this bound in `Draft::<B, F, Q, S, T>::handler`

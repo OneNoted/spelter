@@ -110,6 +110,12 @@ impl Script {
         metadata
     }
 
+    fn tails(&self) -> impl Iterator<Item = &str> {
+        let consumers = self.metadata["tail_consumers"].as_array();
+        let consumers = consumers.into_iter().flatten();
+        consumers.filter_map(|consumer| consumer["service"].as_str())
+    }
+
     fn calls(&self) -> impl Iterator<Item = &str> {
         self.metadata["bindings"]
             .as_array()
@@ -1407,6 +1413,10 @@ impl Account {
                         "errors": [{"code": 10021, "message": format!("No such compatibility flag: {flag}")}],
                     }));
                 }
+                let tails = metadata["tail_consumers"].as_array().into_iter().flatten();
+                if (tails.filter_map(|tail| tail["service"].as_str())).any(|tail| !self.scripts.contains_key(tail)) {
+                    return fail(404, 10203);
+                }
                 let mut secrets = BTreeMap::new();
                 for binding in metadata["bindings"].as_array_mut().into_iter().flatten() {
                     if binding["type"] == "secret_text" {
@@ -1502,6 +1512,7 @@ impl Account {
                     "id": format!("{:0>32}", name.len()), "name": name,
                     "tags": script.metadata.get("tags").cloned().unwrap_or(json!([])),
                     "subdomain": {"enabled": script.workers_dev, "previews_enabled": false},
+                    "tail_consumers": script.tails().map(|name| json!({"name": name})).collect::<Vec<_>>(),
                     "created_on": "2026-12-17T00:00:00Z", "updated_on": "2026-12-17T00:00:00Z",
                 })),
                 None => fail(404, 10007),
@@ -1560,6 +1571,9 @@ impl Account {
                 }
                 if self.consumers.values().any(|c| c.script == *name) {
                     return fail(400, 11002);
+                }
+                if self.scripts.values().any(|script| script.tails().any(|s| s == *name)) {
+                    return fail(422, 100109);
                 }
                 let force = query(req, "force").as_deref() == Some("true");
                 let called = self

@@ -40,7 +40,7 @@ async function run(call, what, then = "it starts again with its next event") {
 }
 
 class Worker extends WorkerEntrypoint {}
-for (const name of ["fetch", "queue", "scheduled", "email"]) {
+for (const name of ["fetch", "queue", "scheduled", "tail", "email"]) {
   const handler = bindings[name];
   if (!handler) continue;
   Worker.prototype[name] = function (event) {

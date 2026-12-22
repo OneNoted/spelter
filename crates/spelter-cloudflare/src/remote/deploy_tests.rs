@@ -525,6 +525,159 @@ mod compatibility_flags {
     }
 }
 
+mod tails {
+    use super::*;
+    use crate::tail;
+
+    spelter::declare! {
+        pub Watch: Worker<()> = Worker::new("Watch").handler(watch);
+        pub Deaf: Worker<()> = Worker::new("Deaf").handler(serve);
+        pub Echo: Worker<()> = Worker::new("Echo").handler(watch).tailed_by::<Echo>();
+        pub Ping: Worker<()> = Worker::new("Ping").handler(watch).tailed_by::<Pong>();
+        pub Pong: Worker<()> = Worker::new("Pong").handler(watch).tailed_by::<Ping>();
+    }
+
+    async fn watch(_: &(), _: tail::Events) -> spelter::Result<()> {
+        Ok(())
+    }
+
+    fn app(
+        server: &wiremock::MockServer,
+        state: &MemoryState,
+        api: impl Fn() -> Worker<()> + Send + Sync + 'static,
+    ) -> spelter::App {
+        Stack::new("web")
+            .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+            .state(state.clone())
+            .program(move |cx| {
+                cx.add(api());
+                async { Ok(()) }
+            })
+    }
+
+    fn api() -> Worker<()> {
+        let api = Worker::new("Api").handler(serve);
+        api.tailed_by::<Watch>().tailed_by::<Watch>().into()
+    }
+
+    #[tokio::test]
+    async fn a_consumer_is_made_first_let_go_first_and_one_added_by_hand_is_drift() {
+        let (server, account) = simulator::account().await;
+        let state = MemoryState::new();
+        let options = Options::stage("prod");
+        let plan = prebuilt(app(&server, &state, api).plan(&options)).await;
+        let plan = plan.unwrap().to_string();
+        assert!(
+            plan.contains("\n    + may send its events to Watch\n"),
+            "{plan}"
+        );
+        prebuilt(app(&server, &state, api).deploy(&options))
+            .await
+            .unwrap();
+        let named = |prefix: &str| {
+            let account = account.lock().unwrap();
+            let mut names = account.scripts.keys();
+            names.find(|name| name.starts_with(prefix)).unwrap().clone()
+        };
+        let (api_script, watch) = (named("web-api-"), named("web-watch-"));
+        let uploaded = || {
+            let account = account.lock().unwrap();
+            account.scripts[&api_script].metadata["tail_consumers"].clone()
+        };
+        assert_eq!(uploaded(), serde_json::json!([{"service": watch}]));
+        let again = prebuilt(app(&server, &state, api).plan(&options)).await;
+        assert!(again.unwrap().is_noop());
+
+        let by_hand = serde_json::json!([{"service": watch}, {"service": "by-hand"}]);
+        (account
+            .lock()
+            .unwrap()
+            .scripts
+            .get_mut(&api_script)
+            .unwrap())
+        .metadata["tail_consumers"] = by_hand;
+        let drift = prebuilt(app(&server, &state, api).drift(&options)).await;
+        assert_eq!(drift.unwrap().resources["Api"], spelter::Drift::Changed);
+        let mut repair = Options::stage("prod");
+        repair.force = true;
+        prebuilt(app(&server, &state, api).deploy(&repair))
+            .await
+            .unwrap();
+        assert_eq!(uploaded(), serde_json::json!([{"service": watch}]));
+
+        let alone = || Worker::new("Api").handler(serve).into();
+        let before = account.lock().unwrap().writes.len();
+        prebuilt(app(&server, &state, alone).deploy(&options))
+            .await
+            .unwrap();
+        let writes = account.lock().unwrap().writes[before..].to_vec();
+        let at = |write: String| writes.iter().position(|w| *w == write);
+        let let_go = at(format!("PUT workers/scripts/{api_script}"));
+        let deleted = at(format!("DELETE workers/workers/{watch}"));
+        assert!(let_go.is_some() && let_go < deleted, "{writes:?}");
+        assert!(uploaded().is_null());
+    }
+
+    #[tokio::test]
+    async fn a_worker_nobody_tails_is_recorded_as_it_was_before_there_were_consumers() {
+        let (server, _account) = simulator::account().await;
+        let state = MemoryState::new();
+        let options = Options::stage("prod");
+        let alone = || Worker::new("Api").handler(serve).into();
+        prebuilt(app(&server, &state, alone).deploy(&options))
+            .await
+            .unwrap();
+        let rows = app(&server, &state, alone).resources(&options).await;
+        let mut row = serde_json::to_value(&rows.unwrap()[0]).unwrap();
+        let attrs = row["current"]["attrs"].as_object_mut().unwrap();
+        assert_eq!(attrs.remove("tailed_by"), None);
+        let row: spelter::Row = serde_json::from_value(row).unwrap();
+        let lock = spelter::StateStore::lock(&state, "web", "prod")
+            .await
+            .unwrap();
+        lock.put(&row).await.unwrap();
+        drop(lock);
+        let drift = app(&server, &state, alone).drift(&options).await.unwrap();
+        assert_eq!(drift.exit_code(), 0);
+        let plan = prebuilt(app(&server, &state, alone).plan(&options)).await;
+        assert!(plan.unwrap().is_noop());
+        prebuilt(app(&server, &state, api).deploy(&options))
+            .await
+            .unwrap();
+        let rows = app(&server, &state, api).resources(&options).await.unwrap();
+        let rows = serde_json::to_value(&rows).unwrap();
+        let mut attrs = (rows.as_array().unwrap().iter()).map(|row| &row["current"]["attrs"]);
+        assert!(attrs.any(|attrs| attrs["tailed_by"].is_array()), "{rows}");
+    }
+
+    #[tokio::test]
+    async fn a_consumer_that_takes_no_events_and_a_circle_are_refused() {
+        let (server, account) = simulator::account().await;
+        type Declared = fn() -> Worker<()>;
+        let refusals: [(Declared, &str); 3] = [
+            (
+                || Worker::new("Api").handler(serve).tailed_by::<Deaf>().into(),
+                "the Worker Api is tailed by the Worker Deaf, which has no handler for its events; give it one that takes tail::Events, or name a Worker that has one",
+            ),
+            (
+                || Worker::new("Api").handler(serve).tailed_by::<Echo>().into(),
+                "the Worker Echo is tailed by Echo, so each batch of events would cause another without end; remove one .tailed_by()",
+            ),
+            (
+                || Worker::new("Api").handler(serve).tailed_by::<Ping>().into(),
+                "the Worker Ping is tailed by Pong, which is tailed by Ping, so each batch of events would cause another without end; remove one .tailed_by()",
+            ),
+        ];
+        for (worker, says) in refusals {
+            let app = app(&server, &MemoryState::new(), worker);
+            let refused = prebuilt(app.plan(&Options::stage("prod"))).await;
+            let refused = refused.unwrap_err().to_string();
+            assert!(refused.contains(says), "{refused}");
+        }
+        assert!(account.lock().unwrap().writes.is_empty());
+    }
+}
+
 mod mtls_client {
     use super::*;
     use crate::mtls::{Certificate, Client};

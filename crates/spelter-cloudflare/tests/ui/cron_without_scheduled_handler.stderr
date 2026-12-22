@@ -4,4 +4,4 @@ error[E0599]: no method named `cron` found for struct `Draft<(), Taken>` in the 
 8 |     pub Api: Worker<()> = Worker::new("Api").handler(fetch).cron("0 * * * *");
   |                                                             ^^^^ method not found in `Draft<(), Taken>`
   |
-  = note: the method was found for `Draft<B, F, Q, Taken>`
+  = note: the method was found for `Draft<B, F, Q, Taken, T>`

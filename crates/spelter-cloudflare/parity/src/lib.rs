@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use spelter::prelude::*;
 use spelter_cloudflare::durable::{self, Objects, On, State};
 use spelter_cloudflare::worker::{Method, Request, Response, Service, StatusCode, Worker};
-use spelter_cloudflare::{d1, kv, queues, r2};
+use spelter_cloudflare::{d1, kv, queues, r2, tail};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Letter {
@@ -20,7 +20,9 @@ spelter::declare! {
     pub Files: r2::Bucket = r2::Bucket::new("Files");
     pub Rows: d1::Database = d1::Database::new("Rows");
     pub Letters: queues::Queue<Letter> = queues::Queue::new("Letters");
-    pub Echo: Worker<()> = Worker::new("Echo").handler(echo).hosts::<Fault>();
+    pub Echo: Worker<()> = Worker::new("Echo").handler(echo).hosts::<Fault>().tailed_by::<Watch>();
+    pub Heard: kv::Namespace = kv::Namespace::new("Heard");
+    pub Watch: Worker<WatchDeps> = Worker::new("Watch").handler(watch);
     pub Calls: Worker<CallsDeps> = Worker::new("Calls")
         .handler(calls)
         .handler(receive)
@@ -30,15 +32,19 @@ spelter::declare! {
         .public();
 }
 
-pub struct Fault;
+pub struct Fault(State);
 
 #[durable::object]
 impl durable::Object for Fault {
     const CLASS: &'static str = "Fault";
     type Given = ();
 
-    async fn start(_: State, _: &()) -> Result<Self> {
-        Ok(Fault)
+    async fn start(state: State, _: &()) -> Result<Self> {
+        Ok(Fault(state))
+    }
+
+    async fn alarm(&self, _: &()) -> Result<()> {
+        Ok(())
     }
 
     async fn fetch(&self, _: &(), _: Request) -> Result<Response> {
@@ -48,6 +54,12 @@ impl durable::Object for Fault {
     #[call]
     pub async fn fail(&self, _: &()) -> Result<()> {
         panic!("the call fail of Fault panics on purpose")
+    }
+
+    #[call]
+    pub async fn wake(&self, _: &()) -> Result<()> {
+        self.0.storage().set_alarm(10).await?;
+        Ok(())
     }
 
     #[call]
@@ -91,7 +103,13 @@ impl spelter::SecretSource for TestToken1 {
 }
 
 #[derive(Bindings)]
+pub struct WatchDeps {
+    heard: kv::Store<Heard>,
+}
+
+#[derive(Bindings)]
 pub struct CallsDeps {
+    pub heard: kv::Store<Heard>,
     pub names: Names,
     pub token: SecretValue<TestToken1>,
     pub store: kv::Store<Store>,
@@ -693,6 +711,41 @@ pub async fn run(deps: &CallsDeps, calls: &[Call]) -> Vec<(String, Answer)> {
 // https://developers.cloudflare.com/kv/platform/limits/ caps operations per invocation.
 pub const CHUNK: usize = 200;
 
+async fn watch(deps: &WatchDeps, events: tail::Events) -> Result<()> {
+    for run in events {
+        match &run.cause {
+            tail::Cause::Alarm { due } => deps.heard.put("alarm", due.to_string()).await?,
+            tail::Cause::Request(request) if request.url.ends_with("/odd-logs") => {
+                let key = |request: &tail::Request| request.headers["authorization"].clone();
+                let mut said = format!("{}, {}", key(request), key(&request.unredacted()?));
+                for value in run.logs.iter().filter_map(|log| log.values.last()) {
+                    said = format!("{said}\n{}", value.as_str().unwrap_or_default());
+                }
+                deps.heard.put("odd-logs", &said).await?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_arch = "wasm32")]
+fn log_oddly() -> Result<()> {
+    use spelter_cloudflare::worker::js_sys::{Function, JSON, JsString, Reflect, global};
+    let nested = format!("{}{}", "[".repeat(200), "]".repeat(200));
+    let odd = [
+        JsString::from_char_code1(0xd83d).concat(&" is half".into()),
+        JSON::parse(&nested).unwrap().into(),
+        "the last".into(),
+    ];
+    let console = Reflect::get(&global(), &"console".into()).unwrap();
+    let log = Function::from(Reflect::get(&console, &"log".into()).unwrap());
+    for value in odd {
+        log.call1(&console, &value).unwrap();
+    }
+    Ok(())
+}
+
 async fn calls(deps: &CallsDeps, request: Request) -> Result<Response> {
     let fault = || deps.faults.named("fault");
     match request.path() {
@@ -702,6 +755,20 @@ async fn calls(deps: &CallsDeps, request: Request) -> Result<Response> {
             return Ok(Response::ok(format!("{:?}", fetched.map(|r| r.status()))));
         }
         "/panic/alive" => return Ok(Response::ok(fault()?.alive().await?)),
+        "/odd-logs" => {
+            let mut request = Request::get("/odd-logs");
+            let key = "Bearer s3cret".parse().unwrap();
+            request.headers_mut().insert("authorization", key);
+            return deps.echo.fetch(request).await;
+        }
+        "/alarm" => {
+            fault()?.wake().await?;
+            return Ok(Response::ok("set"));
+        }
+        path if path.starts_with("/heard/") => {
+            let heard = deps.heard.get(&path["/heard/".len()..]).await?;
+            return Ok(Response::ok(heard.unwrap_or_default()));
+        }
         "/panic/handler" => panic!("the handler of Calls panics on purpose"),
         _ => {}
     }
@@ -802,6 +869,8 @@ pub async fn echo(_: &(), request: Request) -> Result<Response> {
         "/binary" => Ok(Response::new(StatusCode::OK, vec![0, 255, 1])),
         "/status" => Ok(Response::error("a teapot", 418)),
         "/fail" => Err(spelter::Error::not_found("nothing at /fail")),
+        #[cfg(target_arch = "wasm32")]
+        "/odd-logs" => log_oddly().map(|()| Response::ok("logged")),
         _ => {
             let method = request.method().to_string();
             let uri = request.uri().to_string();

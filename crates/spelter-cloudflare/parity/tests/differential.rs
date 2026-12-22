@@ -11,6 +11,7 @@ fn memory() -> CallsDeps {
         token: spelter::SecretValue::new("local-test-value"),
         names: worker_parity::Names("$KV 東京".into()),
         store: kv::Store::memory(),
+        heard: kv::Store::memory(),
         files: r2::Objects::memory(),
         rows: d1::Sql::memory(),
         letters: queues::Send::memory(),
@@ -157,6 +158,39 @@ fn a_panic_comes_back_as_an_error_and_its_object_starts_again() {
     let (status, _) = text("/panic/handler");
     assert!(status.starts_with("http/1.1 500"), "{status}");
     assert_eq!(text("/panic/alive").1, "alive");
+}
+
+fn heard(route: &str) -> String {
+    let within = Duration::from_secs(30);
+    let text = |path: &str| String::from_utf8(answer(path, within).1).unwrap();
+    text(route);
+    let deadline = Instant::now() + within;
+    loop {
+        let heard = text(&format!("/heard{route}"));
+        if !heard.is_empty() || Instant::now() > deadline {
+            return heard;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+#[test]
+#[ignore = "scripts/check edge runs it inside local Wrangler"]
+fn a_log_line_that_does_not_read_loses_no_other() {
+    let heard = heard("/odd-logs");
+    let lines: Vec<&str> = heard.lines().collect();
+    assert_eq!(lines[..2], ["REDACTED, Bearer s3cret", "\u{fffd} is half"]);
+    assert!(lines[2].starts_with("could not be read: "), "{heard}");
+    assert_eq!(lines[3..], ["the last"]);
+}
+
+#[test]
+#[ignore = "scripts/check edge runs it inside local Wrangler"]
+fn an_alarm_says_when_it_was_due() {
+    let due: f64 = heard("/alarm").parse().unwrap();
+    let now = std::time::SystemTime::now();
+    let now = now.duration_since(std::time::UNIX_EPOCH).unwrap();
+    assert!((now.as_secs_f64() - due / 1000.0).abs() < 60.0, "{due}");
 }
 
 #[tokio::test(flavor = "current_thread")]

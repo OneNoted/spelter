@@ -159,6 +159,32 @@ mod scheduled_export {
     }
 }
 
+mod tail_export {
+    use ::worker::wasm_bindgen::JsValue;
+    use ::worker::wasm_bindgen::prelude::wasm_bindgen;
+
+    use super::{Env, ready, thrown};
+
+    #[wasm_bindgen(
+        wasm_bindgen = ::worker::wasm_bindgen,
+        wasm_bindgen_futures = ::worker::wasm_bindgen_futures,
+        js_sys = ::worker::js_sys
+    )]
+    pub async fn tail(
+        events: ::worker::js_sys::Array,
+        env: Env,
+        _ctx: JsValue,
+    ) -> Result<(), JsValue> {
+        let events = crate::tail::Events::new(&events);
+        let ready = ready(&env).await.map_err(thrown)?;
+        ready.tail(events).await.map_err(|error| {
+            let message = format!("the tail handler failed: {error}");
+            ::worker::console_error!("{message}");
+            thrown(message)
+        })
+    }
+}
+
 mod entrypoint_export {
     use ::worker::wasm_bindgen::JsValue;
     use ::worker::wasm_bindgen::prelude::wasm_bindgen;

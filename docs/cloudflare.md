@@ -61,6 +61,30 @@ in place, so the queue always delivers. A deploy that finds the queue
 delivering to another Worker of the stack says which, and which of the two
 to write.
 
+### Events of other Workers
+
+`.tailed_by::<Watch>()` hands each run of a Worker to the Worker `Watch`
+once it has ended, as [Tail Workers](https://developers.cloudflare.com/workers/observability/logs/tail-workers/)
+do. `Watch` is a Worker with a handler that takes `tail::Events`: what
+started each run, how it ended, its log lines and what it threw. The plan
+shows `may send its events to Watch`. [Edge Notes](../examples/edge/src/lib.rs)
+records what started each run of its API.
+
+- `Watch` is deployed first, and a Worker lets go of it before it is
+  deleted. One added by hand is drift.
+- A consumer without that handler, a Worker that tails itself and a circle
+  of Workers are refused before anything is planned. Cloudflare accepts all
+  three: it drops the events of the first, and the others never end.
+- A Durable Object's runs, and the calls Spelter makes, arrive as runs of
+  their own.
+- Cloudflare writes `REDACTED` over what looks like a credential in a
+  request's URL and headers, which is a guess and can miss one.
+  `request.unredacted()` gives the request as it was sent: decide what to
+  keep of it.
+- An outcome or an event Cloudflare adds later arrives as `Other`.
+- Local Wrangler delivers the events, without the name of the Worker they
+  came from. `tail::Invocation::new` makes one for a native test.
+
 ## Compatibility and placement
 
 - `.compatibility_date("2026-10-01")` pins the runtime's behavior. The
@@ -136,6 +160,13 @@ See [AI scope and cost](workers-ai.md).
 
 `binding()` on KV, R2 and D1 gives workers-rs's own binding for what these
 methods leave out, such as expiry or ranges; it is `None` in memory.
+
+Some fields need no resource. The plan shows each as one binding, and what
+it does counts against the account:
+
+| Field | Binding | What the Worker can do |
+|---|---|---|
+| `ai::Run` | `AI` | [runs models](workers-ai.md) |
 
 A service binding names the script of the Worker its type settles on, which
 the permission report shows as `<Api.name>`. That Worker must have an HTTP

@@ -9,12 +9,14 @@ use super::{Handlers, Request, Response};
 use crate::cron::Tick;
 use crate::durable::{Running, State};
 use crate::queues::Delivered;
+use crate::tail::Events;
 
 #[cfg_attr(not(all(target_arch = "wasm32", spelter_function)), allow(dead_code))]
 pub(super) trait Dispatch {
     fn fetch(&self, request: Request) -> LocalBoxFuture<'static, spelter::Result<Response>>;
     fn queue(&self, key: &str, batch: Delivered) -> LocalBoxFuture<'static, spelter::Result<()>>;
     fn scheduled(&self, tick: Tick) -> LocalBoxFuture<'static, spelter::Result<()>>;
+    fn tail(&self, events: Events) -> LocalBoxFuture<'static, spelter::Result<()>>;
     fn start(
         &self,
         class: &str,
@@ -73,6 +75,14 @@ impl<B: 'static> Dispatch for Ready<B> {
         Box::pin(async move { respond(&given, tick).await })
     }
 
+    fn tail(&self, events: Events) -> LocalBoxFuture<'static, spelter::Result<()>> {
+        let Some(respond) = self.handlers.tail.clone() else {
+            return missing("tail");
+        };
+        let given = self.given.clone();
+        Box::pin(async move { respond(&given, events).await })
+    }
+
     fn start(
         &self,
         class: &str,
@@ -123,6 +133,7 @@ impl<B: 'static> Dispatch for Ready<B> {
 #[cfg(all(test, feature = "testing"))]
 mod tests {
     use super::*;
+    use crate::tail::{self, Cause, Invocation, Outcome};
     use crate::worker::{Entrypoint, Worker, entrypoint};
 
     pub struct Ledger;
@@ -185,6 +196,26 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(batch.to_string(), "this Worker has no Jobs queue handler");
+        let events = ready.tail(Events::default()).await.unwrap_err();
+        assert_eq!(events.to_string(), "this Worker has no tail handler");
+    }
+
+    #[tokio::test]
+    async fn a_native_test_hands_a_worker_a_batch_of_events() {
+        async fn watch(_: &(), events: Events) -> spelter::Result<()> {
+            let failed = events.into_iter().find(|run| run.outcome != Outcome::Ok);
+            failed.map_or(Ok(()), |run| Err(Error::msg(run.worker)))
+        }
+        let worker: Worker<()> = Worker::new("Watch").handler(watch).into();
+        let ready = Ready {
+            given: Rc::new(()),
+            handlers: worker.handlers,
+        };
+        let mut run = Invocation::new("api", Cause::Request(tail::Request::new("GET", "/", 200)));
+        ready.tail(Events(vec![run.clone()])).await.unwrap();
+        run.outcome = Outcome::ExceededCpu;
+        let heard = ready.tail(Events(vec![run])).await.unwrap_err();
+        assert_eq!(heard.to_string(), "api");
     }
 
     #[tokio::test]

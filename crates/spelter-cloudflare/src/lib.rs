@@ -75,6 +75,7 @@ mod refusal;
 #[doc(hidden)]
 pub use refusal::message as binding_error;
 pub mod secrets_store;
+pub mod tail;
 pub mod tunnel;
 pub mod turnstile;
 mod values;
