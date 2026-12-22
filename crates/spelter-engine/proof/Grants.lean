@@ -1056,7 +1056,6 @@ private theorem memDedup {α : Type} [BEq α] [LawfulBEq α] {t : α} :
     · exact memDedup later
     · exact List.mem_cons_of_mem _ (memDedup later)
 
-/-- When `bound` lists what a principal binds, it may bind nothing else. -/
 private def Statement.opens (worker name : String) : Statement → Bool
   | .container w n (some _) => w == worker && n == name
   | _ => false
@@ -1098,6 +1097,7 @@ theorem onlineSaid {s : Stack} {ps : List (String × String)} (h : s.online = so
       rw [has]
       simp only [said, Bool.not_false]
 
+/-- When `bound` lists what a principal binds, it may bind nothing else. -/
 theorem boundComplete {s : Stack} {w : String} {ts : List Target} (h : s.bound w = some ts)
     {t : Target} (may : s.mayDo w .bind t) : t ∈ ts := by
   change (if s.report.resolved then none else

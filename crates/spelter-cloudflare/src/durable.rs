@@ -105,8 +105,8 @@ pub trait Object: Sized + 'static {
 
     /// A message on a WebSocket the object accepted with [`State::accept`].
     /// Without this, the first message closes the WebSocket with the code 1003
-    /// and a reason that names the class. An error is logged, and the
-    /// WebSocket stays open.
+    /// and a reason that names the class. An error your handler
+    /// returns is logged, and the WebSocket stays open.
     fn websocket_message(
         &self,
         _given: &Self::Given,
