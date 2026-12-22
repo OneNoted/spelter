@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+set -euo pipefail
+: "${GITHUB_REPOSITORY:?}" "${GITHUB_EVENT_NAME:?}"
+
+tested() {
+  local found
+  found=$(gh api "repos/$GITHUB_REPOSITORY/commits/$1/check-runs?check_name=passed-as-committed" \
+    --jq '.check_runs | any(.conclusion == "success")') && [ "$found" = true ]
+}
+
+merged=$(git rev-parse --verify --quiet HEAD^2 || true)
+candidates=$(git rev-list --first-parent --max-count=20 HEAD^1)
+if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+  candidates="$(git rev-list --max-count=20 "$merged" ^HEAD^1) $candidates"
+else
+  for commit in HEAD $merged; do
+    if git diff --quiet "$commit" HEAD; then
+      candidates="$(git rev-parse "$commit") $candidates"
+    fi
+  done
+fi
+for commit in $candidates; do
+  if tested "$commit"; then
+    echo "$commit"
+    exit
+  fi
+done

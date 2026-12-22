@@ -628,23 +628,23 @@ fn custom_section(wasm: &mut Vec<u8>, name: &str, data: &[u8]) {
     section.encode(wasm);
 }
 
-fn pin(staging: tempfile::TempDir, cache: &Path) -> Result<Artifact> {
-    let staged = Artifact::from_path(staging.path())?;
-    let dest = cache.join(&staged.digest);
-    if !dest.exists() && fs::rename(staging.path(), &dest).is_ok() {
-        return Ok(Artifact {
-            path: std::path::absolute(dest)?,
-            digest: staged.digest,
-        });
+// A cache of `target` can delete the files of an entry and keep its directory.
+// https://github.com/Swatinem/rust-cache/blob/v2.9.3/src/cleanup.ts#L11-L38
+pub(crate) fn pin(staging: tempfile::TempDir, cache: &Path) -> Result<Artifact> {
+    let digest = Artifact::from_path(staging.path())?.digest;
+    let path = std::path::absolute(cache.join(&digest))?;
+    let lock = fs::File::options()
+        .create(true)
+        .append(true)
+        .open(cache.join("pin.lock"))?;
+    lock.lock()?;
+    let whole = || Artifact::from_path(&path).is_ok_and(|entry| entry.digest == digest);
+    if !whole() {
+        let damaged = tempfile::tempdir_in(cache)?;
+        let _ = fs::rename(&path, damaged.path().join("entry"));
+        fs::rename(staging.path(), &path)?;
     }
-    let pinned = Artifact::from_path(dest)?;
-    if pinned.digest != staged.digest {
-        return Err(Error::conflict(format!(
-            "the Worker module cache changed. Remove {} and plan again",
-            cache.display()
-        )));
-    }
-    Ok(pinned)
+    Ok(Artifact { path, digest })
 }
 
 pub(crate) fn compiled_fields(wasm: &[u8]) -> Result<BTreeMap<String, Vec<(String, String)>>> {
@@ -835,6 +835,57 @@ mod tests {
                     "public assets must be separate from the Worker build cache"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn a_build_replaces_a_cache_entry_that_no_longer_holds_what_it_is_named_after() {
+        let cache = tempfile::tempdir().unwrap();
+        let build = || {
+            let staging = tempfile::tempdir_in(cache.path()).unwrap();
+            fs::create_dir(staging.path().join("snippets")).unwrap();
+            fs::write(staging.path().join("index.js"), "export default {};").unwrap();
+            fs::write(staging.path().join("snippets/inline0.js"), "1;").unwrap();
+            pin(staging, cache.path())
+        };
+        let first = build().unwrap();
+        let whole = first.read_dir().unwrap();
+        let emptied = |entry: &Path| {
+            fs::remove_file(entry.join("index.js")).unwrap();
+            fs::remove_file(entry.join("snippets/inline0.js")).unwrap();
+        };
+        let edited = |entry: &Path| fs::write(entry.join("index.js"), "changed").unwrap();
+        let removed = |entry: &Path| fs::remove_dir_all(entry).unwrap();
+        let untouched = |_: &Path| {};
+        for damage in [&emptied as &dyn Fn(&Path), &edited, &removed, &untouched] {
+            damage(&first.path);
+            let again = build().unwrap();
+            assert_eq!((&again.path, &again.digest), (&first.path, &first.digest));
+            assert_eq!(again.read_dir().unwrap(), whole);
+            let kept = fs::read_dir(cache.path()).unwrap();
+            assert_eq!(
+                kept.filter(|e| e.as_ref().unwrap().path().is_dir()).count(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn a_build_never_takes_away_the_entry_another_just_made() {
+        let cache = tempfile::tempdir().unwrap();
+        for round in 0..100 {
+            std::thread::scope(|scope| {
+                for _ in 0..8 {
+                    scope.spawn(|| {
+                        let staging = tempfile::tempdir_in(cache.path()).unwrap();
+                        fs::write(staging.path().join("index.js"), format!("{round};")).unwrap();
+                        let made = pin(staging, cache.path()).unwrap();
+                        for _ in 0..20 {
+                            made.read_dir().unwrap();
+                        }
+                    });
+                }
+            });
         }
     }
 
