@@ -365,7 +365,10 @@ pub(crate) async fn update<R: Plain>(
     }
     let mut sent = R::secret_body(request.secrets);
     let unread: Vec<&str> = (R::WRITE_ONLY.iter().copied())
-        .filter(|field| request.prior.is_some() && request.changes.prop(field))
+        .filter(|field| match request.prior {
+            Some(_) => request.changes.prop(field),
+            None => R::UPDATE != Update::Never,
+        })
         .collect();
     sent.retain(|field, _| unread.contains(&field.as_str()));
     let removed = unread.iter().any(|field| !sent.contains_key(*field));

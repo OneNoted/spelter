@@ -1202,3 +1202,58 @@ async fn a_parent_id_that_is_not_one_is_refused_before_any_request() {
         account.reads
     );
 }
+
+#[tokio::test]
+async fn a_managed_secret_taken_over_without_a_record_is_given_the_declared_value() {
+    use crate::secrets_store::ManagedSecret;
+    use spelter::testing::{Canary, SECRET_CANARY};
+    let (server, account) = simulator::account().await;
+    let state = MemoryState::new();
+    let app = |canary: bool, name: Option<&'static str>| {
+        Stack::new("web")
+            .state_key(spelter::Secret::new([7; 32]))
+            .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+            .state(state.clone())
+            .program(move |cx| async move {
+                let secret = if canary {
+                    ManagedSecret::new("Key", STORE, Canary)
+                } else {
+                    ManagedSecret::new("Key", STORE, OtherKey)
+                };
+                cx.add(match name {
+                    Some(name) => secret.name(name),
+                    None => secret,
+                });
+                Ok(())
+            })
+    };
+    account.lock().unwrap().keep_secret(STORE, "EXISTING");
+    let adopting = Options {
+        adopt: true,
+        ..Options::stage("prod")
+    };
+    app(true, Some("EXISTING")).deploy(&adopting).await.unwrap();
+    assert_eq!(
+        objects::<ManagedSecret>(&account)[0]["value"],
+        SECRET_CANARY
+    );
+    let plan = app(true, Some("EXISTING"))
+        .plan(&Options::stage("prod"))
+        .await
+        .unwrap();
+    assert_eq!(plan.change("Key").unwrap().action, Action::Noop);
+    app(true, Some("EXISTING"))
+        .destroy(&Options::stage("prod"))
+        .await
+        .unwrap();
+
+    let options = Options::stage("staging");
+    account.lock().unwrap().lose_next_create = true;
+    assert!(app(true, None).deploy(&options).await.is_err());
+    app(false, None).deploy(&options).await.unwrap();
+    let made = objects::<ManagedSecret>(&account);
+    assert!(
+        made.len() == 1 && made[0]["value"] == "another key",
+        "{made:?}"
+    );
+}

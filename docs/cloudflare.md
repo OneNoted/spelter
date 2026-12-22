@@ -387,7 +387,7 @@ A Secrets Store secret is either kept by the program or looked up.
 
 - A `secrets_store::ManagedSecret` takes its value from a secret the
   program declares, never in a plan or state. A new value updates it in
-  place. Its name is generated per stage unless fixed by hand, and is
+  place, and so does adopting one made by hand. Its name is generated per stage unless fixed by hand, and is
   unique in its store. It is readable by Workers unless `scopes` says
   otherwise. Each create or update waits, for up to about ten seconds, for
   Cloudflare to report it active.
