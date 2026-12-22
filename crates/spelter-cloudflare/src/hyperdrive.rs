@@ -246,6 +246,10 @@ impl crate::remote::plain::Plain for Config {
         Some(why.to_owned())
     }
 
+    fn passes(code: u64, said: &str) -> bool {
+        code == 2015 && last_word(said) == NOT_YET
+    }
+
     fn read_back(body: &mut serde_json::Map<String, serde_json::Value>) {
         if let Some(serde_json::Value::Object(origin)) = body.get_mut("origin") {
             private(origin);
@@ -291,6 +295,10 @@ impl crate::remote::plain::Plain for Config {
     }
 }
 
+/// While Cloudflare does not reach a private service it just made.
+#[cfg(not(spelter_function))]
+const NOT_YET: &str = "http_request_error";
+
 /// Cloudflare ends its answer with a word for what happened, and gives no list
 /// of them.
 #[cfg(not(spelter_function))]
@@ -315,6 +323,9 @@ fn unconnected(said: &str) -> String {
         ),
         "dns_error" => format!(
             "the tunnel's network does not know the database's host name. Start the database, or correct the host. {again}"
+        ),
+        NOT_YET => format!(
+            "Cloudflare did not reach the database's private service for half a minute ({NOT_YET}). One that was just made takes a few seconds. Deploy again in a moment, which goes on from here"
         ),
         "" => "Cloudflare could not connect to the database and does not say why".to_owned(),
         word => format!("Cloudflare could not connect to the database, and says only {word}"),

@@ -74,6 +74,12 @@ pub(crate) trait Plain: Resource<Props: Serialize> {
         None
     }
 
+    /// Cloudflare refuses a write like this for a few seconds after it made
+    /// something the object needs.
+    fn passes(_: u64, _: &str) -> bool {
+        false
+    }
+
     fn local(_: &mut Value) {}
 
     fn kept_locally(_: &Apply<'_, Self>, _: &Self::Attrs) -> Result<()> {
@@ -472,22 +478,37 @@ fn wrapped<R: Plain>(mut body: Map<String, Value>, create: bool) -> Value {
     }
 }
 
+fn told(error: &Value) -> (u64, &str) {
+    let code = error["code"].as_u64().unwrap_or_default();
+    (code, error["message"].as_str().unwrap_or_default())
+}
+
 async fn sent<R: Plain>(api: &Api, request: reqwest::RequestBuilder, name: &str) -> Result<Value> {
-    let refused = |error: &Value| {
-        let code = error["code"].as_u64().unwrap_or_default();
-        let said = error["message"].as_str().unwrap_or_default();
-        R::refusal(code, said).map(|why| (code, why))
+    let words = |error: &Value| {
+        let (code, said) = told(error);
+        R::refusal(code, said)
     };
-    let known = |errors: &Value| refused(&errors[0]).is_some();
-    match api.send_or_errors(request, known).await? {
-        Ok(record) => Ok(record),
-        Err(errors) => {
-            let (code, why) = refused(&errors[0]).unwrap_or_default();
-            Err(Error::invalid(format!(
-                "Cloudflare refused {} {name}: {why} (code {code})",
-                R::TYPE,
-            )))
+    let mut tried = 1;
+    loop {
+        let again = request.try_clone().ok_or_else(|| {
+            Error::msg("spelter bug: a request to Cloudflare cannot be sent again")
+        })?;
+        let sent = api.send_or_errors(again, |errors| words(&errors[0]).is_some());
+        let errors = match sent.await? {
+            Ok(record) => return Ok(record),
+            Err(errors) => errors,
+        };
+        let (code, said) = told(&errors[0]);
+        if R::passes(code, said) && tried < READS / 2 {
+            tried += 1;
+            tokio::time::sleep(pause()).await;
+            continue;
         }
+        let why = words(&errors[0]).unwrap_or_default();
+        return Err(Error::invalid(format!(
+            "Cloudflare refused {} {name}: {why} (code {code})",
+            R::TYPE,
+        )));
     }
 }
 

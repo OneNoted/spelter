@@ -482,6 +482,10 @@ pub struct Account {
     pub connected: bool,
     /// The connector runs, and a private database does not answer it.
     pub database_down: bool,
+    /// How many configurations over a private database Cloudflare still
+    /// refuses, as it does for some seconds after it made the
+    /// service.
+    pub unreached: u32,
     /// Lists of this collection answer 403, code 10000.
     pub hidden: Option<&'static str>,
     next: u64,
@@ -690,6 +694,10 @@ impl Account {
         let pending_reads = self.pending_reads;
         let ignores_page = self.ignores_page;
         let (connected, database_down) = (self.connected, self.database_down);
+        let unreached = self.unreached;
+        if connected && !database_down && body["origin"]["service_id"].is_string() {
+            self.unreached = unreached.saturating_sub(1);
+        }
         if method == "GET" && one.is_empty() && self.hidden == Some(service.path) {
             return Some(fail(403, 10000));
         }
@@ -751,9 +759,10 @@ impl Account {
             return Some(fail(400, 2009));
         }
         if service.public_origin && body["origin"]["service_id"].is_string() {
-            let word = match (connected, database_down) {
-                (false, _) => Some("destination_unavailable"),
-                (_, true) => Some("connection_timeout"),
+            let word = match (connected, database_down, unreached) {
+                (false, ..) => Some("destination_unavailable"),
+                (_, true, _) => Some("connection_timeout"),
+                (_, _, 1..) => Some("http_request_error"),
                 _ => None,
             };
             if let Some(word) = word {

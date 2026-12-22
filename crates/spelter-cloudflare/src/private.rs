@@ -896,6 +896,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_new_service_is_waited_for_until_cloudflare_reaches_it() {
+        for (refusals, reached) in [(5, true), (1000, false)] {
+            let (server, account) = simulator::account().await;
+            {
+                let mut account = account.lock().unwrap();
+                account.connected = true;
+                account.unreached = refusals;
+            }
+            let state = MemoryState::new();
+            let deployed = app(&server, &state, NOTES).deploy(&options()).await;
+            assert_eq!(deployed.is_ok(), reached);
+            if let Err(error) = deployed {
+                let error = error.to_string();
+                assert!(
+                    error.contains("for half a minute (http_request_error)"),
+                    "{error}"
+                );
+                account.lock().unwrap().unreached = 0;
+                let made = services(&account);
+                app(&server, &state, NOTES)
+                    .deploy(&options())
+                    .await
+                    .unwrap();
+                assert_eq!(services(&account), made);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn a_database_a_configuration_outside_the_stack_uses_stays() {
         let (server, account) = simulator::account().await;
         account.lock().unwrap().connected = true;
