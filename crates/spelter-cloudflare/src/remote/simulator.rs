@@ -318,6 +318,12 @@ impl Account {
         } else {
             None
         };
+        let shown = |mut item: Value| {
+            for field in spec.write_only {
+                item.as_object_mut().map(|fields| fields.remove(*field));
+            }
+            item
+        };
         let items = self.plain.entry(spec.path).or_default();
         let at = items.iter().position(|item| item[spec.id] == one.as_str());
         Some(match (method, one.as_str(), at) {
@@ -334,7 +340,7 @@ impl Account {
                     .take(per_page)
                     .map(|item| {
                         let mut item = item.clone();
-                        for field in spec.one_only {
+                        for field in spec.one_only.iter().chain(spec.write_only) {
                             item.as_object_mut().map(|fields| fields.remove(*field));
                         }
                         item
@@ -342,6 +348,11 @@ impl Account {
                     .collect();
                 let info = json!({"page": page, "per_page": per_page, "count": shown.len(), "total_count": items.len(), "total_pages": items.len().div_ceil(per_page).max(1)});
                 ResponseTemplate::new(200).set_body_json(json!({"success": true, "errors": [], "messages": [], "result": shown, "result_info": info}))
+            }
+            ("POST", "", _)
+                if spec.unique && items.iter().any(|item| item["name"] == body["name"]) =>
+            {
+                fail(400, 1481)
             }
             ("POST", "", _) => {
                 let mut item = body.clone();
@@ -353,9 +364,13 @@ impl Account {
                     ));
                 }
                 items.push(item.clone());
-                if lose { fail(500, 10000) } else { ok(item) }
+                if lose {
+                    fail(500, 10000)
+                } else {
+                    ok(shown(item))
+                }
             }
-            ("GET", _, Some(at)) => ok(items[at].clone()),
+            ("GET", _, Some(at)) => ok(shown(items[at].clone())),
             ("PUT", _, Some(at)) if spec.put => {
                 let item = &mut items[at];
                 for (field, value) in body.as_object().into_iter().flatten() {

@@ -48,6 +48,9 @@ pub(super) async fn lifecycle<K, D>(
     let made = objects::<K>(&account);
     assert_eq!(made.len(), 1, "{made:?}");
     assert_eq!(action(initial, &options).await, Some(Action::Noop));
+    let state = app(initial).export_state(&options).await.unwrap();
+    let canary = spelter::testing::SECRET_CANARY;
+    assert!(!serde_json::to_string(&state).unwrap().contains(canary));
 
     assert_eq!(action(replaced, &options).await, Some(Action::Replace));
     app(replaced).deploy(&options).await.unwrap();
@@ -211,4 +214,75 @@ async fn a_turnstile_widget_changes_in_place_and_shows_drift() {
     };
     app(Mode::Invisible).deploy(&forced).await.unwrap();
     assert_eq!(objects::<Widget>(&account)[0]["mode"], "invisible");
+}
+
+struct OtherKey;
+
+impl spelter::SecretSource for OtherKey {
+    const NAME: &'static str = "SPELTER_OTHER_KEY";
+
+    fn read() -> spelter::Result<spelter::Secret<String>> {
+        Ok(spelter::Secret::new("another key".to_owned()))
+    }
+}
+
+#[tokio::test]
+async fn an_mtls_certificate() {
+    use crate::mtls::Certificate;
+    use spelter::testing::Canary;
+    lifecycle::<Certificate, Certificate>(
+        "Origin",
+        [
+            || Certificate::new("Origin", "PEM-1").private_key(Canary),
+            || Certificate::new("Origin", "PEM-2").private_key(Canary),
+            || {
+                Certificate::new("Origin", "PEM-1")
+                    .private_key(Canary)
+                    .name("origin")
+            },
+        ],
+        "origin",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn an_mtls_certificate_named_by_hand_is_replaced_by_deleting_it_first() {
+    use crate::mtls::Certificate;
+    use spelter::testing::{Canary, SECRET_CANARY};
+    let (server, account) = simulator::account().await;
+    let state = MemoryState::new();
+    let app = |pem: &'static str, key: bool| {
+        Stack::new("web")
+            .state_key(spelter::Secret::new([7; 32]))
+            .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+            .state(state.clone())
+            .program(move |cx| async move {
+                let certificate = Certificate::new("Origin", pem).name("origin");
+                cx.add(if key {
+                    certificate.private_key(Canary)
+                } else {
+                    certificate.private_key(OtherKey)
+                });
+                Ok(())
+            })
+    };
+    let options = Options::stage("prod");
+    app("PEM-1", true).deploy(&options).await.unwrap();
+    let first = objects::<Certificate>(&account);
+    assert_eq!(first[0]["private_key"], SECRET_CANARY);
+    let plan = app("PEM-2", true).plan(&options).await.unwrap();
+    assert_eq!(plan.change("Origin").unwrap().action, Action::Replace);
+    app("PEM-2", true).deploy(&options).await.unwrap();
+    let now = objects::<Certificate>(&account);
+    assert!(now.len() == 1 && now[0]["certificates"] == "PEM-2" && now[0]["id"] != first[0]["id"]);
+    let refused = app("PEM-2", false)
+        .deploy(&options)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refused.contains("cannot be changed in place, and its private_key changed"),
+        "{refused}"
+    );
 }

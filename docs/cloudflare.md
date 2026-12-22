@@ -257,8 +257,8 @@ which value goes in which column, as Cloudflare needs.
 ## Account configuration
 
 Some of what an account keeps is configuration with no binding:
-`secrets_store::Store` and `turnstile::Widget`. Each is a typed resource
-like the others.
+`secrets_store::Store`, `turnstile::Widget` and `mtls::Certificate`. Each
+is a typed resource like the others.
 
 - Spelter knows an object by the ID Cloudflare gave it. After a deploy that
   lost Cloudflare's reply it knows one by the name it generated for the
@@ -266,7 +266,13 @@ like the others.
   refused until `--adopt`, and an object in place of the recorded one is
   never written or deleted as this stack's.
 - What Cloudflare cannot change in place, a plan replaces. A plan that
-  removes a store says it takes every secret in it.
+  removes a store says it takes every secret in it. An mTLS certificate
+  with a name fixed by hand is deleted before its replacement is made,
+  since Cloudflare keeps names unique.
+- An mTLS certificate's private key is a secret input: never in a plan or
+  state, and never returned by Cloudflare. A changed key alone is refused,
+  since Cloudflare cannot change a certificate in place; change the
+  certificate with it.
 - A delete Cloudflare refuses counts as done only when a read then shows
   the object gone.
 - Local development keeps a stand-in record, with an ID made locally.

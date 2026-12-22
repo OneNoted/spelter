@@ -380,6 +380,7 @@ plain_provider!(
     crate::turnstile::PublicWidgetAttrs,
     sitekey
 );
+plain_provider!(crate::mtls::Certificate, crate::mtls::CertificateAttrs, id);
 
 impl Provider<Consumer> for Cloudflare {
     fn describe(&self, r: &spelter::Inspection<'_>) -> spelter::Description {

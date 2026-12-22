@@ -64,6 +64,7 @@ pub mod cron;
 pub mod d1;
 pub mod durable;
 pub mod kv;
+pub mod mtls;
 pub mod queues;
 pub mod r2;
 pub mod ratelimit;
@@ -155,6 +156,7 @@ spelter::manages!(
     secrets_store::Secret,
     secrets_store::Store,
     turnstile::Widget,
+    mtls::Certificate,
     worker::Domain,
     remote::WorkerScript,
     remote::CustomDomain

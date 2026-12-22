@@ -23,12 +23,22 @@ pub(crate) trait Plain: Resource {
     /// Fields Cloudflare makes, which a list leaves out and a read of the
     /// one object carries.
     const ONE_ONLY: &'static [&'static str] = &[];
+    /// Cloudflare refuses a second object with the same name, so a
+    /// replacement under a name fixed by hand deletes first.
+    const UNIQUE: bool = false;
+    /// Secret inputs Cloudflare never returns.
+    const WRITE_ONLY: &'static [&'static str] = &[];
 
     /// The name the program gives, if any.
     fn named(props: &Self::Props) -> Option<&str>;
 
     /// Every other field of the request body, under Cloudflare's names.
     fn body(props: &Self::Props) -> Value;
+
+    /// The secret inputs of the request body, under Cloudflare's names.
+    fn secret_body(_: &Self::Secrets) -> Map<String, Value> {
+        Map::new()
+    }
 
     fn local(_: &mut Value) {}
 }
@@ -39,6 +49,8 @@ pub(crate) struct Spec {
     pub id: &'static str,
     pub put: bool,
     pub one_only: &'static [&'static str],
+    pub unique: bool,
+    pub write_only: &'static [&'static str],
 }
 
 #[cfg(any(test, feature = "testing"))]
@@ -48,6 +60,8 @@ const fn spec<R: Plain>() -> Spec {
         id: R::ID,
         put: R::PUT,
         one_only: R::ONE_ONLY,
+        unique: R::UNIQUE,
+        write_only: R::WRITE_ONLY,
     }
 }
 
@@ -55,6 +69,7 @@ const fn spec<R: Plain>() -> Spec {
 pub(crate) const KINDS: &[Spec] = &[
     spec::<crate::secrets_store::Store>(),
     spec::<crate::turnstile::Widget>(),
+    spec::<crate::mtls::Certificate>(),
 ];
 
 fn json(value: &impl Serialize) -> Value {
@@ -164,7 +179,8 @@ pub(crate) async fn create<R: Plain>(
     name: &str,
     request: &Apply<'_, R>,
 ) -> Result<R::Attrs> {
-    let body = desired::<R>(name, request.props);
+    let mut body = desired::<R>(name, request.props);
+    body.extend(R::secret_body(request.secrets));
     let path = path::<R>(account);
     let record: Value = api
         .send(api.request(Method::POST, &path).json(&body))
@@ -185,6 +201,11 @@ pub(crate) async fn update<R: Plain>(
         .filter(|(field, value)| current.get(*field).is_some_and(|now| now != *value))
         .map(|(field, _)| field.clone())
         .collect();
+    let secrets: Map<String, Value> = R::secret_body(request.secrets)
+        .into_iter()
+        .filter(|(field, _)| request.prior.is_some() && request.changes.prop(field))
+        .collect();
+    let differs: Vec<String> = differs.into_iter().chain(secrets.keys().cloned()).collect();
     if differs.is_empty() {
         return read(complete::<R>(api, account, current).await?, account);
     }
@@ -196,6 +217,7 @@ pub(crate) async fn update<R: Plain>(
         )));
     }
     wanted.retain(|field, _| !R::immutable_props().contains(&field.as_str()));
+    wanted.extend(secrets);
     let one = format!(
         "{}/{}",
         path::<R>(account),
@@ -233,6 +255,10 @@ pub(crate) fn forecast<R: Plain>(
     };
     let changes = request.changes;
     if (R::immutable_props().iter()).any(|prop| changes.prop(prop) || changes.unknown(prop)) {
+        if R::UNIQUE && R::named(props).is_some_and(|fixed| fixed == name) && !changes.prop("name")
+        {
+            return Forecast::replace_delete_first();
+        }
         return forecast;
     }
     let mut attrs = json(prior.attrs);
