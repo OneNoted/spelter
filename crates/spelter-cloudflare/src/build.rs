@@ -828,6 +828,7 @@ mod tests {
                 "keep local AI fixtures outside public assets"
             );
             if cache.starts_with(root.path()) {
+                fs::remove_file(site.join("ai.fixtures.json")).unwrap();
                 fs::create_dir_all(&cache).unwrap();
                 assert_eq!(
                     pinned(cache.parent().unwrap()).unwrap_err(),
