@@ -409,7 +409,35 @@ impl Engine<'_> {
             .map(|d| (changes[d.change].id.clone(), d.generation.clone()))
             .collect();
         let kept = kept(document, rows, claims, decided, &generations);
-        let decision = decide(&deleting, &kept);
+        let mut decision = decide(&deleting, &kept);
+        let updated: BTreeMap<Place, String> = changes
+            .iter()
+            .filter(|change| change.action == Action::Update)
+            .filter_map(|change| rows.get(&change.id))
+            .map(|row| (recorded(claims, row, None).0, row.id().to_owned()))
+            .collect();
+        for (index, refusals) in &mut decision.refusals {
+            let d = &deleting[*index];
+            if matches!(
+                d.deletion,
+                Deletion::Updated | Deletion::Replaced { keep: false }
+            ) {
+                continue;
+            }
+            refusals.retain(|refusal| {
+                let Refusal::Waits(object) = refusal else {
+                    return true;
+                };
+                let Some(id) = updated.get(&location(object, &d.place)) else {
+                    return true;
+                };
+                changes[d.change].after.push(id.clone());
+                false
+            });
+            changes[d.change].after.sort();
+            changes[d.change].after.dedup();
+        }
+        decision.refusals.retain(|_, refusals| !refusals.is_empty());
         for (index, said) in decision.lines {
             let d = &deleting[index];
             for what in said {
