@@ -14,7 +14,6 @@ use super::sign_in::{SignedIn, Signer};
 
 const BASE: &str = "https://api.cloudflare.com/client/v4";
 
-#[cfg(test)]
 type SignIn = Arc<dyn Fn() -> Result<SignedIn> + Send + Sync>;
 
 /// Cloudflare's REST API, or local Wrangler. It signs in with the API token in
@@ -69,7 +68,7 @@ impl Cloudflare {
         }
         let api = self.client()?;
         let signed = SignedIn {
-            token: api.token.clone(),
+            token: api.token(),
             by: api.by.clone(),
         };
         let lookup = || {
@@ -118,17 +117,20 @@ impl Cloudflare {
         })
     }
 
-    fn sign_in(&self) -> Result<SignedIn> {
+    fn signer(&self) -> SignIn {
         #[cfg(test)]
         if let Some((_, stand_in)) = &self.stand_in {
-            return stand_in();
+            return stand_in.clone();
         }
-        if cfg!(test) {
-            return Err(Error::invalid("a unit test never signs in to Cloudflare"));
-        }
-        let variable = self.token_env.as_deref().unwrap_or("CLOUDFLARE_API_TOKEN");
-        let wrangler = self.token_env.is_none().then(super::sign_in::wrangler);
-        super::sign_in::sign_in(variable, std::env::var(variable).ok(), wrangler)
+        let named = self.token_env.clone();
+        Arc::new(move || {
+            if cfg!(test) {
+                return Err(Error::invalid("a unit test never signs in to Cloudflare"));
+            }
+            let variable = named.as_deref().unwrap_or("CLOUDFLARE_API_TOKEN");
+            let wrangler = named.is_none().then(super::sign_in::wrangler);
+            super::sign_in::sign_in(variable, std::env::var(variable).ok(), wrangler)
+        })
     }
 
     async fn checked(&self, environment: Option<String>) -> Result<spelter::AuthIdentity> {
@@ -176,7 +178,9 @@ impl Cloudflare {
         let base = (self.stand_in.as_ref()).map_or(BASE, |(base, _)| base.as_str());
         #[cfg(not(test))]
         let base = BASE;
-        let api = Api::signed(base.to_owned(), self.sign_in()?)?;
+        let signer = self.signer();
+        let mut api = Api::signed(base.to_owned(), signer()?)?;
+        api.renew = (api.by == Signer::Wrangler).then_some(signer);
         Ok(self.api.get_or_init(|| api))
     }
 
@@ -260,8 +264,9 @@ type PassCache = Mutex<(u64, BTreeMap<String, Arc<OnceCell<(Value, Value)>>>)>;
 pub(crate) struct Api {
     http: Client,
     pub(super) base: String,
-    token: String,
+    token: std::sync::RwLock<String>,
     pub(super) by: Signer,
+    renew: Option<SignIn>,
     cache: PassCache,
     /// What this deploy wrote, by kind, address and instance, to the ID.
     wrote: Mutex<BTreeMap<String, String>>,
@@ -289,8 +294,9 @@ impl Api {
         Ok(Self {
             http,
             base,
-            token,
+            token: std::sync::RwLock::new(token),
             by: Signer::Token("CLOUDFLARE_API_TOKEN".to_owned()),
+            renew: None,
             cache: Mutex::default(),
             wrote: Mutex::default(),
         })
@@ -306,8 +312,12 @@ impl Api {
         wrote.get(key).cloned()
     }
 
+    fn token(&self) -> String {
+        self.token.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
     pub(super) fn request(&self, method: Method, path: &str) -> RequestBuilder {
-        self.bearer(method, path, &self.token)
+        self.bearer(method, path, &self.token())
     }
 
     pub(super) fn bearer(&self, method: Method, path: &str, token: &str) -> RequestBuilder {
@@ -424,6 +434,30 @@ impl Api {
     }
 
     async fn answer(&self, request: reqwest::Request) -> Result<(StatusCode, Value)> {
+        let token = self.token();
+        let sent = request.headers().get(reqwest::header::AUTHORIZATION);
+        let ours = sent.and_then(|sent| sent.to_str().ok()) == Some(&format!("Bearer {token}"));
+        let again = (ours && self.renew.is_some()).then(|| request.try_clone());
+        let (status, envelope) = self.execute(request).await?;
+        let lapsed = status == StatusCode::UNAUTHORIZED
+            || (status == StatusCode::FORBIDDEN && envelope["errors"][0]["code"] == 10000);
+        let (Some(Some(mut again)), Some(renew), true) = (again, self.renew.clone(), lapsed) else {
+            return Ok((status, envelope));
+        };
+        let mut fresh = self.token();
+        if fresh == token {
+            fresh = tokio::task::spawn_blocking(move || renew()).await??.token;
+            *self.token.write().unwrap_or_else(|e| e.into_inner()) = fresh.clone();
+        }
+        let mut bearer = reqwest::header::HeaderValue::from_str(&format!("Bearer {fresh}"))?;
+        bearer.set_sensitive(true);
+        again
+            .headers_mut()
+            .insert(reqwest::header::AUTHORIZATION, bearer);
+        self.execute(again).await
+    }
+
+    async fn execute(&self, request: reqwest::Request) -> Result<(StatusCode, Value)> {
         let response = self.http.execute(request).await?;
         Ok((response.status(), response.json().await.unwrap_or_default()))
     }
@@ -753,4 +787,62 @@ async fn one_sign_in_serves_every_caller_of_a_client() {
     signing_in.await.unwrap().unwrap();
     assert_eq!(chosen.unwrap(), a);
     assert_eq!(runs.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_lapsed_login_is_asked_for_once_more_and_the_call_tried_again() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use wiremock::matchers::{header, path};
+    let server = wiremock::MockServer::start().await;
+    let refusal = |status: u16, code: u64| {
+        wiremock::ResponseTemplate::new(status)
+            .set_body_json(serde_json::json!({"success": false, "errors": [{"code": code}]}))
+    };
+    let scripts = "/accounts/a/workers/scripts";
+    wiremock::Mock::given(path(scripts))
+        .and(header("Authorization", "Bearer stale"))
+        .respond_with(refusal(401, 10001))
+        .mount(&server)
+        .await;
+    wiremock::Mock::given(path(scripts))
+        .and(header("Authorization", "Bearer fresh"))
+        .respond_with(listing(&[], 0))
+        .mount(&server)
+        .await;
+    wiremock::Mock::given(path("/accounts/a/queues"))
+        .respond_with(refusal(403, 10000))
+        .mount(&server)
+        .await;
+    let asked = Arc::new(AtomicUsize::new(0));
+    let counted = asked.clone();
+    let cloud = signing(server.uri(), move || {
+        let first = counted.fetch_add(1, Ordering::SeqCst) == 0;
+        let token = if first { "stale" } else { "fresh" }.to_owned();
+        Ok(SignedIn {
+            token,
+            by: Signer::Wrangler,
+        })
+    });
+    let api = cloud.api().await.unwrap();
+    api.get::<Value>(scripts).await.unwrap();
+    assert_eq!(asked.load(Ordering::SeqCst), 2);
+    assert!(api.get::<Value>("/accounts/a/queues").await.is_err());
+    assert_eq!(asked.load(Ordering::SeqCst), 3);
+    let tried = server.received_requests().await.unwrap();
+    let queues = tried
+        .iter()
+        .filter(|r| r.url.path() == "/accounts/a/queues")
+        .count();
+    assert_eq!(queues, 2);
+    let token = Cloudflare::mock(server.uri());
+    assert!(
+        token
+            .api()
+            .await
+            .unwrap()
+            .get::<Value>(scripts)
+            .await
+            .is_err()
+    );
+    assert_eq!(asked.load(Ordering::SeqCst), 3);
 }
