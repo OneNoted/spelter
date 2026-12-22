@@ -26,6 +26,7 @@ set_option warningAsError true
 #print axioms bindsExactlyComplete
 #print axioms publishedComplete
 #print axioms callersComplete
+#print axioms watchersComplete
 
 namespace Tests
 
@@ -350,7 +351,7 @@ def single (additional : String) (bindings : List Binding := []) : Stack :=
 #guard [
   single "{}" [⟨"x", r#"[{"database_id":{"$ref":["History","name"]},"name":"X","type":"d1"}]"#⟩],
   single "{}" [⟨"x", r#"[{"database_id":{"$ref":["History","id"]},"name":"X","type":"d1","extra":1}]"#⟩],
-  single "{}" [⟨"x", r#"[{"name":"X","type":"browser"}]"#⟩],
+  single "{}" [⟨"x", r#"[{"name":"X","type":"send_email"}]"#⟩],
   single "{}" [⟨"x", r#"[{"entrypoint":1,"name":"X","service":{"$ref":["Api","name"]},"type":"service"}]"#⟩],
   single "{}" [⟨"x", r#"[{"class_name":"V","name":"X","script_name":{"$ref":["Api","id"]},"type":"durable_object_namespace"}]"#⟩],
   single "{}" [⟨"x", r#"[{"handler":"X","queue_name":{"$ref":["Changes","id"]},"type":"queue_consumer"}]"#⟩],
@@ -573,5 +574,42 @@ def presents (id target : String) : Access := entry id "Cloudflare.Worker" (some
 #guard (stackOf [keeps r#"{"scopes":["ai_gateway"]}"#,
   {inert "Other" "Cloudflare.SecretsStore.ManagedSecret" r#"{"scopes":{"$call":1}}"# with secrets := [⟨"STRIPE_KEY", "/props/value"⟩]}]).readersOfSecret "STRIPE_KEY" == none
 #guard Target.ai == .bound "ai" []
+
+-- https://developers.cloudflare.com/workers/observability/logs/tail-workers/
+def watch : Access := entry "Watch" "Cloudflare.Worker" (some r#"{"events":["tail"]}"#)
+def tailed (id consumer : String) : Access := entry id "Cloudflare.Worker" (some "{}")
+  [⟨"@tail", "[{\"service\":" ++ consumer ++ ",\"type\":\"tail_consumer\"}]"⟩]
+def watched : Stack := stackOf [watch, tailed "Web" r#"{"$ref":["Watch","name"]}"#, api]
+#guard known watched
+#guard watched.watchers "Web" == ["Watch"]
+#guard watched.watchers "Watch" == []
+#guard watched.watchers "Api" == []
+#guard watched.watchers "Wbe" == watched.principals
+#guard watched.callers "Watch" == []
+#guard watched.bindsExactly "Web" []
+#guard (stackOf ([watch, tailed "Web" r#"{"$ref":["Watch","name"]}"#] ++ data)).watchers "History" ==
+  (stackOf ([watch, tailed "Web" r#"{"$ref":["Watch","name"]}"#] ++ data)).principals
+#guard (stackOf [watch, tailed "Web" r#""by-hand""#]).watchers "Web" == ["Watch", "Web"]
+#guard (stackOf [watch, tailed "Web" "{\"$call\":1}"]).watchers "Web" == ["Watch", "Web"]
+#guard !(known (stackOf [watch, tailed "Web" r#"{"$ref":["Watch","id"]}"#]))
+#guard !(known (stackOf [tailed "Web" r#"{"$ref":["Changes","name"]}"#, inert "Changes" "Cloudflare.Queue"]))
+#guard (stackOf [watch, lookup (entry "Copy" "Cloudflare.WorkerScript" (some "{}")),
+  tailed "Web" r#"{"$ref":["Copy","name"]}"#]).watchers "Web" == ["Watch", "Copy", "Web"]
+#guard (stackOf [watch, lookup (entry "Copy" "Cloudflare.WorkerScript" (some "{}")),
+  tailed "Web" r#"{"$ref":["Watch","name"]}"#]).watchers "Web" == ["Watch", "Copy"]
+#guard !(known (stackOf [entry "Web" "Cloudflare.Worker" (some r#"{"events":["telepathy"]}"#)]))
+
+def renders : Stack := stackOf [entry "Web" "Cloudflare.Worker" (some "{}")
+  [⟨"a", r#"[{"name":"BROWSER","type":"browser"}]"#⟩, ⟨"b", r#"[{"name":"IMAGES","type":"images"}]"#⟩,
+   ⟨"c", r#"[{"name":"LOADER","type":"worker_loader"}]"#⟩, ⟨"d", r#"[{"name":"MEDIA","type":"media"}]"#⟩],
+  entry "Site" "Cloudflare.WorkerScript" (some r#"{"resources":{"B":{"type":"browser"},"I":{"type":"images"}}}"#)]
+#guard known renders
+#guard renders.bindsExactly "Web" [.browser, .images, .loader, .media]
+#guard renders.binders .browser == ["Web", "Site"]
+#guard renders.binders .images == ["Web", "Site"]
+#guard renders.binders .loader == ["Web"]
+#guard renders.binders .media == ["Web"]
+#guard renders.mayDo "Site" .bind (.worker "B" "browser" [])
+#guard !(known (stackOf [entry "Web" "Cloudflare.Worker" (some "{}") [⟨"a", r#"[{"name":"BROWSER","type":"browser","remote":true}]"#⟩]]))
 
 end Workers

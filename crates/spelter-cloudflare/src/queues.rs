@@ -563,7 +563,7 @@ fn declare_consumer<Q, T>(
 /// exist only right after a handler that takes a [`Batch`], and set how
 /// that handler's queue reaches the Worker. [Cloudflare's defaults](https://developers.cloudflare.com/queues/configuration/configure-queues/#consumer-worker-configuration) hold for
 /// what is not set.
-impl<B, F, Q, Rest, S, T> Draft<B, F, (Q, Rest), S>
+impl<B, F, Q, Rest, S, L, T> Draft<B, F, (Q, Rest), S, L>
 where
     Q: Declare<Resource = Queue<T>> + Default + 'static,
     T: 'static,

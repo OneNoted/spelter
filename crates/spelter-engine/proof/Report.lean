@@ -281,10 +281,12 @@ private def anyOf (kind : String) : Statement :=
 private def exact (kind : String) (ids : List String) : Statement :=
   .allow [.bind] [.exact (.bound kind ids)]
 
+/-- Bindings that name no resource. -/
+private def sourceless : List String := ["ai", "browser", "images", "worker_loader", "media"]
+
 private def remote (name : String) (j : Json) : Read (List Statement) := do
   let kind ← string j "type"
-  let keys := match kind with
-    | "ai" => some []
+  let keys := if sourceless.contains kind then some [] else match kind with
     | "ai_search" => some ["instance_name"]
     | "vectorize" => some ["index_name"]
     | "d1" => some [if (j.getObjVal? "database_id").toOption.isSome then "database_id" else "id"]
@@ -296,7 +298,7 @@ private def remote (name : String) (j : Json) : Read (List Statement) := do
     | "mtls_certificate" => some ["certificate_id"]
     | _ => none
   -- A typed Worker's binding names its resource by `.bound`, and this literal might be any of them.
-  let typed := if kind == "ai" then [exact "ai" []]
+  let typed := if sourceless.contains kind then [exact kind []]
     else if ["plain_text", "secret_text"].contains kind then []
     else if kind == "service" && ((optional j "entrypoint").map (· != Json.str "default")).getD false then
       [anyOf "calls"]
@@ -317,7 +319,7 @@ private def remote (name : String) (j : Json) : Read (List Statement) := do
 /-- A binding of a typed Worker `self`. -/
 private def bound (self : String) (j : Json) : Read (List Statement) := do
   let kind ← string j "type"
-  if kind != "queue_consumer" then discard <| string j "name"
+  if !["queue_consumer", "tail_consumer"].contains kind then discard <| string j "name"
   if kind == "service" && (optional j "entrypoint").isSome then
     fields j ["type", "name", "service", "entrypoint"]
     let entrypoint ← string j "entrypoint"
@@ -347,6 +349,9 @@ private def bound (self : String) (j : Json) : Read (List Statement) := do
       return [exact kind [id]]
     discard value.getStr?
     return [anyOf kind]
+  if sourceless.contains kind then
+    fields j ["type", "name"]
+    return [exact kind []]
   match kind with
   | "durable_object_namespace" | "workflow" =>
     let own := if kind == "workflow" then ["workflow_name", "class_name"] else ["class_name"]
@@ -373,7 +378,7 @@ private def bound (self : String) (j : Json) : Read (List Statement) := do
         let value ← j.getObjVal? field
         if (reference value).isNone then discard value.getStr?
       return [anyOf kind]
-  | "ai" | "version_metadata" | "assets" =>
+  | "version_metadata" | "assets" =>
     fields j ["type", "name"]
     return [exact kind []]
   | "analytics_engine" =>
@@ -403,6 +408,13 @@ private def bound (self : String) (j : Json) : Read (List Statement) := do
     | some (queue, "name") => return [.allow [.deliver] [.exact (.delivery queue self)]]
     | some (_, other) => throw s!"a queue delivery names {repr other}"
     | none => do discard <| string j "queue_name"; return [.allow [.deliver] [.any]]
+  | "tail_consumer" =>
+    fields j ["type", "service"]
+    let service ← j.getObjVal? "service"
+    match reference service with
+    | some (watcher, "name") => return [.allow [.watchedBy] [.exact (.watcher watcher)]]
+    | some (_, other) => throw s!"a consumer of events names {repr other}"
+    | none => do discard service.getStr?; return [.allow [.watchedBy] [.ofKind kind]]
   | _ => throw s!"unsupported Worker binding {repr kind}"
 
 def worker (s : Subject) (j : Json) : Read (List Statement) := do
@@ -418,7 +430,7 @@ private def additions (s : Subject) (j : Json) : Read (List Statement) := do
     unless crons.isEmpty do result := .scheduled :: result
   if let some value := optional j "events" then
     for event in ← Lean.fromJson? (α := List String) value do
-      requireShape (["fetch", "queue", "scheduled"].contains event) s!"unsupported Worker event {repr event}"
+      requireShape (["fetch", "queue", "scheduled", "tail"].contains event) s!"unsupported Worker event {repr event}"
   -- A module reaches the classes, workflows and entrypoints it exports through `ctx.exports`,
   -- without a binding.
   -- https://developers.cloudflare.com/workers/runtime-apis/context/#exports

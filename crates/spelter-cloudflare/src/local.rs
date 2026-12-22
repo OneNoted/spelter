@@ -9,6 +9,7 @@ use spelter::{Artifact, Error, Found, Identity, NameOptions, Result};
 use crate::ai::Fixtures;
 use crate::binding::{
     Allow, Allowed, BUILD_VAR, Binding, Delivery, QUEUES_VAR, Secrets, queue_handlers,
+    tail_consumers,
 };
 use crate::worker::WorkerProps;
 
@@ -435,13 +436,18 @@ pub(crate) fn fixtures_in(package: &Path) -> Result<Option<PathBuf>> {
 #[derive(Default, Serialize)]
 struct StandIns {
     ai: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    media: Option<String>,
     searches: Vec<String>,
     indexes: Vec<String>,
 }
 
 impl StandIns {
     fn is_empty(&self) -> bool {
-        self.ai.is_none() && self.searches.is_empty() && self.indexes.is_empty()
+        self.ai.is_none()
+            && self.media.is_none()
+            && self.searches.is_empty()
+            && self.indexes.is_empty()
     }
 }
 
@@ -586,10 +592,20 @@ impl LocalWorker {
                     json!({"binding": name, "dataset": dataset}),
                 ),
                 Binding::Assets {} => files = Some(name.clone()),
+                Binding::Browser {} => {
+                    optional.insert("browser".into(), json!({"binding": name}));
+                }
+                Binding::Images {} => {
+                    optional.insert("images".into(), json!({"binding": name}));
+                }
+                Binding::WorkerLoader {} => {
+                    listed(&mut optional, "worker_loaders", json!({"binding": name}))
+                }
                 Binding::VersionMetadata {} => {
                     optional.insert("version_metadata".into(), json!({"binding": name}));
                 }
                 Binding::Ai {} => stand_ins.ai = Some(name.clone()),
+                Binding::Media {} => stand_ins.media = Some(name.clone()),
                 Binding::AiSearch { .. } => stand_ins.searches.push(name.clone()),
                 Binding::Vectorize { .. } => stand_ins.indexes.push(name.clone()),
                 Binding::SecretsStoreSecret {
@@ -623,7 +639,11 @@ impl LocalWorker {
         }
         let consumers: Vec<Value> = deliveries
             .iter()
-            .map(|Delivery::QueueConsumer { queue_name, .. }| {
+            .filter_map(|delivery| match delivery {
+                Delivery::QueueConsumer { queue_name, .. } => Some(queue_name),
+                Delivery::TailConsumer { .. } => None,
+            })
+            .map(|queue_name| {
                 Ok(read_delivery(queue_name)?
                     .unwrap_or_else(|| json!({"queue": queue_name, "max_batch_timeout": 1})))
             })
@@ -656,10 +676,11 @@ impl LocalWorker {
                         .to_string_lossy()
                 )?,
                 include_str!("local/ai.mjs").replace("./handler.js", &imported)
-            ) + &crate::durable::class_exports(
-                &serde_json::to_string(&imported)?,
-                props,
-            );
+            ) + stand_ins
+                .media
+                .as_ref()
+                .map_or("", |_| include_str!("local/media.mjs"))
+                + &crate::durable::class_exports(&serde_json::to_string(&imported)?, props);
             Main::ImportsModule {
                 path: config.with_file_name("entry.js"),
                 source,
@@ -677,6 +698,11 @@ impl LocalWorker {
         });
         if !props.compatibility_flags.is_empty() {
             document["compatibility_flags"] = json!(props.compatibility_flags);
+        }
+        let tails = tail_consumers(&deliveries);
+        if !tails.is_empty() {
+            let tails = tails.iter().map(|service| json!({"service": service}));
+            document["tail_consumers"] = tails.collect();
         }
         if !objects.is_empty() {
             document["durable_objects"] = json!({"bindings": objects});

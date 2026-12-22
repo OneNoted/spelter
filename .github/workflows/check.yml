@@ -126,7 +126,7 @@ jobs:
       - name: Set up Workers
         if: matrix.suite == 'edge'
         run: |
-          npm install --global wrangler@4.156.0 workerd@1.20261023.1
+          npm install --global wrangler@4.176.2 workerd@1.20261217.1
       - run: scripts/check ${{ matrix.suite }}
       - name: Deploy production Lambda packages to a private emulator
         if: matrix.suite == 'aws'

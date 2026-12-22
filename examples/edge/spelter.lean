@@ -3,7 +3,10 @@ open Spelter
 
 theorem only_the_gateway_is_public : stack.public = ["Gateway"] := by decide
 
-theorem only_the_api_holds_history : stack.binders (.d1 "History") = ["Api"] := by decide
+theorem only_the_api_and_its_watcher_hold_history :
+    stack.binders (.d1 "History") = ["Api", "Watch"] := by decide
+
+theorem only_watch_sees_what_the_api_does : stack.watchers "Api" = ["Watch"] := by decide
 
 theorem only_the_api_holds_the_rest :
     [Target.kv "Notes", .kv "Receipts", .r2 "Archive", .queue "Changes", .durable "Api" "Visits"].all

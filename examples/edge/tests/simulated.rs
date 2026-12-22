@@ -61,6 +61,7 @@ async fn the_edge_stack_deploys_both_workers_and_what_they_are_given() {
         "Api",
         "ApiChangesConsumer",
         "Gateway",
+        "Watch",
     ] {
         assert_eq!(plan.change(id).unwrap().action, Action::Create, "{id}");
     }
@@ -77,7 +78,7 @@ async fn the_edge_stack_deploys_both_workers_and_what_they_are_given() {
         assert_eq!(account.queues.len(), 1);
         assert_eq!(account.buckets.len(), 1);
         assert_eq!(account.databases.len(), 1);
-        assert_eq!(account.scripts.len(), 2);
+        assert_eq!(account.scripts.len(), 3);
         let (queue, _) = account.queues.iter().next().unwrap();
         let (api, script) = account
             .scripts
@@ -133,6 +134,11 @@ async fn the_edge_stack_deploys_both_workers_and_what_they_are_given() {
         assert_eq!(&account.consumers[queue].script, api);
         assert_eq!(account.consumers[queue].settings, json!({"max_retries": 5}));
         assert_eq!(script.schedules, ["0 3 * * *"]);
+        let watch = account.scripts.keys().find(|name| name.contains("-watch-"));
+        assert_eq!(
+            script.metadata["tail_consumers"],
+            json!([{"service": watch.unwrap()}])
+        );
         let (_, gateway) = account
             .scripts
             .iter()

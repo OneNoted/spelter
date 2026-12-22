@@ -4,7 +4,7 @@ use spelter::prelude::*;
 use spelter_cloudflare::durable::{self, Objects, State};
 use spelter_cloudflare::worker::{self, Calls, Method, Request, Response, Service, Worker};
 use spelter_cloudflare::workflows::{self, Event, On, Status, Step, Workflows};
-use spelter_cloudflare::{cron, d1, kv, log, queues, r2};
+use spelter_cloudflare::{cron, d1, kv, log, queues, r2, tail};
 
 #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Change {
@@ -34,7 +34,9 @@ spelter::declare! {
         .hosts::<Visits>()
         .runs::<Publish>()
         .answers::<Notebook>()
+        .tailed_by::<Watch>()
         .destroy();
+    pub Watch: Worker<WatchDeps> = Worker::new("Watch").handler(watch);
 }
 
 #[derive(Bindings)]
@@ -48,6 +50,11 @@ pub struct ApiDeps {
     token: SecretValue<WriteToken>,
     visits: Objects<Visits>,
     publishing: Workflows<Publish>,
+}
+
+#[derive(Bindings)]
+pub struct WatchDeps {
+    history: d1::Sql<History>,
 }
 
 #[derive(serde::Deserialize)]
@@ -244,6 +251,22 @@ async fn fetch(deps: &ApiDeps, request: Request) -> Result<Response> {
             "{changes} changes, {nightly} nightly runs"
         )));
     }
+    if key == "ran" && read_only {
+        #[derive(serde::Deserialize)]
+        struct Ran {
+            key: String,
+        }
+        deps.history.execute(SCHEMA, &[]).await?;
+        let ran: Vec<Ran> = deps
+            .history
+            .query(
+                "SELECT DISTINCT key FROM history WHERE kind = 'ran' ORDER BY key",
+                &[],
+            )
+            .await?;
+        let causes: Vec<String> = ran.into_iter().map(|ran| ran.key).collect();
+        return Ok(Response::ok(causes.join(", ")));
+    }
     if key.is_empty() {
         return Ok(Response::error("name a note", 400));
     }
@@ -303,6 +326,32 @@ async fn nightly(deps: &ApiDeps, tick: cron::Tick) -> Result<()> {
             &[notes.to_string().into()],
         )
         .await?;
+    Ok(())
+}
+
+/// Records what started each run of the API, once it has ended.
+async fn watch(deps: &WatchDeps, events: tail::Events) -> Result<()> {
+    deps.history.execute(SCHEMA, &[]).await?;
+    for run in events {
+        let cause = match run.cause {
+            tail::Cause::Request(_) => "request",
+            tail::Cause::Call { .. } => "call",
+            tail::Cause::Queue { .. } => "queue",
+            tail::Cause::Cron { .. } => "cron",
+            tail::Cause::Alarm { .. } => "alarm",
+            tail::Cause::Other(_) => "other",
+        };
+        let kind = match run.outcome {
+            tail::Outcome::Ok => "ran",
+            _ => "failed",
+        };
+        deps.history
+            .execute(
+                "INSERT INTO history (kind, key) VALUES (?1, ?2)",
+                &[kind.into(), cause.into()],
+            )
+            .await?;
+    }
     Ok(())
 }
 
@@ -421,6 +470,24 @@ mod tests {
             .unwrap();
         let history = fetch(&deps, Request::get("/history")).await;
         assert_eq!(text(history).await, "1 changes, 1 nightly runs");
+    }
+
+    #[tokio::test]
+    async fn each_run_of_the_api_is_recorded_as_it_ended() {
+        let deps = WatchDeps {
+            history: d1::Sql::memory(),
+        };
+        let method = "seen".to_owned();
+        let failed = tail::Invocation {
+            outcome: tail::Outcome::Exception,
+            ..tail::Invocation::new("api", tail::Cause::Alarm { due: 0.0 })
+        };
+        let call = tail::Invocation::new("api", tail::Cause::Call { method });
+        watch(&deps, tail::Events(vec![call, failed]))
+            .await
+            .unwrap();
+        assert_eq!(count(&deps.history, "ran").await.unwrap(), 1);
+        assert_eq!(count(&deps.history, "failed").await.unwrap(), 1);
     }
 
     #[tokio::test]

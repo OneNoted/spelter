@@ -61,6 +61,30 @@ in place, so the queue always delivers. A deploy that finds the queue
 delivering to another Worker of the stack says which, and which of the two
 to write.
 
+### Events of other Workers
+
+`.tailed_by::<Watch>()` hands each run of a Worker to the Worker `Watch`
+once it has ended, as [Tail Workers](https://developers.cloudflare.com/workers/observability/logs/tail-workers/)
+do. `Watch` is a Worker with a handler that takes `tail::Events`: what
+started each run, how it ended, its log lines and what it threw. The plan
+shows `may send its events to Watch`. [Edge Notes](../examples/edge/src/lib.rs)
+records what started each run of its API.
+
+- `Watch` is deployed first, and a Worker lets go of it before it is
+  deleted. One added by hand is drift.
+- A consumer without that handler, a Worker that tails itself and a circle
+  of Workers are refused before anything is planned. Cloudflare accepts all
+  three: it drops the events of the first, and the others never end.
+- A Durable Object's runs, and the calls Spelter makes, arrive as runs of
+  their own.
+- Cloudflare writes `REDACTED` over what looks like a credential in a
+  request's URL and headers, which is a guess and can miss one.
+  `request.unredacted()` gives the request as it was sent: decide what to
+  keep of it.
+- An outcome or an event Cloudflare adds later arrives as `Other`.
+- Local Wrangler delivers the events, without the name of the Worker they
+  came from. `tail::Invocation::new` makes one for a native test.
+
 ## Compatibility and placement
 
 - `.compatibility_date("2026-10-01")` pins the runtime's behavior. The
@@ -136,6 +160,17 @@ See [AI scope and cost](workers-ai.md).
 
 `binding()` on KV, R2 and D1 gives workers-rs's own binding for what these
 methods leave out, such as expiry or ranges; it is `None` in memory.
+
+Some fields need no resource. The plan shows each as one binding, and what
+it does counts against the account:
+
+| Field | Binding | What the Worker can do |
+|---|---|---|
+| `ai::Run` | `AI` | [runs models](workers-ai.md) |
+| `browser::Run` | `BROWSER` | [renders web pages](#browser) |
+| `images::Edit` | `IMAGES` | [transforms images](#images) it is handed |
+| `loader::Load` | `LOADER` | [runs code](#code-at-run-time) received at run time |
+| `media::Convert` | `MEDIA` | [transforms videos](#media) it is handed |
 
 A service binding names the script of the Worker its type settles on, which
 the permission report shows as `<Api.name>`. That Worker must have an HTTP
@@ -389,6 +424,94 @@ which value goes in which column, as Cloudflare needs.
 - Local Wrangler drops every write. `Write::recording()` keeps them for a
   native test, and `written()` returns them in order.
 
+## Browser
+
+A `browser::Run` field renders a page in [a browser of
+Cloudflare's](https://developers.cloudflare.com/browser-rendering/) and
+reads it: `markdown`, `content`, `links`, `scrape`, `snapshot`,
+`screenshot`, `pdf` and `json`, which reads the page into a type of the
+program with an AI model. The
+[`browser` module](../crates/spelter-cloudflare/src/browser.rs) has an
+example.
+
+- A `Page` is a URL or HTML, with what to wait for, the viewport, headers
+  and credentials. `with` sets any other option of Cloudflare's by name.
+- Most answers carry the page's own status, title and final URL. A page that
+  answers 404 is read like any other, so check `status`.
+- A page that fails is an error with Cloudflare's words, such as `DNS
+  resolution failed`, and never an empty answer.
+- The Worker needs a compatibility date of 2026-03-24 or later, which the
+  default is. An earlier one is refused before anything is planned.
+- `fetch` sends a request to the binding itself, for a program that drives
+  the browser.
+- Locally it needs Wrangler 4.162 or later. On first use Wrangler downloads
+  a Chrome of its own, about 190 MB, and keeps it in `.wrangler/chrome` of
+  your cache directory (`~/.cache`, on macOS `~/Library/Caches`, or
+  `XDG_CACHE_HOME`), where it takes about 400 MB. An installed Chrome is not
+  used. When Wrangler is too old, or Chrome does not download or start, the
+  error says so. A proxy, `NODE_EXTRA_CA_CERTS` and `CHROME_DEVEL_SANDBOX`
+  of yours reach it.
+- Local Wrangler answers `json` with a placeholder in the shape of the
+  schema.
+- `Run::answering` answers each action in a native test.
+
+## Images
+
+An `images::Edit` field tells what an image is with `info`, and makes a new
+one with `render`: an `Image` holds bytes and what to do to them in order,
+which is to resize, rotate or draw another `Image` on top, and an `Output`
+holds the format and quality. The answer is bytes and their content type,
+and converts into a `Response`. The
+[`images` module](../crates/spelter-cloudflare/src/images.rs) has an
+example.
+
+- `with` sets any other [parameter](https://developers.cloudflare.com/images/transform-images/transform-via-workers/#fetch-options)
+  of Cloudflare's by name, such as `blur`.
+- Bytes that are no image are an error. Cloudflare takes [up to 20 MB](https://developers.cloudflare.com/images/optimization/binding/),
+  and the Worker holds an image in its 128 MB of memory.
+- It reaches no image kept in Cloudflare Images.
+- Local Wrangler uses a library of its own, so the bytes differ from
+  Cloudflare's. `Edit::answering` answers in a native test.
+
+## Code at run time
+
+A `loader::Load` field runs JavaScript the program receives, in [an isolate
+of its own](https://developers.cloudflare.com/dynamic-workers/): a request
+in and a response out. `load` runs `Code` for one request. `get` keeps it
+under an ID and asks for it only when Cloudflare does not have it. The
+[`loader` module](../crates/spelter-cloudflare/src/loader.rs) has an
+example.
+
+- The code reaches no network and is given nothing. `allow_network` opens
+  the network and `give` hands it one value as `env.NAME`. Cloudflare's own
+  default lets loaded code reach whatever the Worker reaches.
+- An ID always means the same code. Put a version or a digest in it.
+- Code that does not start, or throws, is an error with its message. When
+  bringing the code of an ID fails, a request right after it can get the same
+  error once more; local Wrangler keeps it until it restarts.
+- `module` adds a JavaScript module by a name such as `lib.js`.
+- `cpu_ms` and `subrequests` limit each request on Cloudflare. Local
+  Wrangler does not enforce them.
+- `Load::answering` answers in a native test, given the code and the
+  request.
+
+## Media
+
+A `media::Convert` field takes a video and makes [a clip, a frame or the
+sound](https://developers.cloudflare.com/stream/transform-videos/bindings/)
+of it: `clip` answers an MP4, `frame` a JPEG or a PNG, and `sound` an M4A,
+each with its content type. The
+[`media` module](../crates/spelter-cloudflare/src/media.rs) has an example.
+
+- A video goes in as bytes or as the body of a request or a response, and
+  what is made converts into a `Response`. Both stream through the Worker,
+  so its 128 MB of memory do not limit them. `bytes` reads all of what is
+  made into memory.
+- Cloudflare takes [a video of up to 100 MB and 10 minutes](https://developers.cloudflare.com/stream/transform-videos/#limitations).
+- It reaches no video kept in Cloudflare Stream.
+- Only Cloudflare converts media. In local development each method fails and
+  says so, and `Convert::answering` answers in a native test.
+
 ## Databases through Hyperdrive
 
 A `hyperdrive::Config` names a Postgres database by its origin and a
@@ -556,6 +679,8 @@ read locally.
   Secrets Store secret in local Wrangler's Secrets Store.
 - Workers AI, AI Search and Vectorize answer from
   [recorded calls](workers-ai.md#local-fixture-format).
+- [Browser](#browser) needs Wrangler 4.162 or later.
+- Media Transformations run only on Cloudflare. A call fails and says so.
 - Wrangler serves the Worker named after `dev`, else a public one, on the
   port. The others are reached through their service bindings.
 - No credentials, account, application `wrangler.toml` or `.dev.vars` are
@@ -781,7 +906,7 @@ verification:
   response shapes, Vectorize mutations and delayed metadata indexing.
 
 The [parity test](../crates/spelter-cloudflare/parity/tests/differential.rs)
-compares the forms in memory with local Wrangler 4.156. These observations
+compares the forms in memory with local Wrangler 4.176. These observations
 still need checking on Cloudflare:
 
 - Wrangler accepts four 64,001-byte messages in a batch; memory rejects

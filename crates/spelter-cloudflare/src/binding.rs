@@ -52,6 +52,10 @@ pub enum Binding {
         script_name: Option<String>,
     },
     VersionMetadata {},
+    Media {},
+    WorkerLoader {},
+    Images {},
+    Browser {},
     Assets {},
     Ratelimit {
         namespace_id: String,
@@ -96,7 +100,14 @@ pub struct Allowed {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Delivery {
-    QueueConsumer { queue_name: String, handler: String },
+    QueueConsumer {
+        queue_name: String,
+        handler: String,
+    },
+    /// The script that is handed this Worker's events.
+    TailConsumer {
+        service: String,
+    },
 }
 
 pub(crate) const QUEUES_VAR: &str = "SPELTER_QUEUES";
@@ -107,14 +118,28 @@ pub(crate) const BUILD_VAR: &str = "SPELTER_BUILD";
 pub(crate) fn queue_handlers(deliveries: &[Delivery]) -> Option<String> {
     let map: std::collections::BTreeMap<&str, &str> = deliveries
         .iter()
-        .map(
-            |Delivery::QueueConsumer {
-                 queue_name,
-                 handler,
-             }| { (queue_name.as_str(), handler.as_str()) },
-        )
+        .filter_map(|delivery| match delivery {
+            Delivery::QueueConsumer {
+                queue_name,
+                handler,
+            } => Some((queue_name.as_str(), handler.as_str())),
+            Delivery::TailConsumer { .. } => None,
+        })
         .collect();
     (!map.is_empty()).then(|| serde_json::to_string(&map).unwrap_or_default())
+}
+
+#[cfg(not(spelter_function))]
+pub(crate) fn tail_consumers(deliveries: &[Delivery]) -> Vec<&str> {
+    let mut consumers: Vec<&str> = deliveries
+        .iter()
+        .filter_map(|delivery| match delivery {
+            Delivery::TailConsumer { service } => Some(service.as_str()),
+            Delivery::QueueConsumer { .. } => None,
+        })
+        .collect();
+    consumers.sort_unstable();
+    consumers
 }
 
 /// What a capability or a trigger asks of a Worker.

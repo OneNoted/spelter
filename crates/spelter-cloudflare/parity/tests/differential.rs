@@ -3,7 +3,7 @@ use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
 use spelter_cloudflare::worker::{Response, Service};
-use spelter_cloudflare::{d1, durable, kv, queues, r2};
+use spelter_cloudflare::{browser, d1, durable, images, kv, loader, media, queues, r2};
 use worker_parity::{Answer, Call, CallsDeps, Delivery, Letters, echo};
 
 fn memory() -> CallsDeps {
@@ -11,11 +11,16 @@ fn memory() -> CallsDeps {
         token: spelter::SecretValue::new("local-test-value"),
         names: worker_parity::Names("$KV 東京".into()),
         store: kv::Store::memory(),
+        heard: kv::Store::memory(),
+        browser: browser::Run::answering(|_, _| async { browser::found("") }),
         files: r2::Objects::memory(),
         rows: d1::Sql::memory(),
         letters: queues::Send::memory(),
         echo: Service::answering(|request| echo(&(), request)),
         faults: durable::Objects::answering(|_, _| async { Ok(Response::ok("")) }),
+        loader: loader::Load::answering(|_, _| async { Ok(Response::ok("")) }),
+        media: media::Convert::answering(|_, _| unreachable!()),
+        images: images::Edit::answering(|_| unreachable!(), |_, _| unreachable!()),
     }
 }
 
@@ -157,6 +162,93 @@ fn a_panic_comes_back_as_an_error_and_its_object_starts_again() {
     let (status, _) = text("/panic/handler");
     assert!(status.starts_with("http/1.1 500"), "{status}");
     assert_eq!(text("/panic/alive").1, "alive");
+}
+
+#[test]
+#[ignore = "scripts/check edge runs it inside local Wrangler"]
+fn an_image_is_made_and_one_that_is_none_is_an_error_without_a_stack() {
+    let said = String::from_utf8(answer("/images", Duration::from_secs(30)).1).unwrap();
+    assert!(said.starts_with("image/webp Some(4)xSome(8); "), "{said}");
+    assert!(said.contains("unsupported image format"), "{said}");
+    assert!(!said.contains("\n    at "), "{said}");
+}
+
+#[test]
+#[ignore = "scripts/check edge runs it inside local Wrangler"]
+fn a_page_of_a_local_worker_is_read_and_pictured() {
+    let said = answer("/browser", Duration::from_secs(300)).1;
+    let said = String::from_utf8(said).unwrap();
+    let no_chrome = ["has no Chrome to render", "could not start its Chrome"];
+    let in_ci = std::env::var("CI").is_ok_and(|ci| ci == "true");
+    if no_chrome.iter().any(|words| said.contains(words)) && !in_ci {
+        println!("SKIPPED, no page was rendered: {said}");
+        return;
+    }
+    assert_eq!(said, "200 # A page of its own; PNG 320x200");
+}
+
+fn heard(route: &str) -> String {
+    let within = Duration::from_secs(30);
+    let text = |path: &str| String::from_utf8(answer(path, within).1).unwrap();
+    text(route);
+    let deadline = Instant::now() + within;
+    loop {
+        let heard = text(&format!("/heard{route}"));
+        if !heard.is_empty() || Instant::now() > deadline {
+            return heard;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+#[test]
+#[ignore = "scripts/check edge runs it inside local Wrangler"]
+fn a_log_line_that_does_not_read_loses_no_other() {
+    let heard = heard("/odd-logs");
+    let lines: Vec<&str> = heard.lines().collect();
+    assert_eq!(lines[..2], ["REDACTED, Bearer s3cret", "\u{fffd} is half"]);
+    assert!(lines[2].starts_with("could not be read: "), "{heard}");
+    assert_eq!(lines[3..], ["the last"]);
+}
+
+#[test]
+#[ignore = "scripts/check edge runs it inside local Wrangler"]
+fn an_alarm_says_when_it_was_due() {
+    let due: f64 = heard("/alarm").parse().unwrap();
+    let now = std::time::SystemTime::now();
+    let now = now.duration_since(std::time::UNIX_EPOCH).unwrap();
+    assert!((now.as_secs_f64() - due / 1000.0).abs() < 60.0, "{due}");
+}
+
+#[test]
+#[ignore = "scripts/check edge runs it inside local Wrangler"]
+fn loaded_code_is_kept_by_its_id_and_reaches_no_network() {
+    let said = String::from_utf8(answer("/loader", Duration::from_secs(30)).1).unwrap();
+    let lines: Vec<&str> = said.lines().collect();
+    assert_eq!(
+        lines[..5],
+        [
+            r#"/a{"KEY":10}"#,
+            r#"/b{"KEY":10}"#,
+            "asked 1",
+            "no such plugin",
+            "the request that was loading this code ended before the code was there"
+        ]
+    );
+    assert!(
+        lines[5].contains("not permitted to access the internet"),
+        "{said}"
+    );
+    assert!(said.contains("SyntaxError"), "{said}");
+}
+
+#[test]
+#[ignore = "scripts/check edge runs it inside local Wrangler"]
+fn converting_media_locally_fails_in_words() {
+    assert_eq!(
+        String::from_utf8(answer("/media", Duration::from_secs(30)).1).unwrap(),
+        "local Wrangler cannot convert media, which only Cloudflare does; this works once deployed"
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]

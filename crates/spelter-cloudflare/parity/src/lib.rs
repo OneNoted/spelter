@@ -1,8 +1,12 @@
 use serde::{Deserialize, Serialize};
 use spelter::prelude::*;
+use spelter_cloudflare::browser::{self, Page, Screenshot};
 use spelter_cloudflare::durable::{self, Objects, On, State};
+use spelter_cloudflare::images::{self, Draw, Format, Image, Output, Resize, Turn};
+use spelter_cloudflare::loader::{self, Code};
+use spelter_cloudflare::media;
 use spelter_cloudflare::worker::{Method, Request, Response, Service, StatusCode, Worker};
-use spelter_cloudflare::{d1, kv, queues, r2};
+use spelter_cloudflare::{d1, kv, queues, r2, tail};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Letter {
@@ -20,7 +24,9 @@ spelter::declare! {
     pub Files: r2::Bucket = r2::Bucket::new("Files");
     pub Rows: d1::Database = d1::Database::new("Rows");
     pub Letters: queues::Queue<Letter> = queues::Queue::new("Letters");
-    pub Echo: Worker<()> = Worker::new("Echo").handler(echo).hosts::<Fault>();
+    pub Echo: Worker<()> = Worker::new("Echo").handler(echo).hosts::<Fault>().tailed_by::<Watch>();
+    pub Heard: kv::Namespace = kv::Namespace::new("Heard");
+    pub Watch: Worker<WatchDeps> = Worker::new("Watch").handler(watch);
     pub Calls: Worker<CallsDeps> = Worker::new("Calls")
         .handler(calls)
         .handler(receive)
@@ -30,15 +36,19 @@ spelter::declare! {
         .public();
 }
 
-pub struct Fault;
+pub struct Fault(State);
 
 #[durable::object]
 impl durable::Object for Fault {
     const CLASS: &'static str = "Fault";
     type Given = ();
 
-    async fn start(_: State, _: &()) -> Result<Self> {
-        Ok(Fault)
+    async fn start(state: State, _: &()) -> Result<Self> {
+        Ok(Fault(state))
+    }
+
+    async fn alarm(&self, _: &()) -> Result<()> {
+        Ok(())
     }
 
     async fn fetch(&self, _: &(), _: Request) -> Result<Response> {
@@ -48,6 +58,12 @@ impl durable::Object for Fault {
     #[call]
     pub async fn fail(&self, _: &()) -> Result<()> {
         panic!("the call fail of Fault panics on purpose")
+    }
+
+    #[call]
+    pub async fn wake(&self, _: &()) -> Result<()> {
+        self.0.storage().set_alarm(10).await?;
+        Ok(())
     }
 
     #[call]
@@ -91,7 +107,14 @@ impl spelter::SecretSource for TestToken1 {
 }
 
 #[derive(Bindings)]
+pub struct WatchDeps {
+    heard: kv::Store<Heard>,
+}
+
+#[derive(Bindings)]
 pub struct CallsDeps {
+    pub heard: kv::Store<Heard>,
+    pub browser: browser::Run,
     pub names: Names,
     pub token: SecretValue<TestToken1>,
     pub store: kv::Store<Store>,
@@ -100,6 +123,9 @@ pub struct CallsDeps {
     pub letters: queues::Send<Letters>,
     pub echo: Service<Echo>,
     pub faults: Objects<Fault, On<Echo>>,
+    pub images: images::Edit,
+    pub loader: loader::Load,
+    pub media: media::Convert,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -693,6 +719,121 @@ pub async fn run(deps: &CallsDeps, calls: &[Call]) -> Vec<(String, Answer)> {
 // https://developers.cloudflare.com/kv/platform/limits/ caps operations per invocation.
 pub const CHUNK: usize = 200;
 
+const DOT: &[u8] = include_bytes!("dot.png");
+
+async fn draw(deps: &CallsDeps) -> Result<String> {
+    let dot = || Image::new(DOT);
+    let photo = dot()
+        .resize(Resize::to(8, 4).fit(images::Fit::Squeeze))
+        .rotate(Turn::Quarter)
+        .draw(dot(), Draw::at_top_left(1));
+    let output = Output::new(Format::Webp).quality(80);
+    let made = deps.images.render(photo, output).await?;
+    let info = deps.images.info(made.bytes).await?;
+    let not_one = deps.images.info("text").await.unwrap_err();
+    Ok(format!(
+        "{} {:?}x{:?}; {not_one}",
+        info.format, info.width, info.height
+    ))
+}
+
+async fn load(deps: &CallsDeps) -> Result<String> {
+    let echo = "import { path } from 'path.js'; export default { fetch(r, env) { return new Response(path(r) + JSON.stringify(env)); } }";
+    let path_of = "export const path = (r) => new URL(r.url).pathname;";
+    let mut said = Vec::new();
+    let asked = std::cell::Cell::new(0);
+    for path in ["/a", "/b"] {
+        let code = async || {
+            asked.set(asked.get() + 1);
+            (Code::new(echo).module("path.js", path_of)).give("KEY", deps.names.0.len())
+        };
+        let answer = deps.loader.get("echo", code, Request::get(path)).await?;
+        said.push(answer.text_body().await?);
+    }
+    said.push(format!("asked {}", asked.get()));
+    let (asked, never) = (std::cell::Cell::new(false), std::future::pending());
+    let hangs = async || {
+        asked.set(true);
+        never.await
+    };
+    let mut left = Box::pin(deps.loader.get("left", hangs, Request::get("/")));
+    let halfway = std::future::poll_fn(|cx| match left.as_mut().poll(cx) {
+        _ if asked.get() => std::task::Poll::Ready(()),
+        _ => std::task::Poll::Pending,
+    });
+    halfway.await;
+    drop(left);
+    let after = async || Ok(Code::new(echo).module("path.js", path_of));
+    let after = deps.loader.get("left", after, Request::get("/")).await;
+    let failed = async || Err(spelter::Error::msg("no such plugin"));
+    for refused in [
+        deps.loader.get("none", failed, Request::get("/")).await,
+        after,
+        deps.loader
+            .load(
+                Code::new("export default { fetch() { return fetch('https://example.com/'); } }"),
+                Request::get("/"),
+            )
+            .await,
+        deps.loader
+            .load(Code::new("export default {{{"), Request::get("/"))
+            .await,
+    ] {
+        said.push(refused.unwrap_err().to_string());
+    }
+    Ok(said.join("\n"))
+}
+
+async fn watch(deps: &WatchDeps, events: tail::Events) -> Result<()> {
+    for run in events {
+        match &run.cause {
+            tail::Cause::Alarm { due } => deps.heard.put("alarm", due.to_string()).await?,
+            tail::Cause::Request(request) if request.url.ends_with("/odd-logs") => {
+                let key = |request: &tail::Request| request.headers["authorization"].clone();
+                let mut said = format!("{}, {}", key(request), key(&request.unredacted()?));
+                for value in run.logs.iter().filter_map(|log| log.values.last()) {
+                    said = format!("{said}\n{}", value.as_str().unwrap_or_default());
+                }
+                deps.heard.put("odd-logs", &said).await?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_arch = "wasm32")]
+fn log_oddly() -> Result<()> {
+    use spelter_cloudflare::worker::js_sys::{Function, JSON, JsString, Reflect, global};
+    let nested = format!("{}{}", "[".repeat(200), "]".repeat(200));
+    let odd = [
+        JsString::from_char_code1(0xd83d).concat(&" is half".into()),
+        JSON::parse(&nested).unwrap().into(),
+        "the last".into(),
+    ];
+    let console = Reflect::get(&global(), &"console".into()).unwrap();
+    let log = Function::from(Reflect::get(&console, &"log".into()).unwrap());
+    for value in odd {
+        log.call1(&console, &value).unwrap();
+    }
+    Ok(())
+}
+
+async fn browse(deps: &CallsDeps, own: &str) -> Result<String> {
+    let page = Page::at(&own.replace("/browser", "/page")).viewport(320, 200);
+    let read = deps.browser.markdown(&page).await?;
+    let as_it_is = Screenshot::default();
+    let picture = deps.browser.screenshot(&page, &as_it_is).await?;
+    // https://www.w3.org/TR/png-3/#11IHDR
+    let size = |at: usize| u32::from_be_bytes(picture[at..at + 4].try_into().unwrap());
+    let kind = String::from_utf8_lossy(&picture[1..4]);
+    let (width, height) = (size(16), size(20));
+    Ok(format!(
+        "{} {}; {kind} {width}x{height}",
+        read.status, read.value
+    ))
+}
+
 async fn calls(deps: &CallsDeps, request: Request) -> Result<Response> {
     let fault = || deps.faults.named("fault");
     match request.path() {
@@ -702,6 +843,36 @@ async fn calls(deps: &CallsDeps, request: Request) -> Result<Response> {
             return Ok(Response::ok(format!("{:?}", fetched.map(|r| r.status()))));
         }
         "/panic/alive" => return Ok(Response::ok(fault()?.alive().await?)),
+        "/images" => return Ok(Response::ok(draw(deps).await?)),
+        "/page" => {
+            let mut page = Response::ok("<link rel=icon href=data:,><h1>A page of its own</h1>");
+            let html = "text/html".parse().unwrap();
+            page.headers_mut().insert("content-type", html);
+            return Ok(page);
+        }
+        "/browser" => {
+            let read = browse(deps, &request.uri().to_string()).await;
+            return Ok(Response::ok(read.unwrap_or_else(|error| error.to_string())));
+        }
+        "/odd-logs" => {
+            let mut request = Request::get("/odd-logs");
+            let key = "Bearer s3cret".parse().unwrap();
+            request.headers_mut().insert("authorization", key);
+            return deps.echo.fetch(request).await;
+        }
+        "/alarm" => {
+            fault()?.wake().await?;
+            return Ok(Response::ok("set"));
+        }
+        path if path.starts_with("/heard/") => {
+            let heard = deps.heard.get(&path["/heard/".len()..]).await?;
+            return Ok(Response::ok(heard.unwrap_or_default()));
+        }
+        "/loader" => return Ok(Response::ok(load(deps).await?)),
+        "/media" => {
+            let refused = deps.media.frame("video", media::Frame::default()).await;
+            return Ok(Response::ok(refused.unwrap_err().to_string()));
+        }
         "/panic/handler" => panic!("the handler of Calls panics on purpose"),
         _ => {}
     }
@@ -802,6 +973,8 @@ pub async fn echo(_: &(), request: Request) -> Result<Response> {
         "/binary" => Ok(Response::new(StatusCode::OK, vec![0, 255, 1])),
         "/status" => Ok(Response::error("a teapot", 418)),
         "/fail" => Err(spelter::Error::not_found("nothing at /fail")),
+        #[cfg(target_arch = "wasm32")]
+        "/odd-logs" => log_oddly().map(|()| Response::ok("logged")),
         _ => {
             let method = request.method().to_string();
             let uri = request.uri().to_string();

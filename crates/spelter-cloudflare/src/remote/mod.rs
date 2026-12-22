@@ -494,11 +494,11 @@ impl Service {
         &self,
         api: &Api,
         may_write: impl Fn(&Evidence) -> bool,
-    ) -> Result<(Option<ScriptAttrs>, Vec<String>)> {
+    ) -> Result<(Option<ScriptAttrs>, WorkerRecord)> {
         match self.read(api).await? {
-            Some((attrs, evidence, tags)) if may_write(&evidence) => Ok((Some(attrs), tags)),
+            Some((attrs, evidence, worker)) if may_write(&evidence) => Ok((Some(attrs), worker)),
             Some(_) => Err(self.conflict()),
-            None => Ok((None, Vec::new())),
+            None => Ok((None, WorkerRecord::default())),
         }
     }
 
@@ -531,7 +531,7 @@ impl Service {
         })
     }
 
-    async fn read(&self, api: &Api) -> Result<Option<(ScriptAttrs, Evidence, Vec<String>)>> {
+    async fn read(&self, api: &Api) -> Result<Option<(ScriptAttrs, Evidence, WorkerRecord)>> {
         let Some(worker) = self.worker(api).await? else {
             return Ok(None);
         };
@@ -592,7 +592,7 @@ impl Service {
             workers_dev: worker.subdomain.enabled,
             preview_urls: worker.subdomain.previews_enabled,
         };
-        Ok(Some((attrs, evidence, worker.tags)))
+        Ok(Some((attrs, evidence, worker)))
     }
 }
 
@@ -649,12 +649,29 @@ struct Version {
     percentage: f64,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 struct WorkerRecord {
     #[serde(default, deserialize_with = "nullable")]
     tags: Vec<String>,
     #[serde(default, deserialize_with = "nullable")]
     subdomain: Subdomain,
+    #[serde(default, deserialize_with = "nullable")]
+    tail_consumers: Vec<TailConsumer>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TailConsumer {
+    name: String,
+}
+
+impl WorkerRecord {
+    fn tailed_by(&self) -> Vec<String> {
+        let mut names: Vec<String> = (self.tail_consumers.iter())
+            .map(|consumer| consumer.name.clone())
+            .collect();
+        names.sort_unstable();
+        names
+    }
 }
 
 fn nullable<'de, D: serde::Deserializer<'de>, T: Deserialize<'de> + Default>(
@@ -663,7 +680,7 @@ fn nullable<'de, D: serde::Deserializer<'de>, T: Deserialize<'de> + Default>(
     Ok(Option::deserialize(found)?.unwrap_or_default())
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 struct Subdomain {
     #[serde(default)]
     enabled: bool,
@@ -758,7 +775,7 @@ impl Provider<WorkerScript> for Cloudflare {
         let public = p.workers_dev_subdomain.is_some();
         let may_write = |evidence: &Evidence| req.may_write(evidence);
         let (mut current, carried) = service.current(api, may_write).await?;
-        let (marked, _) = service.tags(carried, tags(req.identity)?)?;
+        let (marked, _) = service.tags(carried.tags, tags(req.identity)?)?;
         if let Some(slot) = &self.publication {
             let permit = slot
                 .get()

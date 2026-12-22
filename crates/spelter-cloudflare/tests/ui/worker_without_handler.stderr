@@ -7,18 +7,13 @@ error[E0277]: a Worker needs a handler
 5 | | }
   | |_- required by a bound introduced by this call
   |
-  = help: the trait `Handled` is not implemented for `(Free, (), Free)`
+  = help: the trait `Handled` is not implemented for `(Free, (), Free, Free)`
   = note: attach one with `.handler(f)`, where `f` is an `async fn(&Deps, Request) -> spelter::Result<Response>` or another event, or answer the calls of an entrypoint with `.answers::<E>()`
-help: the following other types implement trait `Handled`
- --> src/worker.rs
-  |
-  | impl<Q, S> Handled for (slot::Taken, Q, S) {}
-  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `(Taken, Q, S)`
-  | impl<Q, S> Handled for (slot::Answers, Q, S) {}
-  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `(Answers, Q, S)`
-  | impl<Queue, Rest, S> Handled for (slot::Free, (Queue, Rest), S) {}
-  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `(Free, (Queue, Rest), S)`
-  | impl Handled for (slot::Free, (), slot::Taken) {}
-  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `(Free, (), Taken)`
+  = help: the following other types implement trait `Handled`:
+            (Answers, Q, S, T)
+            (Free, (), Free, Taken)
+            (Free, (), Taken, T)
+            (Free, (Queue, Rest), S, T)
+            (Taken, Q, S, T)
   = note: required for `Worker<()>` to implement `From<Draft<()>>`
   = note: required for `Draft<()>` to implement `Into<Worker<()>>`

@@ -4,4 +4,4 @@ error[E0599]: no method named `batch_size` found for struct `Draft<(), Taken>` i
 8 |     pub Api: Worker<()> = Worker::new("Api").handler(fetch).batch_size(10);
   |                                                             ^^^^^^^^^^ method not found in `Draft<(), Taken>`
   |
-  = note: the method was found for `Draft<B, F, (Q, Rest), S>`
+  = note: the method was found for `Draft<B, F, (Q, Rest), S, L>`

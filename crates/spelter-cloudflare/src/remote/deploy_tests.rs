@@ -228,6 +228,10 @@ mod every_binding {
         site: assets::Files,
         refunds: workflows::Workflows<Refund, workflows::On<Backend>>,
         ledger: worker::Calls<Ledger, worker::On<Backend>>,
+        media: crate::media::Convert,
+        loader: crate::loader::Load,
+        images: crate::images::Edit,
+        browser: crate::browser::Run,
         origin: mtls::Client<Origin>,
     }
 
@@ -339,6 +343,10 @@ mod every_binding {
             "ai_search": [{"binding": "HELP", "instance_name": "help-center"}],
             "vectorize": [{"binding": "DOCS", "index_name": values["docs"]}],
             "version_metadata": {"binding": "VERSION"},
+            "media": {"binding": "MEDIA"},
+            "worker_loaders": [{"binding": "LOADER"}],
+            "images": {"binding": "IMAGES"},
+            "browser": {"binding": "BROWSER"},
             "assets": {"directory": public.path(), "binding": "ASSETS"},
             "analytics_engine_datasets": [{
                 "binding": "VISITS",
@@ -357,18 +365,7 @@ mod every_binding {
         .unwrap();
         let expected =
             super::super::tests::dry_run(path, &config, &["--secrets-file", "secrets.json"]);
-        // Wrangler sends the D1 binding as `id`. The API reference deprecates it in favor of `database_id`.
-        // https://github.com/cloudflare/workers-sdk/blob/b1ced56e11378efe3742c6eb51f96e70d572f0a4/packages/deploy-helpers/src/deploy/helpers/create-worker-upload-form.ts#L342-L346
-        // https://developers.cloudflare.com/api/workers/legacy/scripts/methods/update/
-        let mut expected_bindings = bindings(&expected);
-        for binding in &mut expected_bindings {
-            if binding["type"] == "d1" {
-                let object = binding.as_object_mut().unwrap();
-                let id = object.remove("id").expect("Wrangler names the database");
-                assert!(object.insert("database_id".into(), id).is_none());
-            }
-        }
-        assert_eq!(bindings(&ours), expected_bindings);
+        assert_eq!(bindings(&ours), bindings(&expected));
         for field in [
             "main_module",
             "compatibility_date",
@@ -523,6 +520,216 @@ mod compatibility_flags {
             .unwrap();
         assert!(uploaded().is_null());
     }
+}
+
+mod tails {
+    use super::*;
+    use crate::tail;
+
+    spelter::declare! {
+        pub Watch: Worker<()> = Worker::new("Watch").handler(watch);
+        pub Deaf: Worker<()> = Worker::new("Deaf").handler(serve);
+        pub Echo: Worker<()> = Worker::new("Echo").handler(watch).tailed_by::<Echo>();
+        pub Ping: Worker<()> = Worker::new("Ping").handler(watch).tailed_by::<Pong>();
+        pub Pong: Worker<()> = Worker::new("Pong").handler(watch).tailed_by::<Ping>();
+    }
+
+    async fn watch(_: &(), _: tail::Events) -> spelter::Result<()> {
+        Ok(())
+    }
+
+    fn app(
+        server: &wiremock::MockServer,
+        state: &MemoryState,
+        api: impl Fn() -> Worker<()> + Send + Sync + 'static,
+    ) -> spelter::App {
+        Stack::new("web")
+            .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+            .state(state.clone())
+            .program(move |cx| {
+                cx.add(api());
+                async { Ok(()) }
+            })
+    }
+
+    fn api() -> Worker<()> {
+        let api = Worker::new("Api").handler(serve);
+        api.tailed_by::<Watch>().tailed_by::<Watch>().into()
+    }
+
+    #[tokio::test]
+    async fn a_consumer_is_made_first_let_go_first_and_one_added_by_hand_is_drift() {
+        let (server, account) = simulator::account().await;
+        let state = MemoryState::new();
+        let options = Options::stage("prod");
+        let plan = prebuilt(app(&server, &state, api).plan(&options)).await;
+        let plan = plan.unwrap().to_string();
+        assert!(
+            plan.contains("\n    + may send its events to Watch\n"),
+            "{plan}"
+        );
+        prebuilt(app(&server, &state, api).deploy(&options))
+            .await
+            .unwrap();
+        let named = |prefix: &str| {
+            let account = account.lock().unwrap();
+            let mut names = account.scripts.keys();
+            names.find(|name| name.starts_with(prefix)).unwrap().clone()
+        };
+        let (api_script, watch) = (named("web-api-"), named("web-watch-"));
+        let uploaded = || {
+            let account = account.lock().unwrap();
+            account.scripts[&api_script].metadata["tail_consumers"].clone()
+        };
+        assert_eq!(uploaded(), serde_json::json!([{"service": watch}]));
+        let again = prebuilt(app(&server, &state, api).plan(&options)).await;
+        assert!(again.unwrap().is_noop());
+
+        let by_hand = serde_json::json!([{"service": watch}, {"service": "by-hand"}]);
+        (account
+            .lock()
+            .unwrap()
+            .scripts
+            .get_mut(&api_script)
+            .unwrap())
+        .metadata["tail_consumers"] = by_hand;
+        let drift = prebuilt(app(&server, &state, api).drift(&options)).await;
+        assert_eq!(drift.unwrap().resources["Api"], spelter::Drift::Changed);
+        let mut repair = Options::stage("prod");
+        repair.force = true;
+        prebuilt(app(&server, &state, api).deploy(&repair))
+            .await
+            .unwrap();
+        assert_eq!(uploaded(), serde_json::json!([{"service": watch}]));
+
+        let alone = || Worker::new("Api").handler(serve).into();
+        let before = account.lock().unwrap().writes.len();
+        prebuilt(app(&server, &state, alone).deploy(&options))
+            .await
+            .unwrap();
+        let writes = account.lock().unwrap().writes[before..].to_vec();
+        let at = |write: String| writes.iter().position(|w| *w == write);
+        let let_go = at(format!("PUT workers/scripts/{api_script}"));
+        let deleted = at(format!("DELETE workers/workers/{watch}"));
+        assert!(let_go.is_some() && let_go < deleted, "{writes:?}");
+        assert!(uploaded().is_null());
+    }
+
+    #[tokio::test]
+    async fn a_worker_nobody_tails_is_recorded_as_it_was_before_there_were_consumers() {
+        let (server, _account) = simulator::account().await;
+        let state = MemoryState::new();
+        let options = Options::stage("prod");
+        let alone = || Worker::new("Api").handler(serve).into();
+        prebuilt(app(&server, &state, alone).deploy(&options))
+            .await
+            .unwrap();
+        let rows = app(&server, &state, alone).resources(&options).await;
+        let mut row = serde_json::to_value(&rows.unwrap()[0]).unwrap();
+        let attrs = row["current"]["attrs"].as_object_mut().unwrap();
+        assert_eq!(attrs.remove("tailed_by"), None);
+        let row: spelter::Row = serde_json::from_value(row).unwrap();
+        let lock = spelter::StateStore::lock(&state, "web", "prod")
+            .await
+            .unwrap();
+        lock.put(&row).await.unwrap();
+        drop(lock);
+        let drift = app(&server, &state, alone).drift(&options).await.unwrap();
+        assert_eq!(drift.exit_code(), 0);
+        let plan = prebuilt(app(&server, &state, alone).plan(&options)).await;
+        assert!(plan.unwrap().is_noop());
+        prebuilt(app(&server, &state, api).deploy(&options))
+            .await
+            .unwrap();
+        let rows = app(&server, &state, api).resources(&options).await.unwrap();
+        let rows = serde_json::to_value(&rows).unwrap();
+        let mut attrs = (rows.as_array().unwrap().iter()).map(|row| &row["current"]["attrs"]);
+        assert!(attrs.any(|attrs| attrs["tailed_by"].is_array()), "{rows}");
+    }
+
+    #[tokio::test]
+    async fn consumers_may_share_the_name_of_their_type() {
+        mod audit {
+            spelter::declare! {
+                pub Watch: super::Worker<()> = super::Worker::new("Audit").handler(super::watch);
+                pub Watch2: super::Worker<()> = super::Worker::new("Second").handler(super::watch);
+            }
+        }
+        let (server, account) = simulator::account().await;
+        let app = app(&server, &MemoryState::new(), || {
+            let api = Worker::new("Api").handler(serve);
+            let api = api.tailed_by::<Watch>().tailed_by::<audit::Watch>();
+            api.tailed_by::<audit::Watch2>().into()
+        });
+        prebuilt(app.deploy(&Options::stage("prod"))).await.unwrap();
+        let account = account.lock().unwrap();
+        let api = (account.scripts.iter()).find(|(name, _)| name.starts_with("web-api-"));
+        let consumers = api.unwrap().1.metadata["tail_consumers"]
+            .as_array()
+            .unwrap();
+        let named = |prefix: &str| {
+            let mut names = consumers.iter().map(|c| c["service"].as_str().unwrap());
+            names.any(|name| name.starts_with(prefix))
+        };
+        assert_eq!(consumers.len(), 3);
+        for prefix in ["web-watch-", "web-audit-", "web-second-"] {
+            assert!(named(prefix), "{consumers:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_consumer_that_takes_no_events_and_a_circle_are_refused() {
+        let (server, account) = simulator::account().await;
+        type Declared = fn() -> Worker<()>;
+        let refusals: [(Declared, &str); 3] = [
+            (
+                || Worker::new("Api").handler(serve).tailed_by::<Deaf>().into(),
+                "the Worker Api is tailed by the Worker Deaf, which has no handler for its events; give it one that takes tail::Events, or name a Worker that has one",
+            ),
+            (
+                || Worker::new("Api").handler(serve).tailed_by::<Echo>().into(),
+                "the Worker Echo is tailed by Echo, so each batch of events would cause another without end; remove one .tailed_by()",
+            ),
+            (
+                || Worker::new("Api").handler(serve).tailed_by::<Ping>().into(),
+                "the Worker Ping is tailed by Pong, which is tailed by Ping, so each batch of events would cause another without end; remove one .tailed_by()",
+            ),
+        ];
+        for (worker, says) in refusals {
+            let app = app(&server, &MemoryState::new(), worker);
+            let refused = prebuilt(app.plan(&Options::stage("prod"))).await;
+            let refused = refused.unwrap_err().to_string();
+            assert!(refused.contains(says), "{refused}");
+        }
+        assert!(account.lock().unwrap().writes.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_worker_with_a_browser_needs_a_date_with_quick_actions() {
+    #[allow(dead_code)]
+    #[derive(spelter::Bindings)]
+    pub struct ReaderDeps {
+        browser: crate::browser::Run,
+    }
+    async fn reader(_: &ReaderDeps, _: Request) -> spelter::Result<Response> {
+        Ok(Response::ok(""))
+    }
+    let (server, _account) = simulator::account().await;
+    let app = Stack::new("web")
+        .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+        .state(MemoryState::new())
+        .program(|cx| {
+            let reader = Worker::new("Reader").handler(reader);
+            cx.add(reader.compatibility_date("2026-03-23"));
+            async { Ok(()) }
+        });
+    let refused = prebuilt(app.plan(&Options::stage("prod"))).await;
+    let refused = refused.unwrap_err().to_string();
+    assert!(
+        refused.contains("the binding BROWSER runs quick actions, which need a compatibility date of 2026-03-24 or later, and the Worker has 2026-03-23: write .compatibility_date(\"2026-03-24\") or a later date"),
+        "{refused}"
+    );
 }
 
 mod mtls_client {

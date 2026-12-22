@@ -10,7 +10,9 @@ use serde_json::{Value, json};
 use spelter::{Artifact, Error, Evidence, Found, Identity, Mark, Result};
 
 use super::{Cloudflare, Service};
-use crate::binding::{Allow, BUILD_VAR, Binding, QUEUES_VAR, Secrets, queue_handlers};
+use crate::binding::{
+    Allow, BUILD_VAR, Binding, QUEUES_VAR, Secrets, queue_handlers, tail_consumers,
+};
 use crate::worker::{WorkerAttrs, WorkerProps};
 
 pub(crate) fn script_name(identity: Identity<'_>) -> String {
@@ -212,6 +214,7 @@ pub(crate) fn metadata(
             }),
         );
     }
+    let tails = tail_consumers(&deliveries);
     let mut metadata = json!({
         "main_module": "index.js",
         "compatibility_date": props.compatibility_date,
@@ -219,6 +222,10 @@ pub(crate) fn metadata(
     });
     if !props.compatibility_flags.is_empty() {
         metadata["compatibility_flags"] = json!(props.compatibility_flags);
+    }
+    if !tails.is_empty() {
+        let tails = tails.iter().map(|service| json!({"service": service}));
+        metadata["tail_consumers"] = tails.collect();
     }
     super::limits_and_logs(&mut metadata, props.cpu_ms, props.subrequests, props.logs);
     if props.assets.is_some() {
@@ -318,7 +325,7 @@ impl Cloudflare {
         let account = self.account_id()?;
         let service = service(identity, &account);
         let api = self.api().await?;
-        let Some((script, evidence, _)) = service.read(api).await? else {
+        let Some((script, evidence, worker)) = service.read(api).await? else {
             return Ok(None);
         };
         let attrs = WorkerAttrs {
@@ -332,6 +339,7 @@ impl Cloudflare {
             account_id: Some(account),
             config: None,
             public: script.workers_dev,
+            tailed_by: crate::tail::recorded(worker.tailed_by()),
             fixtures: None,
             name: service.name,
         };
@@ -354,7 +362,11 @@ impl Cloudflare {
         let mut metadata = metadata(identity, (props, prior), allow, secrets)?;
         let digest = digest(&metadata, props);
         let (current, carried) = service.current(api, &may_write).await?;
-        let (marked, retag) = service.tags(carried, tags(identity)?)?;
+        let consumers: Vec<String> = (metadata["tail_consumers"].as_array().into_iter().flatten())
+            .filter_map(|consumer| consumer["service"].as_str().map(str::to_owned))
+            .collect();
+        let tails_differ = carried.tailed_by() != consumers;
+        let (marked, retag) = service.tags(carried.tags, tags(identity)?)?;
         metadata["tags"] = json!(marked);
         metadata["annotations"] = json!({"workers/message": format!("spelter:{digest}")});
         let upload = async |create: bool| {
@@ -391,6 +403,7 @@ impl Cloudflare {
         let stale = current
             .as_ref()
             .is_none_or(|a| a.digest.as_ref() != Some(&digest))
+            || tails_differ
             || (given_changed && !secrets.is_empty());
         self.delete_undeclared(&service.name, &props.workflows)
             .await?;
@@ -451,6 +464,7 @@ impl Cloudflare {
             account_id: Some(account),
             config: None,
             public: props.public,
+            tailed_by: crate::tail::recorded(consumers),
             fixtures: None,
         })
     }

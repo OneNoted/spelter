@@ -12,6 +12,7 @@
 //!   [consume several queues](https://developers.cloudflare.com/workers/wrangler/configuration/#queues), with one handler for each.
 //! - [`cron::Tick`](crate::cron::Tick): a schedule, set with
 //!   [`Draft::cron`].
+//! - [`tail::Events`](crate::tail::Events): what happened in other Workers.
 //!
 //! ```no_run
 //! use spelter::prelude::*;
@@ -90,6 +91,7 @@ pub struct Handlers<B> {
     pub(crate) fetch: Option<Respond<B, Request, Response>>,
     pub(crate) queues: Vec<(String, Respond<B, Delivered, ()>)>,
     pub(crate) scheduled: Option<Respond<B, Tick, ()>>,
+    pub(crate) tail: Option<Respond<B, crate::tail::Events, ()>>,
     pub(crate) classes: Vec<(String, crate::durable::Start<B>)>,
     pub(crate) workflows: Vec<(String, crate::workflows::Run<B>)>,
     pub(crate) entrypoints: Vec<(String, rpc::Answer<B>)>,
@@ -101,6 +103,7 @@ impl<B> Default for Handlers<B> {
             fetch: None,
             queues: Vec::new(),
             scheduled: None,
+            tail: None,
             classes: Vec::new(),
             workflows: Vec::new(),
             entrypoints: Vec::new(),
@@ -114,6 +117,7 @@ impl<B> Clone for Handlers<B> {
             fetch: self.fetch.clone(),
             queues: self.queues.clone(),
             scheduled: self.scheduled.clone(),
+            tail: self.tail.clone(),
             classes: self.classes.clone(),
             workflows: self.workflows.clone(),
             entrypoints: self.entrypoints.clone(),
@@ -135,6 +139,7 @@ pub struct Worker<B = NoHandler> {
     crons: Vec<String>,
     domains: Vec<String>,
     pub(crate) consumes: Vec<Consumption>,
+    pub(crate) tails: Vec<crate::tail::Consumer>,
     renamed: Vec<(Option<String>, String)>,
     #[cfg_attr(spelter_function, allow(dead_code))]
     compatibility_date: String,
@@ -153,13 +158,14 @@ pub struct Worker<B = NoHandler> {
 ///
 /// `F` tracks the HTTP handler and the calls the Worker answers, and `S` the
 /// scheduled handler. `Q` lists the consumed queues, latest first: `()` for
-/// none, `(Changes, ())` for one.
-pub struct Draft<B, F = slot::Free, Q = (), S = slot::Free> {
+/// none, `(Changes, ())` for one. `T` tracks the handler of other Workers'
+/// events.
+pub struct Draft<B, F = slot::Free, Q = (), S = slot::Free, T = slot::Free> {
     pub(crate) worker: Worker<B>,
-    slots: Slots<F, Q, S>,
+    slots: Slots<F, Q, S, T>,
 }
 
-type Slots<F, Q, S> = PhantomData<fn() -> (F, Q, S)>;
+type Slots<F, Q, S, T> = PhantomData<fn() -> (F, Q, S, T)>;
 
 /// Which events a [`Draft`] handles. These names appear in the compiler's
 /// message when an event is handled twice.
@@ -176,6 +182,8 @@ pub mod slot {
     pub struct Batches<Q>(PhantomData<fn() -> Q>);
     /// A schedule.
     pub struct Schedule;
+    /// The events of other Workers.
+    pub struct Tail;
     /// Calls to an entrypoint, and no HTTP handler yet.
     pub struct Answers;
 
@@ -216,6 +224,7 @@ impl Worker {
                 crons: Vec::new(),
                 domains: Vec::new(),
                 consumes: Vec::new(),
+                tails: Vec::new(),
                 renamed: Vec::new(),
                 compatibility_date: COMPATIBILITY_DATE.to_owned(),
                 compatibility_flags: Vec::new(),
@@ -255,10 +264,12 @@ where
 ///   The Worker becomes `Q`'s consumer, and the plan says it may consume `Q`.
 ///   One handler per queue.
 /// - [`cron::Tick`](crate::cron::Tick): the Worker's schedule.
+/// - [`tail::Events`](crate::tail::Events): what happened in the Workers that
+///   name this one with [`Draft::tailed_by`].
 #[diagnostic::on_unimplemented(
     message = "a Worker cannot be started with `{Self}`",
     label = "not an event a Worker handles",
-    note = "an HTTP handler takes `worker::Request`, a queue consumer takes `queues::Batch<Q>`, and a scheduled handler takes `cron::Tick`"
+    note = "an HTTP handler takes `worker::Request`, a queue consumer takes `queues::Batch<Q>`, a scheduled handler takes `cron::Tick`, and a consumer of other Workers' events takes `tail::Events`"
 )]
 pub trait Trigger: Sized + 'static {
     #[doc(hidden)]
@@ -275,12 +286,12 @@ pub trait Trigger: Sized + 'static {
 ///
 /// - HTTP: `spelter::Result<T>`, where `T` is a [`Response`] or text. An
 ///   error [answers 500 and is logged](https://github.com/cloudflare/workers-rs/blob/fcc2fae203cf6d3f9f1e074713772cfafc9793e5/worker-macros/src/event.rs#L109-L150).
-/// - A batch or a tick returns `spelter::Result<()>`. An error fails the run. For
+/// - Every other handler returns `spelter::Result<()>`. An error fails the run. For
 ///   a batch, unacknowledged messages are [retried up to the queue's limit](https://developers.cloudflare.com/queues/configuration/batching-retries/#delivery-failure).
 #[diagnostic::on_unimplemented(
     message = "a handler of `{E}` cannot return `{Self}`",
     label = "not an answer to this event",
-    note = "a handler returns `spelter::Result<T>`: an HTTP handler `spelter::Result<Response>`, and a queue or scheduled handler `spelter::Result<()>`"
+    note = "a handler returns `spelter::Result<T>`: an HTTP handler `spelter::Result<Response>`, and every other handler `spelter::Result<()>`"
 )]
 pub trait Answer<E: Trigger>: Sized {
     #[doc(hidden)]
@@ -315,8 +326,8 @@ pub trait Fill<Slot> {
 }
 
 #[diagnostic::do_not_recommend]
-impl<B, Q, S> Fill<slot::Fetch> for Draft<B, slot::Free, Q, S> {
-    type Then = Draft<B, slot::Taken, Q, S>;
+impl<B, Q, S, T> Fill<slot::Fetch> for Draft<B, slot::Free, Q, S, T> {
+    type Then = Draft<B, slot::Taken, Q, S, T>;
     fn fill(self) -> Self::Then {
         Draft {
             worker: self.worker,
@@ -326,8 +337,8 @@ impl<B, Q, S> Fill<slot::Fetch> for Draft<B, slot::Free, Q, S> {
 }
 
 #[diagnostic::do_not_recommend]
-impl<B, Q, S> Fill<slot::Fetch> for Draft<B, slot::Answers, Q, S> {
-    type Then = Draft<B, slot::Taken, Q, S>;
+impl<B, Q, S, T> Fill<slot::Fetch> for Draft<B, slot::Answers, Q, S, T> {
+    type Then = Draft<B, slot::Taken, Q, S, T>;
     fn fill(self) -> Self::Then {
         Draft {
             worker: self.worker,
@@ -337,8 +348,8 @@ impl<B, Q, S> Fill<slot::Fetch> for Draft<B, slot::Answers, Q, S> {
 }
 
 #[diagnostic::do_not_recommend]
-impl<B, F, Q> Fill<slot::Schedule> for Draft<B, F, Q, slot::Free> {
-    type Then = Draft<B, F, Q, slot::Taken>;
+impl<B, F, Q, T> Fill<slot::Schedule> for Draft<B, F, Q, slot::Free, T> {
+    type Then = Draft<B, F, Q, slot::Taken, T>;
     fn fill(self) -> Self::Then {
         Draft {
             worker: self.worker,
@@ -348,13 +359,24 @@ impl<B, F, Q> Fill<slot::Schedule> for Draft<B, F, Q, slot::Free> {
 }
 
 #[diagnostic::do_not_recommend]
-impl<B, F, Q, S, Queue> Fill<slot::Batches<Queue>> for Draft<B, F, Q, S>
+impl<B, F, Q, S> Fill<slot::Tail> for Draft<B, F, Q, S, slot::Free> {
+    type Then = Draft<B, F, Q, S, slot::Taken>;
+    fn fill(self) -> Self::Then {
+        Draft {
+            worker: self.worker,
+            slots: PhantomData,
+        }
+    }
+}
+
+#[diagnostic::do_not_recommend]
+impl<B, F, Q, S, T, Queue> Fill<slot::Batches<Queue>> for Draft<B, F, Q, S, T>
 where
     Queue: Keyed,
     Q: Holds<Queue>,
     <Q as Holds<Queue>>::Out: NewQueue<Queue>,
 {
-    type Then = Draft<B, F, (Queue, Q), S>;
+    type Then = Draft<B, F, (Queue, Q), S, T>;
     fn fill(self) -> Self::Then {
         Draft {
             worker: self.worker,
@@ -377,12 +399,13 @@ impl<Queue> NewQueue<Queue> for False {}
 )]
 pub trait Handled {}
 
-impl<Q, S> Handled for (slot::Taken, Q, S) {}
-impl<Q, S> Handled for (slot::Answers, Q, S) {}
-impl<Queue, Rest, S> Handled for (slot::Free, (Queue, Rest), S) {}
-impl Handled for (slot::Free, (), slot::Taken) {}
+impl<Q, S, T> Handled for (slot::Taken, Q, S, T) {}
+impl<Q, S, T> Handled for (slot::Answers, Q, S, T) {}
+impl<Queue, Rest, S, T> Handled for (slot::Free, (Queue, Rest), S, T) {}
+impl<T> Handled for (slot::Free, (), slot::Taken, T) {}
+impl Handled for (slot::Free, (), slot::Free, slot::Taken) {}
 
-impl<B: 'static, F, Q, S> Draft<B, F, Q, S> {
+impl<B: 'static, F, Q, S, T> Draft<B, F, Q, S, T> {
     /// A plain `async fn` taking what the Worker is given and the event. The
     /// event chooses the trigger ([`Trigger`]) and what the handler may return
     /// ([`Answer`]).
@@ -420,13 +443,25 @@ impl<B: 'static, F, Q, S> Draft<B, F, Q, S> {
     /// Turn on Cloudflare's [compatibility flags](https://developers.cloudflare.com/workers/configuration/compatibility-flags/)
     /// beyond what the date gives, such as `nodejs_compat`, in local Wrangler
     /// as on Cloudflare. A flag Cloudflare refuses fails the deploy by name.
-    pub fn compatibility_flags<T: Into<String>>(
+    pub fn compatibility_flags<I: Into<String>>(
         mut self,
-        flags: impl IntoIterator<Item = T>,
+        flags: impl IntoIterator<Item = I>,
     ) -> Self {
         let flags: Vec<String> = flags.into_iter().map(Into::into).collect();
         (self.worker.declaration).set::<Vec<String>>("compatibility_flags", flags.clone());
         self.worker.compatibility_flags = flags;
+        self
+    }
+
+    /// Hand each invocation of this Worker to the Worker `W` once it has
+    /// ended, with its logs and exceptions; see [`tail`](crate::tail). `W`
+    /// needs a handler that takes [`tail::Events`](crate::tail::Events). Call
+    /// again for more than one consumer. The plan shows each.
+    pub fn tailed_by<W: crate::tail::Watches>(mut self) -> Self {
+        let consumer = W::consumer();
+        if !self.worker.tails.iter().any(|known| known.is(&consumer)) {
+            self.worker.tails.push(consumer);
+        }
         self
     }
 
@@ -510,7 +545,7 @@ impl<B: 'static, F, Q, S> Draft<B, F, Q, S> {
 }
 
 /// The same options as [`spelter::ResourceExt`], while handlers are attached.
-impl<B: Bindings<Worker>, F, Q, S> Draft<B, F, Q, S> {
+impl<B: Bindings<Worker>, F, Q, S, T> Draft<B, F, Q, S, T> {
     fn with(mut self, change: impl FnOnce(Worker<B>) -> Worker<B>) -> Self {
         self.worker = change(self.worker);
         self
@@ -581,12 +616,12 @@ impl<B: Bindings<Worker>, F, Q, S> Draft<B, F, Q, S> {
     }
 }
 
-impl<B: 'static, F: slot::Answering, Q, S> Draft<B, F, Q, S> {
+impl<B: 'static, F: slot::Answering, Q, S, T> Draft<B, F, Q, S, T> {
     /// Answer the calls of the entrypoint `E`: the Worker exports it, and a
     /// Worker that binds it with [`Calls`] reaches its calls and nothing else
     /// of this Worker. A Worker that answers calls needs no other handler.
     /// See [`Entrypoint`].
-    pub fn answers<E: Entrypoint<Given = B>>(mut self) -> Draft<B, F::Then, Q, S> {
+    pub fn answers<E: Entrypoint<Given = B>>(mut self) -> Draft<B, F::Then, Q, S, T> {
         let entrypoints = &mut self.worker.handlers.entrypoints;
         entrypoints.push((E::NAME.to_owned(), rpc::answer::<E>()));
         let names: Vec<String> = entrypoints.iter().map(|(name, _)| name.clone()).collect();
@@ -600,7 +635,7 @@ impl<B: 'static, F: slot::Answering, Q, S> Draft<B, F, Q, S> {
     }
 }
 
-impl<B: 'static, Q, S> Draft<B, slot::Taken, Q, S> {
+impl<B: 'static, Q, S, T> Draft<B, slot::Taken, Q, S, T> {
     /// Serve the Worker at its [`workers.dev` address](https://developers.cloudflare.com/workers/configuration/routing/workers-dev/#configure-workersdev).
     /// This requires an HTTP handler. Custom domains are configured separately.
     pub fn public(mut self) -> Self {
@@ -711,7 +746,7 @@ pub struct Domain {
     pub owner: String,
 }
 
-impl<B: 'static, F, Q> Draft<B, F, Q, slot::Taken> {
+impl<B: 'static, F, Q, T> Draft<B, F, Q, slot::Taken, T> {
     /// Run the scheduled handler on this cron schedule, [in UTC](https://developers.cloudflare.com/workers/configuration/cron-triggers/#background), such as
     /// `*/5 * * * *`. Call again for more than one schedule; the handler's
     /// [`Tick`] says which one fired.
@@ -754,10 +789,10 @@ where
     respond
 }
 
-impl<B, F, Q, S> spelter::Declare for Draft<B, F, Q, S>
+impl<B, F, Q, S, T> spelter::Declare for Draft<B, F, Q, S, T>
 where
     B: Bindings<Worker>,
-    (F, Q, S): Handled,
+    (F, Q, S, T): Handled,
 {
     type Resource = Worker<B>;
 
@@ -766,11 +801,11 @@ where
     }
 }
 
-impl<B, F, Q, S> From<Draft<B, F, Q, S>> for Worker<B>
+impl<B, F, Q, S, T> From<Draft<B, F, Q, S, T>> for Worker<B>
 where
-    (F, Q, S): Handled,
+    (F, Q, S, T): Handled,
 {
-    fn from(draft: Draft<B, F, Q, S>) -> Self {
+    fn from(draft: Draft<B, F, Q, S, T>) -> Self {
         draft.worker
     }
 }
@@ -798,6 +833,7 @@ impl<B> Worker<B> {
             ("fetch", self.handlers.fetch.is_some()),
             ("queue", !self.handlers.queues.is_empty()),
             ("scheduled", self.handlers.scheduled.is_some()),
+            ("tail", self.handlers.tail.is_some()),
         ]
         .into_iter()
         .filter(|(_, present)| *present)
@@ -829,6 +865,10 @@ pub struct WorkerAttrs {
     /// Served at its `workers.dev` address.
     #[serde(default)]
     pub public: bool,
+    /// The scripts that are handed its events. `None` without one, and in
+    /// local Wrangler.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailed_by: Option<Vec<String>>,
     /// In local development, the digest of the recorded AI calls it answers
     /// from, so editing them reloads it.
     pub fixtures: Option<String>,
@@ -879,6 +919,7 @@ pub struct WorkerProps {
 pub(crate) const TYPE: &str = "Cloudflare.Worker";
 pub(crate) const DELIVERY_FIELD: &str = "@trigger";
 const HANDLER_FIELD: &str = "@handler";
+const TAIL_FIELD: &str = "@tail";
 
 impl<B> Resource for Worker<B>
 where
@@ -925,6 +966,11 @@ where
                 return Err(spelter::Error::invalid(refusal));
             }
             if let Some(refusal) = self.placement.as_ref().and_then(Placement::refusal) {
+                return Err(spelter::Error::invalid(refusal));
+            }
+            if known.values().flatten().any(|s| s["type"] == "browser")
+                && let Some(refusal) = crate::browser::too_early(&self.compatibility_date)
+            {
                 return Err(spelter::Error::invalid(refusal));
             }
             if self.assets.is_none()
@@ -983,7 +1029,8 @@ where
             }
             deliveries = deliveries.join(consumption.grant(cx)?.nest(&consumption.key)?)?;
         }
-        if deliveries.is_empty() {
+        let tails = crate::tail::given(cx, self.declaration.id(), &self.tails)?;
+        if deliveries.is_empty() && tails.is_empty() {
             return Ok(handler);
         }
         let handler = if handler.is_single() {
@@ -991,7 +1038,8 @@ where
         } else {
             handler
         };
-        handler.join(deliveries.nest(DELIVERY_FIELD)?)
+        let handler = handler.join(deliveries.nest(DELIVERY_FIELD)?)?;
+        handler.join(tails.nest(TAIL_FIELD)?)
     }
 
     fn companions(&self, cx: &Scope, this: &Handle<Self>) {
@@ -1049,6 +1097,7 @@ impl<B> Clone for Worker<B> {
             crons: self.crons.clone(),
             domains: self.domains.clone(),
             consumes: self.consumes.clone(),
+            tails: self.tails.clone(),
             renamed: self.renamed.clone(),
             compatibility_date: self.compatibility_date.clone(),
             compatibility_flags: self.compatibility_flags.clone(),
@@ -1059,7 +1108,7 @@ impl<B> Clone for Worker<B> {
     }
 }
 
-impl<B, F, Q, S> Clone for Draft<B, F, Q, S> {
+impl<B, F, Q, S, T> Clone for Draft<B, F, Q, S, T> {
     fn clone(&self) -> Self {
         Draft {
             worker: self.worker.clone(),

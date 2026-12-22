@@ -608,6 +608,12 @@ impl<B: Bindings<Worker>> Provider<Worker<B>> for Cloudflare {
                 .know(|w| &w.fixtures, &None)
                 .unknown(|w| &w.digest)
                 .unknown(|w| &w.version);
+            forecast = match crate::tail::consumers(request.given()) {
+                Some(consumers) => {
+                    forecast.know(|w| &w.tailed_by, &crate::tail::recorded(consumers))
+                }
+                None => forecast.unknown(|w| &w.tailed_by),
+            };
             if let Some(prior) = request.prior
                 && let Some(refusal) = crate::mtls::replaced_in_use(request.given(), prior.given)
             {
@@ -650,6 +656,7 @@ impl<B: Bindings<Worker>> Provider<Worker<B>> for Cloudflare {
             .know(|w| &w.version, &None)
             .know(|w| &w.account_id, &None)
             .know(|w| &w.config, &Some(config.to_string_lossy().into_owned()))
+            .know(|w| &w.tailed_by, &None)
             .unknown(|w| &w.digest)
             .unknown(|w| &w.fixtures);
         if let Some(props) = request.props {
@@ -699,6 +706,7 @@ impl<B: Bindings<Worker>> Provider<Worker<B>> for Cloudflare {
             account_id: None,
             config: Some(config.to_string_lossy().into_owned()),
             public: request.props.public,
+            tailed_by: None,
             fixtures: on_disk.fixtures,
         };
         Ok(Some(Found::new(attrs, evidence)))
@@ -731,6 +739,7 @@ impl<B: Bindings<Worker>> Provider<Worker<B>> for Cloudflare {
             version: None,
             account_id: None,
             public: request.props.public,
+            tailed_by: None,
         })
     }
 

@@ -4,4 +4,4 @@ error[E0599]: no method named `public` found for struct `Draft<(), Free, (), Tak
 8 |     pub Tidy: Worker<()> = Worker::new("Tidy").handler(tick).cron("0 * * * *").public();
   |                                                                                ^^^^^^ method not found in `Draft<(), Free, (), Taken>`
   |
-  = note: the method was found for `Draft<B, Taken, Q, S>`
+  = note: the method was found for `Draft<B, Taken, Q, S, T>`
