@@ -10,12 +10,16 @@ use serde_json::Value;
 use spelter::{Error, Result};
 use tokio::sync::OnceCell;
 
-/// Cloudflare's REST API, or local Wrangler. Credentials stay on the provider,
-/// never in props or state.
+use super::sign_in::{SignedIn, Signer};
+
+const BASE: &str = "https://api.cloudflare.com/client/v4";
+
+/// Cloudflare's REST API, or local Wrangler. It signs in with the API token in
+/// `CLOUDFLARE_API_TOKEN`, else with the Wrangler login. Credentials stay on
+/// the provider, never in props or state.
 #[derive(Clone, Default)]
 pub struct Cloudflare {
     api: Arc<OnceCell<Api>>,
-    wrangler: bool,
     token_env: Option<String>,
     local: bool,
     account: Option<String>,
@@ -53,15 +57,6 @@ impl Cloudflare {
         }
     }
 
-    /// Use the current Wrangler login if `CLOUDFLARE_API_TOKEN` is unset.
-    /// Wrangler runs only on the first request to Cloudflare.
-    pub fn with_wrangler() -> Self {
-        Self {
-            wrangler: true,
-            ..Self::default()
-        }
-    }
-
     /// Read the token from this environment variable, for one named client. It
     /// never falls back to another token or a Wrangler login.
     pub fn with_token_env(name: impl Into<String>) -> Self {
@@ -96,49 +91,18 @@ impl Cloudflare {
         })
     }
 
-    async fn token(&self) -> Result<String> {
+    fn sign_in(&self) -> Result<SignedIn> {
         let variable = self.token_env.as_deref().unwrap_or("CLOUDFLARE_API_TOKEN");
-        if let Ok(token) = std::env::var(variable)
-            && !token.trim().is_empty()
-        {
-            return Ok(token);
-        }
-        if !self.wrangler {
-            return Err(Error::invalid(format!(
-                "the Cloudflare API token is not set. Set {variable} to a token for the account"
-            )));
-        }
-        #[derive(Deserialize)]
-        struct Login {
-            token: String,
-        }
-        let output = tokio::task::spawn_blocking(|| {
-            std::process::Command::new("wrangler")
-                .args(["auth", "token", "--json"])
-                .env("WRANGLER_SEND_METRICS", "false")
-                .env("WRANGLER_HIDE_BANNER", "true")
-                .output()
-        })
-        .await?
-        .map_err(crate::dev::wrangler_error)?;
-        if output.status.success()
-            && let Ok(Login { token }) = serde_json::from_slice(&output.stdout)
-            && !token.trim().is_empty()
-        {
-            return Ok(token);
-        }
-        Err(Error::invalid(
-            "run wrangler login or set CLOUDFLARE_API_TOKEN",
-        ))
+        let wrangler = self.token_env.is_none().then(super::sign_in::wrangler);
+        super::sign_in::sign_in(variable, std::env::var(variable).ok(), wrangler)
     }
 
     pub(super) async fn api(&self) -> Result<&Api> {
         self.api
             .get_or_try_init(|| async {
-                Api::new(
-                    "https://api.cloudflare.com/client/v4".to_owned(),
-                    self.token().await?,
-                )
+                let cloud = self.clone();
+                let signed = tokio::task::spawn_blocking(move || cloud.sign_in()).await??;
+                Api::signed(BASE.to_owned(), signed)
             })
             .await
     }
@@ -150,7 +114,6 @@ impl Cloudflare {
             api: Arc::new(OnceCell::new_with(Some(
                 Api::new(base, "test-credential".to_owned()).unwrap(),
             ))),
-            wrangler: false,
             token_env: None,
             local: false,
             account: None,
@@ -225,6 +188,7 @@ pub(crate) struct Api {
     http: Client,
     pub(super) base: String,
     token: String,
+    by: Signer,
     cache: PassCache,
     /// What this deploy wrote, by kind, address and instance, to the ID.
     wrote: Mutex<BTreeMap<String, String>>,
@@ -235,6 +199,14 @@ pub(crate) fn written_key(kind: &str, address: &str, instance: &str) -> String {
 }
 
 impl Api {
+    fn signed(base: String, signed: SignedIn) -> Result<Self> {
+        let by = signed.by;
+        Ok(Self {
+            by,
+            ..Self::new(base, signed.token)?
+        })
+    }
+
     pub(super) fn new(base: String, token: String) -> Result<Self> {
         let http = Client::builder()
             .user_agent(concat!("spelter-cloudflare/", env!("CARGO_PKG_VERSION")))
@@ -245,6 +217,7 @@ impl Api {
             http,
             base,
             token,
+            by: Signer::Token("CLOUDFLARE_API_TOKEN".to_owned()),
             cache: Mutex::default(),
             wrote: Mutex::default(),
         })
@@ -348,7 +321,7 @@ impl Api {
         if !status.is_success() && envelope["errors"][0]["code"] == code {
             return Ok(Err(serde_json::from_value(envelope["errors"].take())?));
         }
-        Ok(Ok(interpret(&path, status, envelope)?.0))
+        Ok(Ok(interpret(&path, status, envelope, &self.by)?.0))
     }
 
     pub(super) async fn found(&self, path: &str, missing: &[(u16, u64)]) -> Result<Option<Value>> {
@@ -359,7 +332,7 @@ impl Api {
         if status == StatusCode::NOT_FOUND || missing.contains(&(status.as_u16(), code)) {
             return Ok(None);
         }
-        Ok(Some(interpret(path, status, envelope)?.0))
+        Ok(Some(interpret(path, status, envelope, &self.by)?.0))
     }
 
     pub(super) async fn listing_unless(
@@ -374,7 +347,7 @@ impl Api {
         if gone.contains(&(status.as_u16(), code)) {
             return Ok(None);
         }
-        interpret(&path, status, envelope).map(Some)
+        interpret(&path, status, envelope, &self.by).map(Some)
     }
 
     async fn answer(&self, request: reqwest::Request) -> Result<(StatusCode, Value)> {
@@ -385,11 +358,16 @@ impl Api {
     async fn send_raw(&self, request: reqwest::Request) -> Result<(Value, Value)> {
         let path = request.url().path().to_owned();
         let (status, envelope) = self.answer(request).await?;
-        interpret(&path, status, envelope)
+        interpret(&path, status, envelope, &self.by)
     }
 }
 
-fn interpret(path: &str, status: StatusCode, mut envelope: Value) -> Result<(Value, Value)> {
+fn interpret(
+    path: &str,
+    status: StatusCode,
+    mut envelope: Value,
+    by: &Signer,
+) -> Result<(Value, Value)> {
     if status == StatusCode::NO_CONTENT || (status.is_success() && envelope.is_null()) {
         return Ok((Value::Null, Value::Null));
     }
@@ -405,8 +383,15 @@ fn interpret(path: &str, status: StatusCode, mut envelope: Value) -> Result<(Val
         return Ok((result, info));
     }
     let code = envelope["errors"][0]["code"].as_u64().unwrap_or_default();
-    let message = match code {
-        10042 => "R2 is not enabled for this Cloudflare account. Enable R2 in the Cloudflare dashboard, then run this again".to_owned(),
+    let refused = format!("Cloudflare refused {path} ({status}, code {code})");
+    let message = match (code, by) {
+        (10042, _) => "R2 is not enabled for this Cloudflare account. Enable R2 in the Cloudflare dashboard, then run this again".to_owned(),
+        (10000 | 7028, Signer::Wrangler) if status == StatusCode::FORBIDDEN => format!(
+            "{refused}: the Wrangler login does not cover this. Set CLOUDFLARE_API_TOKEN to an API token with the permission it needs"
+        ),
+        (10000 | 7028, Signer::Token(variable)) if status == StatusCode::FORBIDDEN => {
+            format!("{refused}: the API token in {variable} lacks the permission it needs")
+        }
         _ => format!("Cloudflare {path} returned {status} (code {code})"),
     };
     Err(match (status, code) {
@@ -462,4 +447,42 @@ fn a_write_to_anything_under_a_cached_list_evicts_the_list() {
     ] {
         assert!(matches!(cache_prefix(path), Some((_, false))), "{path}");
     }
+}
+
+#[tokio::test]
+async fn a_refusal_under_the_wrangler_login_says_an_api_token_is_needed() {
+    let server = wiremock::MockServer::start().await;
+    for (code, prefix) in [
+        (10000, "/accounts/a/ai-gateway"),
+        (7028, "/accounts/a/rules"),
+    ] {
+        wiremock::Mock::given(wiremock::matchers::path_regex(format!("^{prefix}")))
+            .respond_with(
+                wiremock::ResponseTemplate::new(403).set_body_json(
+                    serde_json::json!({"success": false, "errors": [{"code": code}]}),
+                ),
+            )
+            .mount(&server)
+            .await;
+    }
+    let refused = async |path: &str, by: Signer| {
+        let signed = SignedIn {
+            token: "t".to_owned(),
+            by,
+        };
+        let api = Api::signed(server.uri(), signed).unwrap();
+        api.get::<Value>(path).await.unwrap_err().to_string()
+    };
+    assert_eq!(
+        refused("/accounts/a/ai-gateway/gateways", Signer::Wrangler).await,
+        "Cloudflare refused /accounts/a/ai-gateway/gateways (403 Forbidden, code 10000): the Wrangler login does not cover this. Set CLOUDFLARE_API_TOKEN to an API token with the permission it needs"
+    );
+    assert_eq!(
+        refused(
+            "/accounts/a/rules/lists",
+            Signer::Token("SITE_TOKEN".into())
+        )
+        .await,
+        "Cloudflare refused /accounts/a/rules/lists (403 Forbidden, code 7028): the API token in SITE_TOKEN lacks the permission it needs"
+    );
 }

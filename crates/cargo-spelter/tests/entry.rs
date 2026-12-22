@@ -436,7 +436,7 @@ fn standalone_stack_only_collects_selected_resources_and_leaves_the_app_alone() 
             assert!(option_env!("KUBECONFIG").is_none());
             assert!(option_env!("MY_ARBITRARY_APPLICATION_SECRET").is_none());
             assert_eq!(std::env::var("MY_ARBITRARY_APPLICATION_SECRET").unwrap(), "synthetic");
-            let cloud = Cloudflare::with_wrangler();
+            let cloud = Cloudflare::default();
             let zone = cloud.zone("example.org");
             Stack::new("web").provide(cloud).program(move |cx| {
                 let app = cx.add(site::site(&zone));

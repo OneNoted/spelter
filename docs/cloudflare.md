@@ -584,9 +584,13 @@ successful check says nothing about a specific zone or Worker.
 `Cloudflare::with_token_env("SITE_TOKEN")` gives a named client that reads
 only that variable.
 
-For interactive use, `Cloudflare::with_wrangler()` can use a Wrangler login
-when `CLOUDFLARE_API_TOKEN` is unset. Pass each permission with `--scope`
-to `cargo spelter auth login cloudflare`. Spelter refuses an empty list
+Without `CLOUDFLARE_API_TOKEN`, Spelter signs in with the Wrangler login,
+which it asks [`wrangler auth token`](https://developers.cloudflare.com/workers/wrangler/commands/general/)
+for, in Wrangler 4.57.0 or later, and says so in one line. Wrangler renews
+the login itself, and Spelter keeps the token only in memory. A token in the
+environment always wins, and `Cloudflare::with_token_env` never uses the
+login. Pass each permission with `--scope` to
+`cargo spelter auth login cloudflare`. Spelter refuses an empty list
 because [Wrangler requests every scope by default](https://developers.cloudflare.com/workers/wrangler/commands/general/).
 
 ## Logs

@@ -352,7 +352,7 @@ impl Website {
 
     /// The same stack, for tests and programmatic deployments.
     pub fn app(self) -> App {
-        let cloud = Cloudflare::with_wrangler();
+        let cloud = Cloudflare::default();
         let state = self
             .database
             .map(|db| D1State::for_worker(cloud.clone(), self.site.domain.clone(), db));

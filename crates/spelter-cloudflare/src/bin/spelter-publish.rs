@@ -82,7 +82,11 @@ async fn run() -> Result<()> {
         Box::pin(identity(client.clone(), audience.clone()))
     })?;
     let result = release
-        .publish(Cloudflare::default(), state, &account)
+        .publish(
+            Cloudflare::with_token_env("CLOUDFLARE_API_TOKEN"),
+            state,
+            &account,
+        )
         .await?;
     println!("Lean approved the locked production plan");
     for (resource, action) in &result.changes {

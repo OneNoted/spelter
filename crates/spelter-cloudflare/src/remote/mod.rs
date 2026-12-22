@@ -7,6 +7,7 @@ mod domain;
 mod logs;
 pub(crate) mod plain;
 mod resources;
+mod sign_in;
 mod website;
 pub(crate) mod worker;
 mod workflows;
