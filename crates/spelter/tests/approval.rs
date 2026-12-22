@@ -1240,3 +1240,35 @@ async fn the_plan_and_policy_compare_the_same_opaque_json_as_the_proof() -> Resu
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn floats_read_back_from_state_and_a_saved_plan_as_they_were_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = spelter::LocalState::new(dir.path());
+    let app = |floats: &[f64]| {
+        let floats = floats.to_vec();
+        Stack::new("floats")
+            .state_key(spelter::Secret::new([7; 32]))
+            .state(state.clone())
+            .program(move |_| {
+                let floats = floats.clone();
+                async move { Ok(outputs! { floats: floats }) }
+            })
+    };
+    let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+    let floats: Vec<f64> = (0..200)
+        .map(|_| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        })
+        .collect();
+    app(&floats).deploy(&options()).await.unwrap();
+    let plan = app(&floats).plan(&options()).await.unwrap();
+    assert!(plan.is_noop(), "{plan}");
+    let thirds: Vec<f64> = floats.iter().map(|float| float / 3.0).collect();
+    let (_, saved) = app(&thirds).save_plan(&options()).await.unwrap();
+    let file = spelter::serde_json::to_string(&saved).unwrap();
+    let read = SavedPlan::read(spelter::serde_json::from_str(&file).unwrap()).unwrap();
+    apply(&app(&thirds), &read).await.unwrap();
+    assert!(app(&thirds).plan(&options()).await.unwrap().is_noop());
+}

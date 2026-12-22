@@ -66,14 +66,11 @@ pub use ::worker::durable::{State, Storage};
 pub use ::worker::{SqlStorage, WebSocket, WebSocketIncomingMessage as Message};
 pub use spelter_cloudflare_macros::object;
 
-use ::worker::wasm_bindgen_futures::JsFuture;
-use wasm_bindgen::prelude::wasm_bindgen;
-use wasm_bindgen::{JsCast, JsValue};
+use wasm_bindgen::JsCast;
 
 use crate::binding::{Allow, binding_name, binding_name_of};
+use crate::calls::{Rpc, Wire, reply};
 use crate::worker::{Env, Request, Response, Target, Worker};
-
-pub(crate) mod finite;
 
 /// A Durable Object class in Rust: what one object keeps and how it answers.
 /// Cloudflare makes an object on first use and runs one call of it at a time.
@@ -177,8 +174,18 @@ enum Lookup {
     #[cfg(all(feature = "testing", not(spelter_function)))]
     Testing {
         made: std::cell::Cell<u64>,
-        object: Box<dyn Fn(String) -> (Target, Calls)>,
+        object: Box<dyn Fn(String) -> (Target, Wire)>,
     },
+}
+
+fn subject<C: Object>() -> String {
+    format!("the Durable Object class {}", C::CLASS)
+}
+
+fn calls<C: Object>(binding: &str) {
+    if !C::CALLS.is_empty() {
+        crate::calls::record(binding, subject::<C>);
+    }
 }
 
 fn reach(name: &str, class: &str) -> Grant<Worker, String> {
@@ -198,46 +205,6 @@ async fn namespace<C, H>(name: String, env: &Env) -> spelter::Result<Objects<C, 
         namespace: Lookup::Live(namespace, build.map(|build| build.to_string())),
         class: PhantomData,
     })
-}
-
-#[cfg(not(spelter_function))]
-thread_local! {
-    static CALLING: std::cell::RefCell<Option<Vec<(String, &'static str)>>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-fn calls<C: Object>(_binding: &str) {
-    #[cfg(not(spelter_function))]
-    if !C::CALLS.is_empty() {
-        CALLING.with_borrow_mut(|calling| {
-            if let Some(calling) = calling {
-                calling.push((_binding.to_owned(), C::CLASS));
-            }
-        });
-    }
-}
-
-#[cfg(not(spelter_function))]
-pub(crate) fn calling<T>(given: impl FnOnce() -> T) -> (T, Vec<(String, &'static str)>) {
-    CALLING.with_borrow_mut(|calling| *calling = Some(Vec::new()));
-    let given = given();
-    (
-        given,
-        CALLING.with_borrow_mut(Option::take).unwrap_or_default(),
-    )
-}
-
-// Durable Object stubs support RPC from this compatibility date, on the Worker that holds them.
-// https://developers.cloudflare.com/workers/configuration/compatibility-flags/
-#[cfg(not(spelter_function))]
-const RPC: &str = "2024-04-03";
-
-#[cfg(not(spelter_function))]
-pub(crate) fn too_early(calling: &[(String, &'static str)], date: &str) -> Option<String> {
-    let (binding, class) = calling.first().filter(|_| date < RPC)?;
-    Some(format!(
-        "the binding {binding} makes calls to the Durable Object class {class}, which need a compatibility date of {RPC} or later, and the Worker has {date}: write .compatibility_date(\"{RPC}\") or a later date"
-    ))
 }
 
 impl<C: Object> Bindings<Worker> for Objects<C> {
@@ -302,7 +269,7 @@ impl<C, H> Objects<C, H> {
             let target = Target::Answering(Arc::new(move |request| {
                 Box::pin(answer(id.clone(), request))
             }));
-            let calls = Calls::Answering(Arc::new(|_, _| {
+            let calls = Wire::Answering(Arc::new(|_, _| {
                 Box::pin(async {
                     Err(spelter::Error::invalid(
                         "objects from Objects::answering answer only requests: make them with Objects::serving to answer calls",
@@ -314,7 +281,7 @@ impl<C, H> Objects<C, H> {
     }
 
     #[cfg(all(feature = "testing", not(spelter_function)))]
-    fn testing(object: impl Fn(String) -> (Target, Calls) + 'static) -> Self {
+    fn testing(object: impl Fn(String) -> (Target, Wire) + 'static) -> Self {
         Objects {
             namespace: Lookup::Testing {
                 made: std::cell::Cell::new(0),
@@ -355,7 +322,7 @@ impl<C, H> Objects<C, H> {
                 Ok(Stub {
                     id: id.to_string(),
                     target: Target::Live(::worker::Fetcher::from(fetcher)),
-                    calls: Calls::Live(calls, build.clone()),
+                    calls: Wire::Live(calls, build.clone()),
                     class: PhantomData,
                 })
             }
@@ -404,7 +371,7 @@ impl<C: Object, H> Objects<C, H> {
                 let object = fetching.clone();
                 Box::pin(async move { object.fetch(request).await })
             }));
-            let calls = Calls::Answering(Arc::new(move |name, arguments| {
+            let calls = Wire::Answering(Arc::new(move |name, arguments| {
                 let object = calling.clone();
                 Box::pin(async move { Ok(object.call(name.to_owned(), arguments, None).await) })
             }));
@@ -418,187 +385,13 @@ impl<C: Object, H> Objects<C, H> {
 pub struct Stub<C> {
     id: String,
     target: Target,
-    calls: Calls,
+    calls: Wire,
     class: PhantomData<fn() -> C>,
-}
-
-// The class from `durable()` in entry.mjs answers calls with one public method, which Workers RPC exposes.
-// https://developers.cloudflare.com/durable-objects/best-practices/create-durable-object-stubs-and-send-requests/
-#[wasm_bindgen]
-extern "C" {
-    #[wasm_bindgen(extends = ::worker::js_sys::Object)]
-    #[derive(Clone)]
-    type Rpc;
-
-    #[wasm_bindgen(method, catch, js_name = spelterCall)]
-    fn spelter_call(
-        this: &Rpc,
-        name: &str,
-        arguments: &str,
-        build: Option<String>,
-    ) -> std::result::Result<::worker::js_sys::Promise, JsValue>;
-}
-
-enum Calls {
-    Live(Rpc, Option<String>),
-    #[cfg(all(feature = "testing", not(spelter_function)))]
-    Answering(
-        Arc<dyn Fn(&'static str, String) -> LocalBoxFuture<'static, spelter::Result<String>>>,
-    ),
-}
-
-impl Calls {
-    fn build(&self) -> Option<&str> {
-        match self {
-            Calls::Live(_, build) => build.as_deref(),
-            #[cfg(all(feature = "testing", not(spelter_function)))]
-            Calls::Answering(_) => None,
-        }
-    }
-
-    async fn call(
-        &self,
-        class: &str,
-        name: &'static str,
-        arguments: String,
-    ) -> spelter::Result<String> {
-        match self {
-            Calls::Live(rpc, build) => {
-                let thrown = |error: JsValue| {
-                    let error = crate::refusal::worker(::worker::Error::from(error));
-                    match error.to_string().contains("spelterCall") {
-                        true => spelter::Error::not_ready(format!(
-                            "the class {class} answers no calls: {SKEW}"
-                        )),
-                        false => error,
-                    }
-                };
-                let promise = rpc.spelter_call(name, &arguments, build.clone());
-                let promise = promise.map_err(thrown)?;
-                let reply = JsFuture::from(promise).await.map_err(thrown)?;
-                reply.as_string().ok_or_else(|| {
-                    spelter::Error::not_ready(format!(
-                        "the class {class} answered the call {name} with no text: {SKEW}"
-                    ))
-                })
-            }
-            #[cfg(all(feature = "testing", not(spelter_function)))]
-            Calls::Answering(answer) => answer(name, arguments).await,
-        }
-    }
-}
-
-const SKEW: &str = "an object can run the code of another deploy for a short while after a deploy";
-
-fn mismatch(same: bool, what: String) -> spelter::Error {
-    match same {
-        true => spelter::Error::msg(format!(
-            "{what}, though the caller runs the same build, so this is a defect and not a rollout"
-        )),
-        false => spelter::Error::not_ready(format!(
-            "{what}: the class runs the code of another deploy, as an object can for a short while after a deploy"
-        )),
-    }
-}
-
-fn kind_name(kind: spelter::ErrorKind) -> &'static str {
-    match kind {
-        spelter::ErrorKind::NotFound => "not_found",
-        spelter::ErrorKind::Conflict => "conflict",
-        spelter::ErrorKind::NotReady => "not_ready",
-        spelter::ErrorKind::Invalid => "invalid",
-        _ => "other",
-    }
-}
-
-#[cfg_attr(not(all(target_arch = "wasm32", spelter_function)), allow(dead_code))]
-pub(crate) fn reply(
-    class: &str,
-    name: &str,
-    (ours, theirs): (Option<&str>, Option<&str>),
-    outcome: __private::Outcome,
-) -> String {
-    use __private::Outcome;
-    let same = ours == theirs;
-    let refused = |error: spelter::Error| {
-        let error =
-            serde_json::json!({"kind": kind_name(error.kind()), "message": error.to_string()});
-        serde_json::json!({ "error": error }).to_string()
-    };
-    let reply = match outcome {
-        Outcome::Answered(answer) => format!("{{\"ok\":{answer}}}"),
-        Outcome::Failed(error) => refused(error),
-        Outcome::NotFinite => refused(spelter::Error::invalid(format!(
-            "the call {name} of the Durable Object class {class} cannot send its answer: it holds a number that is not finite, which JSON cannot carry"
-        ))),
-        Outcome::Unknown => refused(mismatch(
-            same,
-            format!("the class {class} answers no call {name}"),
-        )),
-        Outcome::Unread(error) => refused(mismatch(
-            same,
-            format!("the class {class} cannot read the arguments of the call {name} ({error})"),
-        )),
-    };
-    format!(
-        "{{\"build\":{},\"reply\":{reply}}}",
-        serde_json::json!(ours)
-    )
-}
-
-fn read<T: serde::de::DeserializeOwned>(
-    class: &str,
-    name: &str,
-    ours: Option<&str>,
-    reply: &str,
-) -> spelter::Result<T> {
-    #[derive(serde::Deserialize)]
-    #[serde(rename_all = "lowercase")]
-    enum Reply<T> {
-        Ok(T),
-        Error { kind: String, message: String },
-    }
-    #[derive(serde::Deserialize)]
-    struct Envelope<T> {
-        reply: Reply<T>,
-    }
-    #[derive(serde::Deserialize)]
-    struct Build {
-        build: Option<String>,
-    }
-    match serde_json::from_str(reply) {
-        Ok(Envelope {
-            reply: Reply::Ok(answer),
-        }) => Ok(answer),
-        Ok(Envelope {
-            reply: Reply::Error { kind, message },
-        }) => {
-            let kind = [
-                spelter::ErrorKind::NotFound,
-                spelter::ErrorKind::Conflict,
-                spelter::ErrorKind::NotReady,
-                spelter::ErrorKind::Invalid,
-            ]
-            .into_iter()
-            .find(|known| kind_name(*known) == kind)
-            .unwrap_or_default();
-            Err(spelter::Error::new(kind, message))
-        }
-        Err(error) => {
-            let theirs = serde_json::from_str::<Build>(reply).ok();
-            let same = theirs.is_some_and(|theirs| theirs.build.as_deref() == ours);
-            Err(mismatch(
-                same,
-                format!(
-                    "the answer of the class {class} to the call {name} cannot be read ({error})"
-                ),
-            ))
-        }
-    }
 }
 
 #[doc(hidden)]
 pub mod __private {
+    pub use crate::calls::{Outcome, answer, arguments};
     pub use crate::worker::{Request, Response};
     pub use spelter::Result;
     pub use std::future::Future;
@@ -608,51 +401,19 @@ pub mod __private {
 
     use super::{Object, Stub};
 
-    pub enum Outcome {
-        Answered(String),
-        Failed(spelter::Error),
-        NotFinite,
-        Unknown,
-        Unread(String),
-    }
-
     pub fn no_fetch(class: &str) -> spelter::Error {
         spelter::Error::msg(format!(
             "the class {class} answers only calls, not requests"
         ))
     }
 
-    pub fn arguments<T: DeserializeOwned>(arguments: &str) -> std::result::Result<T, Outcome> {
-        serde_json::from_str(arguments).map_err(|error| Outcome::Unread(error.to_string()))
-    }
-
-    pub fn answer<T: Serialize>(answer: Result<T>) -> Outcome {
-        match answer {
-            Ok(answer) if !super::finite::finite(&answer) => Outcome::NotFinite,
-            Ok(answer) => match serde_json::to_string(&answer) {
-                Ok(answer) => Outcome::Answered(answer),
-                Err(error) => Outcome::Failed(error.into()),
-            },
-            Err(error) => Outcome::Failed(error),
-        }
-    }
-
     pub fn call<'a, C: Object, A: Serialize, T: DeserializeOwned>(
         stub: &'a Stub<C>,
         name: &'static str,
+        shape: &'static str,
         arguments: A,
     ) -> impl Future<Output = Result<T>> + use<'a, C, A, T> {
-        let arguments = match super::finite::finite(&arguments) {
-            true => serde_json::to_string(&arguments).map_err(spelter::Error::from),
-            false => Err(spelter::Error::invalid(format!(
-                "the call {name} of the Durable Object class {} cannot send its arguments: they hold a number that is not finite, which JSON cannot carry",
-                C::CLASS
-            ))),
-        };
-        async move {
-            let reply = stub.calls.call(C::CLASS, name, arguments?).await?;
-            super::read(C::CLASS, name, stub.calls.build(), &reply)
-        }
+        crate::calls::send(&stub.calls, super::subject::<C>(), (name, shape), arguments)
     }
 }
 
@@ -747,7 +508,7 @@ impl<C: Object> Running for Live<C> {
         Box::pin(async move {
             let outcome = self.object.__call(&self.given, &name, &arguments).await;
             let builds = (self.build.as_deref(), build.as_deref());
-            reply(C::CLASS, &name, builds, outcome)
+            reply(&subject::<C>(), &name, builds, outcome)
         })
     }
 }
@@ -792,7 +553,7 @@ mod deploy {
     pub(crate) const MAIN: &str = "spelter.mjs";
 
     pub(crate) fn exports_classes(props: &WorkerProps) -> bool {
-        !props.classes.is_empty() || !props.workflows.is_empty()
+        !props.classes.is_empty() || !props.workflows.is_empty() || !props.entrypoints.is_empty()
     }
 
     pub(crate) fn main_module(module: &str, props: &WorkerProps) -> String {
@@ -817,6 +578,14 @@ mod deploy {
         for workflow in &props.workflows {
             source.push_str(&format!(
                 "export const {workflow} = workflow({workflow:?}, WorkflowEntrypoint, NonRetryableError);\n"
+            ));
+        }
+        if !props.entrypoints.is_empty() {
+            source.push_str(&format!("import {{ entrypoint }} from {module};\n"));
+        }
+        for entrypoint in &props.entrypoints {
+            source.push_str(&format!(
+                "export const {entrypoint} = entrypoint({entrypoint:?});\n"
             ));
         }
         source
@@ -1236,108 +1005,18 @@ mod tests {
         assert_eq!(refused.kind(), spelter::ErrorKind::Invalid);
     }
 
-    #[test]
-    fn a_call_one_side_cannot_follow_is_a_rollout_only_between_two_builds() {
-        let ours = Some("one");
-        let unknown = |builds| {
-            let reply = reply("Room", "shout", builds, __private::Outcome::Unknown);
-            read::<()>("Room", "shout", ours, &reply).unwrap_err()
-        };
-        let defect = unknown((ours, ours));
-        assert_eq!(defect.kind(), spelter::ErrorKind::Other);
-        assert_eq!(
-            defect.to_string(),
-            "the class Room answers no call shout, though the caller runs the same build, so this is a defect and not a rollout"
-        );
-        let rollout = unknown((Some("two"), ours));
-        assert_eq!(rollout.kind(), spelter::ErrorKind::NotReady);
-        assert_eq!(
-            rollout.to_string(),
-            "the class Room answers no call shout: the class runs the code of another deploy, as an object can for a short while after a deploy"
-        );
-        let text = __private::answer(Ok("three"));
-        let defect = reply("Room", "say", (ours, ours), text);
-        let defect = read::<u64>("Room", "say", ours, &defect).unwrap_err();
-        assert_eq!(defect.kind(), spelter::ErrorKind::Other);
-        assert!(
-            defect
-                .to_string()
-                .starts_with("the answer of the class Room to the call say cannot be read (")
-        );
-        let text = __private::answer(Ok("three"));
-        let rollout = reply("Room", "say", (Some("two"), ours), text);
-        let rollout = read::<u64>("Room", "say", ours, &rollout).unwrap_err();
-        assert_eq!(rollout.kind(), spelter::ErrorKind::NotReady);
-    }
-
     #[tokio::test]
     async fn a_call_the_same_build_does_not_know_is_a_defect() {
         let one = counters().named("one").unwrap();
-        let shout: spelter::Result<()> = __private::call(&one, "shout", ()).await;
+        let shout: spelter::Result<()> = __private::call(&one, "shout", "shout() -> ()", ()).await;
         assert_eq!(shout.unwrap_err().kind(), spelter::ErrorKind::Other);
-        let unread: spelter::Result<u64> = __private::call(&one, "add", ("two",)).await;
+        let add = "add(n: u64) -> u64";
+        let unread: spelter::Result<u64> = __private::call(&one, "add", add, ("two",)).await;
         let unread = unread.unwrap_err();
         assert_eq!(unread.kind(), spelter::ErrorKind::Other);
-        assert!(
-            unread
-                .to_string()
-                .starts_with("the class Counter cannot read the arguments of the call add (")
-        );
-    }
-
-    #[test]
-    fn a_reply_reads_back_as_the_answer_or_the_error_with_its_kind() {
-        let answered = reply(
-            "Room",
-            "said",
-            (None, None),
-            __private::answer(Ok(["a", "b"])),
-        );
-        let lines: Vec<String> = read("Room", "said", None, &answered).unwrap();
-        assert_eq!(lines, ["a", "b"]);
-        let closed = spelter::Error::conflict("the room is closed");
-        let refused = reply(
-            "Room",
-            "said",
-            (None, None),
-            __private::Outcome::Failed(closed),
-        );
-        let refused = read::<Vec<String>>("Room", "said", None, &refused).unwrap_err();
-        assert_eq!(refused.kind(), spelter::ErrorKind::Conflict);
-        assert_eq!(refused.to_string(), "the room is closed");
-        let unknown = reply(
-            "Room",
-            "shout",
-            (Some("two"), None),
-            __private::Outcome::Unknown,
-        );
-        let unknown = read::<()>("Room", "shout", None, &unknown).unwrap_err();
-        assert_eq!(unknown.kind(), spelter::ErrorKind::NotReady);
-    }
-
-    #[test]
-    fn an_answer_is_read_as_its_type_and_an_error_keeps_its_kind() {
-        let heard: u64 = read(
-            "Room",
-            "say",
-            None,
-            r#"{"build": null, "reply": {"ok": 3}}"#,
-        )
-        .unwrap();
-        assert_eq!(heard, 3);
-        let refused = r#"{"build": null, "reply": {"error": {"kind": "conflict", "message": "the room is closed"}}}"#;
-        let refused = read::<u64>("Room", "say", None, refused).unwrap_err();
-        assert_eq!(refused.kind(), spelter::ErrorKind::Conflict);
-        assert_eq!(refused.to_string(), "the room is closed");
-        let older = r#"{"build": "one", "reply": {"ok": "three"}}"#;
-        let older = read::<u64>("Room", "say", Some("two"), older).unwrap_err();
-        assert_eq!(older.kind(), spelter::ErrorKind::NotReady);
-        let before = read::<u64>("Room", "say", Some("two"), r#"{"ok": 3}"#).unwrap_err();
-        assert_eq!(before.kind(), spelter::ErrorKind::NotReady);
-        let unread = __private::arguments::<(String,)>("[3]").err().unwrap();
-        let unread = reply("Room", "say", (Some("one"), None), unread);
-        let unread = read::<()>("Room", "say", None, &unread).unwrap_err();
-        assert_eq!(unread.kind(), spelter::ErrorKind::NotReady);
+        assert!(unread.to_string().starts_with(
+            "the Durable Object class Counter cannot read the arguments of the call add ("
+        ));
     }
 
     #[test]

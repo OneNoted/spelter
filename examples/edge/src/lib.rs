@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use spelter::prelude::*;
 use spelter_cloudflare::durable::{self, Objects, State};
-use spelter_cloudflare::worker::{Method, Request, Response, Service, Worker};
+use spelter_cloudflare::worker::{self, Calls, Method, Request, Response, Service, Worker};
 use spelter_cloudflare::workflows::{self, Event, On, Status, Step, Workflows};
 use spelter_cloudflare::{cron, d1, kv, log, queues, r2};
 
@@ -33,6 +33,7 @@ spelter::declare! {
         .cron("0 3 * * *")
         .hosts::<Visits>()
         .runs::<Publish>()
+        .answers::<Notebook>()
         .destroy();
 }
 
@@ -149,9 +150,27 @@ impl workflows::Workflow for Publish {
     }
 }
 
+/// The notes, for the other Workers of the stack: a binding to this
+/// entrypoint reads them and reaches nothing else of the API.
+pub struct Notebook;
+
+#[worker::entrypoint]
+impl worker::Entrypoint for Notebook {
+    const NAME: &'static str = "Notebook";
+    type Given = ApiDeps;
+
+    /// The note saved under `key`.
+    #[call]
+    pub async fn read(deps: &ApiDeps, key: String) -> Result<String> {
+        let note = deps.notes.get(&key).await?;
+        note.ok_or_else(|| spelter::Error::not_found(format!("there is no note {key}")))
+    }
+}
+
 #[derive(Bindings)]
 pub struct GatewayDeps {
     api: Service<Api>,
+    notebook: Calls<Notebook, On<Api>>,
     publishing: Workflows<Publish, On<Api>>,
 }
 
@@ -304,6 +323,15 @@ async fn gateway(deps: &GatewayDeps, request: Request) -> Result<Response> {
             status => Response::ok(status.to_string()),
         });
     }
+    if let Some(key) = path.strip_prefix("/read/") {
+        return match deps.notebook.read(key.to_owned()).await {
+            Ok(note) => Ok(Response::ok(note)),
+            Err(missing) if missing.kind() == spelter::ErrorKind::NotFound => {
+                Ok(Response::error(missing.to_string(), 404))
+            }
+            Err(error) => Err(error),
+        };
+    }
     if request.path() == "/" && request.method() == Method::GET {
         return deps.api.fetch(Request::get("/history")).await;
     }
@@ -406,12 +434,14 @@ mod tests {
 
     #[tokio::test]
     async fn the_gateway_forwards_to_the_api() {
+        let notebook = Calls::answering(api());
         let api = std::rc::Rc::new(api());
         let gateway_deps = GatewayDeps {
             api: Service::answering(move |request| {
                 let api = api.clone();
                 async move { fetch(&api, request).await }
             }),
+            notebook,
             publishing: Workflows::running_with(api_with),
         };
         let missing = gateway(&gateway_deps, Request::get("/nothing")).await;
@@ -428,6 +458,7 @@ mod tests {
     async fn a_proposal_is_saved_once_approved_and_one_too_long_is_refused() {
         let gateway_deps = GatewayDeps {
             api: Service::answering(|_| async { Ok(Response::error("unused", 500)) }),
+            notebook: Calls::answering(api()),
             publishing: Workflows::running_with(api_with),
         };
         let proposal = |id: &str| gateway(&gateway_deps, Request::get(&format!("/proposal/{id}")));
@@ -471,6 +502,27 @@ mod tests {
         assert_eq!(
             proposed.status().await.unwrap(),
             Status::Complete("tea published, approved by ana".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn the_gateway_reads_a_note_through_the_notebook_and_a_missing_one_is_404() {
+        let deps = api();
+        deps.notes.put("shopping", "milk".to_owned()).await.unwrap();
+        let gateway_deps = GatewayDeps {
+            api: Service::answering(|_| async { Ok(Response::error("unused", 500)) }),
+            notebook: Calls::answering(deps),
+            publishing: Workflows::running_with(api_with),
+        };
+        let read = gateway(&gateway_deps, Request::get("/read/shopping")).await;
+        assert_eq!(read.unwrap().text_body().await.unwrap(), "milk");
+        let missing = gateway(&gateway_deps, Request::get("/read/nobody"))
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), 404);
+        assert_eq!(
+            missing.text_body().await.unwrap(),
+            "there is no note nobody"
         );
     }
 }

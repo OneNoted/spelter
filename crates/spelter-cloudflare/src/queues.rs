@@ -653,6 +653,14 @@ struct Item {
 }
 
 impl Delivered {
+    #[cfg(test)]
+    pub(crate) fn empty(queue: &str) -> Self {
+        Delivered {
+            queue: queue.to_owned(),
+            items: std::rc::Rc::new(Vec::new()),
+        }
+    }
+
     #[cfg_attr(not(all(target_arch = "wasm32", spelter_function)), allow(dead_code))]
     pub(crate) fn new(batch: ::worker::MessageBatch<serde_json::Value>) -> Self {
         use ::worker::MessageExt;

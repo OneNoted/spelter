@@ -1,0 +1,38 @@
+error[E0599]: no method named `close` found for reference `&Calls<Accounts, On<Api>>` in the current scope
+  --> tests/ui/entrypoint_call_it_does_not_have.rs:22:14
+   |
+22 |     accounts.close("ada".to_owned()).await?;
+   |              ^^^^^
+   |
+help: there is a method `clone` with a similar name, but with different arguments
+  --> $RUST/core/src/clone.rs
+
+error[E0308]: mismatched types
+  --> tests/ui/entrypoint_call_it_does_not_have.rs:23:44
+   |
+23 |     let balance: String = accounts.balance(5).await?;
+   |                                    ------- ^ expected `String`, found integer
+   |                                    |
+   |                                    arguments to this method are incorrect
+   |
+note: method defined here
+  --> tests/ui/entrypoint_call_it_does_not_have.rs:16:18
+   |
+16 |     pub async fn balance(_: &(), account: String) -> Result<u64> {
+   |                  ^^^^^^^         -------
+help: try using a conversion method
+   |
+23 |     let balance: String = accounts.balance(5.to_string()).await?;
+   |                                             ++++++++++++
+
+error[E0308]: `?` operator has incompatible types
+  --> tests/ui/entrypoint_call_it_does_not_have.rs:23:27
+   |
+23 |     let balance: String = accounts.balance(5).await?;
+   |                           ^^^^^^^^^^^^^^^^^^^^^^^^^^ expected `String`, found `u64`
+   |
+   = note: `?` operator cannot convert from `u64` to `std::string::String`
+help: try using a conversion method
+   |
+23 |     let balance: String = accounts.balance(5).await?.to_string();
+   |                                                     ++++++++++++

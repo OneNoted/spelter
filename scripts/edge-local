@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the edge example's two Workers locally, or run a smoke test of its service binding, KV, queue, R2, D1, schedule, Durable Object, workflow, variable and secret."""
+"""Run the edge example's two Workers locally, or run a smoke test of its service binding, entrypoint call, KV, queue, R2, D1, schedule, Durable Object, workflow, variable and secret."""
 import argparse
 import json
 import os
@@ -81,6 +81,14 @@ def smoke(api):
         raise SystemExit("Two names reached the same Durable Object.")
     if request("/seen/shopping") != b"2" or request("/seen/nobody") != b"0":
         raise SystemExit("A call to the Durable Object did not answer its count.")
+    if request("/read/shopping") != b"milk":
+        raise SystemExit("A call to the API's Notebook entrypoint did not answer the note.")
+    try:
+        request("/read/nobody")
+        raise SystemExit("A call for a missing note did not fail.")
+    except urllib.error.HTTPError as error:
+        if error.code != 404 or error.read() != b"there is no note nobody":
+            raise SystemExit("A missing note did not keep its kind, not found, across the call.")
     deadline = time.monotonic() + 20
     while request("/rang/shopping") == b"0":
         if time.monotonic() > deadline:
@@ -151,9 +159,14 @@ def check_bindings(gateway, api):
         raise SystemExit("Only the API should host and reach the Visits class and run the Publish workflow.")
     if (public["vars"].get("SPELTER_FUNCTION"), backend["vars"].get("SPELTER_FUNCTION")) != ("Gateway", "Api"):
         raise SystemExit("Each Worker should be told which declared Worker it is.")
+    notebook = {"binding": "API_NOTEBOOK", "service": backend["name"], "entrypoint": "Notebook"}
     if (public["kv_namespaces"] or any(public["queues"].values())
-            or public["services"] != [{"binding": "API", "service": backend["name"]}]):
-        raise SystemExit("The gateway should only have the API service binding and the Publish workflow.")
+            or public["services"] != [{"binding": "API", "service": backend["name"]}, notebook]):
+        raise SystemExit("The gateway should only have the API service binding, the Notebook entrypoint and the Publish workflow.")
+    if 'export const Notebook = entrypoint("Notebook");' not in Path(backend["main"]).read_text():
+        raise SystemExit("The API should export its Notebook entrypoint.")
+    if public["vars"].get("SPELTER_BUILD") != backend["vars"].get("SPELTER_BUILD") or not public["vars"].get("SPELTER_BUILD"):
+        raise SystemExit("The gateway and the API should carry the same build for their calls.")
     if (backend.get("workflows") != [dict(flow, binding="PUBLISH")]
             or public.get("workflows") != [dict(flow, binding="API_PUBLISH", script_name=backend["name"])]):
         raise SystemExit("The API should run the Publish workflow, and the gateway should reach it there.")
@@ -204,7 +217,7 @@ def run(args, temp):
         sock.settimeout(1)
         if sock.connect_ex(("127.0.0.1", port)) == 0:
             raise SystemExit("Wrangler is still listening after the test command exited.")
-    print("Verified the gateway, service binding, KV, queue receipt, R2 archive, D1 history, schedule, Durable Object, alarm, workflow, variable, secret and listener cleanup.")
+    print("Verified the gateway, service binding, entrypoint call, KV, queue receipt, R2 archive, D1 history, schedule, Durable Object, alarm, workflow, variable, secret and listener cleanup.")
     previous, env["EDGE_WRITE_TOKEN"] = env["EDGE_WRITE_TOKEN"], env["EDGE_WRITE_TOKEN"] + "-rotated"
     if cli("dev", "--", sys.executable, __file__, "--rotated", previous, capture=True) != "rotated":
         raise SystemExit("The session after a new token did not check it.")

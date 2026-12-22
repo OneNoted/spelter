@@ -47,6 +47,11 @@ impl durable::Object for Bell {
     pub async fn ring(&self, _: &()) -> Result<()> {
         Ok(())
     }
+
+    #[call]
+    pub async fn named(&self, _: &(), given: String, _: u64, argument0: u64) -> Result<u64> {
+        Ok(given.len() as u64 + argument0)
+    }
 }
 
 pub async fn caller(rooms: &Objects<Room>, request: Request) -> Result<Response> {
