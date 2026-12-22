@@ -29,6 +29,9 @@ pub(crate) trait Plain: Resource<Props: Serialize> {
     const ONE_PER_ACCOUNT: bool = false;
     const SETS: &'static [&'static str] = &[];
     const PARENT_GONE: Option<(u16, u64)> = None;
+    const GONE_WHEN: Option<&'static str> = None;
+    const SECRET_FROM: Option<(&'static str, &'static str)> = None;
+    const DOCUMENT: Option<(&'static str, &'static str)> = None;
 
     fn absent() -> Map<String, Value> {
         Map::new()
@@ -37,6 +40,8 @@ pub(crate) trait Plain: Resource<Props: Serialize> {
     fn secret_body(_: &Self::Secrets) -> Map<String, Value> {
         Map::new()
     }
+
+    fn shaped(_: &mut Map<String, Value>) {}
 
     fn local(_: &mut Value) {}
 
@@ -82,13 +87,45 @@ impl Place {
     }
 }
 
+fn spot<R: Plain>(at: &Place, id: &str) -> String {
+    match R::DOCUMENT {
+        Some(_) => at.path.clone(),
+        None => at.one(id),
+    }
+}
+
+fn uuid(value: &str) -> bool {
+    value.len() == 36
+        && value.char_indices().all(|(at, c)| match at {
+            8 | 13 | 18 | 23 => c == '-',
+            _ => c.is_ascii_hexdigit(),
+        })
+}
+
+fn flattened<R: Plain>(mut record: Value) -> Option<Value> {
+    let Some((field, cleared)) = R::DOCUMENT else {
+        return Some(record);
+    };
+    let document = record.get_mut(field).map(Value::take).unwrap_or_default();
+    let cleared: Value = serde_json::from_str(cleared).unwrap_or_default();
+    if document.is_null() || alike_value(&document, &cleared) {
+        return None;
+    }
+    let fields = record.as_object_mut()?;
+    fields.remove(field);
+    fields.extend(document.as_object().cloned().unwrap_or_default());
+    fields.insert("name".into(), json!(field));
+    Some(record)
+}
+
 fn place<R: Plain>(account: &str, fields: &Value) -> Result<Place> {
     for hole in holes::<R>() {
         if let Some(value) = fields[hole].as_str()
             && super::validate_id(value).is_err()
+            && !uuid(value)
         {
             return Err(Error::invalid(format!(
-                "{} {hole} {value:?} is not a Cloudflare ID: expected 32 hexadecimal digits",
+                "{} {hole} {value:?} is not a Cloudflare ID: expected 32 hexadecimal digits or a UUID",
                 R::TYPE
             )));
         }
@@ -106,6 +143,9 @@ fn named<R: Plain>(props: &R::Props) -> Option<String> {
 }
 
 pub(crate) fn name<R: Plain>(identity: Identity<'_>, props: &R::Props) -> String {
+    if let Some((field, _)) = R::DOCUMENT {
+        return field.to_owned();
+    }
     named::<R>(props).unwrap_or_else(|| super::resources::generated(identity, R::LONGEST))
 }
 
@@ -176,13 +216,40 @@ fn alike<R: Plain>(field: &str, found: &Value, declared: &Value) -> bool {
     if R::SETS.contains(&field) && found.is_array() {
         return sorted(found) == sorted(declared);
     }
-    let empty = |value: &Value| value.is_null() || value == "";
+    alike_value(found, declared)
+}
+
+fn empty(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::String(text) => text.is_empty(),
+        Value::Array(items) => items.is_empty(),
+        Value::Object(fields) => fields.values().all(empty),
+        _ => false,
+    }
+}
+
+fn alike_value(found: &Value, declared: &Value) -> bool {
     if empty(found) && empty(declared) {
         return true;
     }
-    match (found.as_str(), declared.as_str()) {
-        (Some(found), Some(declared)) => {
+    match (found, declared) {
+        (Value::String(found), Value::String(declared)) => {
             found.replace("\r\n", "\n").trim() == declared.replace("\r\n", "\n").trim()
+        }
+        (Value::Array(found), Value::Array(declared)) => {
+            found.len() == declared.len()
+                && found.iter().zip(declared).all(|(f, d)| alike_value(f, d))
+        }
+        (Value::Object(found), Value::Object(declared)) => {
+            let keys = found.keys().chain(declared.keys());
+            keys.into_iter().all(|key| {
+                let none = Value::Null;
+                alike_value(
+                    found.get(key).unwrap_or(&none),
+                    declared.get(key).unwrap_or(&none),
+                )
+            })
         }
         _ => found == declared,
     }
@@ -198,8 +265,10 @@ fn shown(value: &Value) -> String {
 
 async fn read_one<R: Plain>(api: &Api, at: &Place, id: &str) -> Result<Option<Value>> {
     let missing: Vec<(u16, u64)> = R::MISSING.into_iter().chain(R::PARENT_GONE).collect();
-    let read = api.found(&at.one(id), &missing).await;
-    read.map_err(|error| match error.kind() {
+    let read = api.found(&spot::<R>(at, id), &missing).await;
+    let gone = |record: &Value| R::GONE_WHEN.is_some_and(|field| !record[field].is_null());
+    read.map(|found| found.filter(|record| !gone(record)).and_then(flattened::<R>))
+        .map_err(|error| match error.kind() {
         spelter::ErrorKind::NotReady => error,
         _ => Error::conflict(format!(
             "{error}. Spelter does not know that answer as {} {id} being there or gone, so it neither changes nor forgets it. If it is gone, or you will remove it by hand, declare it with .retain() and deploy: Spelter then forgets it without deleting it",
@@ -209,7 +278,9 @@ async fn read_one<R: Plain>(api: &Api, at: &Place, id: &str) -> Result<Option<Va
 }
 
 async fn records<R: Plain>(api: &Api, at: &Place) -> Result<Vec<Value>> {
-    listed(api, &at.path, R::ID, R::PARENT_GONE.as_slice()).await
+    let all = listed(api, &at.path, R::ID, R::PARENT_GONE.as_slice()).await?;
+    let gone = |record: &Value| R::GONE_WHEN.is_some_and(|field| !record[field].is_null());
+    Ok(all.into_iter().filter(|record| !gone(record)).collect())
 }
 
 async fn listed(api: &Api, path: &str, id: &str, gone: &[(u16, u64)]) -> Result<Vec<Value>> {
@@ -256,6 +327,12 @@ pub(crate) async fn find<R: Plain>(
     hint: Option<&PublicAttrs<R>>,
 ) -> Result<Option<PublicAttrs<R>>> {
     let at = place::<R>(account, &json(props))?;
+    if R::DOCUMENT.is_some() {
+        return read_one::<R>(api, &at, "")
+            .await?
+            .map(|found| read(found, account))
+            .transpose();
+    }
     let recorded = hint.map(|hint| json(hint)[R::ID].clone());
     if let Some(id) = recorded.as_ref().and_then(Value::as_str)
         && let Some(found) = read_one::<R>(api, &at, id).await?
@@ -290,8 +367,40 @@ fn desired<R: Plain>(name: &str, props: &R::Props) -> Map<String, Value> {
             *set = sorted(set);
         }
     }
-    body.insert("name".into(), json!(name));
+    if R::DOCUMENT.is_none() {
+        body.insert("name".into(), json!(name));
+    }
+    R::shaped(&mut body);
     body
+}
+
+fn wrapped<R: Plain>(mut body: Map<String, Value>, create: bool) -> Value {
+    R::shaped(&mut body);
+    match (R::DOCUMENT, R::MANY && create) {
+        (Some((field, _)), _) => json!({ field: body }),
+        (None, true) => json!([body]),
+        (None, false) => Value::Object(body),
+    }
+}
+
+async fn written_back<R: Plain>(
+    api: &Api,
+    at: &Place,
+    method: Method,
+    id: &str,
+    body: Value,
+) -> Result<Value> {
+    let path = match (R::DOCUMENT, method == Method::POST) {
+        (None, true) => at.path.clone(),
+        _ => spot::<R>(at, id),
+    };
+    let record: Value = api.send(api.request(method, &path).json(&body)).await?;
+    flattened::<R>(single(record)).ok_or_else(|| {
+        Error::msg(format!(
+            "Cloudflare answered a write of {} {id} with nothing in it",
+            R::TYPE
+        ))
+    })
 }
 
 fn single(record: Value) -> Value {
@@ -342,11 +451,17 @@ fn pause() -> std::time::Duration {
 }
 
 async fn complete<R: Plain>(api: &Api, at: &Place, record: Value) -> Result<Value> {
-    if R::ONE_ONLY.iter().all(|field| record.get(*field).is_some()) {
-        return Ok(record);
+    let id = record[R::ID].as_str().unwrap_or_default().to_owned();
+    let mut record = match R::ONE_ONLY.iter().all(|field| record.get(*field).is_some()) {
+        true => record,
+        false => api.get(&spot::<R>(at, &id)).await?,
+    };
+    if let Some((below, field)) = R::SECRET_FROM
+        && record.get(field).is_none()
+    {
+        record[field] = api.get(&format!("{}/{below}", at.one(&id))).await?;
     }
-    api.get(&at.one(record[R::ID].as_str().unwrap_or_default()))
-        .await
+    Ok(record)
 }
 
 pub(crate) async fn create<R: Plain>(
@@ -359,11 +474,12 @@ pub(crate) async fn create<R: Plain>(
     alone::<R>(api, account, name, request.props).await?;
     let mut body = desired::<R>(name, request.props);
     body.extend(R::secret_body(request.secrets));
-    let body = if R::MANY {
-        json!([body])
-    } else {
-        Value::Object(body)
-    };
+    let body = wrapped::<R>(body, true);
+    if R::DOCUMENT.is_some() {
+        let record = written_back::<R>(api, &at, Method::PUT, "", body).await?;
+        api.wrote(written(request), record[R::ID].as_str().unwrap_or_default());
+        return read(settled::<R>(api, &at, record).await?, &at.account);
+    }
     let post = api.request(Method::POST, &at.path).json(&body);
     let record = if R::ONE_PER_ACCOUNT {
         match api.send_or_refused(post, MAXIMUM_EXCEEDED).await? {
@@ -455,11 +571,9 @@ pub(crate) async fn update<R: Plain>(
     let differing = |field: &String| differs.contains(field) || R::UPDATE == Update::Put;
     body.retain(|field, _| differing(field) && !R::immutable_props().contains(&field.as_str()));
     body.extend(sent);
-    let record: Value = api
-        .send(api.request(method, &at.one(&id)).json(&body))
-        .await?;
+    let record = written_back::<R>(api, &at, method, &id, wrapped::<R>(body, false)).await?;
     api.wrote(written(request), &id);
-    read(settled::<R>(api, &at, single(record)).await?, account)
+    read(settled::<R>(api, &at, record).await?, account)
 }
 
 pub(crate) async fn delete<R: Plain>(
@@ -468,6 +582,13 @@ pub(crate) async fn delete<R: Plain>(
     found: &PublicAttrs<R>,
 ) -> Result<()> {
     let (at, id) = (place::<R>(account, &json(found))?, id::<R>(found));
+    if let Some((field, cleared)) = R::DOCUMENT {
+        let cleared: Value = serde_json::from_str(cleared).unwrap_or_default();
+        let put = api
+            .request(Method::PUT, &at.path)
+            .json(&json!({ field: cleared }));
+        return api.send::<Value>(put).await.map(drop);
+    }
     match api.delete(&at.one(&id)).await {
         Ok(()) => {}
         Err(refused) if read_one::<R>(api, &at, &id).await?.is_some() => return Err(refused),
@@ -591,7 +712,12 @@ pub(crate) fn local<R: Plain>(identity: Identity<'_>, props: &R::Props) -> Resul
     for hole in holes::<R>() {
         record[hole] = fields[hole].clone();
     }
-    record[R::ID] = json!(crate::local::id(&name));
+    if !holes::<R>().any(|hole| hole == R::ID) {
+        record[R::ID] = json!(crate::local::id(&name));
+    }
+    if let Some((field, _)) = R::DOCUMENT {
+        record["name"] = json!(field);
+    }
     R::local(&mut record);
     Ok(serde_json::from_value(record)?)
 }
@@ -617,5 +743,35 @@ mod tests {
             super::fill("challenges/widgets", &json!({})).as_deref(),
             Ok("challenges/widgets")
         );
+    }
+
+    #[test]
+    fn an_id_is_32_hexadecimal_digits_or_a_uuid() {
+        assert!(super::uuid("c3a5b7e2-1f0d-4c6b-9a8e-0123456789ab"));
+        for not in [
+            "c3a5b7e2-1f0d-4c6b-9a8e-0123456789a",
+            "c3a5b7e2/1f0d-4c6b-9a8e-0123456789ab",
+            "../../challenges/widgets/../../00000",
+            "c3a5b7e21f0d4c6b9a8e0123456789abcdef",
+        ] {
+            assert!(!super::uuid(not), "{not}");
+        }
+    }
+
+    #[test]
+    fn empty_values_cloudflare_adds_or_leaves_out_are_no_difference() {
+        let alike = super::alike_value;
+        assert!(alike(
+            &json!({"a": 1, "b": {}, "c": null, "d": []}),
+            &json!({"a": 1})
+        ));
+        assert!(alike(
+            &json!([{"hostname": "a", "originRequest": {}}, {"service": "x"}]),
+            &json!([{"hostname": "a"}, {"service": "x", "path": ""}])
+        ));
+        assert!(!alike(&json!({"a": 1, "path": "/x"}), &json!({"a": 1})));
+        assert!(!alike(&json!([1, 2]), &json!([1])));
+        assert!(alike(&json!(null), &json!("")));
+        assert!(alike(&json!("a\r\n"), &json!("a")));
     }
 }
