@@ -1,0 +1,57 @@
+error: the call balance is not async: write `async fn balance(given: &Given, …) -> Result<T>`
+  --> tests/ui/entrypoint_call_refusals.rs:11:9
+   |
+11 |     pub fn balance(_: &(), account: String) -> spelter::Result<u64> {
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: the call balance of an entrypoint takes no `self`, since an entrypoint keeps nothing between calls: write `async fn balance(given: &Given, …)`
+  --> tests/ui/entrypoint_call_refusals.rs:24:9
+   |
+24 |     pub async fn balance(&self, _: &()) -> spelter::Result<u64> {
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: the call balance takes what its Worker is given first: write `async fn balance(given: &Given, …)`
+  --> tests/ui/entrypoint_call_refusals.rs:37:9
+   |
+37 |     pub async fn balance(account: String) -> spelter::Result<u64> {
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: the argument account of the call balance is borrowed, and a call's arguments travel as values: write an owned type, such as String for &str
+  --> tests/ui/entrypoint_call_refusals.rs:50:9
+   |
+50 |     pub async fn balance(_: &(), account: &str) -> spelter::Result<u64> {
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: the call balance answers a value, not a Result: write `-> Result<u64>`
+  --> tests/ui/entrypoint_call_refusals.rs:63:9
+   |
+63 |     pub async fn balance(_: &()) -> u64 {
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: the calls of an entrypoint make one trait, so they share one visibility: write the same as on balance, `pub`, on total
+  --> tests/ui/entrypoint_call_refusals.rs:81:5
+   |
+81 |     async fn total(_: &()) -> spelter::Result<u64> {
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: #[worker::entrypoint] gives an entrypoint calls, and Silent has none: mark a method with #[call]
+  --> tests/ui/entrypoint_call_refusals.rs:88:1
+   |
+88 | #[worker::entrypoint]
+   | ^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the attribute macro `worker::entrypoint` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: #[worker::entrypoint] goes on the `impl worker::Entrypoint for Inherent` block: put the calls there
+  --> tests/ui/entrypoint_call_refusals.rs:96:1
+   |
+96 | #[worker::entrypoint]
+   | ^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the attribute macro `worker::entrypoint` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: #[worker::entrypoint] takes only the name of its calls trait: write #[worker::entrypoint(calls = AccountsApi)]
+   --> tests/ui/entrypoint_call_refusals.rs:106:22
+    |
+106 | #[worker::entrypoint(trait = NamedApi)]
+    |                      ^^^^^

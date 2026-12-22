@@ -47,17 +47,24 @@ use spelter::key::{False, Holds, Keyed};
 use spelter::prelude::*;
 use spelter::{Bindings, Data, Declaration, Given, Host, Run};
 
+#[cfg(any(test, all(target_arch = "wasm32", spelter_function)))]
+mod dispatch;
 mod http;
+pub(crate) mod rpc;
 #[cfg(all(target_arch = "wasm32", spelter_function))]
 mod runtime;
 mod service;
 
 pub use self::http::{Body, Request, Response};
+pub use crate::durable::On;
 pub use ::http::{Method, StatusCode, header};
 pub use ::worker::Env;
 #[cfg(target_arch = "wasm32")]
 #[doc(hidden)]
 pub use ::worker::js_sys;
+#[doc(hidden)]
+pub use rpc::__private;
+pub use rpc::{Calls, Entrypoint, entrypoint};
 pub(crate) use service::Target;
 pub use service::{SERVICE_ORIGIN, Service};
 
@@ -85,6 +92,7 @@ pub struct Handlers<B> {
     pub(crate) scheduled: Option<Respond<B, Tick, ()>>,
     pub(crate) classes: Vec<(String, crate::durable::Start<B>)>,
     pub(crate) workflows: Vec<(String, crate::workflows::Run<B>)>,
+    pub(crate) entrypoints: Vec<(String, rpc::Answer<B>)>,
 }
 
 impl<B> Default for Handlers<B> {
@@ -95,6 +103,7 @@ impl<B> Default for Handlers<B> {
             scheduled: None,
             classes: Vec::new(),
             workflows: Vec::new(),
+            entrypoints: Vec::new(),
         }
     }
 }
@@ -107,6 +116,7 @@ impl<B> Clone for Handlers<B> {
             scheduled: self.scheduled.clone(),
             classes: self.classes.clone(),
             workflows: self.workflows.clone(),
+            entrypoints: self.entrypoints.clone(),
         }
     }
 }
@@ -128,7 +138,11 @@ pub struct Worker<B = NoHandler> {
     renamed: Vec<(Option<String>, String)>,
     #[cfg_attr(spelter_function, allow(dead_code))]
     compatibility_date: String,
+    #[cfg_attr(spelter_function, allow(dead_code))]
+    compatibility_flags: Vec<String>,
     assets: Option<crate::assets::Handling>,
+    #[cfg_attr(spelter_function, allow(dead_code))]
+    placement: Option<Placement>,
     #[cfg_attr(not(all(target_arch = "wasm32", spelter_function)), allow(dead_code))]
     wiring: Arc<std::sync::OnceLock<spelter::Result<spelter::Wired>>>,
 }
@@ -137,8 +151,9 @@ pub struct Worker<B = NoHandler> {
 /// so a second handler for the same event does not compile, and it becomes a
 /// [`Worker`] once it has one.
 ///
-/// `F` and `S` track the HTTP and scheduled handlers. `Q` lists the consumed
-/// queues, latest first: `()` for none, `(Changes, ())` for one.
+/// `F` tracks the HTTP handler and the calls the Worker answers, and `S` the
+/// scheduled handler. `Q` lists the consumed queues, latest first: `()` for
+/// none, `(Changes, ())` for one.
 pub struct Draft<B, F = slot::Free, Q = (), S = slot::Free> {
     pub(crate) worker: Worker<B>,
     slots: Slots<F, Q, S>,
@@ -161,6 +176,25 @@ pub mod slot {
     pub struct Batches<Q>(PhantomData<fn() -> Q>);
     /// A schedule.
     pub struct Schedule;
+    /// Calls to an entrypoint, and no HTTP handler yet.
+    pub struct Answers;
+
+    #[doc(hidden)]
+    pub trait Answering {
+        type Then;
+    }
+
+    impl Answering for Free {
+        type Then = Answers;
+    }
+
+    impl Answering for Answers {
+        type Then = Answers;
+    }
+
+    impl Answering for Taken {
+        type Then = Taken;
+    }
 }
 
 #[allow(clippy::new_ret_no_self)]
@@ -184,7 +218,9 @@ impl Worker {
                 consumes: Vec::new(),
                 renamed: Vec::new(),
                 compatibility_date: COMPATIBILITY_DATE.to_owned(),
+                compatibility_flags: Vec::new(),
                 assets: None,
+                placement: None,
                 wiring: Arc::default(),
             },
             slots: PhantomData,
@@ -290,6 +326,17 @@ impl<B, Q, S> Fill<slot::Fetch> for Draft<B, slot::Free, Q, S> {
 }
 
 #[diagnostic::do_not_recommend]
+impl<B, Q, S> Fill<slot::Fetch> for Draft<B, slot::Answers, Q, S> {
+    type Then = Draft<B, slot::Taken, Q, S>;
+    fn fill(self) -> Self::Then {
+        Draft {
+            worker: self.worker,
+            slots: PhantomData,
+        }
+    }
+}
+
+#[diagnostic::do_not_recommend]
 impl<B, F, Q> Fill<slot::Schedule> for Draft<B, F, Q, slot::Free> {
     type Then = Draft<B, F, Q, slot::Taken>;
     fn fill(self) -> Self::Then {
@@ -326,11 +373,12 @@ impl<Queue> NewQueue<Queue> for False {}
 #[diagnostic::on_unimplemented(
     message = "a Worker needs a handler",
     label = "this Worker has no handler",
-    note = "attach one with `.handler(f)`, where `f` is an `async fn(&Deps, Request) -> spelter::Result<Response>` or another event"
+    note = "attach one with `.handler(f)`, where `f` is an `async fn(&Deps, Request) -> spelter::Result<Response>` or another event, or answer the calls of an entrypoint with `.answers::<E>()`"
 )]
 pub trait Handled {}
 
 impl<Q, S> Handled for (slot::Taken, Q, S) {}
+impl<Q, S> Handled for (slot::Answers, Q, S) {}
 impl<Queue, Rest, S> Handled for (slot::Free, (Queue, Rest), S) {}
 impl Handled for (slot::Free, (), slot::Taken) {}
 
@@ -366,6 +414,19 @@ impl<B: 'static, F, Q, S> Draft<B, F, Q, S> {
             .declaration
             .set::<String>("compatibility_date", date.to_owned());
         self.worker.compatibility_date = date.to_owned();
+        self
+    }
+
+    /// Turn on Cloudflare's [compatibility flags](https://developers.cloudflare.com/workers/configuration/compatibility-flags/)
+    /// beyond what the date gives, such as `nodejs_compat`, in local Wrangler
+    /// as on Cloudflare. A flag Cloudflare refuses fails the deploy by name.
+    pub fn compatibility_flags<T: Into<String>>(
+        mut self,
+        flags: impl IntoIterator<Item = T>,
+    ) -> Self {
+        let flags: Vec<String> = flags.into_iter().map(Into::into).collect();
+        (self.worker.declaration).set::<Vec<String>>("compatibility_flags", flags.clone());
+        self.worker.compatibility_flags = flags;
         self
     }
 
@@ -520,11 +581,38 @@ impl<B: Bindings<Worker>, F, Q, S> Draft<B, F, Q, S> {
     }
 }
 
+impl<B: 'static, F: slot::Answering, Q, S> Draft<B, F, Q, S> {
+    /// Answer the calls of the entrypoint `E`: the Worker exports it, and a
+    /// Worker that binds it with [`Calls`] reaches its calls and nothing else
+    /// of this Worker. A Worker that answers calls needs no other handler.
+    /// See [`Entrypoint`].
+    pub fn answers<E: Entrypoint<Given = B>>(mut self) -> Draft<B, F::Then, Q, S> {
+        let entrypoints = &mut self.worker.handlers.entrypoints;
+        entrypoints.push((E::NAME.to_owned(), rpc::answer::<E>()));
+        let names: Vec<String> = entrypoints.iter().map(|(name, _)| name.clone()).collect();
+        self.worker
+            .declaration
+            .set::<Vec<String>>("entrypoints", names);
+        Draft {
+            worker: self.worker,
+            slots: PhantomData,
+        }
+    }
+}
+
 impl<B: 'static, Q, S> Draft<B, slot::Taken, Q, S> {
     /// Serve the Worker at its [`workers.dev` address](https://developers.cloudflare.com/workers/configuration/routing/workers-dev/#configure-workersdev).
     /// This requires an HTTP handler. Custom domains are configured separately.
     pub fn public(mut self) -> Self {
         self.worker.declaration.set::<bool>("public", true);
+        self
+    }
+
+    /// Run the HTTP handler where [`Placement`] says, rather than near each
+    /// request. It places nothing else: no queue, scheduled or call handler.
+    pub fn placement(mut self, placement: Placement) -> Self {
+        (self.worker.declaration).set::<Placement>("placement", placement.clone());
+        self.worker.placement = Some(placement);
         self
     }
 
@@ -535,6 +623,61 @@ impl<B: 'static, Q, S> Draft<B, slot::Taken, Q, S> {
     pub fn domain(mut self, hostname: &str) -> Self {
         self.worker.domains.push(hostname.to_owned());
         self
+    }
+}
+
+/// Where Cloudflare runs a Worker's HTTP handler, as [placement](https://developers.cloudflare.com/workers/configuration/placement/)
+/// chooses. Without it, the handler runs near each request.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Placement {
+    /// Near what the handler reaches most, which Cloudflare learns from the
+    /// Worker's traffic for up to 15 minutes after a deploy.
+    Smart,
+    /// In a cloud region: `aws:us-east-1`, `gcp:us-east4` or `azure:eastus`.
+    Region(String),
+    /// Near the server that answers HTTP at this hostname.
+    Hostname(String),
+    /// Near the server that answers TCP at this host and port, such as
+    /// `db.example.com:5432`.
+    Host(String),
+}
+
+impl Placement {
+    #[cfg(not(spelter_function))]
+    pub(crate) fn upload(&self) -> serde_json::Value {
+        let (key, value) = match self {
+            Placement::Smart => return serde_json::json!({"mode": "smart"}),
+            Placement::Region(region) => ("region", region),
+            Placement::Hostname(hostname) => ("hostname", hostname),
+            Placement::Host(host) => ("host", host),
+        };
+        serde_json::json!({"mode": "targeted", key: value})
+    }
+
+    #[cfg(not(spelter_function))]
+    fn refusal(&self) -> Option<String> {
+        match self {
+            Placement::Region(region)
+                if !region.split_once(':').is_some_and(|(cloud, place)| {
+                    ["aws", "gcp", "azure"].contains(&cloud) && !place.is_empty()
+                }) =>
+            {
+                Some(format!(
+                    "the placement region {region:?} needs a cloud and a region: write aws:us-east-1, gcp:us-east4 or azure:eastus"
+                ))
+            }
+            Placement::Host(host)
+                if !host
+                    .rsplit_once(':')
+                    .is_some_and(|(_, port)| port.parse::<u16>().is_ok()) =>
+            {
+                Some(format!(
+                    "the placement host {host:?} needs a port: write db.example.com:5432"
+                ))
+            }
+            _ => None,
+        }
     }
 }
 
@@ -644,6 +787,12 @@ impl<B> Worker<B> {
         workflows.map(|(name, _)| name.clone()).collect()
     }
 
+    #[cfg(not(spelter_function))]
+    fn entrypoints(&self) -> Vec<String> {
+        let entrypoints = self.handlers.entrypoints.iter();
+        entrypoints.map(|(name, _)| name.clone()).collect()
+    }
+
     fn events(&self) -> Vec<String> {
         [
             ("fetch", self.handlers.fetch.is_some()),
@@ -691,6 +840,8 @@ pub struct WorkerProps {
     /// The built module every Worker of the stack runs.
     pub module: spelter::Artifact,
     pub compatibility_date: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub compatibility_flags: Vec<String>,
     /// The kinds of event it handles.
     #[serde(default)]
     pub events: Vec<String>,
@@ -712,11 +863,17 @@ pub struct WorkerProps {
     /// The workflows it runs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workflows: Vec<String>,
+    /// The entrypoints whose calls it answers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entrypoints: Vec<String>,
     /// Its static assets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assets: Option<spelter::Artifact>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asset_handling: Option<crate::assets::Handling>,
+    /// Where Cloudflare runs its HTTP handler.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement: Option<Placement>,
 }
 
 pub(crate) const TYPE: &str = "Cloudflare.Worker";
@@ -748,13 +905,14 @@ where
 
     fn given(&self, cx: &Scope) -> spelter::Result<Given> {
         #[cfg(not(spelter_function))]
-        let (handler, calling) = crate::durable::calling(|| Given::of::<Worker, B>(cx));
+        let (handler, calling) = crate::calls::calling(|| Given::of::<Worker, B>(cx));
         #[cfg(spelter_function)]
         let handler = Given::of::<Worker, B>(cx);
         let handler = handler?;
         #[cfg(not(spelter_function))]
         {
-            if let Some(refusal) = crate::durable::too_early(&calling, &self.compatibility_date) {
+            let (date, flags) = (&self.compatibility_date, &self.compatibility_flags);
+            if let Some(refusal) = crate::calls::too_early(&calling, date, flags) {
                 return Err(spelter::Error::invalid(refusal));
             }
             let known = handler.known_allow();
@@ -764,6 +922,9 @@ where
                 return Err(spelter::Error::invalid(refusal));
             }
             if let Some(refusal) = self.assets.as_ref().and_then(|a| a.refusal()) {
+                return Err(spelter::Error::invalid(refusal));
+            }
+            if let Some(refusal) = self.placement.as_ref().and_then(Placement::refusal) {
                 return Err(spelter::Error::invalid(refusal));
             }
             if self.assets.is_none()
@@ -778,6 +939,9 @@ where
             let binds = known.values().flatten().any(|s| s["type"] == "workflow");
             let date = &self.compatibility_date;
             if let Some(refusal) = crate::workflows::invalid(&workflows, &classes, binds, date) {
+                return Err(spelter::Error::invalid(refusal));
+            }
+            if let Some(refusal) = rpc::invalid(&self.entrypoints(), &classes, &workflows) {
                 return Err(spelter::Error::invalid(refusal));
             }
             for statement in known.values().flatten() {
@@ -887,6 +1051,8 @@ impl<B> Clone for Worker<B> {
             consumes: self.consumes.clone(),
             renamed: self.renamed.clone(),
             compatibility_date: self.compatibility_date.clone(),
+            compatibility_flags: self.compatibility_flags.clone(),
+            placement: self.placement.clone(),
             assets: self.assets.clone(),
             wiring: self.wiring.clone(),
         }

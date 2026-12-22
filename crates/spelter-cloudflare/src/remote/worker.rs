@@ -95,6 +95,30 @@ impl Whose {
 /// The code of Cloudflare's refusal of a Worker's [exports](https://developers.cloudflare.com/durable-objects/reference/durable-objects-migrations/).
 const UNRECONCILED: u64 = 100402;
 
+fn refused_flags(errors: &Value, flags: &[String]) -> Option<Error> {
+    let words = |message: &str| -> Vec<String> {
+        let words = message.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'));
+        words.map(str::to_owned).collect()
+    };
+    let mut errors = errors.as_array()?.iter();
+    let (named, said, code) = errors.find_map(|error| {
+        let said = error["message"].as_str()?;
+        let words = words(said);
+        let named: Vec<&str> = (flags.iter())
+            .filter(|flag| words.contains(flag))
+            .map(String::as_str)
+            .collect();
+        (!named.is_empty()).then(|| (named, said, error["code"].as_u64().unwrap_or_default()))
+    })?;
+    let (noun, named) = match named[..] {
+        [one] => ("flag", one.to_owned()),
+        _ => ("flags", named.join(" and ")),
+    };
+    Some(Error::invalid(format!(
+        "Cloudflare refused the compatibility {noun} {named} of this Worker (code {code}): {said}"
+    )))
+}
+
 async fn unreconciled(
     api: &super::api::Api,
     account: &str,
@@ -165,8 +189,12 @@ pub(crate) fn metadata(
         );
     }
     let queues = queue_handlers(&deliveries);
-    let objects = !props.classes.is_empty()
-        || (all.values()).any(|binding| binding["type"] == "durable_object_namespace");
+    let calls = |binding: &Value| {
+        binding["type"] == "durable_object_namespace"
+            || (binding["type"] == "service" && binding.get("entrypoint").is_some())
+    };
+    let objects =
+        !props.classes.is_empty() || !props.entrypoints.is_empty() || (all.values()).any(calls);
     for (name, text) in [
         ("SPELTER_FUNCTION", Some(identity.id)),
         ("SPELTER_STAGE", Some(identity.stage)),
@@ -189,9 +217,15 @@ pub(crate) fn metadata(
         "compatibility_date": props.compatibility_date,
         "bindings": all.into_values().collect::<Vec<_>>(),
     });
+    if !props.compatibility_flags.is_empty() {
+        metadata["compatibility_flags"] = json!(props.compatibility_flags);
+    }
     super::limits_and_logs(&mut metadata, props.cpu_ms, props.subrequests, props.logs);
     if props.assets.is_some() {
         metadata["assets"] = json!({"config": props.asset_handling.clone().unwrap_or_default()});
+    }
+    if let Some(placement) = &props.placement {
+        metadata["placement"] = placement.upload();
     }
     if let Some(exports) = crate::durable::exports(props, prior) {
         metadata["exports"] = exports;
@@ -242,6 +276,7 @@ pub(crate) fn digest(metadata: &Value, props: &WorkerProps) -> String {
     ];
     parts.extend(props.assets.as_ref().map(|assets| json!(assets.digest)));
     parts.extend((!props.workflows.is_empty()).then(|| json!(props.workflows)));
+    parts.extend((!props.entrypoints.is_empty()).then(|| json!(props.entrypoints)));
     Artifact::content_digest(Value::Array(parts).to_string())
 }
 
@@ -341,9 +376,16 @@ impl Cloudflare {
                 Part::text(metadata.to_string()).mime_str("application/json")?,
             );
             let request = api.request(Method::PUT, &service.path()).multipart(form);
-            match api.send_or_refused(request, UNRECONCILED).await? {
+            let flags = &props.compatibility_flags;
+            let refused = |errors: &Value| {
+                errors[0]["code"] == UNRECONCILED || refused_flags(errors, flags).is_some()
+            };
+            match api.send_or_errors(request, refused).await? {
                 Ok(_) => Ok(()),
-                Err(errors) => Err(unreconciled(api, &account, identity, &errors).await?),
+                Err(errors) => match refused_flags(&json!(errors), flags) {
+                    Some(refusal) => Err(refusal),
+                    None => Err(unreconciled(api, &account, identity, &errors).await?),
+                },
             }
         };
         let stale = current
@@ -429,5 +471,25 @@ impl Cloudflare {
             return Ok(());
         }
         service.delete(api).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_refused_flag_is_named_only_by_its_whole_name() {
+        let flags = ["nodejs_compat".to_owned()];
+        let refused = |message: &str| {
+            let errors = serde_json::json!([{"code": 10021, "message": message}]);
+            super::refused_flags(&errors, &flags).map(|error| error.to_string())
+        };
+        assert_eq!(
+            refused("No such compatibility flag: nodejs_compat_v2"),
+            None
+        );
+        assert_eq!(
+            refused("No such compatibility flag: nodejs_compat").unwrap(),
+            "Cloudflare refused the compatibility flag nodejs_compat of this Worker (code 10021): No such compatibility flag: nodejs_compat"
+        );
     }
 }

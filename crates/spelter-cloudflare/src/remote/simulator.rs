@@ -439,6 +439,7 @@ pub struct Account {
     pub workflows: BTreeMap<String, Workflow>,
     /// The next request whose `METHOD path` starts with this fails with a 500.
     pub fail_once: Option<String>,
+    pub mtls_busy: u32,
     next: u64,
 }
 
@@ -1014,6 +1015,19 @@ impl Account {
             req.headers["authorization"].to_str().unwrap(),
             "Bearer test-credential"
         );
+        if method == "DELETE" && path.starts_with("mtls_certificates/") && self.mtls_busy > 0 {
+            self.mtls_busy -= 1;
+            return fail(400, 1476);
+        }
+        if method == "DELETE"
+            && let Some(id) = path.strip_prefix("mtls_certificates/")
+            && self
+                .scripts
+                .values()
+                .any(|s| s.metadata.to_string().contains(id))
+        {
+            return fail(400, 1476);
+        }
         let failing = self.fail_once.as_deref();
         if failing.is_some_and(|failing| format!("{method} {path}").starts_with(failing)) {
             self.fail_once = None;
@@ -1386,6 +1400,13 @@ impl Account {
                     .filter_map(|line| serde_json::from_str::<Value>(line).ok())
                     .find(|json| json.get("main_module").is_some())
                     .expect("the upload carries its metadata");
+                let flags = metadata["compatibility_flags"].as_array().into_iter().flatten();
+                if let Some(flag) = flags.filter_map(Value::as_str).find(|flag| *flag != "nodejs_compat") {
+                    return ResponseTemplate::new(400).set_body_json(json!({
+                        "success": false, "messages": [], "result": null,
+                        "errors": [{"code": 10021, "message": format!("No such compatibility flag: {flag}")}],
+                    }));
+                }
                 let mut secrets = BTreeMap::new();
                 for binding in metadata["bindings"].as_array_mut().into_iter().flatten() {
                     if binding["type"] == "secret_text" {

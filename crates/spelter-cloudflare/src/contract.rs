@@ -221,6 +221,7 @@ fn matches_kind(value: &Binding, kind: &str) -> bool {
         Binding::DurableObjectNamespace { .. } => kind == "Objects",
         Binding::Workflow { .. } => kind == "Workflows",
         Binding::VersionMetadata {}
+        | Binding::MtlsCertificate { .. }
         | Binding::Ratelimit { .. }
         | Binding::AnalyticsEngine { .. }
         | Binding::Assets {} => false,
