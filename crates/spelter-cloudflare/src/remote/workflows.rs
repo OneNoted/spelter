@@ -79,8 +79,13 @@ impl Cloudflare {
             .map(|w| format!("makes the workflow {w}"))
             .collect();
         let gone = undeclared(script, declared, listed);
-        let deleted = (gone.iter())
-            .map(|l| format!("deletes the workflow {} and its instances", l.class_name));
+        let deleted = gone.iter().map(|l| {
+            let workflow = match l.name == named(script, &l.class_name) {
+                true => l.class_name.clone(),
+                false => format!("{}, which runs the class {},", l.name, l.class_name),
+            };
+            format!("deletes the workflow {workflow} and its instances")
+        });
         let notes = made.into_iter().chain(deleted).collect();
         Ok((notes, self.instances(&gone).await?))
     }

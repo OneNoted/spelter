@@ -4511,6 +4511,35 @@ mod workflows {
     }
 
     #[tokio::test]
+    async fn a_workflow_made_by_hand_on_the_script_is_named_as_cloudflare_names_it() {
+        let (server, account) = simulator::account().await;
+        let state = MemoryState::new();
+        let (server, state) = (&server, &state);
+        let options = Options::stage("prod");
+        let program = move |cpu_ms: u32| {
+            app(server, state, move |cx| {
+                let plain = Worker::new("Plain").handler(super::serve).runs::<Refund>();
+                cx.add(plain.cpu_ms(cpu_ms));
+            })
+        };
+        built(program(50).deploy(&options)).await.unwrap();
+        let plain = script(&account, "web-plain-prod-");
+        let ghost = format!("{plain}-ghost");
+        let by_hand = simulator::Workflow {
+            class_name: "Refund".to_owned(),
+            script_name: plain,
+            instances: Default::default(),
+        };
+        (account.lock().unwrap().workflows).insert(ghost.clone(), by_hand);
+        let plan = built(program(60).plan(&options)).await.unwrap().to_string();
+        let said = format!(
+            "\n    deletes the workflow {ghost}, which runs the class Refund, and its instances\n"
+        );
+        assert!(plan.contains(&said), "{plan}");
+        assert!(!plan.contains("deletes the workflow Refund"), "{plan}");
+    }
+
+    #[tokio::test]
     async fn a_workflow_of_another_worker_is_neither_taken_nor_deleted() {
         let (server, account) = simulator::account().await;
         let state = MemoryState::new();
