@@ -116,6 +116,9 @@ impl Cloudflare {
     }
 
     fn sign_in(&self) -> Result<SignedIn> {
+        if cfg!(test) {
+            return Err(Error::invalid("a unit test never signs in to Cloudflare"));
+        }
         let variable = self.token_env.as_deref().unwrap_or("CLOUDFLARE_API_TOKEN");
         let wrangler = self.token_env.is_none().then(super::sign_in::wrangler);
         super::sign_in::sign_in(variable, std::env::var(variable).ok(), wrangler)
