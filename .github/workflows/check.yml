@@ -9,6 +9,7 @@ on:
 permissions:
   contents: read
   checks: read
+  actions: read
 
 concurrency:
   group: check-${{ github.event.pull_request.number || github.run_id }}
@@ -40,6 +41,10 @@ jobs:
         run: |
           base=
           if [ "$GITHUB_EVENT_NAME" != workflow_dispatch ]; then base=$(scripts/ci-base); fi
+          # A pull request can restore only what main saved, and main saves only in a suite it runs.
+          # https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching#restrictions-for-accessing-a-cache
+          saved="repos/$GITHUB_REPOSITORY/actions/caches?ref=refs/heads/main"
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$(gh api "$saved" --jq .total_count)" = 0 ]; then base=; fi
           if [ -n "$base" ]; then
             suites=$(scripts/check --changed-since "$base")
           else
