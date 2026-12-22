@@ -648,16 +648,18 @@ mod tails {
     }
 
     #[tokio::test]
-    async fn two_consumers_may_share_the_name_of_their_type() {
+    async fn consumers_may_share_the_name_of_their_type() {
         mod audit {
             spelter::declare! {
                 pub Watch: super::Worker<()> = super::Worker::new("Audit").handler(super::watch);
+                pub Watch2: super::Worker<()> = super::Worker::new("Second").handler(super::watch);
             }
         }
         let (server, account) = simulator::account().await;
         let app = app(&server, &MemoryState::new(), || {
             let api = Worker::new("Api").handler(serve);
-            api.tailed_by::<Watch>().tailed_by::<audit::Watch>().into()
+            let api = api.tailed_by::<Watch>().tailed_by::<audit::Watch>();
+            api.tailed_by::<audit::Watch2>().into()
         });
         prebuilt(app.deploy(&Options::stage("prod"))).await.unwrap();
         let account = account.lock().unwrap();
@@ -669,8 +671,10 @@ mod tails {
             let mut names = consumers.iter().map(|c| c["service"].as_str().unwrap());
             names.any(|name| name.starts_with(prefix))
         };
-        assert_eq!(consumers.len(), 2);
-        assert!(named("web-watch-") && named("web-audit-"), "{consumers:?}");
+        assert_eq!(consumers.len(), 3);
+        for prefix in ["web-watch-", "web-audit-", "web-second-"] {
+            assert!(named(prefix), "{consumers:?}");
+        }
     }
 
     #[tokio::test]

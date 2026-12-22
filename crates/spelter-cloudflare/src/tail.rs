@@ -498,7 +498,7 @@ pub(crate) fn given(cx: &Scope, worker: &str, consumers: &[Consumer]) -> spelter
         let before = consumers[..index].iter();
         let field = match before.filter(|other| other.name == consumer.name).count() {
             0 => consumer.name.to_owned(),
-            namesakes => format!("{}{}", consumer.name, namesakes + 1),
+            namesakes => format!("{}#{}", consumer.name, namesakes + 1),
         };
         all = all.join((consumer.grant)(cx, worker)?.nest(&field)?)?;
     }
