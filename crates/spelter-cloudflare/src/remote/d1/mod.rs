@@ -68,7 +68,7 @@ impl Access {
                                     .await?
                                     .account
                             }
-                            None => super::selected_account()?,
+                            None => cloud.account_id()?,
                         };
                         let prefix = format!("/accounts/{account}/d1/database");
                         let request = api.request(Method::GET, &prefix).query(&[("name", name)]);

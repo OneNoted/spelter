@@ -485,8 +485,12 @@ delivered. It says nothing for an R2 bucket: Cloudflare refuses to delete a
 bucket that holds an object and Spelter never empties one, so such a
 deletion fails and the objects stay.
 
-Set `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`, or configure
-`Cloudflare::default().account(id)` with `Stack::provide`.
+Spelter signs in with `CLOUDFLARE_API_TOKEN` or the Wrangler login, as
+[Check a token](#check-a-token) says. The account is the one the program
+names with `Cloudflare::default().account(id)` in `Stack::provide`, else
+`CLOUDFLARE_ACCOUNT_ID`, else the one account the sign-in reaches, which a
+line names. A sign-in that reaches several accounts is refused with their
+names and IDs until one is chosen.
 
 ### Ownership of resources without tags
 

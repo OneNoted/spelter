@@ -50,17 +50,6 @@ pub struct Service {
     owner: String,
 }
 
-fn selected_account() -> Result<String> {
-    let id = std::env::var("CLOUDFLARE_ACCOUNT_ID")
-        .map_err(|_| {
-            Error::invalid(
-                "the Cloudflare account is not set. Set CLOUDFLARE_ACCOUNT_ID, or give the provider one with Cloudflare::default().account(id) in Stack::provide",
-            )
-        })?;
-    validate_id(&id)?;
-    Ok(id)
-}
-
 fn validate_id(id: &str) -> Result<()> {
     if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(Error::invalid(

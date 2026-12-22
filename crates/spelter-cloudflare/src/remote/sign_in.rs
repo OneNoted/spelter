@@ -2,8 +2,12 @@ use std::collections::BTreeSet;
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 
+use reqwest::Method;
 use serde::Deserialize;
+use serde_json::Value;
 use spelter::{Error, Result};
+
+use super::api::Api;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Signer {
@@ -66,6 +70,64 @@ pub(crate) fn sign_in(
         _ => Err(none(
             "`wrangler auth token --json` printed no Wrangler login".to_owned(),
         )),
+    }
+}
+
+impl Signer {
+    fn who(&self) -> String {
+        match self {
+            Signer::Token(variable) => format!("the API token in {variable}"),
+            Signer::Wrangler => "the Wrangler login".to_owned(),
+        }
+    }
+}
+
+// A page of accounts holds at most 50.
+// https://developers.cloudflare.com/api/resources/accounts/methods/list/
+pub(crate) async fn only_account(api: &Api) -> Result<String> {
+    #[derive(Deserialize)]
+    struct Account {
+        id: String,
+        name: String,
+    }
+    let who = api.by.who();
+    let set = "Set CLOUDFLARE_ACCOUNT_ID, or name one in the program with Cloudflare::default().account(id)";
+    let request = api
+        .request(Method::GET, "/accounts")
+        .query(&[("per_page", "50")]);
+    let (accounts, info): (Vec<Account>, Value) = (api.send_listing(request).await).map_err(|error| {
+        Error::invalid(format!(
+            "the Cloudflare account is not set, and the accounts {who} reaches could not be listed ({error}). {set}"
+        ))
+    })?;
+    let total = info["total_count"]
+        .as_u64()
+        .unwrap_or(accounts.len() as u64);
+    match accounts.as_slice() {
+        [] => Err(Error::invalid(format!(
+            "{who} lists no Cloudflare account. {set}"
+        ))),
+        [account] if total == 1 => {
+            super::validate_id(&account.id)?;
+            notice(format!(
+                "Cloudflare: using the account {} ({}), the only one {who} reaches",
+                account.name, account.id
+            ));
+            Ok(account.id.clone())
+        }
+        _ => {
+            let listed: Vec<String> = (accounts.iter())
+                .map(|account| format!("{} ({})", account.name, account.id))
+                .collect();
+            let more = match total.saturating_sub(accounts.len() as u64) {
+                0 => String::new(),
+                more => format!(", and {more} more"),
+            };
+            Err(Error::invalid(format!(
+                "{who} reaches {total} Cloudflare accounts: {}{more}. Choose one with CLOUDFLARE_ACCOUNT_ID, or name it in the program with Cloudflare::default().account(id)",
+                listed.join(", ")
+            )))
+        }
     }
 }
 

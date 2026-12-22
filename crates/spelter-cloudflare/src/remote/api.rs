@@ -20,6 +20,7 @@ const BASE: &str = "https://api.cloudflare.com/client/v4";
 #[derive(Clone, Default)]
 pub struct Cloudflare {
     api: Arc<OnceCell<Api>>,
+    found: Arc<std::sync::OnceLock<String>>,
     token_env: Option<String>,
     local: bool,
     account: Option<String>,
@@ -41,20 +42,43 @@ impl Cloudflare {
         self.local
     }
 
-    /// Without it, the provider reads `CLOUDFLARE_ACCOUNT_ID`.
+    /// Without it, the provider reads `CLOUDFLARE_ACCOUNT_ID`, and without
+    /// that it takes the one account its sign-in reaches.
     pub fn account(mut self, id: impl Into<String>) -> Self {
         self.account = Some(id.into());
         self
     }
 
     pub(crate) fn account_id(&self) -> Result<String> {
-        match &self.account {
-            Some(id) => {
-                super::validate_id(id)?;
-                Ok(id.clone())
-            }
-            None => super::selected_account(),
+        self.account_from(std::env::var("CLOUDFLARE_ACCOUNT_ID").ok())
+    }
+
+    fn account_from(&self, environment: Option<String>) -> Result<String> {
+        if let Some(id) = self.account.clone().or(environment) {
+            super::validate_id(&id)?;
+            return Ok(id);
         }
+        if let Some(id) = self.found.get() {
+            return Ok(id.clone());
+        }
+        if self.api.get().is_none() {
+            let _ = self.api.set(Api::signed(BASE.to_owned(), self.sign_in()?)?);
+        }
+        let api = (self.api.get()).ok_or_else(|| Error::msg("no Cloudflare client"))?;
+        let signed = SignedIn {
+            token: api.token.clone(),
+            by: api.by.clone(),
+        };
+        let lookup = || {
+            let api = Api::signed(api.base.clone(), signed)?;
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            runtime.block_on(super::sign_in::only_account(&api))
+        };
+        let found = std::thread::scope(|scope| scope.spawn(lookup).join());
+        let found = found.map_err(|_| Error::msg("the Cloudflare account lookup stopped"))??;
+        Ok(self.found.get_or_init(|| found).clone())
     }
 
     /// Read the token from this environment variable, for one named client. It
@@ -114,6 +138,7 @@ impl Cloudflare {
             api: Arc::new(OnceCell::new_with(Some(
                 Api::new(base, "test-credential".to_owned()).unwrap(),
             ))),
+            found: Arc::default(),
             token_env: None,
             local: false,
             account: None,
@@ -188,7 +213,7 @@ pub(crate) struct Api {
     http: Client,
     pub(super) base: String,
     token: String,
-    by: Signer,
+    pub(super) by: Signer,
     cache: PassCache,
     /// What this deploy wrote, by kind, address and instance, to the ID.
     wrote: Mutex<BTreeMap<String, String>>,
@@ -485,4 +510,95 @@ async fn a_refusal_under_the_wrangler_login_says_an_api_token_is_needed() {
         .await,
         "Cloudflare refused /accounts/a/rules/lists (403 Forbidden, code 7028): the API token in SITE_TOKEN lacks the permission it needs"
     );
+}
+
+#[cfg(test)]
+fn listing(accounts: &[(&str, &str)], total: usize) -> wiremock::ResponseTemplate {
+    let result: Vec<Value> = (accounts.iter())
+        .map(|(id, name)| serde_json::json!({"id": id, "name": name, "type": "standard"}))
+        .collect();
+    let info =
+        serde_json::json!({"count": result.len(), "page": 1, "per_page": 50, "total_count": total});
+    wiremock::ResponseTemplate::new(200).set_body_json(
+        serde_json::json!({"success": true, "errors": [], "messages": [], "result": result, "result_info": info}),
+    )
+}
+
+#[cfg(test)]
+fn signed(base: String, by: Signer) -> Cloudflare {
+    let signed = SignedIn {
+        token: "t".to_owned(),
+        by,
+    };
+    Cloudflare {
+        api: Arc::new(OnceCell::new_with(Some(Api::signed(base, signed).unwrap()))),
+        ..Cloudflare::default()
+    }
+}
+
+#[tokio::test]
+async fn the_account_is_the_programs_else_the_environments_else_the_one_the_sign_in_reaches() {
+    use wiremock::matchers::path;
+    let (a, b, c) = ("a".repeat(32), "b".repeat(32), "c".repeat(32));
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(path("/accounts"))
+        .respond_with(listing(&[(&a, "Alpha")], 1))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let cloud = signed(server.uri(), Signer::Wrangler);
+    let program = cloud.clone().account(b.clone());
+    assert_eq!(program.account_from(Some(c.clone())).unwrap(), b);
+    assert_eq!(cloud.account_from(Some(c.clone())).unwrap(), c);
+    assert_eq!(cloud.account_from(None).unwrap(), a);
+    assert_eq!(cloud.account_from(None).unwrap(), a);
+    assert!(cloud.account_from(Some("not-an-id".into())).is_err());
+}
+
+#[tokio::test]
+async fn several_accounts_or_none_are_refused_with_how_to_choose() {
+    use wiremock::matchers::path;
+    let (a, b) = ("a".repeat(32), "b".repeat(32));
+    let choose = "Choose one with CLOUDFLARE_ACCOUNT_ID, or name it in the program with Cloudflare::default().account(id)";
+    let set = "Set CLOUDFLARE_ACCOUNT_ID, or name one in the program with Cloudflare::default().account(id)";
+    let token = Signer::Token("CLOUDFLARE_API_TOKEN".into());
+    let cases = [
+        (
+            listing(&[(&a, "Alpha"), (&b, "Beta")], 2),
+            Signer::Wrangler,
+            format!(
+                "the Wrangler login reaches 2 Cloudflare accounts: Alpha ({a}), Beta ({b}). {choose}"
+            ),
+        ),
+        (
+            listing(&[(&a, "Alpha"), (&b, "Beta")], 52),
+            token.clone(),
+            format!(
+                "the API token in CLOUDFLARE_API_TOKEN reaches 52 Cloudflare accounts: Alpha ({a}), Beta ({b}), and 50 more. {choose}"
+            ),
+        ),
+        (
+            listing(&[], 0),
+            Signer::Wrangler,
+            format!("the Wrangler login lists no Cloudflare account. {set}"),
+        ),
+        (
+            wiremock::ResponseTemplate::new(403)
+                .set_body_json(serde_json::json!({"success": false, "errors": [{"code": 10000}]})),
+            token,
+            format!(
+                "the Cloudflare account is not set, and the accounts the API token in CLOUDFLARE_API_TOKEN reaches could not be listed (Cloudflare refused /accounts (403 Forbidden, code 10000): the API token in CLOUDFLARE_API_TOKEN lacks the permission it needs). {set}"
+            ),
+        ),
+    ];
+    for (answer, by, says) in cases {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(path("/accounts"))
+            .respond_with(answer)
+            .mount(&server)
+            .await;
+        let refused = signed(server.uri(), by).account_from(None).unwrap_err();
+        assert_eq!(refused.kind(), spelter::ErrorKind::Invalid);
+        assert_eq!(refused.to_string(), says);
+    }
 }

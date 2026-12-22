@@ -456,7 +456,10 @@ impl Site {
         let zone = self.domain.as_ref().map(|name| cloud.zone(name));
         let account = match &zone {
             Some(zone) => zone.account_id.clone(),
-            None => Output::compute(|| async { super::selected_account() }),
+            None => {
+                let cloud = cloud.clone();
+                Output::compute(move || std::future::ready(cloud.account_id()))
+            }
         };
         let mut stack = Stack::new(&self.stack).provide(cloud);
         if let Some(state) = state {
