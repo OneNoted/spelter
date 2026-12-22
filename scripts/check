@@ -287,6 +287,7 @@ cargo spelter graph --json | jq -r '
 def proof():
     review()
     run("cargo", "test", "--locked", "-p", "spelter-cloudflare", "--test", "publisher", "--", "--ignored")
+    run("cargo", "test", "--locked", "-p", "spelter-cloudflare", "--lib", "remote::refused::", "--", "--ignored")
     check_lean("spelter-core", "Recovery", {
         "wellFormed", "noOrphan", "releaseOnly", "releasedSurvives", "retainedSurvives",
         "protectedCurrent", "retiredExit", "acceptedPath", "recoveryConverges", "recreationNeedsPermission", "availability",

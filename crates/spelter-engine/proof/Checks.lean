@@ -241,6 +241,9 @@ def secret := provider "Cloudflare.WorkerScript" r#"{"resources":{"PW":{"type":"
 #guard !(secret.mayDo "App" .bind (.worker "PW" "secrets_store_secret" ["pw", "store1"]))
 #guard !(known (provider "Cloudflare.WorkerScript" r#"{"resources":{"DB":{"type":"d1"}}}"#))
 #guard !(known (provider "Cloudflare.WorkerScript" r#"{"resources":{"DB":{"type":"d1","id":"abc","name":"db"}}}"#))
+#guard (provider "Cloudflare.WorkerScript" r#"{"workers_dev_subdomain":"team"}"#).public == ["App"]
+#guard (provider "Cloudflare.WorkerScript" r#"{"workers_dev_subdomain":null}"#).public == []
+#guard !(known (provider "Cloudflare.WorkerScript" r#"{"workers_dev_subdomain":true}"#))
 def classes := provider "Cloudflare.WorkerScript" r#"{"resources":{"ROOM":{"type":"durable_object_namespace","script_name":"chat","class_name":"Room"}}}"#
 #guard classes.mayDo "App" .bind (.worker "ROOM" "durable_object_namespace" ["class_name", "Room", "script_name", "chat"])
 #guard !(classes.mayDo "App" .bind (.worker "ROOM" "durable_object_namespace" ["class_name", "Room"]))

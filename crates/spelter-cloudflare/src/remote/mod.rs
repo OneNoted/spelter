@@ -862,6 +862,8 @@ mod conformance;
 mod deploy_tests;
 #[cfg(test)]
 mod plain_tests;
+#[cfg(test)]
+mod refused;
 #[cfg(any(test, feature = "testing"))]
 pub mod simulator;
 #[cfg(test)]
