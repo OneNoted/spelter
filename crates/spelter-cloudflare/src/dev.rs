@@ -250,7 +250,40 @@ pub(crate) fn wrangler_error(error: std::io::Error) -> Error {
 
 // Wrangler takes an account, a login and its settings from the environment and from HOME.
 // https://developers.cloudflare.com/workers/wrangler/system-environment-variables/
-const ENVIRONMENT_WRANGLER_IS_GIVEN: [&str; 5] = ["PATH", "SYSTEMROOT", "TMP", "TEMP", "TMPDIR"];
+const ENVIRONMENT_WRANGLER_IS_GIVEN: [&str; 13] = [
+    "PATH",
+    "SYSTEMROOT",
+    "TMP",
+    "TEMP",
+    "TMPDIR",
+    "HTTPS_PROXY",
+    "HTTP_PROXY",
+    "NO_PROXY",
+    "https_proxy",
+    "http_proxy",
+    "no_proxy",
+    "NODE_EXTRA_CA_CERTS",
+    "CHROME_DEVEL_SANDBOX",
+];
+
+// Wrangler starts Chrome without its sandbox where CI is set, even to false.
+// https://github.com/cloudflare/workers-sdk/blob/main/packages/miniflare/src/plugins/browser-rendering/launch.ts
+fn means_yes(ci: &std::ffi::OsStr) -> bool {
+    let ci = ci.to_string_lossy().trim().to_ascii_lowercase();
+    !matches!(ci.as_str(), "" | "0" | "false" | "no" | "off")
+}
+
+// Wrangler keeps the Chrome of a browser binding here, and nothing of an account.
+// https://github.com/cloudflare/workers-sdk/blob/main/packages/workers-utils/src/global-wrangler-config-path.ts
+fn cache_home() -> Option<std::path::PathBuf> {
+    let set = std::env::var_os("XDG_CACHE_HOME").map(std::path::PathBuf::from);
+    let usual = match cfg!(target_os = "macos") {
+        true => "Library/Caches",
+        false => ".cache",
+    };
+    set.filter(|dir| dir.is_absolute())
+        .or_else(|| Some(std::env::home_dir()?.join(usual)))
+}
 
 fn wrangler_in(dir: &Path, home: &Path) -> Command {
     let mut wrangler = Command::new("wrangler");
@@ -260,6 +293,12 @@ fn wrangler_in(dir: &Path, home: &Path) -> Command {
     wrangler
         .env_clear()
         .envs(passed)
+        .envs(
+            std::env::var_os("CI")
+                .filter(|ci| means_yes(ci))
+                .map(|ci| ("CI", ci)),
+        )
+        .envs(cache_home().map(|dir| ("XDG_CACHE_HOME", dir)))
         .env("HOME", home)
         .current_dir(dir)
         .env("NO_COLOR", "1")
@@ -441,6 +480,31 @@ mod tests {
         deploy_locally(dir.path(), false).await;
         let kept = crate::local::kept_secret(dir.path(), &secret.store_id, &secret.name).unwrap();
         assert!(kept.is_none());
+    }
+
+    #[test]
+    fn wrangler_keeps_its_chrome_between_sessions_and_is_told_of_ci_only_where_it_is() {
+        let home = tempfile::tempdir().unwrap();
+        let wrangler = super::wrangler_in(home.path(), home.path());
+        let given = |name: &str| {
+            let mut all = wrangler.as_std().get_envs();
+            let (_, value) = all.find(|(key, _)| *key == name)?;
+            value.map(std::ffi::OsStr::to_owned)
+        };
+        assert_eq!(given("HOME").as_deref(), Some(home.path().as_os_str()));
+        let cache = std::path::PathBuf::from(given("XDG_CACHE_HOME").unwrap());
+        assert!(cache.is_absolute() && !cache.starts_with(home.path()));
+        let ci = std::env::var_os("CI").filter(|ci| super::means_yes(ci));
+        assert_eq!(given("CI"), ci);
+        for (value, yes) in [
+            ("true", true),
+            ("1", true),
+            ("False", false),
+            ("0", false),
+            ("", false),
+        ] {
+            assert_eq!(super::means_yes(value.as_ref()), yes, "{value}");
+        }
     }
 
     #[tokio::test]

@@ -167,6 +167,7 @@ it does counts against the account:
 | Field | Binding | What the Worker can do |
 |---|---|---|
 | `ai::Run` | `AI` | [runs models](workers-ai.md) |
+| `browser::Run` | `BROWSER` | [renders web pages](#browser) |
 
 A service binding names the script of the Worker its type settles on, which
 the permission report shows as `<Api.name>`. That Worker must have an HTTP
@@ -420,6 +421,37 @@ which value goes in which column, as Cloudflare needs.
 - Local Wrangler drops every write. `Write::recording()` keeps them for a
   native test, and `written()` returns them in order.
 
+## Browser
+
+A `browser::Run` field renders a page in [a browser of
+Cloudflare's](https://developers.cloudflare.com/browser-rendering/) and
+reads it: `markdown`, `content`, `links`, `scrape`, `snapshot`,
+`screenshot`, `pdf` and `json`, which reads the page into a type of the
+program with an AI model. The
+[`browser` module](../crates/spelter-cloudflare/src/browser.rs) has an
+example.
+
+- A `Page` is a URL or HTML, with what to wait for, the viewport, headers
+  and credentials. `with` sets any other option of Cloudflare's by name.
+- Most answers carry the page's own status, title and final URL. A page that
+  answers 404 is read like any other, so check `status`.
+- A page that fails is an error with Cloudflare's words, such as `DNS
+  resolution failed`, and never an empty answer.
+- The Worker needs a compatibility date of 2026-03-24 or later, which the
+  default is. An earlier one is refused before anything is planned.
+- `fetch` sends a request to the binding itself, for a program that drives
+  the browser.
+- Locally it needs Wrangler 4.162 or later. On first use Wrangler downloads
+  a Chrome of its own, about 190 MB, and keeps it in `.wrangler/chrome` of
+  your cache directory (`~/.cache`, on macOS `~/Library/Caches`, or
+  `XDG_CACHE_HOME`), where it takes about 400 MB. An installed Chrome is not
+  used. When Wrangler is too old, or Chrome does not download or start, the
+  error says so. A proxy, `NODE_EXTRA_CA_CERTS` and `CHROME_DEVEL_SANDBOX`
+  of yours reach it.
+- Local Wrangler answers `json` with a placeholder in the shape of the
+  schema.
+- `Run::answering` answers each action in a native test.
+
 ## Databases through Hyperdrive
 
 A `hyperdrive::Config` names a Postgres database by its origin and a
@@ -587,6 +619,7 @@ read locally.
   Secrets Store secret in local Wrangler's Secrets Store.
 - Workers AI, AI Search and Vectorize answer from
   [recorded calls](workers-ai.md#local-fixture-format).
+- [Browser](#browser) needs Wrangler 4.162 or later.
 - Wrangler serves the Worker named after `dev`, else a public one, on the
   port. The others are reached through their service bindings.
 - No credentials, account, application `wrangler.toml` or `.dev.vars` are
@@ -812,7 +845,7 @@ verification:
   response shapes, Vectorize mutations and delayed metadata indexing.
 
 The [parity test](../crates/spelter-cloudflare/parity/tests/differential.rs)
-compares the forms in memory with local Wrangler 4.156. These observations
+compares the forms in memory with local Wrangler 4.176. These observations
 still need checking on Cloudflare:
 
 - Wrangler accepts four 64,001-byte messages in a batch; memory rejects

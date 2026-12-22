@@ -11,6 +11,7 @@ testing = ["dep:wiremock", "dep:rusqlite"]
 postgres = ["worker/tokio-postgres", "dep:tokio-postgres"]
 
 [dependencies]
+base64 = "0.22"
 bytes = "1"
 http = "1"
 http-body = "1"
@@ -28,7 +29,6 @@ tokio-postgres = { version = "0.7", default-features = false, features = ["js"],
 [target.'cfg(not(spelter_function))'.dependencies]
 unicode-ident = "1"
 async-stream = "0.3"
-base64 = "0.22"
 blake3 = "1"
 getrandom = "0.4"
 jiff = { version = "0.2", default-features = false, features = ["std"] }

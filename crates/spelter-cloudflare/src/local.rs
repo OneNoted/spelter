@@ -587,6 +587,9 @@ impl LocalWorker {
                     json!({"binding": name, "dataset": dataset}),
                 ),
                 Binding::Assets {} => files = Some(name.clone()),
+                Binding::Browser {} => {
+                    optional.insert("browser".into(), json!({"binding": name}));
+                }
                 Binding::VersionMetadata {} => {
                     optional.insert("version_metadata".into(), json!({"binding": name}));
                 }

@@ -228,6 +228,7 @@ mod every_binding {
         site: assets::Files,
         refunds: workflows::Workflows<Refund, workflows::On<Backend>>,
         ledger: worker::Calls<Ledger, worker::On<Backend>>,
+        browser: crate::browser::Run,
         origin: mtls::Client<Origin>,
     }
 
@@ -339,6 +340,7 @@ mod every_binding {
             "ai_search": [{"binding": "HELP", "instance_name": "help-center"}],
             "vectorize": [{"binding": "DOCS", "index_name": values["docs"]}],
             "version_metadata": {"binding": "VERSION"},
+            "browser": {"binding": "BROWSER"},
             "assets": {"directory": public.path(), "binding": "ASSETS"},
             "analytics_engine_datasets": [{
                 "binding": "VISITS",
@@ -357,18 +359,7 @@ mod every_binding {
         .unwrap();
         let expected =
             super::super::tests::dry_run(path, &config, &["--secrets-file", "secrets.json"]);
-        // Wrangler sends the D1 binding as `id`. The API reference deprecates it in favor of `database_id`.
-        // https://github.com/cloudflare/workers-sdk/blob/b1ced56e11378efe3742c6eb51f96e70d572f0a4/packages/deploy-helpers/src/deploy/helpers/create-worker-upload-form.ts#L342-L346
-        // https://developers.cloudflare.com/api/workers/legacy/scripts/methods/update/
-        let mut expected_bindings = bindings(&expected);
-        for binding in &mut expected_bindings {
-            if binding["type"] == "d1" {
-                let object = binding.as_object_mut().unwrap();
-                let id = object.remove("id").expect("Wrangler names the database");
-                assert!(object.insert("database_id".into(), id).is_none());
-            }
-        }
-        assert_eq!(bindings(&ours), expected_bindings);
+        assert_eq!(bindings(&ours), bindings(&expected));
         for field in [
             "main_module",
             "compatibility_date",
@@ -676,6 +667,33 @@ mod tails {
         }
         assert!(account.lock().unwrap().writes.is_empty());
     }
+}
+
+#[tokio::test]
+async fn a_worker_with_a_browser_needs_a_date_with_quick_actions() {
+    #[allow(dead_code)]
+    #[derive(spelter::Bindings)]
+    pub struct ReaderDeps {
+        browser: crate::browser::Run,
+    }
+    async fn reader(_: &ReaderDeps, _: Request) -> spelter::Result<Response> {
+        Ok(Response::ok(""))
+    }
+    let (server, _account) = simulator::account().await;
+    let app = Stack::new("web")
+        .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+        .state(MemoryState::new())
+        .program(|cx| {
+            let reader = Worker::new("Reader").handler(reader);
+            cx.add(reader.compatibility_date("2026-03-23"));
+            async { Ok(()) }
+        });
+    let refused = prebuilt(app.plan(&Options::stage("prod"))).await;
+    let refused = refused.unwrap_err().to_string();
+    assert!(
+        refused.contains("the binding BROWSER runs quick actions, which need a compatibility date of 2026-03-24 or later, and the Worker has 2026-03-23: write .compatibility_date(\"2026-03-24\") or a later date"),
+        "{refused}"
+    );
 }
 
 mod mtls_client {

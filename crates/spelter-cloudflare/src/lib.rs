@@ -60,6 +60,7 @@ pub mod ai;
 pub mod analytics;
 pub mod assets;
 mod binding;
+pub mod browser;
 mod calls;
 pub mod cron;
 pub mod d1;
@@ -75,6 +76,7 @@ mod refusal;
 #[doc(hidden)]
 pub use refusal::message as binding_error;
 pub mod secrets_store;
+mod stream;
 pub mod tail;
 pub mod tunnel;
 pub mod turnstile;

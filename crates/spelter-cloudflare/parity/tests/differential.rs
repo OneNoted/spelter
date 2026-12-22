@@ -3,7 +3,7 @@ use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
 use spelter_cloudflare::worker::{Response, Service};
-use spelter_cloudflare::{d1, durable, kv, queues, r2};
+use spelter_cloudflare::{browser, d1, durable, kv, queues, r2};
 use worker_parity::{Answer, Call, CallsDeps, Delivery, Letters, echo};
 
 fn memory() -> CallsDeps {
@@ -12,6 +12,7 @@ fn memory() -> CallsDeps {
         names: worker_parity::Names("$KV 東京".into()),
         store: kv::Store::memory(),
         heard: kv::Store::memory(),
+        browser: browser::Run::answering(|_, _| async { browser::found("") }),
         files: r2::Objects::memory(),
         rows: d1::Sql::memory(),
         letters: queues::Send::memory(),
@@ -158,6 +159,20 @@ fn a_panic_comes_back_as_an_error_and_its_object_starts_again() {
     let (status, _) = text("/panic/handler");
     assert!(status.starts_with("http/1.1 500"), "{status}");
     assert_eq!(text("/panic/alive").1, "alive");
+}
+
+#[test]
+#[ignore = "scripts/check edge runs it inside local Wrangler"]
+fn a_page_of_a_local_worker_is_read_and_pictured() {
+    let said = answer("/browser", Duration::from_secs(300)).1;
+    let said = String::from_utf8(said).unwrap();
+    let no_chrome = ["has no Chrome to render", "could not start its Chrome"];
+    let in_ci = std::env::var("CI").is_ok_and(|ci| ci == "true");
+    if no_chrome.iter().any(|words| said.contains(words)) && !in_ci {
+        println!("SKIPPED, no page was rendered: {said}");
+        return;
+    }
+    assert_eq!(said, "200 # A page of its own; PNG 320x200");
 }
 
 fn heard(route: &str) -> String {

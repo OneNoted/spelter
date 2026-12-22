@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use spelter::prelude::*;
+use spelter_cloudflare::browser::{self, Page, Screenshot};
 use spelter_cloudflare::durable::{self, Objects, On, State};
 use spelter_cloudflare::worker::{Method, Request, Response, Service, StatusCode, Worker};
 use spelter_cloudflare::{d1, kv, queues, r2, tail};
@@ -110,6 +111,7 @@ pub struct WatchDeps {
 #[derive(Bindings)]
 pub struct CallsDeps {
     pub heard: kv::Store<Heard>,
+    pub browser: browser::Run,
     pub names: Names,
     pub token: SecretValue<TestToken1>,
     pub store: kv::Store<Store>,
@@ -746,6 +748,21 @@ fn log_oddly() -> Result<()> {
     Ok(())
 }
 
+async fn browse(deps: &CallsDeps, own: &str) -> Result<String> {
+    let page = Page::at(&own.replace("/browser", "/page")).viewport(320, 200);
+    let read = deps.browser.markdown(&page).await?;
+    let as_it_is = Screenshot::default();
+    let picture = deps.browser.screenshot(&page, &as_it_is).await?;
+    // https://www.w3.org/TR/png-3/#11IHDR
+    let size = |at: usize| u32::from_be_bytes(picture[at..at + 4].try_into().unwrap());
+    let kind = String::from_utf8_lossy(&picture[1..4]);
+    let (width, height) = (size(16), size(20));
+    Ok(format!(
+        "{} {}; {kind} {width}x{height}",
+        read.status, read.value
+    ))
+}
+
 async fn calls(deps: &CallsDeps, request: Request) -> Result<Response> {
     let fault = || deps.faults.named("fault");
     match request.path() {
@@ -755,6 +772,16 @@ async fn calls(deps: &CallsDeps, request: Request) -> Result<Response> {
             return Ok(Response::ok(format!("{:?}", fetched.map(|r| r.status()))));
         }
         "/panic/alive" => return Ok(Response::ok(fault()?.alive().await?)),
+        "/page" => {
+            let mut page = Response::ok("<link rel=icon href=data:,><h1>A page of its own</h1>");
+            let html = "text/html".parse().unwrap();
+            page.headers_mut().insert("content-type", html);
+            return Ok(page);
+        }
+        "/browser" => {
+            let read = browse(deps, &request.uri().to_string()).await;
+            return Ok(Response::ok(read.unwrap_or_else(|error| error.to_string())));
+        }
         "/odd-logs" => {
             let mut request = Request::get("/odd-logs");
             let key = "Bearer s3cret".parse().unwrap();

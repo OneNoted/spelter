@@ -52,6 +52,7 @@ pub enum Binding {
         script_name: Option<String>,
     },
     VersionMetadata {},
+    Browser {},
     Assets {},
     Ratelimit {
         namespace_id: String,

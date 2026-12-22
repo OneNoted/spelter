@@ -121,6 +121,7 @@ fn kind(binding: &Binding, label: &str) -> String {
         Binding::DurableObjectNamespace { .. } => "Objects",
         Binding::Workflow { .. } => "Workflows",
         Binding::VersionMetadata {} => "VersionMetadata",
+        Binding::Browser {} => "Run",
         Binding::Ratelimit { .. } => "Limiter",
         Binding::Assets {} => "Files",
         Binding::AnalyticsEngine { .. } => "Write",

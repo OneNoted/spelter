@@ -4,9 +4,9 @@ error[E0277]: a handler of `spelter_cloudflare::worker::Request` cannot return `
 4 |     pub Api: Worker<()> = Worker::new("Api").handler(fetch);
   |                                              ^^^^^^^ not an answer to this event
   |
-  = help: the trait `Answer<spelter_cloudflare::worker::Request>` is not implemented for `Result<Response, std::io::Error>`
+  = help: the trait `spelter_cloudflare::worker::Answer<spelter_cloudflare::worker::Request>` is not implemented for `Result<Response, std::io::Error>`
   = note: a handler returns `spelter::Result<T>`: an HTTP handler `spelter::Result<Response>`, and every other handler `spelter::Result<()>`
-help: the trait `Answer<spelter_cloudflare::worker::Request>` is implemented for `Result<T, spelter::Error>`
+help: the trait `spelter_cloudflare::worker::Answer<spelter_cloudflare::worker::Request>` is implemented for `Result<T, spelter::Error>`
  --> src/worker.rs
   |
   | impl<T: Into<Response>> Answer<Request> for spelter::Result<T> {

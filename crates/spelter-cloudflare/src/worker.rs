@@ -968,6 +968,11 @@ where
             if let Some(refusal) = self.placement.as_ref().and_then(Placement::refusal) {
                 return Err(spelter::Error::invalid(refusal));
             }
+            if known.values().flatten().any(|s| s["type"] == "browser")
+                && let Some(refusal) = crate::browser::too_early(&self.compatibility_date)
+            {
+                return Err(spelter::Error::invalid(refusal));
+            }
             if self.assets.is_none()
                 && let Some(files) = known.values().flatten().find(|s| s["type"] == "assets")
             {
