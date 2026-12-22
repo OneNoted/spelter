@@ -433,7 +433,10 @@ async fn settled(promise: Result<Promise, JsValue>) -> spelter::Result<()> {
 
 fn end(ended: spelter::Result<()>) -> String {
     match ended {
-        Ok(()) => "it exited with code 0".to_owned(),
+        Ok(()) => {
+            "it exited with code 0, which Cloudflare also says when its image has no such command"
+                .to_owned()
+        }
         Err(error) => error.to_string(),
     }
 }
@@ -700,7 +703,7 @@ impl Port<'_> {
             match ended.as_ref().map(|ended| ended.get()) {
                 Some(Some(said)) => {
                     return Err(Error::msg(format!(
-                        "the container of the class {class} stopped before it answered on port {number}: {said}"
+                        "the container of the class {class} ended before it answered on port {number}: {said}"
                     )));
                 }
                 None if !self.container.running() => return Err(error),
@@ -795,7 +798,7 @@ mod tests {
         second.set(end(Ok(()))).unwrap();
         assert_eq!(
             port.ready().await.unwrap_err().to_string(),
-            "the container of the class Answering stopped before it answered on port 8080: it exited with code 0"
+            "the container of the class Answering ended before it answered on port 8080: it exited with code 0, which Cloudflare also says when its image has no such command"
         );
     }
 

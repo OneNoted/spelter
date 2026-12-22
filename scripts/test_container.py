@@ -65,7 +65,7 @@ def probe():
         raise SystemExit(f"The killed container did not say how it ended: {ended}")
     broken = get("/broken")
     print(broken)
-    if not broken.startswith("the container of the class Echo stopped before it answered on port 8080: "):
+    if not broken.startswith("the container of the class Echo ended before it answered on port 8080: "):
         raise SystemExit(f"A container that cannot start did not say why: {broken}")
     if not get("/again").startswith("GET /again "):
         raise SystemExit("The container did not start again.")
