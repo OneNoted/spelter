@@ -1,0 +1,821 @@
+use serde_json::Value;
+use spelter::{Action, Declare, MemoryState, Options, Stack};
+
+use super::Cloudflare;
+use super::plain::Plain;
+use super::simulator::{self, ACCOUNT, Account, Deletion};
+
+type Shared = std::sync::Arc<std::sync::Mutex<Account>>;
+
+fn objects<K: Plain>(account: &Shared) -> Vec<Value> {
+    let account = account.lock().unwrap();
+    account.plain.get(K::PATH).cloned().unwrap_or_default()
+}
+
+/// Every plain kind's lifecycle on the simulator: a create whose reply is
+/// lost, a plan with no changes, a replacement, a hand-named object found
+/// with and without `--adopt` and then, for a kind with a field that
+/// replaces it, replaced under that name, a refused delete and one already
+/// done.
+pub(super) async fn lifecycle<K, D>(
+    id: &str,
+    [initial, replaced, by_hand]: [fn() -> D; 3],
+    name: &str,
+    by_hand_replaced: Option<fn() -> D>,
+) where
+    K: Plain,
+    D: Declare<Resource = K> + Send + Sync + 'static,
+{
+    let (server, account) = simulator::account().await;
+    let state = MemoryState::new();
+    let app = |declare: fn() -> D| {
+        Stack::new("web")
+            .state_key(spelter::Secret::new([7; 32]))
+            .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+            .state(state.clone())
+            .program(move |cx| async move {
+                cx.add(declare());
+                Ok(())
+            })
+    };
+    let options = Options::stage("prod");
+    let action = async |declare, options: &Options| {
+        let plan = app(declare).plan(options).await.unwrap();
+        plan.change(id).map(|change| change.action)
+    };
+
+    assert_eq!(action(initial, &options).await, Some(Action::Create));
+    account.lock().unwrap().lose_next_create = true;
+    assert!(app(initial).deploy(&options).await.is_err());
+    app(initial).deploy(&options).await.unwrap();
+    let made = objects::<K>(&account);
+    assert_eq!(made.len(), 1, "{made:?}");
+    for field in K::WRITE_ONLY {
+        assert!(
+            made[0].get(*field).is_some_and(|v| !v.is_null()),
+            "{field} was not sent"
+        );
+    }
+    assert_eq!(action(initial, &options).await, Some(Action::Noop));
+    let state = app(initial).export_state(&options).await.unwrap();
+    let canary = spelter::testing::SECRET_CANARY;
+    assert!(!serde_json::to_string(&state).unwrap().contains(canary));
+
+    assert_eq!(action(replaced, &options).await, Some(Action::Replace));
+    app(replaced).deploy(&options).await.unwrap();
+    let now = objects::<K>(&account);
+    assert!(now.len() == 1 && now[0][K::ID] != made[0][K::ID], "{now:?}");
+
+    account.lock().unwrap().next_delete = Some(Deletion::Refused);
+    assert!(app(replaced).destroy(&options).await.is_err());
+    assert_eq!(objects::<K>(&account).len(), 1);
+    account.lock().unwrap().next_delete = Some(Deletion::GoneAlready);
+    app(replaced).destroy(&options).await.unwrap();
+    assert!(objects::<K>(&account).is_empty());
+
+    let mut theirs = made[0].clone();
+    theirs["name"] = name.into();
+    theirs[K::ID] = "theirs".into();
+    account
+        .lock()
+        .unwrap()
+        .plain
+        .entry(K::PATH)
+        .or_default()
+        .push(theirs);
+    let refused = app(by_hand).plan(&options).await.unwrap_err().to_string();
+    assert!(refused.contains("--adopt"), "{refused}");
+    let adopting = Options {
+        adopt: true,
+        ..options.clone()
+    };
+    app(by_hand).deploy(&adopting).await.unwrap();
+    let kept = objects::<K>(&account);
+    assert!(kept.len() == 1 && kept[0][K::ID] == "theirs", "{kept:?}");
+    let last = match by_hand_replaced {
+        Some(declare) => {
+            let plan = app(declare).plan(&options).await.unwrap();
+            let change = plan.change(id).unwrap();
+            let order = format!("{:?}", change.removals[0].disposition);
+            assert_eq!(
+                (change.action, order.as_str()),
+                (Action::Replace, "BeforeReplacement")
+            );
+            app(declare).deploy(&options).await.unwrap();
+            let now = objects::<K>(&account);
+            assert!(
+                now.len() == 1 && now[0]["name"] == name && now[0][K::ID] != "theirs",
+                "{now:?}"
+            );
+            declare
+        }
+        None => by_hand,
+    };
+    app(last).destroy(&options).await.unwrap();
+    assert!(objects::<K>(&account).is_empty());
+}
+
+/// The attrs local development gives the kind, as a JSON object.
+pub(super) async fn local<K, D>(declare: fn() -> D) -> Value
+where
+    K: Plain,
+    D: Declare<Resource = K> + Send + Sync + 'static,
+{
+    let dir = tempfile::tempdir().unwrap();
+    let store = spelter::LocalState::new(dir.path().join("state"));
+    let app = Stack::new("web").program(move |cx| async move {
+        cx.add(declare());
+        Ok(())
+    });
+    let deploy = app.deploy_dev("dev", Cloudflare::local(), &store);
+    let deployment = crate::local::ROOT.scope(dir.path().to_path_buf(), deploy);
+    let deployment = deployment.await.unwrap();
+    let resources = deployment.resources_of::<K>().unwrap();
+    serde_json::to_value(resources.into_values().next().unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn a_secrets_store() {
+    use crate::secrets_store::Store;
+    lifecycle::<Store, Store>(
+        "Keys",
+        [
+            || Store::new("Keys"),
+            || Store::new("Keys").name("keys-renamed"),
+            || Store::new("Keys").name("keys"),
+        ],
+        "keys",
+        None,
+    )
+    .await;
+    let local = local::<Store, Store>(|| Store::new("Keys")).await;
+    assert!(
+        local["name"]
+            .as_str()
+            .is_some_and(|name| name.starts_with("web-keys-dev"))
+    );
+    assert!(
+        local["id"].is_string() && local["account_id"].is_null(),
+        "{local}"
+    );
+}
+
+#[tokio::test]
+async fn a_turnstile_widget() {
+    use crate::turnstile::{Mode, Region, Widget};
+    lifecycle::<Widget, Widget>(
+        "Signup",
+        [
+            || Widget::new("Signup", vec!["app.example.com".to_owned()], Mode::Managed),
+            || {
+                Widget::new("Signup", vec!["app.example.com".to_owned()], Mode::Managed)
+                    .region(Region::China)
+            },
+            || {
+                Widget::new("Signup", vec!["app.example.com".to_owned()], Mode::Managed)
+                    .name("signup")
+            },
+        ],
+        "signup",
+        Some(|| {
+            Widget::new("Signup", vec!["app.example.com".to_owned()], Mode::Managed)
+                .name("signup")
+                .region(Region::China)
+        }),
+    )
+    .await;
+    let local = local::<Widget, Widget>(|| {
+        Widget::new("Signup", vec!["localhost".to_owned()], Mode::Managed)
+    })
+    .await;
+    assert_eq!(local["sitekey"], "1x00000000000000000000AA");
+    assert!(local.get("secret").is_none(), "{local}");
+}
+
+#[tokio::test]
+async fn a_turnstile_widget_changes_in_place_and_shows_drift() {
+    use crate::turnstile::{Mode, Widget};
+    let (server, account) = simulator::account().await;
+    let state = MemoryState::new();
+    let app = |mode: Mode| {
+        Stack::new("web")
+            .state_key(spelter::Secret::new([7; 32]))
+            .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+            .state(state.clone())
+            .program(move |cx| async move {
+                cx.add(Widget::new(
+                    "Signup",
+                    vec!["app.example.com".to_owned()],
+                    mode,
+                ));
+                Ok(())
+            })
+    };
+    let options = Options::stage("prod");
+    app(Mode::Managed).deploy(&options).await.unwrap();
+    let plan = app(Mode::Invisible).plan(&options).await.unwrap();
+    assert_eq!(plan.change("Signup").unwrap().action, Action::Update);
+    app(Mode::Invisible).deploy(&options).await.unwrap();
+    let widgets = objects::<Widget>(&account);
+    assert_eq!(
+        (widgets.len(), &widgets[0]["mode"]),
+        (1, &"invisible".into())
+    );
+    assert!(
+        account
+            .lock()
+            .unwrap()
+            .writes
+            .iter()
+            .any(|w| w.starts_with("PUT challenges/widgets/"))
+    );
+    let plan = app(Mode::Invisible).plan(&options).await.unwrap();
+    assert_eq!(plan.change("Signup").unwrap().action, Action::Noop);
+
+    let edit = |mode: &str| {
+        let mut account = account.lock().unwrap();
+        account.plain.get_mut("challenges/widgets").unwrap()[0]["mode"] = mode.into();
+    };
+    edit("non-interactive");
+    let drift = app(Mode::Invisible).drift(&options).await.unwrap();
+    assert_eq!(
+        drift.resources.get("Signup"),
+        Some(&spelter::Drift::Changed)
+    );
+    let forced = Options {
+        force: true,
+        ..options.clone()
+    };
+    app(Mode::Invisible).deploy(&forced).await.unwrap();
+    assert_eq!(objects::<Widget>(&account)[0]["mode"], "invisible");
+}
+
+struct OtherKey;
+
+impl spelter::SecretSource for OtherKey {
+    const NAME: &'static str = "SPELTER_OTHER_KEY";
+
+    fn read() -> spelter::Result<spelter::Secret<String>> {
+        Ok(spelter::Secret::new("another key".to_owned()))
+    }
+}
+
+#[tokio::test]
+async fn an_mtls_certificate() {
+    use crate::mtls::Certificate;
+    use spelter::testing::Canary;
+    lifecycle::<Certificate, Certificate>(
+        "Origin",
+        [
+            || Certificate::new("Origin", "PEM-1").private_key(Canary),
+            || Certificate::new("Origin", "PEM-2").private_key(Canary),
+            || {
+                Certificate::new("Origin", "PEM-1")
+                    .private_key(Canary)
+                    .name("origin")
+            },
+        ],
+        "origin",
+        Some(|| {
+            Certificate::new("Origin", "PEM-2")
+                .private_key(Canary)
+                .name("origin")
+        }),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn an_mtls_certificate_named_by_hand_is_replaced_by_deleting_it_first() {
+    use crate::mtls::Certificate;
+    use spelter::testing::{Canary, SECRET_CANARY};
+    let (server, account) = simulator::account().await;
+    let state = MemoryState::new();
+    let app = |pem: &'static str, key: bool| {
+        Stack::new("web")
+            .state_key(spelter::Secret::new([7; 32]))
+            .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+            .state(state.clone())
+            .program(move |cx| async move {
+                let certificate = Certificate::new("Origin", pem).name("origin");
+                cx.add(if key {
+                    certificate.private_key(Canary)
+                } else {
+                    certificate.private_key(OtherKey)
+                });
+                Ok(())
+            })
+    };
+    let options = Options::stage("prod");
+    app("PEM-1", true).deploy(&options).await.unwrap();
+    let first = objects::<Certificate>(&account);
+    assert_eq!(first[0]["private_key"], SECRET_CANARY);
+    let plan = app("PEM-2", true).plan(&options).await.unwrap();
+    assert_eq!(plan.change("Origin").unwrap().action, Action::Replace);
+    app("PEM-2", true).deploy(&options).await.unwrap();
+    let now = objects::<Certificate>(&account);
+    assert!(now.len() == 1 && now[0]["certificates"] == "PEM-2" && now[0]["id"] != first[0]["id"]);
+    let refused = app("PEM-2", false)
+        .deploy(&options)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refused.contains("cannot be changed in place, and its private_key changed"),
+        "{refused}"
+    );
+}
+
+#[tokio::test]
+async fn removing_a_key_cloudflare_never_shows_is_refused() {
+    use crate::mtls::Certificate;
+    use spelter::testing::{Canary, SECRET_CANARY};
+    let (server, account) = simulator::account().await;
+    let state = MemoryState::new();
+    let app = |key: bool| {
+        Stack::new("web")
+            .state_key(spelter::Secret::new([7; 32]))
+            .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+            .state(state.clone())
+            .program(move |cx| async move {
+                let certificate = Certificate::new("Origin", "PEM-1");
+                cx.add(if key {
+                    certificate.private_key(Canary)
+                } else {
+                    certificate
+                });
+                Ok(())
+            })
+    };
+    let options = Options::stage("prod");
+    app(true).deploy(&options).await.unwrap();
+    let writes = account.lock().unwrap().writes.len();
+    let refused = app(false).deploy(&options).await.unwrap_err().to_string();
+    assert!(
+        refused.contains("cannot be changed in place, and its private_key changed"),
+        "{refused}"
+    );
+    let account = account.lock().unwrap();
+    assert_eq!(account.writes.len(), writes);
+    assert_eq!(
+        account.plain["mtls_certificates"][0]["private_key"],
+        SECRET_CANARY
+    );
+}
+
+fn stores(account: &Shared, count: usize) {
+    let mut account = account.lock().unwrap();
+    let stores = account.plain.entry("secrets_store/stores").or_default();
+    stores
+        .extend((0..count).map(
+            |n| serde_json::json!({"id": format!("other-{n}"), "name": format!("other-{n}")}),
+        ));
+}
+
+#[tokio::test]
+async fn an_object_on_a_later_page_is_found_and_never_forgotten_on_a_refused_delete() {
+    use crate::secrets_store::Store;
+    let (server, account) = simulator::account().await;
+    account.lock().unwrap().per_page_cap = Some(25);
+    stores(&account, 30);
+    let state = MemoryState::new();
+    let app = |name: &'static str| {
+        Stack::new("web")
+            .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+            .state(state.clone())
+            .program(move |cx| async move {
+                cx.add(Store::new("Keys").name(name));
+                Ok(())
+            })
+    };
+    let options = Options::stage("prod");
+    let refused = app("other-27")
+        .plan(&options)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("--adopt"), "{refused}");
+    app("keys").deploy(&options).await.unwrap();
+    account.lock().unwrap().next_delete = Some(Deletion::Refused);
+    assert!(app("keys").destroy(&options).await.is_err());
+    let names: Vec<Value> = objects::<Store>(&account)
+        .iter()
+        .map(|s| s["name"].clone())
+        .collect();
+    assert!(names.contains(&"keys".into()));
+    app("keys").destroy(&options).await.unwrap();
+    assert_eq!(objects::<Store>(&account).len(), 30);
+}
+
+#[tokio::test]
+async fn a_list_that_repeats_a_page_is_an_error_not_an_end() {
+    use crate::secrets_store::Store;
+    let (server, account) = simulator::account().await;
+    {
+        let mut account = account.lock().unwrap();
+        account.per_page_cap = Some(25);
+        account.ignores_page = true;
+    }
+    stores(&account, 30);
+    let app = Stack::new("web")
+        .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+        .state(MemoryState::new())
+        .program(|cx| async move {
+            cx.add(Store::new("Keys").name("other-27"));
+            Ok(())
+        });
+    let error = app
+        .plan(&Options::stage("prod"))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("answered page 2 with objects it had already listed"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn a_delete_cloudflare_accepts_is_waited_for_before_the_replacement() {
+    use crate::mtls::Certificate;
+    let (server, account) = simulator::account().await;
+    let state = MemoryState::new();
+    let app = |pem: &'static str| {
+        Stack::new("web")
+            .state_key(spelter::Secret::new([7; 32]))
+            .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+            .state(state.clone())
+            .program(move |cx| async move {
+                cx.add(Certificate::new("Origin", pem).name("origin"));
+                Ok(())
+            })
+    };
+    let options = Options::stage("prod");
+    app("PEM-1").deploy(&options).await.unwrap();
+    account.lock().unwrap().next_delete = Some(Deletion::Accepted(3));
+    app("PEM-2").deploy(&options).await.unwrap();
+    let now = objects::<Certificate>(&account);
+    assert!(
+        now.len() == 1 && now[0]["certificates"] == "PEM-2",
+        "{now:?}"
+    );
+
+    account.lock().unwrap().next_delete = Some(Deletion::Accepted(1000));
+    let cloud = Cloudflare::mock(server.uri()).account(ACCOUNT);
+    let id = now[0]["id"].as_str().unwrap();
+    let waited = super::plain::delete::<Certificate>(cloud.api().await.unwrap(), ACCOUNT, id).await;
+    let error = waited.unwrap_err();
+    assert_eq!(error.kind(), spelter::ErrorKind::NotReady);
+    assert!(
+        error
+            .to_string()
+            .contains("is still there after Cloudflare accepted its delete")
+    );
+}
+
+fn deletes_first(plan: &spelter::Plan, id: &str) -> bool {
+    let change = plan.change(id).unwrap();
+    change.action == Action::Replace
+        && format!("{:?}", change.removals[0].disposition) == "BeforeReplacement"
+}
+
+#[tokio::test]
+async fn a_hand_named_widget_is_replaced_by_deleting_it_first() {
+    use crate::turnstile::{Mode, Region, Widget};
+    let (server, account) = simulator::account().await;
+    let state = MemoryState::new();
+    let app = |region: Region| {
+        Stack::new("web")
+            .state_key(spelter::Secret::new([7; 32]))
+            .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+            .state(state.clone())
+            .program(move |cx| async move {
+                let widget =
+                    Widget::new("Signup", vec!["app.example.com".to_owned()], Mode::Managed);
+                cx.add(widget.name("signup").region(region));
+                Ok(())
+            })
+    };
+    let options = Options::stage("prod");
+    app(Region::World).deploy(&options).await.unwrap();
+    let before = objects::<Widget>(&account);
+    let plan = app(Region::China).plan(&options).await.unwrap();
+    assert!(deletes_first(&plan, "Signup"), "{plan:?}");
+    app(Region::China).deploy(&options).await.unwrap();
+    let after = objects::<Widget>(&account);
+    assert!(
+        after.len() == 1 && after[0]["region"] == "china",
+        "{after:?}"
+    );
+    assert_ne!(after[0]["sitekey"], before[0]["sitekey"]);
+}
+
+#[tokio::test]
+async fn a_hand_named_replacement_deletes_first_while_a_prop_is_unknown() {
+    use crate::mtls::Certificate;
+    use crate::turnstile::{Mode, Region, Widget};
+    let (server, account) = simulator::account().await;
+    let state = MemoryState::new();
+    let app = |pem: &'static str, region: Region| {
+        Stack::new("web")
+            .state_key(spelter::Secret::new([7; 32]))
+            .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+            .state(state.clone())
+            .program(move |cx| async move {
+                let widget = Widget::new("Key", vec!["app.example.com".to_owned()], Mode::Managed);
+                let key = cx.add(widget.region(region));
+                cx.add(
+                    Certificate::new("Origin", pem)
+                        .name("origin")
+                        .private_key(&key.secret),
+                );
+                Ok(())
+            })
+    };
+    let options = Options::stage("prod");
+    app("PEM-1", Region::World).deploy(&options).await.unwrap();
+    let plan = app("PEM-2", Region::China).plan(&options).await.unwrap();
+    assert!(deletes_first(&plan, "Origin"), "{plan:?}");
+    app("PEM-2", Region::China).deploy(&options).await.unwrap();
+    let now = objects::<Certificate>(&account);
+    assert!(
+        now.len() == 1 && now[0]["certificates"] == "PEM-2",
+        "{now:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_widget_renamed_in_place_is_updated() {
+    use crate::turnstile::{Mode, Widget};
+    let (server, account) = simulator::account().await;
+    let state = MemoryState::new();
+    let app = |name: Option<&'static str>| {
+        Stack::new("web")
+            .state_key(spelter::Secret::new([7; 32]))
+            .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+            .state(state.clone())
+            .program(move |cx| async move {
+                let widget =
+                    Widget::new("Signup", vec!["app.example.com".to_owned()], Mode::Managed);
+                cx.add(match name {
+                    Some(name) => widget.name(name),
+                    None => widget,
+                });
+                Ok(())
+            })
+    };
+    let options = Options::stage("prod");
+    app(None).deploy(&options).await.unwrap();
+    let before = objects::<Widget>(&account);
+    for name in ["signup", "sign-up"] {
+        let plan = app(Some(name)).plan(&options).await.unwrap();
+        assert_eq!(plan.change("Signup").unwrap().action, Action::Update);
+        app(Some(name)).deploy(&options).await.unwrap();
+        let after = objects::<Widget>(&account);
+        assert!(after.len() == 1 && after[0]["name"] == name, "{after:?}");
+        assert_eq!(after[0]["sitekey"], before[0]["sitekey"]);
+    }
+    let plan = app(Some("sign-up")).plan(&options).await.unwrap();
+    assert_eq!(plan.change("Signup").unwrap().action, Action::Noop);
+}
+
+#[tokio::test]
+async fn adopting_an_object_whose_fixed_fields_differ_is_refused() {
+    use crate::mtls::Certificate;
+    use crate::turnstile::{Mode, Region, Widget};
+    let (server, account) = simulator::account().await;
+    {
+        let mut account = account.lock().unwrap();
+        account.plain.insert("challenges/widgets", vec![serde_json::json!({
+            "sitekey": "theirs", "name": "signup", "domains": ["app.example.com"], "mode": "managed",
+            "region": "china", "clearance_level": "no_clearance", "secret": "theirs"
+        })]);
+        account.plain.insert(
+            "mtls_certificates",
+            vec![serde_json::json!({
+                "id": "theirs", "name": "origin", "certificates": "OLD-PEM\n", "ca": false
+            })],
+        );
+    }
+    let adopting = Options {
+        adopt: true,
+        ..Options::stage("prod")
+    };
+    let deploy = async |program: fn(&spelter::Scope)| {
+        let app = Stack::new("web")
+            .state_key(spelter::Secret::new([7; 32]))
+            .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+            .state(MemoryState::new())
+            .program(move |cx| {
+                program(&cx);
+                async { Ok(()) }
+            });
+        app.deploy(&adopting)
+            .await
+            .map(drop)
+            .map_err(|e| e.to_string())
+    };
+    let writes = account.lock().unwrap().writes.len();
+    let widget = deploy(|cx| {
+        let widget = Widget::new("Signup", vec!["app.example.com".to_owned()], Mode::Managed);
+        cx.add(widget.name("signup").region(Region::World));
+    })
+    .await
+    .unwrap_err();
+    assert!(
+        widget.contains("has region \"china\" on Cloudflare, and the program declares \"world\""),
+        "{widget}"
+    );
+    let certificate = deploy(|cx| {
+        cx.add(Certificate::new("Origin", "NEW-PEM").name("origin"));
+    })
+    .await
+    .unwrap_err();
+    assert!(
+        certificate.contains(
+            "has certificates \"OLD-PEM\\n\" on Cloudflare, and the program declares \"NEW-PEM\""
+        ),
+        "{certificate}"
+    );
+    assert_eq!(account.lock().unwrap().writes.len(), writes);
+    deploy(|cx| {
+        cx.add(Certificate::new("Origin", "OLD-PEM").name("origin"));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn unsetting_a_field_sends_what_cloudflare_gives_it() {
+    use crate::turnstile::{Clearance, Mode, Widget};
+    let (server, account) = simulator::account().await;
+    let state = MemoryState::new();
+    let app = |clearance: Option<Clearance>| {
+        Stack::new("web")
+            .state_key(spelter::Secret::new([7; 32]))
+            .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+            .state(state.clone())
+            .program(move |cx| async move {
+                let widget =
+                    Widget::new("Signup", vec!["app.example.com".to_owned()], Mode::Managed);
+                cx.add(match clearance {
+                    Some(clearance) => widget.clearance_level(clearance),
+                    None => widget,
+                });
+                Ok(())
+            })
+    };
+    let options = Options::stage("prod");
+    let clearance = || objects::<Widget>(&account)[0]["clearance_level"].clone();
+    app(Some(Clearance::Managed))
+        .deploy(&options)
+        .await
+        .unwrap();
+    assert_eq!(clearance(), "managed");
+    let plan = app(None).plan(&options).await.unwrap();
+    assert_eq!(plan.change("Signup").unwrap().action, Action::Update);
+    app(None).deploy(&options).await.unwrap();
+    assert_eq!(clearance(), "no_clearance");
+    assert_eq!(
+        app(None)
+            .plan(&options)
+            .await
+            .unwrap()
+            .change("Signup")
+            .unwrap()
+            .action,
+        Action::Noop
+    );
+
+    account
+        .lock()
+        .unwrap()
+        .plain
+        .get_mut("challenges/widgets")
+        .unwrap()[0]["clearance_level"] = "interactive".into();
+    let forced = Options {
+        force: true,
+        ..options.clone()
+    };
+    app(None).deploy(&forced).await.unwrap();
+    assert_eq!(clearance(), "no_clearance");
+}
+
+#[tokio::test]
+async fn a_store_that_holds_secrets_is_never_removed_and_nothing_else_goes_first() {
+    use crate::secrets_store::Store;
+    use crate::turnstile::{Mode, Widget};
+    let (server, account) = simulator::account().await;
+    let state = MemoryState::new();
+    let app = |keep: bool| {
+        Stack::new("web")
+            .state_key(spelter::Secret::new([7; 32]))
+            .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+            .state(state.clone())
+            .program(move |cx| async move {
+                if keep {
+                    cx.add(Widget::new(
+                        "Signup",
+                        vec!["app.example.com".to_owned()],
+                        Mode::Managed,
+                    ));
+                    cx.add(Store::new("Keys"));
+                }
+                Ok(())
+            })
+    };
+    let options = Options::stage("prod");
+    app(true).deploy(&options).await.unwrap();
+    let store = objects::<Store>(&account)[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    account
+        .lock()
+        .unwrap()
+        .secrets
+        .insert(store.clone(), vec!["BY_HAND".into()]);
+    let writes = account.lock().unwrap().writes.len();
+    let refused = app(false).deploy(&options).await.unwrap_err().to_string();
+    assert!(refused.contains("cannot be deleted while"), "{refused}");
+    assert!(refused.contains("BY_HAND"), "{refused}");
+    assert_eq!(account.lock().unwrap().writes.len(), writes);
+    assert_eq!(objects::<Widget>(&account).len(), 1);
+    let plan = app(true).plan(&options).await.unwrap().render(false);
+    assert!(!plan.contains("every secret in it"), "{plan}");
+
+    account.lock().unwrap().secrets.clear();
+    app(false).deploy(&options).await.unwrap();
+    assert!(objects::<Store>(&account).is_empty());
+}
+
+#[tokio::test]
+async fn a_plan_that_repairs_drift_says_what_differs_and_what_it_sets() {
+    use crate::turnstile::{Mode, Widget};
+    let (server, account) = simulator::account().await;
+    let state = MemoryState::new();
+    let app = || {
+        Stack::new("web")
+            .state_key(spelter::Secret::new([7; 32]))
+            .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+            .state(state.clone())
+            .program(|cx| async move {
+                cx.add(Widget::new(
+                    "Signup",
+                    vec!["app.example.com".to_owned()],
+                    Mode::Managed,
+                ));
+                Ok(())
+            })
+    };
+    let options = Options::stage("prod");
+    app().deploy(&options).await.unwrap();
+    account
+        .lock()
+        .unwrap()
+        .plain
+        .get_mut("challenges/widgets")
+        .unwrap()[0]["mode"] = "invisible".into();
+    let forced = Options {
+        force: true,
+        ..options.clone()
+    };
+    let plan = app().plan(&forced).await.unwrap();
+    assert_eq!(plan.change("Signup").unwrap().action, Action::Update);
+    let text = plan.render(false);
+    assert!(
+        text.contains("mode is \"invisible\" on Cloudflare; this deploy sets it to \"managed\""),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn a_read_cloudflare_answers_unknowingly_never_forgets_and_never_traps_the_stage() {
+    use crate::secrets_store::Store;
+    let (server, account) = simulator::account().await;
+    let state = MemoryState::new();
+    let app = |retain: bool| {
+        Stack::new("web")
+            .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+            .state(state.clone())
+            .program(move |cx| async move {
+                cx.add(spelter::ResourceExt::retain_if(Store::new("Keys"), retain));
+                Ok(())
+            })
+    };
+    let options = Options::stage("prod");
+    app(false).deploy(&options).await.unwrap();
+    account.lock().unwrap().reads_answer = Some((400, 9999));
+    let refused = app(false).destroy(&options).await.unwrap_err().to_string();
+    assert!(
+        refused.contains("returned 400 Bad Request (code 9999)"),
+        "{refused}"
+    );
+    assert!(
+        refused.contains("declare it with .retain() and deploy"),
+        "{refused}"
+    );
+    app(true).deploy(&options).await.unwrap();
+    app(true).destroy(&options).await.unwrap();
+    assert_eq!(objects::<Store>(&account).len(), 1);
+}

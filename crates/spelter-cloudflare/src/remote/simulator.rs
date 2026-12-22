@@ -112,6 +112,75 @@ impl Script {
     }
 }
 
+/// How a Cloudflare collection answers, as seen on the live service.
+struct Service {
+    path: &'static str,
+    id: &'static str,
+    created: u16,
+    /// A delete of what is gone already.
+    gone: (u16, u64),
+    /// A read of what is not there.
+    missing: (u16, u64),
+    unique: bool,
+    put: bool,
+    /// Made on create, left out of a list.
+    made: &'static [&'static str],
+    write_only: &'static [&'static str],
+    defaults: &'static [(&'static str, &'static str)],
+    /// A delete is refused with 409, code 1005, while it holds secrets.
+    holds_secrets: bool,
+}
+
+const SERVICES: &[Service] = &[
+    Service {
+        path: "secrets_store/stores",
+        id: "id",
+        created: 200,
+        gone: (404, 1001),
+        missing: (404, 1001),
+        unique: false,
+        put: false,
+        made: &[],
+        write_only: &[],
+        defaults: &[],
+        holds_secrets: true,
+    },
+    Service {
+        path: "challenges/widgets",
+        id: "sitekey",
+        created: 200,
+        gone: (404, 10407),
+        missing: (404, 10407),
+        unique: false,
+        put: true,
+        made: &["secret"],
+        write_only: &[],
+        defaults: &[("region", "world"), ("clearance_level", "no_clearance")],
+        holds_secrets: false,
+    },
+    Service {
+        path: "mtls_certificates",
+        id: "id",
+        created: 201,
+        gone: (400, 1407),
+        missing: (400, 1472),
+        unique: true,
+        put: false,
+        made: &[],
+        write_only: &["private_key"],
+        defaults: &[],
+        holds_secrets: false,
+    },
+];
+
+#[derive(Clone, Copy, Debug)]
+pub enum Deletion {
+    Refused,
+    GoneAlready,
+    /// Answered 202 with no body, the object still there for this many reads.
+    Accepted(usize),
+}
+
 #[derive(Default)]
 pub struct Account {
     pub scripts: BTreeMap<String, Script>,
@@ -141,6 +210,19 @@ pub struct Account {
     pub namespaces: BTreeMap<String, ObjectNamespace>,
     /// Another owner takes the Worker while its assets upload.
     pub taken_during_asset_upload: bool,
+    /// Objects of the kinds described by `plain::Plain`, by collection.
+    pub plain: BTreeMap<&'static str, Vec<Value>>,
+    /// Make the next plain object and lose the reply.
+    pub lose_next_create: bool,
+    /// Answer the next plain delete with a refusal, the object kept, or
+    /// gone already.
+    pub next_delete: Option<Deletion>,
+    /// The most a plain list gives in one page, whatever it is asked.
+    pub per_page_cap: Option<usize>,
+    /// A plain list answers every page with the first.
+    pub ignores_page: bool,
+    /// Every read of one plain object gets this status and code.
+    pub reads_answer: Option<(u16, u64)>,
     next: u64,
 }
 
@@ -285,6 +367,130 @@ impl Account {
         None
     }
 
+    fn plain(
+        &mut self,
+        method: &str,
+        path: &str,
+        req: &Request,
+        body: &Value,
+    ) -> Option<ResponseTemplate> {
+        let service = SERVICES.iter().find(|service| {
+            (path.strip_prefix(service.path)).is_some_and(|rest| {
+                rest.is_empty() || rest.strip_prefix('/').is_some_and(|id| !id.contains('/'))
+            })
+        })?;
+        let one = path[service.path.len()..]
+            .trim_start_matches('/')
+            .to_owned();
+        let id = (method == "POST").then(|| self.id(32));
+        let lose = method == "POST" && std::mem::take(&mut self.lose_next_create);
+        let deletion = (method == "DELETE")
+            .then(|| self.next_delete.take())
+            .flatten();
+        let holding =
+            service.holds_secrets && self.secrets.get(&one).is_some_and(|s| !s.is_empty());
+        let cap = self.per_page_cap;
+        let reads_answer = self.reads_answer;
+        let ignores_page = self.ignores_page;
+        let shown = |mut item: Value, listed: bool| {
+            let hidden = service
+                .write_only
+                .iter()
+                .chain(if listed { service.made } else { &[] });
+            for field in hidden {
+                item.as_object_mut().map(|fields| fields.remove(*field));
+            }
+            item
+        };
+        let items = self.plain.entry(service.path).or_default();
+        let at = items
+            .iter()
+            .position(|item| item[service.id] == one.as_str());
+        let (gone, code) = service.gone;
+        let (absent, unknown) = service.missing;
+        if let (Some((status, code)), "GET", false) = (reads_answer, method, one.is_empty()) {
+            return Some(fail(status, code));
+        }
+        Some(match (method, one.as_str(), at) {
+            ("GET", "", _) => {
+                let number = |key, default| {
+                    query(req, key)
+                        .and_then(|n| n.parse().ok())
+                        .unwrap_or(default)
+                };
+                let (page, asked): (usize, usize) = (number("page", 1), number("per_page", 20));
+                let page = if ignores_page { 1 } else { page };
+                let per_page = cap.map_or(asked, |cap| asked.min(cap));
+                let listed: Vec<Value> = (items.iter().skip((page - 1) * per_page).take(per_page))
+                    .map(|item| shown(item.clone(), true))
+                    .collect();
+                let info = json!({"page": page, "per_page": per_page, "count": listed.len(), "total_count": items.len(), "total_pages": items.len().div_ceil(per_page).max(1)});
+                ResponseTemplate::new(200).set_body_json(json!({"success": true, "errors": [], "messages": [], "result": listed, "result_info": info}))
+            }
+            ("POST", "", _)
+                if service.unique && items.iter().any(|item| item["name"] == body["name"]) =>
+            {
+                fail(400, 1481)
+            }
+            ("POST", "", _) => {
+                let mut item = body.clone();
+                for (field, value) in service.defaults {
+                    if item.get(*field).is_none_or(Value::is_null) {
+                        item[*field] = json!(value);
+                    }
+                }
+                item[service.id] = json!(id);
+                for field in service.made {
+                    item[*field] = json!(format!("made-{}", id.as_deref().unwrap_or_default()));
+                }
+                items.push(item.clone());
+                match lose {
+                    true => fail(500, 10000),
+                    false => ResponseTemplate::new(service.created).set_body_json(
+                        json!({"success": true, "errors": [], "messages": [], "result": shown(item, false)}),
+                    ),
+                }
+            }
+            ("GET", _, Some(at)) if items[at].get("lingering").is_some() => {
+                let left = items[at]["lingering"].as_u64().unwrap_or_default();
+                if left == 0 {
+                    items.remove(at);
+                    fail(absent, unknown)
+                } else {
+                    items[at]["lingering"] = json!(left - 1);
+                    let mut item = shown(items[at].clone(), false);
+                    item.as_object_mut()
+                        .map(|fields| fields.remove("lingering"));
+                    ok(item)
+                }
+            }
+            ("GET", _, Some(at)) => ok(shown(items[at].clone(), false)),
+            ("GET", _, None) => fail(absent, unknown),
+            ("PUT", _, Some(at)) if service.put => {
+                let item = &mut items[at];
+                for (field, value) in body.as_object().into_iter().flatten() {
+                    item[field] = value.clone();
+                }
+                ok(shown(item.clone(), false))
+            }
+            ("DELETE", _, Some(_)) if holding => fail(409, 1005),
+            ("DELETE", _, Some(at)) => match deletion {
+                Some(Deletion::Refused) => fail(400, 1000),
+                Some(Deletion::Accepted(lingering)) => {
+                    items[at]["lingering"] = json!(lingering);
+                    ResponseTemplate::new(202)
+                }
+                Some(Deletion::GoneAlready) => {
+                    items.remove(at);
+                    fail(gone, code)
+                }
+                None => ok(json!({service.id: items.remove(at)[service.id]})),
+            },
+            ("DELETE", _, None) => fail(gone, code),
+            _ => panic!("the simulator has no {method} for {path}"),
+        })
+    }
+
     fn id(&mut self, width: usize) -> String {
         self.next += 1;
         format!("{:0width$x}", self.next)
@@ -414,6 +620,9 @@ impl Account {
             self.reads.push(path.clone());
         }
         let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+        if let Some(answer) = self.plain(&method, &path, req, &body) {
+            return answer;
+        }
         let segments: Vec<&str> = path.split('/').collect();
         let refused = || fail(400, 10001);
         match (method.as_str(), segments.as_slice()) {

@@ -64,6 +64,7 @@ pub mod cron;
 pub mod d1;
 pub mod durable;
 pub mod kv;
+pub mod mtls;
 pub mod queues;
 pub mod r2;
 pub mod ratelimit;
@@ -72,6 +73,7 @@ mod refusal;
 #[doc(hidden)]
 pub use refusal::message as binding_error;
 pub mod secrets_store;
+pub mod turnstile;
 mod values;
 pub mod vectorize;
 pub mod version;
@@ -152,6 +154,9 @@ spelter::manages!(
     vectorize::Index,
     ai::SearchInstance,
     secrets_store::Secret,
+    secrets_store::Store,
+    turnstile::Widget,
+    mtls::Certificate,
     worker::Domain,
     remote::WorkerScript,
     remote::CustomDomain

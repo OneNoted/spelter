@@ -334,6 +334,21 @@ impl Api {
         Ok(Ok(interpret(&path, status, envelope)?.0))
     }
 
+    pub(super) async fn found(
+        &self,
+        path: &str,
+        missing: Option<(u16, u64)>,
+    ) -> Result<Option<Value>> {
+        let (status, envelope) = self
+            .answer(self.request(Method::GET, path).build()?)
+            .await?;
+        let code = envelope["errors"][0]["code"].as_u64().unwrap_or_default();
+        if status == StatusCode::NOT_FOUND || missing == Some((status.as_u16(), code)) {
+            return Ok(None);
+        }
+        Ok(Some(interpret(path, status, envelope)?.0))
+    }
+
     async fn answer(&self, request: reqwest::Request) -> Result<(StatusCode, Value)> {
         let response = self.http.execute(request).await?;
         Ok((response.status(), response.json().await.unwrap_or_default()))
@@ -347,7 +362,7 @@ impl Api {
 }
 
 fn interpret(path: &str, status: StatusCode, mut envelope: Value) -> Result<(Value, Value)> {
-    if status == StatusCode::NO_CONTENT {
+    if status == StatusCode::NO_CONTENT || (status.is_success() && envelope.is_null()) {
         return Ok((Value::Null, Value::Null));
     }
     if status.is_success() && envelope["success"] == true {

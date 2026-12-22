@@ -22,7 +22,7 @@ use crate::secrets_store::{Secret, SecretAttrs};
 use crate::vectorize::{Index, IndexAttrs, MetadataType};
 use crate::worker::{Domain, DomainAttrs};
 
-fn generated(identity: Identity<'_>, max: usize) -> String {
+pub(crate) fn generated(identity: Identity<'_>, max: usize) -> String {
     identity.physical_name_with(&NameOptions::default().lowercase().max_length(max))
 }
 
@@ -60,6 +60,7 @@ pub(super) async fn pages<T: serde::de::DeserializeOwned>(
 
 pub(crate) trait Remote: Resource {
     const KIND: &'static str;
+    const DRIFTS: bool = false;
 
     fn name(identity: Identity<'_>, props: &Self::Props) -> String;
 
@@ -102,16 +103,16 @@ pub(crate) trait Remote: Resource {
         api: &Api,
         account: &str,
         name: &str,
-        props: &Self::Props,
-    ) -> impl Future<Output = Result<PublicAttrs<Self>>> + Send;
+        request: &Apply<'_, Self>,
+    ) -> impl Future<Output = Result<Self::Attrs>> + Send;
 
     fn update(
         api: &Api,
         account: &str,
         name: &str,
-        props: &Self::Props,
+        request: &Apply<'_, Self>,
         found: PublicAttrs<Self>,
-    ) -> impl Future<Output = Result<PublicAttrs<Self>>> + Send;
+    ) -> impl Future<Output = Result<Self::Attrs>> + Send;
 
     fn delete(
         api: &Api,
@@ -125,6 +126,27 @@ pub(crate) trait Remote: Resource {
         account: &str,
         forecast: Forecast<Self>,
     ) -> Forecast<Self>;
+
+    fn unsettled(_: &Planning<'_, Self>, forecast: Forecast<Self>) -> Forecast<Self> {
+        forecast
+    }
+
+    fn drifted(
+        _: &Api,
+        _: &str,
+        _: &Planning<'_, Self>,
+        _: &str,
+    ) -> impl Future<Output = Result<Vec<String>>> + Send {
+        async { Ok(Vec::new()) }
+    }
+
+    fn contents(
+        _: &Api,
+        _: &str,
+        _: &PublicAttrs<Self>,
+    ) -> impl Future<Output = Result<spelter::Contents>> + Send {
+        async { Ok(spelter::Contents::default()) }
+    }
 }
 
 fn same_account(recorded: Option<&String>, account: &str) -> Result<()> {
@@ -166,11 +188,17 @@ impl Cloudflare {
     ) -> Result<Forecast<R>> {
         let forecast = request.forecast();
         let Some(props) = request.props else {
-            return Ok(forecast);
+            return Ok(R::unsettled(&request, forecast));
         };
         let account = self.account_id()?;
         let name = R::name(request.identity, props);
-        Ok(R::forecast(&request, &name, &account, forecast))
+        let mut forecast = R::forecast(&request, &name, &account, forecast);
+        if R::DRIFTS {
+            for note in R::drifted(self.api().await?, &account, &request, &name).await? {
+                forecast = forecast.note(note);
+            }
+        }
+        Ok(forecast)
     }
 
     async fn evidence<R: Remote>(
@@ -222,10 +250,7 @@ impl Cloudflare {
         Ok(Some(Found::new(found, evidence)))
     }
 
-    pub(crate) async fn remote_apply<R: Remote>(
-        &self,
-        request: Apply<'_, R>,
-    ) -> Result<PublicAttrs<R>>
+    pub(crate) async fn remote_apply<R: Remote>(&self, request: Apply<'_, R>) -> Result<R::Attrs>
     where
         PublicAttrs<R>: Accounted,
     {
@@ -237,7 +262,7 @@ impl Cloudflare {
             None if request.prior.is_some() || request.adopting => Err(Error::not_found(format!(
                 "{name} no longer exists. Plan again to create it"
             ))),
-            None => R::create(api, &account, &name, request.props).await,
+            None => R::create(api, &account, &name, &request).await,
             Some(found) => {
                 let fresh = Self::evidence::<R>(
                     api,
@@ -261,8 +286,21 @@ impl Cloudflare {
                             .unwrap_or_else(|| not_ours::<R>(R::found_name(&found)))
                     });
                 }
-                R::update(api, &account, &name, request.props, found).await
+                R::update(api, &account, &name, &request, found).await
             }
+        }
+    }
+
+    pub(crate) async fn remote_contents<R: Remote>(
+        &self,
+        request: Delete<'_, R>,
+    ) -> Result<spelter::Contents> {
+        let account = self.account_id()?;
+        let api = self.api().await?;
+        let name = R::name(request.identity, request.props);
+        match R::find(api, &account, &name, request.attrs).await? {
+            Some(found) => R::contents(api, &account, &found).await,
+            None => Ok(spelter::Contents::default()),
         }
     }
 
@@ -396,8 +434,9 @@ impl Remote for Namespace {
         api: &Api,
         account: &str,
         name: &str,
-        props: &Self::Props,
+        request: &Apply<'_, Self>,
     ) -> Result<NamespaceAttrs> {
+        let props = request.props;
         let mut body = json!({"title": name});
         if let Some(jurisdiction) = &props.jurisdiction {
             body["jurisdiction"] = json!(jurisdiction);
@@ -413,7 +452,7 @@ impl Remote for Namespace {
         api: &Api,
         account: &str,
         name: &str,
-        _: &Self::Props,
+        _: &Apply<'_, Self>,
         found: NamespaceAttrs,
     ) -> Result<NamespaceAttrs> {
         if found.title == name {
@@ -533,8 +572,9 @@ impl<T: 'static> Remote for Queue<T> {
         api: &Api,
         account: &str,
         name: &str,
-        props: &Self::Props,
+        request: &Apply<'_, Self>,
     ) -> Result<QueueAttrs> {
+        let props = request.props;
         let path = format!("/accounts/{account}/queues");
         let body = json!({"queue_name": name, "settings": queue_settings(props)});
         let created: QueueRecord = api
@@ -547,9 +587,10 @@ impl<T: 'static> Remote for Queue<T> {
         api: &Api,
         account: &str,
         _: &str,
-        props: &Self::Props,
+        request: &Apply<'_, Self>,
         found: QueueAttrs,
     ) -> Result<QueueAttrs> {
+        let props = request.props;
         let delay_changes =
             props.delivery_delay.is_some() && props.delivery_delay != found.delivery_delay;
         let retention_changes = props.message_retention_period.is_some()
@@ -668,8 +709,9 @@ impl Remote for Bucket {
         api: &Api,
         account: &str,
         name: &str,
-        props: &Self::Props,
+        request: &Apply<'_, Self>,
     ) -> Result<BucketAttrs> {
+        let props = request.props;
         let mut body =
             json!({"name": name, "storageClass": props.storage_class.unwrap_or_default()});
         if let Some(location) = &props.location {
@@ -686,9 +728,10 @@ impl Remote for Bucket {
         api: &Api,
         account: &str,
         name: &str,
-        props: &Self::Props,
+        request: &Apply<'_, Self>,
         found: BucketAttrs,
     ) -> Result<BucketAttrs> {
+        let props = request.props;
         let wanted = props.storage_class.unwrap_or_default();
         if found.storage_class == Some(wanted) {
             return Ok(found);
@@ -800,8 +843,9 @@ impl Remote for Database {
         api: &Api,
         account: &str,
         name: &str,
-        props: &Self::Props,
+        request: &Apply<'_, Self>,
     ) -> Result<DatabaseAttrs> {
+        let props = request.props;
         let mut body = json!({"name": name});
         if let Some(location) = &props.location {
             body["primary_location_hint"] = json!(location);
@@ -820,9 +864,10 @@ impl Remote for Database {
         api: &Api,
         account: &str,
         _: &str,
-        props: &Self::Props,
+        request: &Apply<'_, Self>,
         found: DatabaseAttrs,
     ) -> Result<DatabaseAttrs> {
+        let props = request.props;
         let wanted = props.read_replication.unwrap_or(false);
         if found.read_replication == Some(wanted) {
             return Ok(found);
@@ -937,8 +982,9 @@ impl Remote for Index {
         api: &Api,
         account: &str,
         name: &str,
-        props: &Self::Props,
+        request: &Apply<'_, Self>,
     ) -> Result<IndexAttrs> {
+        let props = request.props;
         let mut body = json!({
             "name": name,
             "config": {"dimensions": props.dimensions, "metric": props.metric},
@@ -956,16 +1002,17 @@ impl Remote for Index {
             metadata_indexes: BTreeMap::new(),
             created: created.created_on,
         };
-        Self::update(api, account, name, props, found).await
+        Self::update(api, account, name, request, found).await
     }
 
     async fn update(
         api: &Api,
         account: &str,
         name: &str,
-        props: &Self::Props,
+        request: &Apply<'_, Self>,
         found: IndexAttrs,
     ) -> Result<IndexAttrs> {
+        let props = request.props;
         if props.metadata_indexes.len() > 10 {
             return Err(Error::invalid(
                 "a Vectorize index filters on at most ten properties",
@@ -1174,8 +1221,9 @@ impl Remote for Domain {
         api: &Api,
         account: &str,
         name: &str,
-        props: &Self::Props,
+        request: &Apply<'_, Self>,
     ) -> Result<DomainAttrs> {
+        let props = request.props;
         valid_hostname(name)?;
         let (zone_id, zone_name) = zone_for(api, account, name).await?;
         // The JSON schema requires `enabled` and `previews_enabled` despite their defaults.
@@ -1200,13 +1248,14 @@ impl Remote for Domain {
         api: &Api,
         account: &str,
         name: &str,
-        props: &Self::Props,
+        request: &Apply<'_, Self>,
         found: DomainAttrs,
     ) -> Result<DomainAttrs> {
+        let props = request.props;
         if found.worker == props.worker {
             return Ok(found);
         }
-        Self::create(api, account, name, props).await
+        Self::create(api, account, name, request).await
     }
 
     async fn delete(api: &Api, account: &str, found: &DomainAttrs) -> Result<()> {
