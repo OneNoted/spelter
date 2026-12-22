@@ -107,12 +107,33 @@ pub enum Outcome {
     Answered(String),
     Failed(spelter::Error),
     Unwritable(&'static str),
+    Changed { ours: &'static str, theirs: String },
     Unknown,
     Unread(String),
 }
 
-pub fn arguments<T: DeserializeOwned>(arguments: &str) -> std::result::Result<T, Outcome> {
-    serde_json::from_str(arguments).map_err(|error| Outcome::Unread(error.to_string()))
+/// What a caller sends: the call's shape as its build has it, and its
+/// arguments in order.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Sent<A> {
+    shape: String,
+    arguments: A,
+}
+
+pub fn arguments<T: DeserializeOwned>(
+    text: &str,
+    ours: &'static str,
+) -> std::result::Result<T, Outcome> {
+    let unread = |error: serde_json::Error| Outcome::Unread(error.to_string());
+    let sent: Sent<serde::de::IgnoredAny> = serde_json::from_str(text).map_err(unread)?;
+    if sent.shape != ours {
+        return Err(Outcome::Changed {
+            ours,
+            theirs: sent.shape,
+        });
+    }
+    let sent: Sent<T> = serde_json::from_str(text).map_err(unread)?;
+    Ok(sent.arguments)
 }
 
 pub fn answer<T: Serialize>(answer: spelter::Result<T>) -> Outcome {
@@ -147,6 +168,12 @@ pub(crate) fn reply(
         Outcome::Unwritable(why) => refused(spelter::Error::invalid(format!(
             "the call {name} of {subject} cannot send its answer: it holds {why}"
         ))),
+        Outcome::Changed { ours, theirs } => refused(mismatch(
+            same,
+            format!(
+                "{subject} takes the call {name} as `{ours}`, and the caller sends it as `{theirs}`"
+            ),
+        )),
         Outcome::Unknown => refused(mismatch(same, format!("{subject} answers no call {name}"))),
         Outcome::Unread(error) => refused(mismatch(
             same,
@@ -211,11 +238,12 @@ fn read<T: DeserializeOwned>(
 pub(crate) fn send<'a, A: Serialize, T: DeserializeOwned>(
     wire: &'a Wire,
     subject: String,
-    name: &'static str,
+    (name, shape): (&'static str, &'static str),
     arguments: A,
 ) -> impl Future<Output = spelter::Result<T>> + use<'a, A, T> {
+    let shape = shape.to_owned();
     let arguments = match finite::unwritable(&arguments) {
-        None => serde_json::to_string(&arguments).map_err(spelter::Error::from),
+        None => serde_json::to_string(&Sent { shape, arguments }).map_err(spelter::Error::from),
         Some(why) => Err(spelter::Error::invalid(format!(
             "the call {name} of {subject} cannot send its arguments: they hold {why}"
         ))),
@@ -308,7 +336,10 @@ mod tests {
             assert!(rollout.to_string().ends_with(
                 "): the two sides run the code of two deploys, as they can for a short while after a deploy"
             ));
-            let unread = arguments::<(String,)>("[3]").err().unwrap();
+            let unread = r#"{"shape": "say(line: String) -> ()", "arguments": [3]}"#;
+            let unread = arguments::<(String,)>(unread, "say(line: String) -> ()")
+                .err()
+                .unwrap();
             let unread = reply(subject, "say", (ours, ours), unread);
             let unread = read::<()>(subject, "say", ours, &unread).unwrap_err();
             let said = format!("{subject} cannot read the arguments of the call say (");
@@ -324,6 +355,24 @@ mod tests {
                 )
             );
         }
+    }
+
+    #[test]
+    fn a_call_whose_shape_changed_is_a_rollout_only_between_two_builds() {
+        let ours = "move(from: String, to: String) -> ()";
+        let sent = r#"{"shape": "move(to: String, from: String) -> ()", "arguments": ["a", "b"]}"#;
+        let changed = arguments::<(String, String)>(sent, ours).err().unwrap();
+        let subject = SUBJECTS[1];
+        let rollout = reply(subject, "move", (Some("two"), Some("one")), changed);
+        let rollout = read::<()>(subject, "move", Some("one"), &rollout).unwrap_err();
+        assert_eq!(rollout.kind(), spelter::ErrorKind::NotReady);
+        assert_eq!(
+            rollout.to_string(),
+            "the Worker entrypoint Accounts takes the call move as `move(from: String, to: String) -> ()`, and the caller sends it as `move(to: String, from: String) -> ()`: the two sides run the code of two deploys, as they can for a short while after a deploy"
+        );
+        let same = r#"{"shape": "move(from: String, to: String) -> ()", "arguments": ["a", "b"]}"#;
+        let read = arguments::<(String, String)>(same, ours).ok().unwrap();
+        assert_eq!(read, ("a".to_owned(), "b".to_owned()));
     }
 
     #[test]

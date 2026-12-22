@@ -210,9 +210,15 @@ pub mod __private {
     pub fn call<'a, E: Entrypoint, H, A: Serialize, T: DeserializeOwned>(
         calls: &'a Calls<E, H>,
         name: &'static str,
+        shape: &'static str,
         arguments: A,
     ) -> impl Future<Output = Result<T>> + use<'a, E, H, A, T> {
-        crate::calls::send(&calls.wire, super::subject(E::NAME), name, arguments)
+        crate::calls::send(
+            &calls.wire,
+            super::subject(E::NAME),
+            (name, shape),
+            arguments,
+        )
     }
 }
 
@@ -274,7 +280,8 @@ mod tests {
             "the call echo of the Worker entrypoint Ledger cannot send its arguments: they hold a number that is not finite, which JSON cannot carry"
         );
         assert_eq!(ledger.echo(None).await.unwrap(), None);
-        let shout: spelter::Result<()> = __private::call(&ledger, "shout", ()).await;
+        let shout: spelter::Result<()> =
+            __private::call(&ledger, "shout", "shout() -> ()", ()).await;
         let shout = shout.unwrap_err();
         assert_eq!(shout.kind(), spelter::ErrorKind::Other);
         assert_eq!(
@@ -303,9 +310,17 @@ mod tests {
             answered.to_string(),
             "the call nested of the Worker entrypoint Ledger cannot send its answer: it holds Some of a value JSON writes as null, such as Some(None), which reads back as None"
         );
-        let unread: spelter::Result<u64> = __private::call(&ledger, "balance", (3,)).await;
+        let balance = "balance(account: String) -> u64";
+        let unread: spelter::Result<u64> = __private::call(&ledger, "balance", balance, (3,)).await;
         let unread = unread.unwrap_err().to_string();
         let said = "the Worker entrypoint Ledger cannot read the arguments of the call balance (";
         assert!(unread.starts_with(said), "{unread}");
+        let renamed = "balance(name: String) -> u64";
+        let changed: spelter::Result<u64> =
+            __private::call(&ledger, "balance", renamed, ("ada",)).await;
+        assert_eq!(
+            changed.unwrap_err().to_string(),
+            "the Worker entrypoint Ledger takes the call balance as `balance(account: String) -> u64`, and the caller sends it as `balance(name: String) -> u64`, though the caller runs the same build, so this is a defect and not a rollout"
+        );
     }
 }

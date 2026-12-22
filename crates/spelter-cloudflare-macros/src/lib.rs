@@ -99,6 +99,7 @@ struct Call {
     method: ImplItemFn,
     arguments: Vec<(Ident, Type)>,
     answer: Type,
+    shape: String,
 }
 
 fn expand(
@@ -214,8 +215,9 @@ fn expand(
     let arms = calls.iter().zip(&names).map(|(call, name)| {
         let method = &call.method.sig.ident;
         let (bound, types): (Vec<_>, Vec<_>) = call.arguments.iter().cloned().unzip();
+        let shape = &call.shape;
         let read = quote_spanned! {call.method.sig.inputs.span()=>
-            #private::arguments::<(#(#types,)*)>(arguments)
+            #private::arguments::<(#(#types,)*)>(arguments, #shape)
         };
         let answered = match mode {
             Mode::Object => quote_spanned! {call.answer.span()=>
@@ -291,7 +293,8 @@ fn expand(
         .zip(&names)
         .map(|((call, signature), name)| {
             let bound = call.arguments.iter().map(|(name, _)| name);
-            quote!(#signature { #private::call(self, #name, (#(#bound,)*)) })
+            let shape = &call.shape;
+            quote!(#signature { #private::call(self, #name, #shape, (#(#bound,)*)) })
         });
     let methods = calls.iter().map(|call| &call.method);
     let (doc, made) = match mode {
@@ -427,6 +430,7 @@ fn call(mode: Mode, method: ImplItemFn) -> syn::Result<Call> {
         ));
     }
     let mut arguments = Vec::new();
+    let mut shown_arguments = Vec::new();
     for (index, input) in inputs.enumerate() {
         let FnArg::Typed(typed) = input else {
             unreachable!("a receiver comes first");
@@ -440,6 +444,11 @@ fn call(mode: Mode, method: ImplItemFn) -> syn::Result<Call> {
                 "the argument {bound} of the call {name} is borrowed, and a call's arguments travel as values: write an owned type, such as String for &str"
             ));
         }
+        let label = match &*typed.pat {
+            Pat::Ident(pat) => pat.ident.to_string(),
+            _ => "_".to_owned(),
+        };
+        shown_arguments.push(format!("{label}: {}", shown(&typed.ty)));
         arguments.push((bound, (*typed.ty).clone()));
     }
     let answer = match &sig.output {
@@ -463,10 +472,16 @@ fn call(mode: Mode, method: ImplItemFn) -> syn::Result<Call> {
             "the call {name} answers a borrowed value, and an answer travels as a value: write an owned type, such as String for &str"
         ));
     }
+    let shape = format!(
+        "{name}({}) -> {}",
+        shown_arguments.join(", "),
+        shown(&answer)
+    );
     Ok(Call {
         method,
         arguments,
         answer,
+        shape,
     })
 }
 

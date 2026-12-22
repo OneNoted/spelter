@@ -410,9 +410,10 @@ pub mod __private {
     pub fn call<'a, C: Object, A: Serialize, T: DeserializeOwned>(
         stub: &'a Stub<C>,
         name: &'static str,
+        shape: &'static str,
         arguments: A,
     ) -> impl Future<Output = Result<T>> + use<'a, C, A, T> {
-        crate::calls::send(&stub.calls, super::subject::<C>(), name, arguments)
+        crate::calls::send(&stub.calls, super::subject::<C>(), (name, shape), arguments)
     }
 }
 
@@ -1008,9 +1009,10 @@ mod tests {
     #[tokio::test]
     async fn a_call_the_same_build_does_not_know_is_a_defect() {
         let one = counters().named("one").unwrap();
-        let shout: spelter::Result<()> = __private::call(&one, "shout", ()).await;
+        let shout: spelter::Result<()> = __private::call(&one, "shout", "shout() -> ()", ()).await;
         assert_eq!(shout.unwrap_err().kind(), spelter::ErrorKind::Other);
-        let unread: spelter::Result<u64> = __private::call(&one, "add", ("two",)).await;
+        let add = "add(n: u64) -> u64";
+        let unread: spelter::Result<u64> = __private::call(&one, "add", add, ("two",)).await;
         let unread = unread.unwrap_err();
         assert_eq!(unread.kind(), spelter::ErrorKind::Other);
         assert!(unread.to_string().starts_with(
