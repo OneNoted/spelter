@@ -46,7 +46,7 @@
 //! has been idle. It reaches no other machine unless the spec
 //! [opens the internet](Spec::open_internet) to it.
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -431,6 +431,13 @@ async fn settled(promise: Result<Promise, JsValue>) -> spelter::Result<()> {
     crate::js(JsFuture::from(crate::js(promise)?).await).map(drop)
 }
 
+fn end(ended: spelter::Result<()>) -> String {
+    match ended {
+        Ok(()) => "it exited with code 0".to_owned(),
+        Err(error) => error.to_string(),
+    }
+}
+
 /// What `start` takes: plain objects, since a container started with a `Map`
 /// for its variables gets every one of them empty and no error.
 #[derive(serde::Serialize)]
@@ -460,16 +467,6 @@ type Answer = spelter::futures::future::LocalBoxFuture<'static, spelter::Result<
 #[cfg(all(feature = "testing", not(spelter_function)))]
 fn answering(answer: impl Fn(Request) -> Answer + 'static) -> Target {
     Target::Answering(std::sync::Arc::new(answer))
-}
-
-/// The container this object started last.
-#[derive(Default)]
-enum Started {
-    #[default]
-    Never,
-    Runs,
-    /// With what Cloudflare said of its end.
-    Ended(String),
 }
 
 /// What an object may do with its container: what its class declares, but for
@@ -504,7 +501,9 @@ impl Declared {
 /// The container beside one object, from [`State::container`](crate::durable::State::container).
 pub struct Container {
     runs: Runs,
-    started: Rc<RefCell<Started>>,
+    /// What Cloudflare said of the end of the container started last. Each
+    /// has a cell of its own, since word of an end can come after a new start.
+    ended: RefCell<Option<Rc<OnceCell<String>>>>,
     declared: Declared,
 }
 
@@ -529,7 +528,7 @@ impl Container {
             .unchecked_into();
         Ok(Container {
             runs: Runs::Live(raw, container),
-            started: Rc::default(),
+            ended: RefCell::default(),
             declared,
         })
     }
@@ -566,14 +565,9 @@ impl Container {
                     // A container that cannot start says so only here.
                     // https://github.com/cloudflare/containers/blob/main/src/lib/container.ts
                     let monitor = raw.monitor();
-                    self.started.replace(Started::Runs);
-                    let started = self.started.clone();
+                    let ended = self.started();
                     ::worker::wasm_bindgen_futures::spawn_local(async move {
-                        let ended = match settled(monitor).await {
-                            Ok(()) => "it exited with code 0".to_owned(),
-                            Err(error) => error.to_string(),
-                        };
-                        started.replace(Started::Ended(ended));
+                        let _ = ended.set(end(settled(monitor).await));
                     });
                 }
                 if let Some(idle) = self.declared.spec.and_then(|spec| spec.idle) {
@@ -584,6 +578,12 @@ impl Container {
             Runs::Answering(stand) => stand.running.set(true),
         }
         Ok(())
+    }
+
+    fn started(&self) -> Rc<OnceCell<String>> {
+        let ended = Rc::default();
+        self.ended.replace(Some(Rc::clone(&ended)));
+        ended
     }
 
     /// A port it listens on.
@@ -649,7 +649,7 @@ impl Container {
                 running: Default::default(),
                 answer: Box::new(move |port, request| Box::pin(answer(port, request))),
             })),
-            started: Rc::default(),
+            ended: RefCell::default(),
             declared: Declared {
                 class: "Answering",
                 spec: None,
@@ -696,14 +696,19 @@ impl Port<'_> {
             let Err(error) = self.fetch(request).await else {
                 return Ok(());
             };
-            match &*self.container.started.borrow() {
-                Started::Ended(said) => {
+            let ended = self.container.ended.borrow().clone();
+            match ended.as_ref().map(|ended| ended.get()) {
+                Some(Some(said)) => {
                     return Err(Error::msg(format!(
                         "the container of the class {class} stopped before it answered on port {number}: {said}"
                     )));
                 }
-                Started::Never if !self.container.running() => return Err(error),
+                None if !self.container.running() => return Err(error),
                 _ => {}
+            }
+            #[cfg(all(feature = "testing", not(spelter_function)))]
+            if let Runs::Answering(_) = &self.container.runs {
+                return Err(error);
             }
             ::worker::Delay::from(PAUSE).await;
         }
@@ -777,6 +782,21 @@ mod tests {
                 "{online:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_late_word_of_an_end_is_not_of_the_container_started_after_it() {
+        let container = Container::answering(|_, _| async { Err(Error::msg("not yet")) });
+        let (first, second) = (container.started(), container.started());
+        container.start(Start::new()).await.unwrap();
+        let port = container.port(8080).unwrap();
+        first.set("the first".to_owned()).unwrap();
+        assert_eq!(port.ready().await.unwrap_err().to_string(), "not yet");
+        second.set(end(Ok(()))).unwrap();
+        assert_eq!(
+            port.ready().await.unwrap_err().to_string(),
+            "the container of the class Answering stopped before it answered on port 8080: it exited with code 0"
+        );
     }
 
     #[tokio::test]
