@@ -207,10 +207,13 @@ saves a proposed note once someone with its token approves it.
   seen on Cloudflare. While it sleeps or waits it reports running.
 - Cloudflare knows the workflow as the Worker's script name, `-` and the
   workflow's name in lower case, at most 64 characters. The workflow's
-  name is letters, digits and `_`, not starting with a digit, and is not
-  also a Durable Object class of the Worker. A Worker that runs or binds a
-  workflow needs a compatibility date of 2024-10-22 or later. Each of these
-  is refused before anything is planned.
+  name is letters, digits and `_`, not starting with a digit, differs in
+  more than case from the Worker's other workflows, and is not also a
+  Durable Object class of the Worker. Neither is a word JavaScript
+  reserves or the Worker's generated module uses, such as `default` or
+  `workflow`. A Worker that runs or binds a workflow needs a compatibility
+  date of 2024-10-22 or later. Each of these is refused before anything
+  is planned.
 - A deploy uploads the Worker, then registers each workflow it runs. The
   plan says when it makes one.
 - Removing a workflow, renaming it, moving it to another Worker or
@@ -218,7 +221,11 @@ saves a proposed note once someone with its token approves it.
   Cloudflare lists any, the plan says how many and in which states,
   finished ones kept until their retention ends included, and it needs
   `.destroy()` on the Worker, also to destroy a stage. A workflow without
-  instances goes without it.
+  instances goes without it. Spelter finds a Worker's workflows on
+  Cloudflare by its script, so one the program does not declare, such as
+  one an update registered before it failed, goes the same way. A name
+  Cloudflare gives another script's workflow is refused, and that
+  workflow is left alone.
 - Cloudflare keeps a workflow whose Worker is deleted, so Spelter deletes
   the workflows first. A deletion cut short after that finishes on the
   next destroy. A Worker deleted outside Spelter leaves its workflows and
