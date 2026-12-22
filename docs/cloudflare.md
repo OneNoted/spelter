@@ -260,21 +260,28 @@ Some of what an account keeps is configuration with no binding:
 `secrets_store::Store`, `turnstile::Widget` and `mtls::Certificate`. Each
 is a typed resource like the others.
 
-- Spelter knows an object by the ID Cloudflare gave it. After a deploy that
-  lost Cloudflare's reply it knows one by the name it generated for the
-  instance. An object under a name fixed by hand, with no record, is
-  refused until `--adopt`, and an object in place of the recorded one is
-  never written or deleted as this stack's.
-- What Cloudflare cannot change in place, a plan replaces. A plan that
-  removes a store says it takes every secret in it. An mTLS certificate
-  with a name fixed by hand is deleted before its replacement is made,
-  since Cloudflare keeps names unique.
+- Spelter knows an object by the ID Cloudflare gave it, read directly.
+  After a deploy that lost Cloudflare's reply it knows one by the name it
+  generated for the instance. An object under a name fixed by hand, with
+  no record, is refused until `--adopt`, and an object in place of the
+  recorded one is never written or deleted as this stack's.
+- Adopting an object whose fields Cloudflare cannot change differ from the
+  declaration is refused, naming the field and both values.
+- What Cloudflare cannot change in place, a plan replaces. Under a name
+  fixed by hand the old object is deleted before the new one is made, and
+  the plan says so.
+- A plan that repairs drift says which fields Cloudflare holds differently
+  and what the deploy sets. A field the program leaves out is set to what
+  Cloudflare gives it when left out.
+- A store that holds secrets is not removed: the plan is refused before
+  anything is deleted, naming each secret. Remove them or keep the store.
 - An mTLS certificate's private key is a secret input: never in a plan or
-  state, and never returned by Cloudflare. A changed key alone is refused,
-  since Cloudflare cannot change a certificate in place; change the
-  certificate with it.
-- A delete Cloudflare refuses counts as done only when a read then shows
-  the object gone.
+  state, and never returned by Cloudflare. A changed or removed key alone
+  is refused, since Cloudflare cannot change a certificate in place; change
+  the certificate with it.
+- A delete Cloudflare refuses counts as done only when a read of the
+  object then finds it gone. After a delete it accepts, Spelter reads the
+  object until it is gone and reports it not ready after ten seconds.
 - Local development keeps a stand-in record, with an ID made locally.
 - A Turnstile widget's secret is kept as private state, never in a plan.
   Drift on it is repaired with `deploy --force`. In local development the
