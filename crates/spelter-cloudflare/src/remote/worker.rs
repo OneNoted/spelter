@@ -165,8 +165,12 @@ pub(crate) fn metadata(
         );
     }
     let queues = queue_handlers(&deliveries);
-    let objects = !props.classes.is_empty()
-        || (all.values()).any(|binding| binding["type"] == "durable_object_namespace");
+    let calls = |binding: &Value| {
+        binding["type"] == "durable_object_namespace"
+            || (binding["type"] == "service" && binding.get("entrypoint").is_some())
+    };
+    let objects =
+        !props.classes.is_empty() || !props.entrypoints.is_empty() || (all.values()).any(calls);
     for (name, text) in [
         ("SPELTER_FUNCTION", Some(identity.id)),
         ("SPELTER_STAGE", Some(identity.stage)),
@@ -242,6 +246,7 @@ pub(crate) fn digest(metadata: &Value, props: &WorkerProps) -> String {
     ];
     parts.extend(props.assets.as_ref().map(|assets| json!(assets.digest)));
     parts.extend((!props.workflows.is_empty()).then(|| json!(props.workflows)));
+    parts.extend((!props.entrypoints.is_empty()).then(|| json!(props.entrypoints)));
     Artifact::content_digest(Value::Array(parts).to_string())
 }
 

@@ -48,16 +48,21 @@ use spelter::prelude::*;
 use spelter::{Bindings, Data, Declaration, Given, Host, Run};
 
 mod http;
+pub(crate) mod rpc;
 #[cfg(all(target_arch = "wasm32", spelter_function))]
 mod runtime;
 mod service;
 
 pub use self::http::{Body, Request, Response};
+pub use crate::durable::On;
 pub use ::http::{Method, StatusCode, header};
 pub use ::worker::Env;
 #[cfg(target_arch = "wasm32")]
 #[doc(hidden)]
 pub use ::worker::js_sys;
+#[doc(hidden)]
+pub use rpc::__private;
+pub use rpc::{AnsweredBy, Calls, Entrypoint, entrypoint};
 pub(crate) use service::Target;
 pub use service::{SERVICE_ORIGIN, Service};
 
@@ -85,6 +90,7 @@ pub struct Handlers<B> {
     pub(crate) scheduled: Option<Respond<B, Tick, ()>>,
     pub(crate) classes: Vec<(String, crate::durable::Start<B>)>,
     pub(crate) workflows: Vec<(String, crate::workflows::Run<B>)>,
+    pub(crate) entrypoints: Vec<(String, rpc::Answer<B>)>,
 }
 
 impl<B> Default for Handlers<B> {
@@ -95,6 +101,7 @@ impl<B> Default for Handlers<B> {
             scheduled: None,
             classes: Vec::new(),
             workflows: Vec::new(),
+            entrypoints: Vec::new(),
         }
     }
 }
@@ -107,6 +114,7 @@ impl<B> Clone for Handlers<B> {
             scheduled: self.scheduled.clone(),
             classes: self.classes.clone(),
             workflows: self.workflows.clone(),
+            entrypoints: self.entrypoints.clone(),
         }
     }
 }
@@ -137,8 +145,9 @@ pub struct Worker<B = NoHandler> {
 /// so a second handler for the same event does not compile, and it becomes a
 /// [`Worker`] once it has one.
 ///
-/// `F` and `S` track the HTTP and scheduled handlers. `Q` lists the consumed
-/// queues, latest first: `()` for none, `(Changes, ())` for one.
+/// `F` tracks the HTTP handler and the calls the Worker answers, and `S` the
+/// scheduled handler. `Q` lists the consumed queues, latest first: `()` for
+/// none, `(Changes, ())` for one.
 pub struct Draft<B, F = slot::Free, Q = (), S = slot::Free> {
     pub(crate) worker: Worker<B>,
     slots: Slots<F, Q, S>,
@@ -161,6 +170,25 @@ pub mod slot {
     pub struct Batches<Q>(PhantomData<fn() -> Q>);
     /// A schedule.
     pub struct Schedule;
+    /// Calls to an entrypoint, and no HTTP handler yet.
+    pub struct Answers;
+
+    #[doc(hidden)]
+    pub trait Answering {
+        type Then;
+    }
+
+    impl Answering for Free {
+        type Then = Answers;
+    }
+
+    impl Answering for Answers {
+        type Then = Answers;
+    }
+
+    impl Answering for Taken {
+        type Then = Taken;
+    }
 }
 
 #[allow(clippy::new_ret_no_self)]
@@ -290,6 +318,17 @@ impl<B, Q, S> Fill<slot::Fetch> for Draft<B, slot::Free, Q, S> {
 }
 
 #[diagnostic::do_not_recommend]
+impl<B, Q, S> Fill<slot::Fetch> for Draft<B, slot::Answers, Q, S> {
+    type Then = Draft<B, slot::Taken, Q, S>;
+    fn fill(self) -> Self::Then {
+        Draft {
+            worker: self.worker,
+            slots: PhantomData,
+        }
+    }
+}
+
+#[diagnostic::do_not_recommend]
 impl<B, F, Q> Fill<slot::Schedule> for Draft<B, F, Q, slot::Free> {
     type Then = Draft<B, F, Q, slot::Taken>;
     fn fill(self) -> Self::Then {
@@ -326,11 +365,12 @@ impl<Queue> NewQueue<Queue> for False {}
 #[diagnostic::on_unimplemented(
     message = "a Worker needs a handler",
     label = "this Worker has no handler",
-    note = "attach one with `.handler(f)`, where `f` is an `async fn(&Deps, Request) -> spelter::Result<Response>` or another event"
+    note = "attach one with `.handler(f)`, where `f` is an `async fn(&Deps, Request) -> spelter::Result<Response>` or another event, or answer the calls of an entrypoint with `.answers::<E>()`"
 )]
 pub trait Handled {}
 
 impl<Q, S> Handled for (slot::Taken, Q, S) {}
+impl<Q, S> Handled for (slot::Answers, Q, S) {}
 impl<Queue, Rest, S> Handled for (slot::Free, (Queue, Rest), S) {}
 impl Handled for (slot::Free, (), slot::Taken) {}
 
@@ -520,6 +560,25 @@ impl<B: Bindings<Worker>, F, Q, S> Draft<B, F, Q, S> {
     }
 }
 
+impl<B: 'static, F: slot::Answering, Q, S> Draft<B, F, Q, S> {
+    /// Answer the calls of the entrypoint `E`: the Worker exports it, and a
+    /// Worker that binds it with [`Calls`] reaches its calls and nothing else
+    /// of this Worker. A Worker that answers calls needs no other handler.
+    /// See [`Entrypoint`].
+    pub fn answers<E: Entrypoint + AnsweredBy<B>>(mut self) -> Draft<B, F::Then, Q, S> {
+        let entrypoints = &mut self.worker.handlers.entrypoints;
+        entrypoints.push((E::NAME.to_owned(), E::answer()));
+        let names: Vec<String> = entrypoints.iter().map(|(name, _)| name.clone()).collect();
+        self.worker
+            .declaration
+            .set::<Vec<String>>("entrypoints", names);
+        Draft {
+            worker: self.worker,
+            slots: PhantomData,
+        }
+    }
+}
+
 impl<B: 'static, Q, S> Draft<B, slot::Taken, Q, S> {
     /// Serve the Worker at its [`workers.dev` address](https://developers.cloudflare.com/workers/configuration/routing/workers-dev/#configure-workersdev).
     /// This requires an HTTP handler. Custom domains are configured separately.
@@ -644,6 +703,12 @@ impl<B> Worker<B> {
         workflows.map(|(name, _)| name.clone()).collect()
     }
 
+    #[cfg(not(spelter_function))]
+    fn entrypoints(&self) -> Vec<String> {
+        let entrypoints = self.handlers.entrypoints.iter();
+        entrypoints.map(|(name, _)| name.clone()).collect()
+    }
+
     fn events(&self) -> Vec<String> {
         [
             ("fetch", self.handlers.fetch.is_some()),
@@ -712,6 +777,9 @@ pub struct WorkerProps {
     /// The workflows it runs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workflows: Vec<String>,
+    /// The entrypoints whose calls it answers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entrypoints: Vec<String>,
     /// Its static assets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assets: Option<spelter::Artifact>,
@@ -778,6 +846,9 @@ where
             let binds = known.values().flatten().any(|s| s["type"] == "workflow");
             let date = &self.compatibility_date;
             if let Some(refusal) = crate::workflows::invalid(&workflows, &classes, binds, date) {
+                return Err(spelter::Error::invalid(refusal));
+            }
+            if let Some(refusal) = rpc::invalid(&self.entrypoints(), &classes, &workflows) {
                 return Err(spelter::Error::invalid(refusal));
             }
             for statement in known.values().flatten() {

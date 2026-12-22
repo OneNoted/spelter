@@ -1238,11 +1238,12 @@ mod tests {
     }
 
     #[test]
-    fn a_name_javascript_or_the_module_already_uses_is_refused_for_a_workflow_and_a_class() {
+    fn a_name_javascript_or_the_module_already_uses_is_refused_for_every_export() {
         let names = [
             "default",
             "durable",
             "workflow",
+            "entrypoint",
             "WorkflowEntrypoint",
             "NonRetryableError",
             "let",
@@ -1258,7 +1259,21 @@ mod tests {
                 class,
                 Some(format!("the Durable Object class {name} {said}"))
             );
+            let entrypoint = crate::worker::rpc::invalid(&[name.to_owned()], &[], &[]);
+            assert_eq!(
+                entrypoint,
+                Some(format!("the Worker entrypoint {name} {said}"))
+            );
         }
+        let named = |name: &str| vec![name.to_owned()];
+        assert_eq!(
+            crate::worker::rpc::invalid(&named("Room"), &named("Room"), &[]).unwrap(),
+            "the Worker exports Room both as a Durable Object class and as a Worker entrypoint; rename one of them"
+        );
+        assert_eq!(
+            crate::worker::rpc::invalid(&named("Checkout"), &[], &named("Checkout")).unwrap(),
+            "the Worker exports Checkout both as a workflow and as a Worker entrypoint; rename one of them"
+        );
     }
 
     #[test]

@@ -140,6 +140,19 @@ mod every_binding {
         }
     }
 
+    pub struct Ledger;
+
+    #[crate::worker::entrypoint]
+    impl crate::worker::Entrypoint for Ledger {
+        const NAME: &'static str = "Ledger";
+        type Given = ();
+
+        #[call]
+        async fn total(_: &()) -> spelter::Result<u64> {
+            Ok(0)
+        }
+    }
+
     pub struct Visits;
 
     impl analytics::Dataset for Visits {
@@ -181,7 +194,7 @@ mod every_binding {
         pub Docs: vectorize::Index = vectorize::Index::new("Docs", 2u32, vectorize::Metric::Cosine);
         pub Help: ai::SearchInstance = ai::SearchInstance::new("Help", "help-center");
         pub Key: secrets_store::Secret = secrets_store::Secret::new("Key", "b".repeat(32), "stripe-key");
-        pub Backend: Worker<()> = Worker::new("Backend").handler(serve).runs::<Refund>();
+        pub Backend: Worker<()> = Worker::new("Backend").handler(serve).runs::<Refund>().answers::<Ledger>();
     }
 
     #[allow(dead_code)]
@@ -203,6 +216,7 @@ mod every_binding {
         visits: analytics::Write<Visits>,
         site: assets::Files,
         refunds: workflows::Workflows<Refund, workflows::On<Backend>>,
+        ledger: worker::Calls<Ledger, worker::On<Backend>>,
     }
 
     async fn front(_: &Everything, _: Request) -> spelter::Result<Response> {
@@ -235,6 +249,7 @@ mod every_binding {
         )
         .unwrap();
         let prebuilt = Artifact::from_path(dir.path()).unwrap();
+        let build = prebuilt.digest.clone();
         let public = tempfile::tempdir().unwrap();
         fs::write(public.path().join("index.html"), "<p>home</p>").unwrap();
         let directory = public.path().to_path_buf();
@@ -284,12 +299,15 @@ mod every_binding {
         fs::write(path.join("index.js"), "export default {};").unwrap();
         let config = json!({
             "name": front, "main": "index.js", "compatibility_date": crate::worker::COMPATIBILITY_DATE,
-            "vars": {"GREETING": "hello", "SPELTER_FUNCTION": "Front", "SPELTER_STAGE": "prod"},
+            "vars": {"GREETING": "hello", "SPELTER_BUILD": build, "SPELTER_FUNCTION": "Front", "SPELTER_STAGE": "prod"},
             "kv_namespaces": [{"binding": "NOTES", "id": values["notes"]}],
             "queues": {"producers": [{"binding": "JOBS", "queue": values["jobs"]}]},
             "r2_buckets": [{"binding": "FILES", "bucket_name": values["files"]}],
             "d1_databases": [{"binding": "ORDERS", "database_id": values["orders"], "database_name": "orders"}],
-            "services": [{"binding": "BACKEND", "service": values["backend"]}],
+            "services": [
+                {"binding": "BACKEND", "service": values["backend"]},
+                {"binding": "BACKEND_LEDGER", "service": values["backend"], "entrypoint": "Ledger"},
+            ],
             "workflows": [{
                 "binding": "BACKEND_REFUND",
                 "name": format!("{}-refund", values["backend"].as_str().unwrap()),
@@ -3888,6 +3906,254 @@ mod durable_objects {
                     cx.add(chat.class_renamed_from("Old").class_renamed_from("Older"));
                 }),
                 "the Durable Object class Room is renamed from both Old and Older, and a class keeps the objects of one: keep one .class_renamed_from() after its .hosts()",
+            ),
+        ];
+        for (app, says) in refusals {
+            let refused = built(app.plan(&options)).await.unwrap_err().to_string();
+            assert!(refused.contains(says), "{refused}");
+        }
+    }
+}
+
+mod entrypoints {
+    use super::*;
+    use crate::worker::{Calls, Entrypoint, On, entrypoint};
+    use std::future::Future;
+    use std::sync::Mutex;
+
+    pub struct Accounts;
+
+    #[entrypoint]
+    impl Entrypoint for Accounts {
+        const NAME: &'static str = "Accounts";
+        type Given = ();
+
+        #[call]
+        async fn balance(_: &(), account: String) -> spelter::Result<u64> {
+            Ok(account.len() as u64)
+        }
+    }
+
+    pub struct Ledger;
+
+    #[entrypoint]
+    impl Entrypoint for Ledger {
+        const NAME: &'static str = "Ledger";
+        type Given = ();
+
+        #[call]
+        async fn total(_: &()) -> spelter::Result<u64> {
+            Ok(0)
+        }
+    }
+
+    pub struct Reserved;
+
+    #[entrypoint]
+    impl Entrypoint for Reserved {
+        const NAME: &'static str = "entrypoint";
+        type Given = ();
+
+        #[call]
+        async fn noop(_: &()) -> spelter::Result<()> {
+            Ok(())
+        }
+    }
+
+    spelter::declare! {
+        pub Api: Worker<()> = Worker::new("Api").answers::<Accounts>();
+        pub Bare: Worker<()> = Worker::new("Bare").handler(super::serve).answers::<Ledger>();
+    }
+
+    #[allow(dead_code)]
+    #[derive(spelter::Bindings)]
+    pub struct FrontDeps {
+        accounts: Calls<Accounts, On<Api>>,
+    }
+
+    #[allow(dead_code)]
+    #[derive(spelter::Bindings)]
+    pub struct LostDeps {
+        accounts: Calls<Accounts, On<Bare>>,
+    }
+
+    async fn front(_: &FrontDeps, _: Request) -> spelter::Result<Response> {
+        Ok(Response::ok(""))
+    }
+
+    async fn lost(_: &LostDeps, _: Request) -> spelter::Result<Response> {
+        Ok(Response::ok(""))
+    }
+
+    fn app(
+        server: &wiremock::MockServer,
+        state: &MemoryState,
+        program: impl Fn(Scope) + Send + Sync + 'static,
+    ) -> spelter::App {
+        let program = std::sync::Arc::new(program);
+        Stack::new("web")
+            .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+            .state(state.clone())
+            .program(move |cx| {
+                program(cx);
+                async { Ok(()) }
+            })
+    }
+
+    async fn built<T>(future: impl Future<Output = T>) -> T {
+        static MODULE: std::sync::OnceLock<(tempfile::TempDir, Artifact)> =
+            std::sync::OnceLock::new();
+        let (_, module) = MODULE.get_or_init(|| {
+            use spelter::Bindings;
+            let dir = module();
+            let mut wasm = b"\0asm\x01\0\0\0".to_vec();
+            for contract in [
+                &<FrontDeps as Bindings<Worker>>::CONTRACT,
+                &<LostDeps as Bindings<Worker>>::CONTRACT,
+            ] {
+                wasm.extend_from_slice(&crate::build::evidence(contract)[8..]);
+            }
+            fs::write(dir.path().join("index_bg.wasm"), wasm).unwrap();
+            let artifact = Artifact::from_path(dir.path()).unwrap();
+            (dir, artifact)
+        });
+        crate::build::PREBUILT.scope(module.clone(), future).await
+    }
+
+    fn script(account: &Mutex<simulator::Account>, prefix: &str) -> String {
+        let account = account.lock().unwrap();
+        let mut names = account.scripts.keys();
+        names.find(|name| name.starts_with(prefix)).unwrap().clone()
+    }
+
+    fn metadata(account: &Mutex<simulator::Account>, script: &str) -> serde_json::Value {
+        account.lock().unwrap().scripts[script].metadata.clone()
+    }
+
+    fn build(metadata: &serde_json::Value) -> Option<serde_json::Value> {
+        let mut bindings = metadata["bindings"].as_array().unwrap().iter();
+        let build = bindings.find(|binding| binding["name"] == "SPELTER_BUILD");
+        build.map(|binding| binding["text"].clone())
+    }
+
+    #[tokio::test]
+    async fn a_worker_that_only_answers_calls_exports_its_entrypoints_with_its_build() {
+        let (server, account) = simulator::account().await;
+        let state = MemoryState::new();
+        let options = Options::stage("prod");
+        let program = move |ledger: bool| {
+            app(&server, &state, move |cx| {
+                let api = Worker::new("Api").answers::<Accounts>();
+                cx.add(if ledger { api.answers::<Ledger>() } else { api });
+                cx.add(Worker::new("Plain").handler(super::serve));
+            })
+        };
+        built(program(false).deploy(&options)).await.unwrap();
+        let api = script(&account, "web-api-prod-");
+        let uploaded = metadata(&account, &api);
+        assert_eq!(uploaded["main_module"], "spelter.mjs");
+        assert!(uploaded.get("exports").is_none(), "{uploaded}");
+        let modules = account.lock().unwrap().scripts[&api].modules.clone();
+        assert!(modules.contains(&"spelter.mjs".to_owned()), "{modules:?}");
+        assert!(
+            build(&uploaded).is_some_and(|build| build.as_str().is_some_and(|b| b.len() == 64))
+        );
+        let plain = metadata(&account, &script(&account, "web-plain-prod-"));
+        assert_eq!(
+            (plain["main_module"].clone(), build(&plain)),
+            ("index.js".into(), None)
+        );
+        assert!(
+            built(program(false).plan(&options))
+                .await
+                .unwrap()
+                .is_noop()
+        );
+
+        let before = account.lock().unwrap().writes.len();
+        built(program(true).deploy(&options)).await.unwrap();
+        let writes = account.lock().unwrap().writes[before..].to_vec();
+        assert!(
+            writes.contains(&format!("PUT workers/scripts/{api}")),
+            "{writes:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_binding_reaches_one_entrypoint_of_the_worker_that_answers_it() {
+        let (server, account) = simulator::account().await;
+        let state = MemoryState::new();
+        let options = Options::stage("prod");
+        let program = || {
+            app(&server, &state, |cx| {
+                cx.add(Worker::new("Front").handler(front));
+            })
+        };
+        let plan = built(program().plan(&options)).await.unwrap().to_string();
+        assert!(
+            plan.contains("\n    + may call the entrypoint Accounts of Api\n"),
+            "{plan}"
+        );
+        built(program().deploy(&options)).await.unwrap();
+        let api = script(&account, "web-api-prod-");
+        let front = metadata(&account, &script(&account, "web-front-prod-"));
+        let mut bindings = front["bindings"].as_array().unwrap().iter();
+        let bound = bindings.find(|binding| binding["name"] == "API_ACCOUNTS");
+        assert_eq!(
+            bound.unwrap(),
+            &serde_json::json!({"name": "API_ACCOUNTS", "type": "service", "service": api, "entrypoint": "Accounts"})
+        );
+        assert_eq!(front["main_module"], "index.js");
+        assert!(build(&front).is_some());
+        assert_eq!(build(&front), build(&metadata(&account, &api)));
+        assert!(built(program().plan(&options)).await.unwrap().is_noop());
+    }
+
+    #[tokio::test]
+    async fn a_binding_to_an_entrypoint_its_worker_does_not_answer_or_too_early_is_refused() {
+        let (server, _account) = simulator::account().await;
+        let options = Options::stage("prod");
+        let lost = app(&server, &MemoryState::new(), |cx| {
+            cx.add(Worker::new("Lost").handler(lost));
+        });
+        let refused = built(lost.plan(&options)).await.unwrap_err().to_string();
+        assert!(
+            refused.contains("the binding BARE_ACCOUNTS reaches the Worker entrypoint Accounts of the Worker Bare, which does not answer it; answer it there with .answers(), or bind the Worker that does"),
+            "{refused}"
+        );
+        let early = |date: &'static str| {
+            app(&server, &MemoryState::new(), move |cx| {
+                cx.add(Worker::new("Front").handler(front).compatibility_date(date));
+            })
+        };
+        let refused = built(early("2024-04-02").plan(&options)).await.unwrap_err();
+        assert!(
+            refused.to_string().contains("the binding API_ACCOUNTS makes calls to the Worker entrypoint Accounts, which need a compatibility date of 2024-04-03 or later, and the Worker has 2024-04-02: write .compatibility_date(\"2024-04-03\") or a later date"),
+            "{refused}"
+        );
+        built(early("2024-04-03").plan(&options)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_entrypoint_needs_a_name_of_its_own_in_its_worker() {
+        let (server, _account) = simulator::account().await;
+        let options = Options::stage("prod");
+        let refusals = [
+            (
+                app(&server, &MemoryState::new(), |cx| {
+                    cx.add(
+                        Worker::new("Api")
+                            .answers::<Accounts>()
+                            .answers::<Accounts>(),
+                    );
+                }),
+                "the Worker answers two entrypoints named Accounts",
+            ),
+            (
+                app(&server, &MemoryState::new(), |cx| {
+                    cx.add(Worker::new("Api").answers::<Reserved>());
+                }),
+                "the Worker entrypoint entrypoint needs another name, since JavaScript or the Worker's module already uses entrypoint",
             ),
         ];
         for (app, says) in refusals {

@@ -35,6 +35,13 @@ trait Dispatch {
         step: JsValue,
         non_retryable: Function,
     ) -> LocalBoxFuture<'static, spelter::Result<JsValue>>;
+    fn call(
+        &self,
+        entrypoint: &str,
+        name: String,
+        arguments: String,
+        builds: (Option<String>, Option<String>),
+    ) -> LocalBoxFuture<'static, String>;
 }
 
 struct Ready<B> {
@@ -100,6 +107,27 @@ impl<B: 'static> Dispatch for Ready<B> {
             return missing(&format!("{name} workflow"));
         };
         run(self.given.clone(), event, step, non_retryable)
+    }
+
+    fn call(
+        &self,
+        entrypoint: &str,
+        name: String,
+        arguments: String,
+        (ours, theirs): (Option<String>, Option<String>),
+    ) -> LocalBoxFuture<'static, String> {
+        let mut entrypoints = self.handlers.entrypoints.iter();
+        let answer = entrypoints.find(|(e, _)| e == entrypoint).map(|(_, a)| *a);
+        let subject = super::rpc::subject(entrypoint);
+        let given = self.given.clone();
+        Box::pin(async move {
+            let outcome = match answer {
+                Some(answer) => answer(given.as_ref(), &name, &arguments).await,
+                None => crate::calls::Outcome::Unknown,
+            };
+            let builds = (ours.as_deref(), theirs.as_deref());
+            crate::calls::reply(&subject, &name, builds, outcome)
+        })
     }
 }
 
@@ -238,6 +266,32 @@ mod scheduled_export {
         }));
         ctx.wait_until(run.clone())?;
         JsFuture::from(run).await
+    }
+}
+
+mod entrypoint_export {
+    use ::worker::wasm_bindgen::JsValue;
+    use ::worker::wasm_bindgen::prelude::wasm_bindgen;
+
+    use super::{Env, ready, text, thrown};
+
+    #[wasm_bindgen(
+        wasm_bindgen = ::worker::wasm_bindgen,
+        wasm_bindgen_futures = ::worker::wasm_bindgen_futures,
+        js_sys = ::worker::js_sys
+    )]
+    pub async fn spelter_worker_call(
+        entrypoint: String,
+        env: Env,
+        name: String,
+        arguments: String,
+        build: Option<String>,
+    ) -> Result<String, JsValue> {
+        let ready = ready(&env).await.map_err(thrown)?;
+        let ours = text(&env, crate::binding::BUILD_VAR);
+        Ok(ready
+            .call(&entrypoint, name, arguments, (ours, build))
+            .await)
     }
 }
 

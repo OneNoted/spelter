@@ -31,6 +31,8 @@ pub enum Binding {
     },
     Service {
         service: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        entrypoint: Option<String>,
     },
     SecretsStoreSecret {
         store_id: String,

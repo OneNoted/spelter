@@ -552,7 +552,7 @@ mod deploy {
     pub(crate) const MAIN: &str = "spelter.mjs";
 
     pub(crate) fn exports_classes(props: &WorkerProps) -> bool {
-        !props.classes.is_empty() || !props.workflows.is_empty()
+        !props.classes.is_empty() || !props.workflows.is_empty() || !props.entrypoints.is_empty()
     }
 
     pub(crate) fn main_module(module: &str, props: &WorkerProps) -> String {
@@ -579,6 +579,14 @@ mod deploy {
                 "export const {workflow} = workflow({workflow:?}, WorkflowEntrypoint, NonRetryableError);\n"
             ));
         }
+        if !props.entrypoints.is_empty() {
+            source.push_str(&format!("import {{ entrypoint }} from {module};\n"));
+        }
+        for entrypoint in &props.entrypoints {
+            source.push_str(&format!(
+                "export const {entrypoint} = entrypoint({entrypoint:?});\n"
+            ));
+        }
         source
     }
 
@@ -589,9 +597,10 @@ mod deploy {
         switch this throw true try typeof var void while with let static yield await enum \
         implements interface package private protected public arguments eval";
 
-    const BOUND: [&str; 4] = [
+    const BOUND: [&str; 5] = [
         "durable",
         "workflow",
+        "entrypoint",
         "WorkflowEntrypoint",
         "NonRetryableError",
     ];

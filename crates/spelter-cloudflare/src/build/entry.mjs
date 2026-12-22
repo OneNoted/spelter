@@ -60,6 +60,15 @@ export function workflow(name, WorkflowEntrypoint, NonRetryableError) {
   };
 }
 
+export function entrypoint(name) {
+  return class extends WorkerEntrypoint {
+    spelterCall(call, args, build) {
+      const what = `the call ${call} of the Worker entrypoint ${name}`;
+      return run(() => bindings.spelter_worker_call(name, this.env, call, args, build), what);
+    }
+  };
+}
+
 export function durable(name) {
   return class extends DurableObject {
     #instance;
