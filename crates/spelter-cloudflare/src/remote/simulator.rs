@@ -159,6 +159,8 @@ struct Service {
     defaults: &'static [(&'static str, &'static str)],
     /// A delete is refused with 409, code 1005, while it holds secrets.
     holds_secrets: bool,
+    /// A second create is refused with 400, code 1003.
+    one_per_account: bool,
 }
 
 const SERVICES: &[Service] = &[
@@ -178,6 +180,7 @@ const SERVICES: &[Service] = &[
         write_only: &[],
         defaults: &[],
         holds_secrets: true,
+        one_per_account: true,
     },
     Service {
         path: "secrets_store/stores/{store_id}/secrets",
@@ -195,6 +198,7 @@ const SERVICES: &[Service] = &[
         write_only: &["value"],
         defaults: &[],
         holds_secrets: false,
+        one_per_account: false,
     },
     Service {
         path: "challenges/widgets",
@@ -212,6 +216,7 @@ const SERVICES: &[Service] = &[
         write_only: &[],
         defaults: &[("region", "world"), ("clearance_level", "no_clearance")],
         holds_secrets: false,
+        one_per_account: false,
     },
     Service {
         path: "mtls_certificates",
@@ -229,6 +234,7 @@ const SERVICES: &[Service] = &[
         write_only: &["private_key"],
         defaults: &[],
         holds_secrets: false,
+        one_per_account: false,
     },
 ];
 
@@ -503,6 +509,7 @@ impl Account {
             ("POST", "", _) if service.many && body.as_array().is_none_or(|all| all.len() != 1) => {
                 panic!("a create of one in an array is all the simulator takes: {body}")
             }
+            ("POST", "", _) if service.one_per_account && !items.is_empty() => fail(400, 1003),
             ("POST", "", _)
                 if let Some(code) = service.unique
                     && items.iter().any(|item| {

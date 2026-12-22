@@ -153,7 +153,7 @@ async fn local_plan<R: Standing>(request: Planning<'_, R>) -> Result<Forecast<R>
 }
 
 fn local_observe<R: Standing>(request: Observe<'_, R>) -> Result<Option<Found<PublicAttrs<R>>>> {
-    if R::LOOKUP {
+    if R::LOOKUP || request.identity.instance == "lookup" {
         let attrs = public::<R>(&R::local_attrs(request.identity, request.props)?)?;
         return Ok(Some(Found::new(attrs, spelter::Evidence::default())));
     }
@@ -302,6 +302,15 @@ macro_rules! plain_provider {
                 name: &str,
             ) -> Result<Vec<String>> {
                 crate::remote::plain::drifted::<Self>(api, account, request, name).await
+            }
+
+            async fn not_looked_up(
+                api: &crate::remote::Api,
+                account: &str,
+                name: &str,
+                props: &Self::Props,
+            ) -> Result<()> {
+                crate::remote::plain::alone::<Self>(api, account, name, props).await
             }
 
             fn name(identity: spelter::Identity<'_>, props: &Self::Props) -> String {

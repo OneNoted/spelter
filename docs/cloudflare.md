@@ -329,6 +329,12 @@ and `mtls::Certificate`. Each is a typed resource like the others.
 - A plan that repairs drift says which fields Cloudflare holds differently
   and what the deploy sets. A field the program leaves out is set to what
   Cloudflare gives it when left out.
+- An account has one Secrets Store, shared by every stack and stage.
+  Look it up by name with `cx.lookup`; one stack may declare and own it.
+  Looking one up by another name is refused at plan, and declaring one
+  while the account has a store is refused at its create, before it is
+  sent. Both name that store and say how to look it up or adopt it.
+  Replacing it deletes the old store first.
 - A store that holds secrets is not removed: the plan is refused before
   anything is deleted, naming each secret. Remove them or keep the store.
 - An mTLS certificate's private key is a secret input: never in a plan or

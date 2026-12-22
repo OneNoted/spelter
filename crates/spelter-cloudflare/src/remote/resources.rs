@@ -141,6 +141,15 @@ pub(crate) trait Remote: Resource {
         async { Ok(Vec::new()) }
     }
 
+    fn not_looked_up(
+        _: &Api,
+        _: &str,
+        _: &str,
+        _: &Self::Props,
+    ) -> impl Future<Output = Result<()>> + Send {
+        async { Ok(()) }
+    }
+
     fn contents(
         _: &Api,
         _: &str,
@@ -237,6 +246,9 @@ impl Cloudflare {
         let api = self.api().await?;
         let name = R::name(request.identity, request.props);
         let Some(found) = R::find(api, &account, &name, request.props, request.attrs).await? else {
+            if request.identity.instance == "lookup" {
+                R::not_looked_up(api, &account, &name, request.props).await?;
+            }
             return Ok(None);
         };
         let evidence = Self::evidence::<R>(

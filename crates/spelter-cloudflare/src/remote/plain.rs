@@ -26,6 +26,7 @@ pub(crate) trait Plain: Resource<Props: Serialize> {
     const WRITE_ONLY: &'static [&'static str] = &[];
     const INSIDE: Option<(&'static str, &'static str, &'static str)> = None;
     const MISSING: Option<(u16, u64)> = None;
+    const ONE_PER_ACCOUNT: bool = false;
 
     fn absent() -> Map<String, Value> {
         Map::new()
@@ -116,9 +117,18 @@ fn deletes_first<R: Plain>(request: &Planning<'_, R>) -> bool {
         return false;
     };
     R::immutable_props().iter().any(|prop| changes.prop(prop))
-        && named::<R>(prior.props).is_some()
-        && !changes.prop("name")
-        && !changes.unknown("name")
+        && (R::ONE_PER_ACCOUNT
+            || named::<R>(prior.props).is_some()
+                && !changes.prop("name")
+                && !changes.unknown("name"))
+}
+
+fn one_per_account<R: Plain>(other: &Value) -> Error {
+    let (name, id) = (other["name"].as_str().unwrap_or_default(), &other[R::ID]);
+    Error::conflict(format!(
+        "the account already has a {} named {name} (ID {id}), and Cloudflare keeps one per account. To use it, look it up with `cx.lookup` and `.name(\"{name}\")`. To own it from this stack, declare it with `.name(\"{name}\")` and deploy with `--adopt`",
+        R::TYPE
+    ))
 }
 
 pub(crate) fn unsettled<R: Plain>(request: &Planning<'_, R>, forecast: Forecast<R>) -> Forecast<R> {
@@ -272,6 +282,8 @@ async fn settled<R: Plain>(api: &Api, at: &Place, record: Value) -> Result<Value
 
 const READS: u32 = 20;
 
+const MAXIMUM_EXCEEDED: u64 = 1003;
+
 fn pause() -> std::time::Duration {
     std::time::Duration::from_millis(if cfg!(test) { 1 } else { 500 })
 }
@@ -291,6 +303,7 @@ pub(crate) async fn create<R: Plain>(
     request: &Apply<'_, R>,
 ) -> Result<R::Attrs> {
     let at = place::<R>(account, &json(request.props))?;
+    alone::<R>(api, account, name, request.props).await?;
     let mut body = desired::<R>(name, request.props);
     body.extend(R::secret_body(request.secrets));
     let body = if R::MANY {
@@ -298,9 +311,20 @@ pub(crate) async fn create<R: Plain>(
     } else {
         Value::Object(body)
     };
-    let record: Value = api
-        .send(api.request(Method::POST, &at.path).json(&body))
-        .await?;
+    let request = api.request(Method::POST, &at.path).json(&body);
+    let record = match api.send_or_refused(request, MAXIMUM_EXCEEDED).await? {
+        Ok(record) => record,
+        Err(errors) => {
+            let all = records::<R>(api, &at).await?;
+            return Err(match all.first().filter(|_| R::ONE_PER_ACCOUNT) {
+                Some(other) => one_per_account::<R>(other),
+                None => Error::conflict(format!(
+                    "Cloudflare refused {name}: {}",
+                    Value::from(errors)
+                )),
+            });
+        }
+    };
     read(settled::<R>(api, &at, single(record)).await?, &at.account)
 }
 
@@ -428,6 +452,24 @@ pub(crate) fn forecast<R: Plain>(
     match read(attrs, account) {
         Ok(attrs) => forecast.attrs(&attrs),
         Err(_) => forecast,
+    }
+}
+
+pub(crate) async fn alone<R: Plain>(
+    api: &Api,
+    account: &str,
+    name: &str,
+    props: &R::Props,
+) -> Result<()> {
+    if !R::ONE_PER_ACCOUNT {
+        return Ok(());
+    }
+    let all = records::<R>(api, &place::<R>(account, &json(props))?).await?;
+    match all.iter().find(|other| other["name"] != name) {
+        Some(other) if all.iter().all(|one| one["name"] != name) => {
+            Err(one_per_account::<R>(other))
+        }
+        _ => Ok(()),
     }
 }
 

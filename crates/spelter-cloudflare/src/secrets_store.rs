@@ -61,11 +61,12 @@ pub struct StoreAttrs {
 
 /// The account's Secrets Store. Cloudflare keeps one per account, so most
 /// programs look it up by its name with `cx.lookup`; one stack may declare
-/// and own it.
+/// and own it. Declaring one while the account has another is refused,
+/// naming the one it has. Replacing it deletes the old store first.
 ///
 /// ```
 /// spelter::declare! {
-///     pub Keys: spelter_cloudflare::secrets_store::Store = spelter_cloudflare::secrets_store::Store::new("Keys");
+///     pub Keys: spelter_cloudflare::secrets_store::Store = spelter_cloudflare::secrets_store::Store::new("Keys").name("default_secrets_store");
 /// }
 /// ```
 #[spelter::resource("Cloudflare.SecretsStore.Store", attrs = StoreAttrs, provider = crate::Cloudflare)]
@@ -84,6 +85,7 @@ impl crate::remote::plain::Plain for Store {
     const LONGEST: usize = 64;
     const INSIDE: Option<(&'static str, &'static str, &'static str)> =
         Some(("secrets", "Secrets Store secret", "secrets-store-secrets"));
+    const ONE_PER_ACCOUNT: bool = true;
 }
 
 /// Which Cloudflare services may [read a secret](https://developers.cloudflare.com/secrets-store/manage-secrets/how-to/).

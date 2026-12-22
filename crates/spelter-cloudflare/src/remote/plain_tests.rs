@@ -375,31 +375,44 @@ async fn removing_a_key_cloudflare_never_shows_is_refused() {
     );
 }
 
-fn stores(account: &Shared, count: usize) {
+fn widgets(account: &Shared, count: usize) {
     let mut account = account.lock().unwrap();
-    let stores = account
+    let widgets = account
         .plain
-        .entry("secrets_store/stores".to_owned())
+        .entry("challenges/widgets".to_owned())
         .or_default();
-    stores
-        .extend((0..count).map(
-            |n| serde_json::json!({"id": format!("other-{n}"), "name": format!("other-{n}")}),
-        ));
+    widgets.extend((0..count).map(|n| {
+        serde_json::json!({
+            "sitekey": format!("other-{n}"),
+            "name": format!("other-{n}"),
+            "domains": ["app.example.com"],
+            "mode": "managed",
+            "region": "world",
+            "clearance_level": "no_clearance",
+            "secret": "made",
+        })
+    }));
+}
+
+fn signup(name: &'static str) -> crate::turnstile::Widget {
+    use crate::turnstile::{Mode, Widget};
+    Widget::new("Signup", vec!["app.example.com".to_owned()], Mode::Managed).name(name)
 }
 
 #[tokio::test]
 async fn an_object_on_a_later_page_is_found_and_never_forgotten_on_a_refused_delete() {
-    use crate::secrets_store::Store;
+    use crate::turnstile::Widget;
     let (server, account) = simulator::account().await;
     account.lock().unwrap().per_page_cap = Some(25);
-    stores(&account, 30);
+    widgets(&account, 30);
     let state = MemoryState::new();
     let app = |name: &'static str| {
         Stack::new("web")
+            .state_key(spelter::Secret::new([7; 32]))
             .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
             .state(state.clone())
             .program(move |cx| async move {
-                cx.add(Store::new("Keys").name(name));
+                cx.add(signup(name));
                 Ok(())
             })
     };
@@ -413,30 +426,30 @@ async fn an_object_on_a_later_page_is_found_and_never_forgotten_on_a_refused_del
     app("keys").deploy(&options).await.unwrap();
     account.lock().unwrap().next_delete = Some(Deletion::Refused);
     assert!(app("keys").destroy(&options).await.is_err());
-    let names: Vec<Value> = objects::<Store>(&account)
+    let names: Vec<Value> = objects::<Widget>(&account)
         .iter()
         .map(|s| s["name"].clone())
         .collect();
     assert!(names.contains(&"keys".into()));
     app("keys").destroy(&options).await.unwrap();
-    assert_eq!(objects::<Store>(&account).len(), 30);
+    assert_eq!(objects::<Widget>(&account).len(), 30);
 }
 
 #[tokio::test]
 async fn a_list_that_repeats_a_page_is_an_error_not_an_end() {
-    use crate::secrets_store::Store;
     let (server, account) = simulator::account().await;
     {
         let mut account = account.lock().unwrap();
         account.per_page_cap = Some(25);
         account.ignores_page = true;
     }
-    stores(&account, 30);
+    widgets(&account, 30);
     let app = Stack::new("web")
+        .state_key(spelter::Secret::new([7; 32]))
         .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
         .state(MemoryState::new())
         .program(|cx| async move {
-            cx.add(Store::new("Keys").name("other-27"));
+            cx.add(signup("other-27"));
             Ok(())
         });
     let error = app
@@ -1021,4 +1034,80 @@ mod a_worker_reads_a_managed_secret {
             })]
         );
     }
+}
+
+#[tokio::test]
+async fn the_accounts_one_store_is_looked_up_from_any_stage_and_a_second_is_refused_naming_it() {
+    use crate::secrets_store::Store;
+    let (server, account) = simulator::account().await;
+    let state = MemoryState::new();
+    let app = |lookup: bool, store: Store| {
+        Stack::new("web")
+            .state_key(spelter::Secret::new([7; 32]))
+            .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+            .state(state.clone())
+            .program(move |cx| {
+                let store = store.clone();
+                async move {
+                    let store = if lookup {
+                        cx.lookup(store)
+                    } else {
+                        cx.add(store)
+                    };
+                    Ok(spelter::outputs! { id: store.id })
+                }
+            })
+    };
+    let keys = || Store::new("Keys");
+    app(false, keys())
+        .deploy(&Options::stage("prod"))
+        .await
+        .unwrap();
+    let ours = objects::<Store>(&account)[0].clone();
+    let (id, name) = (ours["id"].as_str().unwrap(), ours["name"].as_str().unwrap());
+    let writes = account.lock().unwrap().writes.len();
+
+    let staging = Options::stage("staging");
+    let refused = app(false, keys())
+        .deploy(&staging)
+        .await
+        .unwrap_err()
+        .to_string();
+    let named = format!("already has a Cloudflare.SecretsStore.Store named {name} (ID \"{id}\")");
+    assert!(
+        refused.contains(&named)
+            && refused.contains("one per account")
+            && refused.contains(&format!("`cx.lookup` and `.name(\"{name}\")`"))
+            && refused.contains("--adopt"),
+        "{refused}"
+    );
+    let qa = Options::stage("qa");
+    let refused = app(true, keys()).plan(&qa).await.unwrap_err().to_string();
+    assert!(refused.contains(&named), "{refused}");
+    assert_eq!(account.lock().unwrap().writes.len(), writes);
+
+    let found = app(true, keys().name(name)).deploy(&qa).await.unwrap();
+    assert_eq!(found.output::<String>("id").unwrap(), id);
+    assert_eq!(account.lock().unwrap().writes.len(), writes);
+    assert_eq!(objects::<Store>(&account).len(), 1);
+}
+
+#[tokio::test]
+async fn a_store_looked_up_in_local_development_is_a_stand_in() {
+    use crate::secrets_store::Store;
+    let dir = tempfile::tempdir().unwrap();
+    let store = spelter::LocalState::new(dir.path().join("state"));
+    let app = Stack::new("web").program(|cx| async move {
+        let keys = cx.lookup(Store::new("Keys").name("default_secrets_store"));
+        Ok(spelter::outputs! { name: keys.name })
+    });
+    let deploy = app.deploy_dev("dev", Cloudflare::local(), &store);
+    let deployed = crate::local::ROOT
+        .scope(dir.path().to_path_buf(), deploy)
+        .await
+        .unwrap();
+    assert_eq!(
+        deployed.output::<String>("name").unwrap(),
+        "default_secrets_store"
+    );
 }
