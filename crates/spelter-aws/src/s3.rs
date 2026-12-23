@@ -12,8 +12,10 @@ use spelter::prelude::*;
 use spelter::{Error, Grant};
 
 use crate::Aws;
-use crate::iam::Statement;
+use crate::iam::{Needs, Reaches};
 use crate::lambda::{self, Function};
+#[cfg(feature = "cloudflare")]
+use spelter_cloudflare::worker::{Env, Worker};
 
 #[spelter::attrs]
 pub struct BucketAttrs {
@@ -57,28 +59,28 @@ mod deploy;
 #[cfg(not(target_arch = "wasm32"))]
 mod live;
 
-fn grant<B>(
+fn grant<H, B>(
     cx: &Scope,
     capability: &str,
     may: &str,
     actions: &[&str],
     list_bucket: bool,
-) -> Result<Grant<Function, String>>
+) -> Result<Grant<H, String>>
 where
+    H: Reaches,
     B: Declare<Resource = Bucket> + Default + 'static,
 {
     let bucket = cx.resolve::<B>();
-    let mut grant = Grant::new(capability, &bucket.name).may(may, &bucket);
+    let mut needs = Vec::new();
     if !actions.is_empty() {
-        grant = grant.allow(Statement::allow(
-            actions.iter().copied(),
-            [interpolate!("{}/*", bucket.arn)],
-        ));
+        let objects = interpolate!("{}/*", bucket.arn);
+        needs.push(Needs::new(actions.iter().copied(), [objects]));
     }
     if list_bucket {
-        grant = grant.allow(Statement::allow(["s3:ListBucket"], [&bucket.arn]));
+        needs.push(Needs::new(["s3:ListBucket"], [&bucket.arn]));
     }
-    Ok(grant)
+    let grant = Grant::new(capability, &bucket.name).may(may, &bucket);
+    H::reach::<B, _>(cx, capability, &needs, grant)
 }
 
 #[derive(Clone)]
@@ -210,7 +212,7 @@ macro_rules! bucket_capability {
             type Wiring = String;
 
             fn grant(cx: &Scope) -> Result<Grant<Function, String>> {
-                grant::<B>(
+                grant::<_, B>(
                     cx,
                     concat!("AWS.S3.", stringify!($name)),
                     $may,
@@ -225,6 +227,28 @@ macro_rules! bucket_capability {
                     bucket,
                     declared: PhantomData,
                 })
+            }
+        }
+
+        #[cfg(feature = "cloudflare")]
+        impl<B> Bindings<Worker> for $name<B>
+        where
+            B: Declare<Resource = Bucket> + Default + 'static,
+        {
+            type Wiring = String;
+
+            fn grant(cx: &Scope) -> Result<Grant<Worker, String>> {
+                grant::<_, B>(
+                    cx,
+                    concat!("AWS.S3.", stringify!($name)),
+                    $may,
+                    &$actions,
+                    $list,
+                )
+            }
+
+            async fn connect(_: String, _: &Env) -> Result<Self> {
+                Err(crate::worker::unfinished())
             }
         }
     };

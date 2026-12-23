@@ -294,6 +294,7 @@ def proof():
     run("cargo", "test", "--locked", "-p", "spelter-cloudflare", "--features", "postgres", "--lib", "--", "--ignored",
         "remote::refused::", "remote::proof_tests::")
     run("cargo", "test", "--locked", "-p", "spelter-cloudflare", "--test", "refused", "--", "--ignored")
+    run("cargo", "test", "--locked", "-p", "spelter-aws", "--test", "worker", "--", "--ignored")
     check_lean("spelter-core", "Recovery", {
         "wellFormed", "noOrphan", "releaseOnly", "releasedSurvives", "retainedSurvives",
         "protectedCurrent", "retiredExit", "acceptedPath", "recoveryConverges", "recreationNeedsPermission", "availability",
@@ -305,7 +306,7 @@ def proof():
         "exactAuthorization", "authorized", "composition", "noPermissionExpansion", "exactCompletion",
         "noReplay", "resumedAuthorization",
         "exactCoverage", "exactPolicy", "authorizedSecret", "authorizedBinding",
-        "addingGrant", "unknownAllows", "permitsMayDo",
+        "addingGrant", "unknownAllows", "permitsMayDo", "roleComplete",
         "bindersComplete", "boundComplete", "consumersComplete", "scheduledComplete",
         "publicComplete", "readersComplete", "bindsExactlyComplete", "publishedComplete",
         "onlineComplete", "onlineSaid",
@@ -382,7 +383,7 @@ USES = {
              ["state-worker/", "scripts/edge-local", "scripts/test_worker_reload.py", "scripts/test_worker_ai.py",
               "scripts/test_container.py",
               "scripts/verify-worker", "scripts/test_verify_worker.py"]),
-    "proof": (["cargo-spelter", "files", "links", "notes", "jobs", "edge-notes", "spelter-cloudflare"],
+    "proof": (["cargo-spelter", "files", "links", "notes", "jobs", "edge-notes", "spelter-aws", "spelter-cloudflare"],
               ["scripts/test_prove.py"]),
     "kubernetes": (["links", "cargo-spelter"],
                    ["docs/kubernetes.md", "scripts/test_kubernetes.py", "scripts/test_links.py",

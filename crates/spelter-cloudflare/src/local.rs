@@ -514,6 +514,7 @@ pub(crate) fn bindings(allow: Vec<Allow>) -> Result<(BTreeMap<String, Binding>, 
                     deliveries.push(delivery);
                 }
             }
+            Allow::After(_) => {}
         }
     }
     Ok((bindings, deliveries))

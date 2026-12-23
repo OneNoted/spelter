@@ -83,12 +83,18 @@ mod ownership;
 pub mod s3;
 #[cfg(feature = "sqs")]
 pub mod sqs;
+#[cfg(feature = "cloudflare")]
+mod worker;
 
 pub use aws::Aws;
 #[cfg(not(spelter_function))]
 pub use aws::DeploymentClient;
 
-#[cfg(feature = "sqs")]
+#[cfg(all(feature = "sqs", not(feature = "cloudflare")))]
 spelter::manages!(Aws: s3::Bucket, lambda::Function<(), (), ()>, logs::Group, sqs::Queue<()>, sqs::Subscription);
-#[cfg(not(feature = "sqs"))]
+#[cfg(not(any(feature = "sqs", feature = "cloudflare")))]
 spelter::manages!(Aws: s3::Bucket, lambda::Function<(), (), ()>, logs::Group);
+#[cfg(all(feature = "sqs", feature = "cloudflare"))]
+spelter::manages!(Aws: s3::Bucket, lambda::Function<(), (), ()>, logs::Group, sqs::Queue<()>, sqs::Subscription, worker::Issuer, worker::Role, worker::Policy);
+#[cfg(all(feature = "cloudflare", not(feature = "sqs")))]
+spelter::manages!(Aws: s3::Bucket, lambda::Function<(), (), ()>, logs::Group, worker::Issuer, worker::Role, worker::Policy);

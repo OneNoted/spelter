@@ -7,6 +7,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
+cloudflare = ["dep:spelter-cloudflare"]
 invoke = ["dep:aws-sdk-lambda"]
 sqs = ["dep:aws-sdk-sqs"]
 testing = ["dep:md-5"]
@@ -16,6 +17,7 @@ md-5 = { version = "0.11.0", optional = true }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 spelter.workspace = true
+spelter-cloudflare = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 aws-credential-types = "1.3.2"
@@ -57,8 +59,11 @@ aws-sdk-lambda = { version = "1.165.0", optional = true }
 aws-config = { version = "1.14.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
 
 [dev-dependencies]
-spelter-aws = { workspace = true, features = ["invoke", "sqs", "testing"] }
+aws-credential-types = { version = "1.3.2", features = ["hardcoded-credentials"] }
+spelter-aws = { workspace = true, features = ["cloudflare", "invoke", "sqs", "testing"] }
+spelter-cloudflare = { workspace = true, features = ["testing"] }
 trybuild = "1.0.127"
+wiremock = "0.6"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(spelter_function)'] }

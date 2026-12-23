@@ -17,6 +17,7 @@ set_option warningAsError true
 #print axioms addingGrant
 #print axioms unknownAllows
 #print axioms permitsMayDo
+#print axioms roleComplete
 #print axioms bindersComplete
 #print axioms boundComplete
 #print axioms consumersComplete
@@ -379,7 +380,7 @@ def single (additional : String) (bindings : List Binding := []) : Stack :=
   "Cloudflare.R2.Bucket", "Cloudflare.Queue", "Cloudflare.Vectorize.Index", "Cloudflare.AiSearch.Instance",
   "Cloudflare.SecretsStore.Store", "Cloudflare.SecretsStore.Secret", "Cloudflare.Turnstile.Widget", "Cloudflare.MtlsCertificate", "Cloudflare.Hyperdrive.Config", "Cloudflare.Tunnel",
   "Cloudflare.Private.Service", "Cloudflare.Private.Postgres",
-  "Cloudflare.Workflow.Subscription", "Cloudflare.Worker.Identity", "Cloudflare.Flagship.App", "Cloudflare.Flagship.Flag"]
+  "Cloudflare.Workflow.Subscription", "Cloudflare.Flagship.App", "Cloudflare.Flagship.Flag"]
 
 -- A queue delivering to a Worker outside the program may deliver anywhere.
 #guard (stackOf [inert "C" "Cloudflare.Queue.Consumer" r#"{"queue":{"$ref":["Changes","name"]},"script":"other"}"#, api]).consumers "Changes" == ["C", "Api"]
@@ -394,6 +395,47 @@ def ingress : Access := inert "Routes" "Cloudflare.Tunnel.Ingress"
   r#"{"tunnel_id":{"$ref":["Office","id"]},"rules":[{"hostname":"wiki.example.com","service":"http://localhost:8080"}],"otherwise":"http_status:404"}"#
 #guard (stackOf [ingress, inert "Office" "Cloudflare.Tunnel"]).published == some [("Routes", "wiki.example.com")]
 #guard (stackOf [ingress, inert "Thing" "Cloudflare.Unlisted"]).published == none
+
+def takes (id : String) (role := "ApiRole") : Access := entry id "Cloudflare.Worker" (some "{}") [⟨"photos",
+  "[{\"name\":\"AWS\",\"provider\":\"aws\",\"region\":\"eu-north-1\",\"role_arn\":{\"$ref\":[\"" ++ role ++
+    "\",\"arn\"]},\"type\":\"federated_credential\"},{\"after\":\"anything\"}]"⟩]
+def identity (worker : String) : Access := inert (worker ++ "Identity") "Cloudflare.Worker.Identity"
+  ("{\"worker\":\"other\",\"owner\":\"o\",\"name\":{\"$ref\":[\"" ++ worker ++ "\",\"name\"]}}")
+def role (worker : String) : Access := entry (worker ++ "Role") "AWS.Worker.Role" (some
+  ("{\"issuer\":{\"$ref\":[\"Issuer\",\"arn\"]},\"subject\":{\"$ref\":[\"" ++ worker ++ "Identity\",\"subject\"]}}"))
+def policy (id action : String) (role := "{\"$ref\":[\"ApiRole\",\"name\"]}") (effect := "Allow") : Access :=
+  entry id "AWS.Worker.Policy" (some ("{\"role\":" ++ role ++ ",\"statements\":[{\"actions\":[\"" ++ action ++
+    "\"],\"effect\":\"" ++ effect ++ "\",\"resources\":[{\"$concat\":[{\"$ref\":[\"Photos\",\"arn\"]},\"/*\"]}]}]}"))
+def photos : Access := entry "Photos" "AWS.S3.Bucket" (some "{}")
+def mine : List Access := [takes "Api", identity "Api", role "Api", policy "ApiReads" "s3:GetObject", photos]
+def inAws : Stack := stackOf mine
+#guard known inAws
+#guard inAws.holders .getObject (.objects "Photos") == ["Api"]
+#guard inAws.holders .putObject (.objects "Photos") == []
+#guard inAws.bindsExactly "Api" [.awsRole "ApiRole"]
+#guard (stackOf (policy "ApiWrites" "s3:PutObject" :: mine)).holders .putObject (.objects "Photos") == ["Api"]
+#guard known (stackOf (policy "ApiWrites" "s3:PutObject" :: mine))
+
+def anything (s : Stack) (id : String) : Bool :=
+  !(known s) && s.mayDo id .putObject (.objects "Photos") && s.mayDo id .bind (.d1 "History")
+#guard anything (stackOf (mine.drop 1)) "ApiReads"
+#guard anything (stackOf (mine ++ [identity "Copy", role "Copy", policy "Stray" "s3:PutObject" "{\"$ref\":[\"CopyRole\",\"name\"]}"])) "Stray"
+#guard anything (stackOf [takes "Api", identity "Api", policy "ApiReads" "s3:GetObject", photos]) "ApiReads"
+#guard anything (stackOf (policy "Stray" "s3:PutObject" "\"a-role\"" :: mine)) "Stray"
+#guard anything (stackOf (takes "Copy" :: mine)) "Copy"
+#guard (stackOf (takes "Copy" :: mine)).mayDo "Api" .getObject (.objects "Photos")
+#guard anything (stackOf [takes "Copy", identity "Api", role "Api", policy "ApiReads" "s3:GetObject", photos]) "Copy"
+#guard anything (stackOf [takes "Copy", identity "Api", role "Api", policy "ApiReads" "s3:GetObject", photos]) "ApiReads"
+#guard anything (stackOf (takes "Api" :: identity "Api" :: entry "ApiRole" "AWS.Worker.Role" (some "{}") :: mine.drop 3)) "Api"
+#guard anything (stackOf (entry "Stray" "AWS.Worker.Policy" (some "{}") :: mine)) "Stray"
+#guard anything (stackOf (policy "Stray" "s3:PutObject" (effect := "Deny") :: mine)) "Stray"
+#guard anything (stackOf (policy "Stray" "iam:PassRole" :: mine)) "Stray"
+#guard anything (stackOf mine (resolved := true)) "Api"
+#guard anything (stackOf mine (resolved := true)) "ApiReads"
+def literalRole : Access := entry "Api" "Cloudflare.Worker" (some "{}") [⟨"photos",
+  r#"[{"name":"AWS","provider":"aws","region":"r","role_arn":"arn:aws:iam::123456789012:role/other","type":"federated_credential"}]"#⟩]
+#guard anything (stackOf (literalRole :: mine.drop 1)) "Api"
+#guard anything (stackOf (takes "Api" "Photos" :: mine.drop 1)) "Api"
 
 -- A container holds nothing its Worker does not hand it, and only its application opens the internet to it.
 def contained (props : String) (classes := "[\"Visits\"]") : Stack :=

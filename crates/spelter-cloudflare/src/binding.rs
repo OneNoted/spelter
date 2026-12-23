@@ -172,6 +172,15 @@ pub(crate) fn tail_consumers(deliveries: &[Delivery]) -> Vec<&str> {
 pub enum Allow {
     Binding(Allowed),
     Delivery(Delivery),
+    After(After),
+}
+
+/// What must be there before the Worker's code is, such as a policy in another
+/// cloud. Nothing the Worker may do follows from it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct After {
+    pub after: String,
 }
 
 impl Allow {
@@ -189,6 +198,12 @@ impl Allow {
             .into_iter()
             .chain(fields),
         )
+    }
+
+    /// Upload the Worker once the resource with this name is there. It permits
+    /// nothing.
+    pub fn after(name: impl Into<Input<String>>) -> Input<Allow> {
+        Input::fields([("after", name.into().erase())])
     }
 }
 
@@ -284,7 +299,7 @@ pub(crate) fn check_given(allow: &[Allow], secrets: &Secrets) -> spelter::Result
             allowed.name.clone(),
             serde_json::to_value(&allowed.binding).unwrap_or_default(),
         )),
-        Allow::Delivery(_) => None,
+        Allow::Delivery(_) | Allow::After(_) => None,
     });
     let secrets = secrets.keys().map(|name| {
         (

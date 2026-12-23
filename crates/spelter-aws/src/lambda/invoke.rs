@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use spelter::{Error, Grant, prelude::*};
 
 use super::{Env, Function, Trigger};
-use crate::iam::Statement;
+use crate::iam::{Needs, Reaches};
+#[cfg(feature = "cloudflare")]
+use spelter_cloudflare::worker::Worker;
 
 #[cfg(not(target_arch = "wasm32"))]
 mod live;
@@ -41,6 +43,19 @@ enum Target {
     Answering(Answer),
 }
 
+fn invoke<H, F, R>(cx: &Scope) -> Result<Grant<H, String>>
+where
+    H: Reaches,
+    F: Declare<Resource = R> + Default + 'static,
+    R: spelter::Resource<Attrs = super::FunctionAttrs>,
+{
+    let target = cx.resolve::<F>();
+    let capability = "AWS.Lambda.InvokeFunction";
+    let needs = [Needs::new(["lambda:InvokeFunction"], [&target.arn])];
+    let grant = Grant::new(capability, &target.arn).may("invoke", &target);
+    H::reach::<F, _>(cx, capability, &needs, grant)
+}
+
 /// Only a function invoked with JSON can be called.
 impl<F, B, E, R> Bindings<Function> for Invoke<F>
 where
@@ -52,10 +67,7 @@ where
     type Wiring = String;
 
     fn grant(cx: &Scope) -> Result<Grant<Function, String>> {
-        let target = cx.resolve::<F>();
-        Ok(Grant::new("AWS.Lambda.InvokeFunction", &target.arn)
-            .may("invoke", &target)
-            .allow(Statement::allow(["lambda:InvokeFunction"], [&target.arn])))
+        invoke::<_, F, _>(cx)
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -72,6 +84,25 @@ where
             },
             function: PhantomData,
         })
+    }
+}
+
+#[cfg(feature = "cloudflare")]
+impl<F, B, E, R> Bindings<Worker> for Invoke<F>
+where
+    F: Declare<Resource = Function<B, E, R>> + Default + 'static,
+    B: Bindings<Function> + Send + Sync,
+    E: Trigger<R> + Serialize,
+    R: DeserializeOwned + 'static,
+{
+    type Wiring = String;
+
+    fn grant(cx: &Scope) -> Result<Grant<Worker, String>> {
+        invoke::<_, F, _>(cx)
+    }
+
+    async fn connect(_: String, _: &spelter_cloudflare::worker::Env) -> Result<Self> {
+        Err(crate::worker::unfinished())
     }
 }
 

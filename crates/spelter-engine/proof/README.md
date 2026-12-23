@@ -101,7 +101,12 @@ resource, `.service "Api"` for the HTTP handler of the Worker `Api`, and
 `.calls "Api" "Notebook"`, `.durable "Api" "Visits"` or
 `.workflow "Api" "Publish"` for an entrypoint it answers or a class or
 workflow it hosts. A binding to the entrypoint `default` reaches the HTTP
-handler. From [Edge](../../../examples/edge/spelter.lean):
+handler. `.awsRole "ApiRole"` is the role `Api` takes in AWS. The policies of
+the role count as the Worker's own, so ask as you would of a function:
+`stack.mayWrite "Api" "Photos"`. They are read from what is written to AWS,
+never from what the Worker says, and `roleComplete` proves that whoever takes
+a role may do all its policies allow. A policy whose role no Worker takes, and
+a Worker that takes a role that trusts another, may do anything. From [Edge](../../../examples/edge/spelter.lean):
 
 ```lean
 theorem only_the_gateway_calls_the_api : stack.binders (.service "Api") = ["Gateway"] := by decide
