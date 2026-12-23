@@ -458,7 +458,8 @@ fn single_field_edits_disclose_provider_work_or_leave_a_readable_refusal() -> Re
                         planned.map(drop),
                         block_on(engine.deploy(&doc, &ApproveAll)).map(drop),
                         block_on(engine.destroy("sim", "sim", &ApproveAll)).map(drop),
-                        block_on(engine.repair("sim", "sim")).map(drop),
+                        block_on(engine.repair("sim", "sim", &spelter_engine::ApprovePlanned))
+                            .map(drop),
                         block_on(engine.drift("sim", "sim")).map(drop),
                     ] {
                         let error = failure.unwrap_err().to_string();

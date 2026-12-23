@@ -61,7 +61,12 @@ fn what_somebody_added_is_named_and_left_alone() {
         .map(|(id, sentence)| format!("{id}: {sentence}"));
     assert_eq!(Vec::from_iter(said), [SAID]);
     assert_eq!((report.exit_code(), report.repairs()), (2, false));
-    let repaired = block_on(world.engine().repair("test", "unit")).unwrap();
+    let repaired = block_on(
+        world
+            .engine()
+            .repair("test", "unit", &spelter_engine::ApprovePlanned),
+    )
+    .unwrap();
     assert_eq!(repaired.exit_code(), 2);
     let options = Options {
         force: true,

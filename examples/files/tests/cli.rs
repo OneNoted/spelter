@@ -357,7 +357,10 @@ fn plans_snapshots_repairs_and_exit_codes_work_from_the_command_line() {
         json(&run("b", &["drift", "--json"], 2))["resources"]["Greeting"],
         "changed"
     );
-    run("b", &["drift", "--repair"], 0);
+    let repaired = run("b", &["drift", "--repair"], 0);
+    let (planned, done) = repaired.split_once("Greeting\tRepaired").unwrap();
+    assert!(planned.contains("~ Greeting"), "{repaired}");
+    assert!(!done.contains("Greeting"), "{repaired}");
     assert_eq!(fs::read(&path).unwrap(), original);
     fs::remove_file(&path).unwrap();
     assert_eq!(

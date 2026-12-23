@@ -347,9 +347,12 @@ removes, such as a [policy on a role](aws.md#what-somebody-added-to-a-role-by-ha
 Plans name it too.
 
 `drift --repair` changes live objects under the stage lock from deployed
-inputs. It checks ownership, leaves stack outputs alone, and skips actions
-and private generators. Use `deploy` to supply missing secrets, recompute
-mapped outputs or finish interrupted work. Repair can rewire direct
+inputs, once it has printed the plan. In a terminal, `drift` alone prints that
+plan too and asks. Repair checks ownership, leaves stack outputs alone, and
+skips actions and private generators. It reads named secrets again and stops
+if one is not the deployed value. Use `deploy --force` for a changed secret, or
+one that is joined to other text or that the program holds itself, and `deploy`
+to recompute mapped outputs or finish interrupted work. Repair can rewire direct
 references, but a changed input to a closure needs the program. Pending
 consumers stop stale inputs from being reused after a stop.
 

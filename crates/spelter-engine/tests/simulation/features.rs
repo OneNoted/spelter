@@ -247,7 +247,9 @@ impl Edit {
                 plan.verify_receipt(&receipt)?;
             }
             Operation::Repair => {
-                engine.repair("sim", "sim").await?;
+                engine
+                    .repair("sim", "sim", &spelter_engine::ApprovePlanned)
+                    .await?;
             }
             Operation::Destroy => {
                 engine.destroy("sim", "sim", &ApproveAll).await?;
@@ -648,7 +650,7 @@ fn a_service_key_distinguishes_a_missing_object_from_the_next_occupant() -> Resu
     for error in [
         block_on(engine.plan(&doc)).unwrap_err(),
         block_on(m.deploy_document(&engine, &doc, &ApproveAll)).unwrap_err(),
-        block_on(engine.repair("sim", "sim")).unwrap_err(),
+        block_on(engine.repair("sim", "sim", &spelter_engine::ApprovePlanned)).unwrap_err(),
     ] {
         assert!(
             error
@@ -657,7 +659,7 @@ fn a_service_key_distinguishes_a_missing_object_from_the_next_occupant() -> Resu
             "{error}"
         );
     }
-    let error = block_on(adopt.repair("sim", "sim")).unwrap_err();
+    let error = block_on(adopt.repair("sim", "sim", &spelter_engine::ApprovePlanned)).unwrap_err();
     assert!(
         error
             .to_string()
@@ -690,7 +692,7 @@ fn a_service_key_distinguishes_a_missing_object_from_the_next_occupant() -> Resu
                     saved.verify_receipt(&receipt)?;
                 }
                 Operation::Repair => {
-                    block_on(engine.repair("sim", "sim"))?;
+                    block_on(engine.repair("sim", "sim", &spelter_engine::ApprovePlanned))?;
                 }
                 _ => {
                     block_on(m.deploy_document(

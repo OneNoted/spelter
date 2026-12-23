@@ -213,7 +213,7 @@ pub enum Command {
     },
     /// Check for changes outside Spelter using last deployed state.
     Drift {
-        /// Restore missing or changed objects from deployed inputs.
+        /// Restore missing or changed objects from deployed inputs without asking.
         #[arg(long, visible_alias = "yes", short = 'y')]
         repair: bool,
         /// Print a machine-readable report.

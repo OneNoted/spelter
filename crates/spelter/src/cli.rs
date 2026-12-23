@@ -181,6 +181,16 @@ impl Approver for Terminal<'_> {
     }
 }
 
+fn cancelled<T>(terminal: &Terminal<'_>, result: Result<T>) -> Result<Option<T>> {
+    match result {
+        Err(_) if terminal.declined.load(Ordering::SeqCst) => {
+            write_report(|out| writeln!(out, "Cancelled. Nothing more was changed."))?;
+            Ok(None)
+        }
+        other => other.map(Some),
+    }
+}
+
 struct Recording<'a> {
     path: &'a Path,
     file: tempfile::NamedTempFile,
@@ -371,13 +381,6 @@ async fn execute(app: &mut App, cli: Cli, color: bool) -> Result<ExitCode> {
         stage: cli.stage,
         local: cli.local,
         ..Options::default()
-    };
-    let cancelled = |terminal: &Terminal<'_>, result: Result<crate::Deployment>| match result {
-        Err(_) if terminal.declined.load(Ordering::SeqCst) => {
-            write_report(|out| writeln!(out, "Cancelled. Nothing more was changed."))?;
-            Ok(None)
-        }
-        other => other.map(Some),
     };
     let terminal = |yes, json, question| Terminal {
         stack: app.name(),
@@ -656,10 +659,17 @@ async fn execute(app: &mut App, cli: Cli, color: bool) -> Result<ExitCode> {
             console.tell()?;
         }
         Command::Drift { repair, json } => {
-            let mut report = if repair {
-                app.repair(&options).await?
-            } else {
-                app.drift(&options).await?
+            let restore = async || {
+                let terminal = terminal(repair, json, "Restore these?");
+                let reporter: &dyn Reporter = if json { &Silent } else { &console };
+                let result = app.repair_with(&options, reporter, &terminal).await;
+                cancelled(&terminal, result)
+            };
+            let mut report = match repair {
+                true => restore()
+                    .await?
+                    .ok_or_else(|| Error::msg("nothing was restored"))?,
+                false => app.drift(&options).await?,
             };
             loop {
                 if json {
@@ -675,14 +685,13 @@ async fn execute(app: &mut App, cli: Cli, color: bool) -> Result<ExitCode> {
                         Ok(())
                     })?;
                 }
-                if !repair
-                    && !json
+                let asks = !repair && !json && std::io::stdin().is_terminal();
+                if asks
                     && report.exit_code() == 2
                     && report.repairs()
-                    && std::io::stdin().is_terminal()
-                    && ask("Restore deployed inputs?")
+                    && let Some(repaired) = restore().await?
                 {
-                    report = app.repair(&options).await?;
+                    report = repaired;
                 } else {
                     return Ok(ExitCode::from(report.exit_code()));
                 }

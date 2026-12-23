@@ -169,7 +169,11 @@ fn computed(id: &str, attribute: &str) -> Value {
 }
 
 fn repair(world: &World) -> Result<DriftReport> {
-    block_on(world.engine().repair("test", "unit"))
+    block_on(
+        world
+            .engine()
+            .repair("test", "unit", &spelter_engine::ApprovePlanned),
+    )
 }
 
 fn resize(world: &World, name: &str, size: u64) {
@@ -480,28 +484,89 @@ fn a_consumer_with_private_attributes_is_refused_before_any_write() {
 }
 
 #[test]
-fn a_drifted_row_with_a_sealed_secret_is_refused_before_any_write() {
+fn a_drifted_row_with_a_secret_is_repaired_with_the_deployed_value_and_no_other() {
     let world = World::keyed();
     world.secret("TOKEN", "never-print");
-    let app = document(json!([
-        widget("Main", json!({ "name": "main", "size": 3 })),
-        widget(
-            "Locked",
-            json!({ "name": "locked", "size": 3, "token": { "$secret": "TOKEN" } }),
-        ),
-    ]));
-    world.deploy(&app).unwrap();
+    let app = |token: Value| {
+        document(json!([
+            widget("Main", json!({ "name": "main", "size": 3 })),
+            widget(
+                "Locked",
+                json!({ "name": "locked", "size": 3, "token": token })
+            ),
+        ]))
+    };
+    let named = app(json!({ "$secret": "TOKEN" }));
+    world.deploy(&named).unwrap();
+    let recorded = world.row("Locked").unwrap();
+    let drift = || {
+        resize(&world, "main", 8);
+        resize(&world, "locked", 8);
+        world.cloud.clear_log();
+    };
+    let refused = |said: &str| {
+        let before = snapshot(&world);
+        let error = repair(&world).unwrap_err().to_string();
+        assert!(error.contains(said) && error.contains("Locked"), "{error}");
+        assert!(
+            !error.contains("never-print") && !error.contains("another"),
+            "{error}"
+        );
+        assert_eq!(snapshot(&world), before);
+        assert!(world.cloud.log().is_empty());
+    };
+    drift();
+    world.secret("TOKEN", "another");
+    refused("requires a secret that is not what TOKEN holds now");
+    world.answers.secrets.lock().unwrap().clear();
+    refused("the secret TOKEN is not set");
+
+    world.secret("TOKEN", "never-print");
+    let shown = Mutex::new(String::new());
+    let show = common::Meanwhile(|plan: &_| *shown.lock().unwrap() = format!("{plan}"), true);
+    block_on(world.engine().repair("test", "unit", &show)).unwrap();
+    let shown = shown.into_inner().unwrap();
+    assert!(
+        shown.contains("~ Locked") && shown.contains("~ Main"),
+        "{shown}"
+    );
+    assert!(!shown.contains("never-print"), "{shown}");
+    assert_eq!(world.cloud.get("locked").unwrap().size, 3);
+    let token = world.cloud.get("locked").unwrap().token;
+    assert_eq!(token.as_deref(), Some("never-print"));
+    let now = world.row("Locked").unwrap();
+    assert_eq!(now.current().inputs(), recorded.current().inputs());
+    assert_eq!(
+        now.current().secret_inputs(),
+        recorded.current().secret_inputs()
+    );
+    assert!(world.plan(&named).unwrap().is_noop());
+
+    let joined = app(json!({ "$concat": ["Bearer ", { "$secret": "TOKEN" }] }));
+    world.deploy(&joined).unwrap();
+    drift();
+    refused("requires a secret that is not what TOKEN holds now");
+}
+
+#[test]
+fn a_repair_nobody_approves_writes_nothing() {
+    struct Declines;
+    impl spelter_engine::Approver for Declines {
+        fn plan<'a>(&'a self, _: &'a spelter_engine::Plan) -> BoxFuture<'a, bool> {
+            Box::pin(async { false })
+        }
+        fn amendment<'a>(&'a self, _: spelter_engine::Amendment<'a>) -> BoxFuture<'a, bool> {
+            Box::pin(async { false })
+        }
+    }
+    let world = World::new();
+    let main = widget("Main", json!({ "name": "main", "size": 3 }));
+    world.deploy(&document(json!([main]))).unwrap();
     resize(&world, "main", 8);
-    resize(&world, "locked", 8);
     world.cloud.clear_log();
     let before = snapshot(&world);
-
-    let error = repair(&world).unwrap_err().to_string();
-    assert!(
-        error.contains("Locked requires a secret that state only fingerprints"),
-        "{error}"
-    );
-    assert!(!error.contains("never-print"));
+    let declined = block_on(world.engine().repair("test", "unit", &Declines)).unwrap_err();
+    assert!(declined.to_string().contains("not approved"), "{declined}");
     assert_eq!(snapshot(&world), before);
     assert!(world.cloud.log().is_empty());
 }

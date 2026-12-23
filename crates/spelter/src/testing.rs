@@ -234,17 +234,13 @@ pub async fn check_provider<F: ProviderFixture>(fixture: F) -> Result<()> {
             .leaves(&mut |_| secret = true);
         secret
     });
-    if has_secret {
-        if final_app.repair(&options).await.is_ok() {
-            return Err(Error::invalid(
-                "drift repair should require re-supplying secrets",
-            ));
+    if let Err(refused) = final_app.repair(&options).await {
+        if !has_secret {
+            return Err(refused);
         }
         let mut opts = options.clone();
         opts.force = true;
         final_app.deploy(&opts).await?;
-    } else {
-        final_app.repair(&options).await?;
     }
     fixture.check(Some(Replaced)).await?;
     app(Replaced, true).deploy(&options).await?;
