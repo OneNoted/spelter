@@ -180,8 +180,9 @@ impl Bindings<Worker> for Files {
 
 impl Files {
     /// Files served from `root`: the file at the request's path, its
-    /// `index.html` for a path that ends in `/`, and a 404 otherwise. It
-    /// applies no [`Handling`].
+    /// `index.html` for a path that ends in `/`, and a 404 otherwise. Anything
+    /// but a `GET` or `HEAD` of a file gets a 405, as on Cloudflare. It applies
+    /// no [`Handling`].
     #[cfg(all(feature = "testing", not(spelter_function)))]
     pub fn directory(root: impl Into<PathBuf>) -> Self {
         let root = root.into();
@@ -189,6 +190,7 @@ impl Files {
             move |request: Request| {
                 let mut path = root.clone();
                 let wanted = request.path().to_owned();
+                let method = request.method().clone();
                 let parts: Vec<&str> = wanted.split('/').filter(|part| !part.is_empty()).collect();
                 let inside = parts.iter().all(|part| *part != "." && *part != "..");
                 path.extend(&parts);
@@ -198,6 +200,11 @@ impl Files {
                 Box::pin(async move {
                     let Some(bytes) = inside.then(|| std::fs::read(&path).ok()).flatten() else {
                         return Ok(Response::new(http::StatusCode::NOT_FOUND, ""));
+                    };
+                    let bytes = match method {
+                        http::Method::GET => bytes,
+                        http::Method::HEAD => Vec::new(),
+                        _ => return Ok(Response::new(http::StatusCode::METHOD_NOT_ALLOWED, "")),
                     };
                     let mut response = Response::new(http::StatusCode::OK, bytes);
                     let mime = mime_guess::from_path(&path).first_or_octet_stream();
