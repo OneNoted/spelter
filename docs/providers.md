@@ -129,6 +129,12 @@ and after each operation, including objects the stack did not create.
   Report blockers in `waits`, even if the service rejects immediately.
   Conditional waits apply when all named owners go at that destination.
   The plan must also remove the blocker.
+- Answer `by_hand` with what somebody added to the object that no deploy puts
+  right, and the command that undoes it. Every plan and drift check asks, so
+  read little. Set `blocks` when the service then refuses to delete the
+  object: a plan that deletes it is refused before anything changes. Tell your
+  own companions apart by `ours`, the addresses state records, never by how a
+  name looks. If you may not look, answer `Unseen`.
 - Bound stalled reads. Give `Unseen` a stable identity and separate reason
   for forbidden or precisely bounded unknowns. Review compares identity
   alone. Return an error if you cannot bound the gap. Report `spared`

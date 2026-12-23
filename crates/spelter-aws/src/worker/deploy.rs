@@ -1,8 +1,10 @@
+use std::collections::BTreeSet;
+
 use aws_sdk_iam::Client;
 use serde_json::{Value, json};
 use spelter::{
-    Apply, AsRecorded, Delete, Error, Evidence, Forecast, Found, Identity, NameOptions,
-    Observation, Observe, Planning, Provider, Result,
+    Apply, AsRecorded, ByHand, Delete, Error, Evidence, Forecast, Found, Identity, NameOptions,
+    Observation, Observe, Planning, Provider, Result, Verdict, judge,
 };
 
 use super::{
@@ -11,6 +13,7 @@ use super::{
 use crate::aws::{Aws, code, describe, is_missing};
 use crate::iam::policy_document;
 use crate::ownership;
+use crate::role::{self, same_document};
 
 // https://developers.cloudflare.com/workers/configuration/federated-credentials/
 const AUDIENCE: &str = "sts.amazonaws.com";
@@ -159,20 +162,6 @@ fn trust(props: &RoleProps) -> Result<Value> {
     }))
 }
 
-// https://docs.aws.amazon.com/IAM/latest/APIReference/API_Role.html
-fn same_document(live: &str, wanted: &Value) -> bool {
-    let live = percent_encoding::percent_decode_str(live).decode_utf8_lossy();
-    serde_json::from_str::<Value>(&live).is_ok_and(|live| live == *wanted)
-}
-
-async fn role(iam: &Client, name: &str) -> Result<Option<aws_sdk_iam::types::Role>> {
-    match iam.get_role().role_name(name).send().await {
-        Ok(found) => Ok(found.role),
-        Err(error) if is_missing(&error) => Ok(None),
-        Err(error) => Err(describe(&error).context(format!("looking up role {name}"))),
-    }
-}
-
 fn role_evidence(role: &aws_sdk_iam::types::Role) -> Evidence {
     ownership::evidence(|key| {
         let tag = role.tags().iter().find(|tag| tag.key() == key);
@@ -217,7 +206,7 @@ impl Provider<Role> for Aws {
 
     async fn observe(&self, request: Observe<'_, Role>) -> Result<Option<Found<RoleAttrs>>> {
         let name = role_name(request.identity);
-        let Some(role) = role(&self.iam().await, &name).await? else {
+        let Some(role) = role::read(&self.iam().await, &name).await? else {
             return Ok(None);
         };
         let live = role.assume_role_policy_document().unwrap_or_default();
@@ -226,10 +215,31 @@ impl Provider<Role> for Aws {
         Ok(Some(Found::new(attrs, role_evidence(&role))))
     }
 
+    async fn by_hand(
+        &self,
+        request: Observe<'_, Role>,
+        ours: &BTreeSet<String>,
+    ) -> Result<Vec<ByHand>> {
+        let iam = self.iam().await;
+        let name = role_name(request.identity);
+        let ours = |policy: &str| ours.contains(&policy_key(&name, policy));
+        let found = role::read(&iam, &name);
+        let (found, attached) = tokio::try_join!(found, role::attached(&iam, &name, ours))?;
+        let Some(found) = found else {
+            return Ok(Vec::new());
+        };
+        let evidence = role_evidence(&found);
+        let confirmed = request.attrs.is_some();
+        if judge(&evidence, request.identity, confirmed, None).verdict != Verdict::Ours {
+            return Ok(Vec::new());
+        }
+        Ok(attached)
+    }
+
     async fn plan(&self, request: Planning<'_, Role>) -> Result<Forecast<Role>> {
         let name = role_name(request.identity);
         if let (Some(_), Some(props)) = (&request.prior, request.props) {
-            let role = role(&self.iam().await, &name).await?;
+            let role = role::read(&self.iam().await, &name).await?;
             let live = role.as_ref().and_then(|r| r.assume_role_policy_document());
             let wanted = trust(props)?;
             if live.is_some_and(|live| !same_document(live, &wanted)) {
@@ -246,7 +256,7 @@ impl Provider<Role> for Aws {
         let iam = self.iam().await;
         let name = role_name(request.identity);
         let wanted = trust(request.props)?;
-        if let Some(role) = role(&iam, &name).await? {
+        if let Some(role) = role::read(&iam, &name).await? {
             let live = role.assume_role_policy_document().unwrap_or_default();
             if !request.may_write(&role_evidence(&role)) || !same_document(live, &wanted) {
                 return Err(Error::conflict(format!(
@@ -276,7 +286,7 @@ impl Provider<Role> for Aws {
     async fn delete(&self, request: Delete<'_, Role>) -> Result<()> {
         let iam = self.iam().await;
         let name = role_name(request.identity);
-        let Some(role) = role(&iam, &name).await? else {
+        let Some(role) = role::read(&iam, &name).await? else {
             return Ok(());
         };
         if !request.may_write(&role_evidence(&role)) {
@@ -285,9 +295,18 @@ impl Provider<Role> for Aws {
         match iam.delete_role().role_name(&name).send().await {
             Ok(_) => Ok(()),
             Err(error) if is_missing(&error) => Ok(()),
-            Err(error) => Err(describe(&error).context(format!("deleting role {name}"))),
+            Err(error) => {
+                if code(&error) == Some("DeleteConflict") {
+                    role::unblocked(&iam, &name, |_| false).await?;
+                }
+                Err(describe(&error).context(format!("deleting role {name}")))
+            }
         }
     }
+}
+
+fn policy_key(role: &str, policy: &str) -> String {
+    format!("{role}/{policy}")
 }
 
 fn policy_name(identity: Identity<'_>) -> String {
@@ -317,7 +336,7 @@ impl Provider<Policy> for Aws {
     }
 
     fn physical_key(&self, identity: Identity<'_>, props: &PolicyProps) -> Result<String> {
-        Ok(format!("{}/{}", props.role, policy_name(identity)))
+        Ok(policy_key(&props.role, &policy_name(identity)))
     }
 
     async fn observe(&self, request: Observe<'_, Policy>) -> Result<Option<Found<PolicyAttrs>>> {

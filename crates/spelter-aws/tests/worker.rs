@@ -20,6 +20,7 @@ struct Role {
     trust: String,
     tags: Vec<(String, String)>,
     policies: BTreeMap<String, String>,
+    attached: Vec<String>,
 }
 
 #[derive(Default)]
@@ -29,6 +30,7 @@ struct Amazon {
     roles: BTreeMap<String, Role>,
     buckets: BTreeMap<String, String>,
     writes: Vec<String>,
+    may_not_list: bool,
 }
 
 const TRUST: &str = "arn:aws:iam::123456789012:oidc-provider/oidc.cloudflare.com/accounts/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/federated";
@@ -66,7 +68,7 @@ impl Amazon {
     fn iam(&mut self, action: &str, get: &dyn Fn(&str) -> String) -> ResponseTemplate {
         let missing = || refused(404, "NoSuchEntity");
         let (role, policy) = (get("RoleName"), get("PolicyName"));
-        if !action.starts_with("Get") {
+        if !action.starts_with("Get") && !action.starts_with("List") {
             self.writes.push(action.to_owned());
         }
         match action {
@@ -108,7 +110,7 @@ impl Amazon {
                 let made = Role {
                     trust: get("AssumeRolePolicyDocument"),
                     tags: (1..).map_while(tag).collect(),
-                    policies: BTreeMap::new(),
+                    ..Role::default()
                 };
                 let shown = shown(&role, &made);
                 self.roles.insert(role, made);
@@ -119,7 +121,9 @@ impl Amazon {
                 None => missing(),
             },
             "DeleteRole" => match self.roles.get(&role) {
-                Some(found) if !found.policies.is_empty() => refused(409, "DeleteConflict"),
+                Some(found) if !found.policies.is_empty() || !found.attached.is_empty() => {
+                    refused(409, "DeleteConflict")
+                }
                 Some(_) => {
                     self.roles.remove(&role);
                     xml(action, "")
@@ -131,6 +135,37 @@ impl Amazon {
                     return missing();
                 };
                 match action {
+                    "ListRolePolicies" | "ListAttachedRolePolicies" if self.may_not_list => {
+                        refused(403, "AccessDenied")
+                    }
+                    "ListRolePolicies" => {
+                        let names = found.policies.keys();
+                        let names = names.map(|name| format!("<member>{name}</member>"));
+                        let names = String::from_iter(names);
+                        xml(
+                            action,
+                            &format!(
+                                "<PolicyNames>{names}</PolicyNames><IsTruncated>false</IsTruncated>"
+                            ),
+                        )
+                    }
+                    "ListAttachedRolePolicies" => {
+                        let from = get("Marker").parse().unwrap_or(0);
+                        let arn = found.attached.get(from);
+                        let arn = arn.map(|arn| format!("<member><PolicyName>p</PolicyName><PolicyArn>{arn}</PolicyArn></member>"));
+                        let arn = arn.unwrap_or_default();
+                        let next = from + 1;
+                        let more = match next < found.attached.len() {
+                            true => {
+                                format!("<IsTruncated>true</IsTruncated><Marker>{next}</Marker>")
+                            }
+                            false => "<IsTruncated>false</IsTruncated>".to_owned(),
+                        };
+                        xml(
+                            action,
+                            &format!("<AttachedPolicies>{arn}</AttachedPolicies>{more}"),
+                        )
+                    }
                     "PutRolePolicy" => {
                         found.policies.insert(policy, get("PolicyDocument"));
                         xml(action, "")
@@ -667,6 +702,96 @@ async fn each_worker_has_its_own_role() {
         let trust: Value = serde_json::from_str(&role.trust).unwrap();
         assert_eq!(trust, trusts(&script.id));
     }
+}
+
+const ADMIN: &str = "arn:aws:iam::aws:policy/AdministratorAccess";
+const AUDIT: &str = "arn:aws:iam::123456789012:policy/audit";
+
+fn add_by_hand(role: &mut Role) {
+    role.policies.insert("mine".to_owned(), "{}".to_owned());
+    role.attached = vec![ADMIN.to_owned(), AUDIT.to_owned()];
+}
+
+#[tokio::test]
+async fn policies_added_by_hand_are_named_and_never_removed() {
+    let project = Project::new().await;
+    project.deploy::<Both>().await.unwrap();
+    let (name, ..) = project.role();
+    add_by_hand(project.amazon().roles.get_mut(&name).unwrap());
+    let plan = project.plan::<Both>().await;
+    assert!(plan.is_noop(), "{plan}");
+    let said = [
+        format!(
+            "! ApiRole: The inline policy mine is on role {name}, and Spelter did not write it. Spelter leaves it as it is. To undo it: `aws iam delete-role-policy --role-name {name} --policy-name mine`"
+        ),
+        format!(
+            "! ApiRole: The managed policy {AUDIT} is attached to role {name}, and Spelter did not attach it. Spelter leaves it as it is. To undo it: `aws iam detach-role-policy --role-name {name} --policy-arn {AUDIT}`"
+        ),
+        format!("! ApiRole: The managed policy {ADMIN} is attached to role {name}"),
+    ];
+    for said in &said {
+        assert!(plan.render(false).contains(said), "{plan}");
+    }
+    assert_eq!(plan.by_hand["ApiRole"].len(), 3);
+    let app = project.api::<Both>();
+    let report = app.drift(&stage("prod")).await.unwrap();
+    assert_eq!((report.exit_code(), report.repairs()), (2, false));
+    assert_eq!(report.by_hand["ApiRole"], plan.by_hand["ApiRole"]);
+
+    let writes = project.amazon().writes.len();
+    let force = Options {
+        force: true,
+        ..stage("prod")
+    };
+    simulator::prebuilt::<Both, _>(app.deploy(&force))
+        .await
+        .unwrap();
+    let empty = project.app(|_| async { Ok(()) });
+    let refused = empty
+        .deploy(&stage("prod"))
+        .await
+        .map(drop)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refused.contains("ApiRole: The inline policy mine is on role"),
+        "{refused}"
+    );
+    assert!(refused.contains("aws iam detach-role-policy"), "{refused}");
+    let removed = project.amazon().writes[writes..]
+        .iter()
+        .filter(|w| w.starts_with("De"))
+        .count();
+    assert_eq!(removed, 0);
+    assert_eq!(project.account().scripts.len(), 1);
+    assert_eq!(project.role().2.len(), 3);
+
+    {
+        let mut amazon = project.amazon();
+        let role = amazon.roles.get_mut(&name).unwrap();
+        role.policies.remove("mine");
+        role.attached.clear();
+    }
+    empty.deploy(&stage("prod")).await.unwrap();
+    assert!(project.amazon().roles.is_empty());
+}
+
+#[tokio::test]
+async fn an_identity_that_may_not_list_policies_can_plan_and_says_so() {
+    let project = Project::new().await;
+    project.deploy::<Reads>().await.unwrap();
+    project.amazon().may_not_list = true;
+    let plan = project.plan::<Reads>().await;
+    assert!(plan.is_noop());
+    let said = plan.render(false);
+    for permission in ["iam:ListRolePolicies", "iam:ListAttachedRolePolicies"] {
+        assert!(
+            said.contains(&format!("this identity needs {permission}.")),
+            "{said}"
+        );
+    }
+    let report = project.api::<Reads>().drift(&stage("prod")).await.unwrap();
+    assert_eq!(report.exit_code(), 0);
 }
 
 #[tokio::test]

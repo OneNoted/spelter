@@ -21,6 +21,8 @@ for selecting and protecting the policy. Lean accepts arbitrary axioms.
   give indirect access.
 - A public Lambda URL lets anyone, including callers outside the stack, use
   both reported invoke actions through the URL.
+- A proof speaks of what the program declares. What somebody adds by hand,
+  such as a policy on a role, is for `drift`.
 
 ## Meaning of a grant
 

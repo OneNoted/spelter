@@ -119,11 +119,12 @@ pub use values::__VarValue;
 pub use values::{SecretValue, Var, Variable, host_name};
 
 pub use spelter_core::{
-    AsRecorded, Contents, Data, DeleteReason, Description, Document, Error, ErrorKind, Evidence,
-    Exemption, External, Hidden, Identity, Inside, Inspection, Judged, LocalState, LogLine,
-    LogQuery, LogStream, Mark, Marks, MemoryState, NameOptions, Observation, OnRemoval, Parent,
-    ProviderConfig, Result, ResultExt, Row, SecretUse, Source as ImportSource, StateArchive,
-    StateStore, StateWriter, Status, Step, Unseen, Verdict, bail, judge, may_write, physical_name,
+    AsRecorded, ByHand, Contents, Data, DeleteReason, Description, Document, Error, ErrorKind,
+    Evidence, Exemption, External, Hidden, Identity, Inside, Inspection, Judged, LocalState,
+    LogLine, LogQuery, LogStream, Mark, Marks, MemoryState, NameOptions, Observation, OnRemoval,
+    Parent, ProviderConfig, Result, ResultExt, Row, SecretUse, Source as ImportSource,
+    StateArchive, StateStore, StateWriter, Status, Step, Unseen, Verdict, bail, judge, may_write,
+    physical_name,
 };
 
 #[cfg(not(spelter_function))]

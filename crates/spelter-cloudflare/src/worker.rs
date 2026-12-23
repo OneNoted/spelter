@@ -1000,13 +1000,11 @@ const TAIL_FIELD: &str = "@tail";
 impl<B: Bindings<Worker>> Worker<B> {
     fn bound(&self, cx: &Scope) -> spelter::Result<Given> {
         let given = || Given::of::<Worker, B>(cx);
-        let given = crate::identity::asked_by(self.declaration.id(), given);
+        let (given, _beside) = crate::identity::asked_by(self.declaration.id(), given);
         #[cfg(not(spelter_function))]
-        let given = {
-            let (given, beside) = given;
-            *self.beside.lock().unwrap() = beside;
-            given
-        };
+        {
+            *self.beside.lock().unwrap() = _beside;
+        }
         given
     }
 }

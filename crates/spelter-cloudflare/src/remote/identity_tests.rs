@@ -350,4 +350,12 @@ async fn companions_of_one_name_are_shared_only_when_the_same_was_declared() {
     assert_eq!(ids.len(), fields.len(), "{ids:?}");
     let declared = |id: &String| document.resources.iter().any(|r| r.id == *id);
     assert!(ids.iter().all(declared));
+
+    let running = Scope::detached("shop", "prod");
+    let running = Worker::from(Worker::new("Api").handler(noted)).given(&running);
+    let wired = running.unwrap().plain_wiring().unwrap();
+    assert_eq!(wired.len(), api.inputs.given.len());
+    for (field, wiring) in &wired {
+        assert_eq!(wiring.as_str().unwrap(), given(field), "{field}");
+    }
 }

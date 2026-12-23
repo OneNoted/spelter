@@ -380,6 +380,24 @@ impl Unseen {
     }
 }
 
+/// What somebody added to an object, or changed on it, outside Spelter, and
+/// Spelter leaves as it is. A plan and a drift check name it.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ByHand {
+    Found {
+        /// A sentence: "The policy admin is attached to role shop-api."
+        what: String,
+        /// The command that undoes it.
+        undo: String,
+        /// The service does not delete the object while it is there, so a plan
+        /// that deletes the object is refused.
+        blocks: bool,
+    },
+    /// The provider could not look.
+    Unseen(Unseen),
+}
+
 /// When a provider checks a confirmed object for changes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Observation {
@@ -498,6 +516,19 @@ pub trait Provider: Send + Sync + 'static {
     /// for a while is an error, not something unseen.
     fn contents<'a>(&'a self, _request: Delete<'a>) -> BoxFuture<'a, Result<Contents>> {
         Box::pin(async { Ok(Contents::default()) })
+    }
+
+    /// What somebody added to this generation's object or changed on it by hand
+    /// that no deploy puts right. `ours` holds the address of every object of
+    /// the stage that state records. A plan asks it for each object already
+    /// there, so read little, and answer nothing for an object that is missing
+    /// or someone else's.
+    fn by_hand<'a>(
+        &'a self,
+        _request: Observe<'a>,
+        _ours: &'a std::collections::BTreeSet<String>,
+    ) -> BoxFuture<'a, Result<Vec<ByHand>>> {
+        Box::pin(async { Ok(Vec::new()) })
     }
 
     /// Find the object from its identity and props.

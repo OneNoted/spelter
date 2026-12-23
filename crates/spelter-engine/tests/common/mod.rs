@@ -67,6 +67,8 @@ pub struct CloudState {
     pub takes_unseen: BTreeMap<String, Vec<String>>,
     pub own_loss: BTreeMap<String, String>,
     pub reasons: Vec<(String, spelter_core::DeleteReason)>,
+    pub by_hand: BTreeMap<String, Vec<spelter_core::ByHand>>,
+    pub ours: std::collections::BTreeSet<String>,
 }
 
 #[derive(Clone, Default)]
@@ -234,6 +236,18 @@ impl Provider for Cloud {
 
     fn holds(&self, _: Identity<'_>, props: &spelter_core::Sealed) -> Result<Option<String>> {
         Ok(text(props.get("holds")))
+    }
+
+    fn by_hand<'a>(
+        &'a self,
+        request: Observe<'a>,
+        ours: &'a std::collections::BTreeSet<String>,
+    ) -> BoxFuture<'a, Result<Vec<spelter_core::ByHand>>> {
+        let name = name_of(request.props, &request.identity);
+        let mut cloud = self.state();
+        cloud.ours.clone_from(ours);
+        let found = cloud.by_hand.get(&name).cloned().unwrap_or_default();
+        Box::pin(async move { Ok(found) })
     }
 
     fn contents<'a>(

@@ -460,6 +460,21 @@ pub trait Provider<R: Resource>: Send + Sync + 'static {
         async { Ok(spelter_core::Contents::default()) }
     }
 
+    /// What somebody added to the object or changed on it by hand that no deploy
+    /// puts right, such as a policy attached to a role in a console. Spelter
+    /// names it in every plan and drift check and never removes it. `ours` holds
+    /// the address of every object of the stage that state records.
+    ///
+    /// A plan asks it for each object already there, so read little. Answer
+    /// nothing for an object that is missing or someone else's.
+    fn by_hand(
+        &self,
+        _request: Observe<'_, R>,
+        _ours: &std::collections::BTreeSet<String>,
+    ) -> impl Future<Output = Result<Vec<spelter_core::ByHand>>> + Send {
+        async { Ok(Vec::new()) }
+    }
+
     /// Find the object from its identity and props. The engine checks ownership
     /// with it before creating or replacing, on retries and before cleaning up
     /// an unconfirmed attempt.

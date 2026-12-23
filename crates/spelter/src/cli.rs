@@ -647,12 +647,16 @@ async fn execute(app: &mut App, cli: Cli, color: bool) -> Result<ExitCode> {
                         for (id, status) in &report.resources {
                             writeln!(out, "{id}\t{status:?}")?;
                         }
+                        for (id, sentence) in report.sentences() {
+                            writeln!(out, "! {id}: {sentence}")?;
+                        }
                         Ok(())
                     })?;
                 }
                 if !repair
                     && !json
                     && report.exit_code() == 2
+                    && report.repairs()
                     && std::io::stdin().is_terminal()
                     && ask("Restore deployed inputs?")
                 {

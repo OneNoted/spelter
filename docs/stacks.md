@@ -341,7 +341,10 @@ Both plan and deploy accept `--adopt` and `--force`. `drift --json`
 compares observed attributes with deployed state: exit 2 means drift, 3 an
 interrupted deploy, 1 a failed check. An object someone else deleted and
 made again is `replaced`; a deploy takes it over only with `--adopt`, and
-removing the resource forgets it.
+removing the resource forgets it. A line that starts with `!`, or `by_hand` in
+JSON, names what somebody added outside Spelter that no deploy or repair
+removes, such as a [policy on a role](aws.md#what-somebody-added-to-a-role-by-hand).
+Plans name it too.
 
 `drift --repair` changes live objects under the stage lock from deployed
 inputs. It checks ownership, leaves stack outputs alone, and skips actions

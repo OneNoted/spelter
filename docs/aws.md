@@ -152,7 +152,9 @@ Give the deployer these permissions for a function:
   `arn:aws:lambda:REGION:ACCOUNT:event-source-mapping:*`, and
   `UpdateEventSourceMapping` to point one of the stage's at the alias.
 - IAM: `CreateRole` with `TagRole`, `GetRole`, `PassRole`,
-  `GetRolePolicy`, `PutRolePolicy`, `DeleteRolePolicy` and `DeleteRole`.
+  `GetRolePolicy`, `PutRolePolicy`, `DeleteRolePolicy` and `DeleteRole`,
+  and `ListRolePolicies` and `ListAttachedRolePolicies` to see
+  [what somebody added by hand](#what-somebody-added-to-a-role-by-hand).
 - Systems Manager: `PutParameter` with `AddTagsToResource`, `GetParameter`
   with decryption, `ListTagsForResource` and `DeleteParameter`.
 - CloudWatch Logs: `DescribeLogGroups`, `CreateLogGroup` with
@@ -179,6 +181,22 @@ parameter.
 
 Direct Lambda uploads must fit the 50 MB limit. Keep the packages in
 `.spelter/artifacts` available when applying a plan.
+
+### What somebody added to a role by hand
+
+Every plan and `drift` name what somebody did to the role of a function or of
+a [Worker](cloudflare.md#aws-from-a-worker) outside Spelter, with the command
+that undoes it:
+
+- an inline policy that Spelter did not write, or an attached managed policy
+- for a function, a changed trust. A Worker's role with a changed trust is
+  replaced by the next deploy
+
+Spelter never removes such a policy, not with `--force` either, and `drift`
+then exits with 2. AWS does not delete a role while it has one, so a deploy or
+destroy that would delete the role is refused before it changes anything.
+Remove the policy and run it again. A deployer without the two list
+permissions can still plan and deploy, and is told that nobody looked.
 
 ## How a deploy reaches callers
 
