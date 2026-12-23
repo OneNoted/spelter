@@ -124,8 +124,11 @@ impl StandIn {
                         .set_body_json(serde_json::json!({"name": repository, "tags": page}));
                     match (page.last(), left.next()) {
                         (Some(last), Some(_)) => {
-                            let next = format!("</v2/{repository}/tags/list?last={last}>");
-                            answer.insert_header("link", format!("{next}; rel=\"next\""))
+                            let list = format!("/v2/{repository}/tags/list");
+                            let links = format!(
+                                "<{list}>; rel=\"first\", <{list}?last={last}>; rel=\"next\", <{list}>; rel=\"up\""
+                            );
+                            answer.insert_header("link", links)
                         }
                         _ => answer,
                     }

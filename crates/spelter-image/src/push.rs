@@ -225,14 +225,20 @@ impl Registry {
 
 fn next(answer: &Response) -> Result<Option<Url>> {
     let links = answer.headers().get_all(header::LINK).iter();
-    let mut links = links.filter_map(|link| link.to_str().ok());
-    let next = links.find_map(|link| {
-        let (target, about) = link.trim().strip_prefix('<')?.split_once('>')?;
+    let links = links.filter_map(|link| link.to_str().ok());
+    let mut links = links
+        .flat_map(|links| links.split('<').skip(1))
+        .filter_map(|link| link.split_once('>'));
+    let next = links.find(|(_, about)| {
         let about = about.replace('"', "").to_ascii_lowercase();
-        let next = about.split(';').any(|part| part.trim() == "rel=next");
-        next.then_some(target)
+        let mut about = about.split([';', ',']);
+        about.any(|part| {
+            let relations = part.trim().strip_prefix("rel=").unwrap_or_default();
+            relations.split(' ').any(|relation| relation == "next")
+        })
     });
-    next.map(|target| join(answer.url(), target)).transpose()
+    next.map(|(target, _)| join(answer.url(), target))
+        .transpose()
 }
 
 fn join(url: &Url, location: &str) -> Result<Url> {
