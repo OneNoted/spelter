@@ -3,11 +3,11 @@ use std::time::SystemTime;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use spelter::prelude::*;
-use spelter::{Bindings, Input, Output};
+use spelter::{Input, Output};
 
 use super::Workflow;
 use crate::queues::Queue;
-use crate::worker::Worker;
+use crate::worker::DeclaredWorker;
 
 /// What an instance of a workflow did, of [what Cloudflare tells](https://developers.cloudflare.com/queues/event-subscriptions/events-schemas/#workflows).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -170,13 +170,9 @@ pub trait Runs: 'static {
     fn script(cx: &Scope, subscription: &str, workflow: &'static str) -> Output<String>;
 }
 
-impl<H, B> Runs for H
-where
-    H: Declare<Resource = Worker<B>> + Default + 'static,
-    B: Bindings<Worker>,
-{
+impl<H: DeclaredWorker> Runs for H {
     fn script(cx: &Scope, subscription: &str, workflow: &'static str) -> Output<String> {
-        let worker = cx.resolve::<H>();
+        let worker = H::resolve(cx);
         let subscription = subscription.to_owned();
         cx.require(&worker, "workflows", move |id, listed| {
             let listed = listed.and_then(|listed| listed.as_array());

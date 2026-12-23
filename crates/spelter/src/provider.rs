@@ -306,6 +306,9 @@ pub struct Delete<'a, R: Resource> {
     /// What the engine found on the object when it decided to delete it. Check
     /// the object again with [`may_write`](crate::may_write).
     pub expected: Option<&'a spelter_core::Evidence>,
+    /// Every object of its circle that the same run deletes, this one too. They
+    /// refer to each other until they are gone. Empty outside a circle.
+    pub circle: &'a [Identity<'a>],
 }
 
 impl<R: Resource> Apply<'_, R> {
@@ -423,6 +426,13 @@ pub trait Provider<R: Resource>: Send + Sync + 'static {
     /// shown in plans.
     fn physical_key(&self, identity: Identity<'_>, _props: &R::Props) -> Result<String> {
         Ok(identity.instance.to_owned())
+    }
+
+    /// Whether the cloud refuses a resource of the type `by` that uses the name of
+    /// one of these before it is there. A plan then refuses two that name each
+    /// other while one is still to be made.
+    fn named_only_there(&self, _by: &str) -> bool {
+        false
     }
 
     /// What no two resources of a program may both hold, even with adoption.

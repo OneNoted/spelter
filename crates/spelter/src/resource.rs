@@ -523,6 +523,13 @@ impl<R: Resource, S> Handle<R, S> {
     pub fn attrs(&self) -> Output<R::Attrs> {
         self.attrs.clone()
     }
+
+    /// The same resource as a `T`, which has to be of its kind: a provider whose
+    /// resource has a type parameter can leave open which one it is.
+    pub fn alike<T: Resource>(&self) -> Handle<T, S> {
+        assert_eq!(R::TYPE, T::TYPE, "a handle keeps the kind of its resource");
+        Handle::with(&self.key, self.named, &self.owner)
+    }
 }
 
 impl<R: Resource> Handle<R> {

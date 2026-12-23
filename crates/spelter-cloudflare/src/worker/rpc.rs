@@ -5,7 +5,7 @@ use spelter::futures::future::LocalBoxFuture;
 use spelter::prelude::*;
 use spelter::{Bindings, Grant, Input};
 
-use super::{Env, Worker};
+use super::{DeclaredWorker, Env, Worker};
 use crate::binding::{Allow, binding_name, binding_name_of};
 use crate::calls::{Outcome, Rpc, Wire};
 use crate::durable::On;
@@ -147,11 +147,10 @@ pub struct Calls<E, H> {
     entrypoint: PhantomData<fn() -> (E, H)>,
 }
 
-impl<E, W, B> Bindings<Worker> for Calls<E, On<W>>
+impl<E, W> Bindings<Worker> for Calls<E, On<W>>
 where
     E: Entrypoint,
-    W: Declare<Resource = Worker<B>> + Default + 'static,
-    B: Bindings<Worker>,
+    W: DeclaredWorker,
 {
     type Wiring = String;
 
@@ -160,7 +159,7 @@ where
         if !E::CALLS.is_empty() {
             crate::calls::record(&name, || subject(E::NAME));
         }
-        let target = cx.resolve::<W>();
+        let target = W::resolve(cx);
         let words = ["entrypoints", "the Worker entrypoint", "answer"];
         super::exports(cx, &target, words, &name, E::NAME);
         let grant = Grant::new("Cloudflare.Worker.Calls", name.clone());

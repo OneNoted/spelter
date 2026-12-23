@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use reqwest::{
@@ -9,6 +9,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use spelter::{Artifact, Error, Evidence, Found, Identity, Mark, Result};
 
+use super::api::Api;
 use super::{Cloudflare, ScriptAttrs, Service, WorkerRecord, carries, owner_mark};
 use crate::binding::{
     Allow, BUILD_VAR, Binding, ONLINE_VAR, QUEUES_VAR, SCHEMAS_VAR, Secrets, queue_handlers,
@@ -525,9 +526,12 @@ impl Cloudflare {
     /// Cloudflare refuses to delete a script that still consumes a queue
     /// (code 10064, seen on the service on 2026-12-19) unless the request sets
     /// [`force`](https://developers.cloudflare.com/api/workers/legacy/scripts/methods/delete/).
+    /// The same goes for one that another Worker refers to. Workers that refer to each
+    /// other need it, and only when nobody else does and none consumes a queue.
     pub(crate) async fn worker_delete(
         &self,
         identity: Identity<'_>,
+        circle: &[Identity<'_>],
         may_write: impl Fn(&Evidence) -> bool,
     ) -> Result<()> {
         self.require_general_deploy()?;
@@ -537,8 +541,108 @@ impl Cloudflare {
         if service.managed(api, may_write).await?.is_none() {
             return Ok(());
         }
-        service.delete(api).await
+        let request = api.request(Method::DELETE, &service.worker_path());
+        let bound = |errors: &Value| STILL_BOUND.iter().any(|code| errors[0]["code"] == *code);
+        let Err(errors) = api.send_or_errors(request, bound).await? else {
+            return Ok(());
+        };
+        self.circle_may_go(&service.name, circle).await?;
+        let users = service.users(api).await?;
+        if users.is_empty() {
+            return service.delete(api).await;
+        }
+        let going: BTreeSet<String> = circle.iter().map(|gone| script_name(*gone)).collect();
+        if !users.is_subset(&going) {
+            let said = errors[0]["message"].as_str().unwrap_or("no reason given");
+            return Err(kept(&service.name, &users, said));
+        }
+        let forced = format!("{}?force=true", service.worker_path());
+        let _: Value = api.send(api.request(Method::DELETE, &forced)).await?;
+        Ok(())
     }
+
+    /// Of Workers that refer to each other none goes when one has to stay, for a
+    /// Worker outside or for a queue.
+    pub(crate) async fn circle_may_go(&self, name: &str, circle: &[Identity<'_>]) -> Result<()> {
+        let (account, api) = (self.account_id()?, self.api().await?);
+        let going: BTreeSet<String> = circle.iter().map(|gone| script_name(*gone)).collect();
+        for gone in circle {
+            let member = service(*gone, &account);
+            let mut users = member.users(api).await?;
+            users.retain(|user| !going.contains(user));
+            if !self
+                .worker_contents(Some(&member.name))
+                .await?
+                .waits
+                .is_empty()
+            {
+                users.insert("a queue it consumes".to_owned());
+            }
+            if !users.is_empty() {
+                let whole = format!("{name} and the others that need it stay with it");
+                return Err(kept(&member.name, &users, &whole));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn kept(name: &str, users: &BTreeSet<String>, why: &str) -> Error {
+    let users: Vec<&str> = users.iter().map(String::as_str).collect();
+    let users = users.join(" and ");
+    Error::conflict(format!(
+        "Cloudflare keeps the Worker {name}, used by {users}: {why}"
+    ))
+}
+
+/// A Worker that another one still binds, by a service, by an object, or as the
+/// Worker its events go to.
+const STILL_BOUND: [u64; 3] = [10142, 10064, 100109];
+
+impl Service {
+    /// The Workers that refer to this one.
+    // https://github.com/cloudflare/workers-sdk/blob/main/packages/wrangler/src/delete.ts
+    async fn users(&self, api: &Api) -> Result<BTreeSet<String>> {
+        let references = format!("{}/references", self.path());
+        let Some(references) = api.found(&references, &[]).await? else {
+            return Ok(BTreeSet::new());
+        };
+        let tails = format!(
+            "/accounts/{}/workers/tails/by-consumer/{}",
+            self.account_id, self.name
+        );
+        let tails: Value = api.get(&tails).await?;
+        let mut users = BTreeSet::new();
+        let services = &references["services"];
+        for list in [
+            &services["incoming"],
+            &references["durable_objects"],
+            &references["dispatch_outbounds"],
+        ] {
+            let list = list.as_array().into_iter().flatten();
+            users.extend(list.map(|user| named(&user["service"])));
+        }
+        if services["pages_function"] == true {
+            users.insert("a Pages project".to_owned());
+        }
+        for domain in references["domains"].as_array().into_iter().flatten() {
+            let host = domain["hostname"].as_str().unwrap_or("of its own");
+            users.insert(format!("the domain {host}"));
+        }
+        for tail in tails.as_array().into_iter().flatten() {
+            let producer = &tail["producer"];
+            let script = producer.get("script").unwrap_or(&producer["service"]);
+            users.insert(named(script));
+        }
+        users.remove(&self.name);
+        Ok(users)
+    }
+}
+
+fn named(user: &Value) -> String {
+    user.as_str()
+        .unwrap_or("a Worker without a name")
+        .to_owned()
 }
 
 #[cfg(test)]

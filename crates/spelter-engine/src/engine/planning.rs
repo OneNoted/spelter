@@ -693,6 +693,7 @@ impl Engine<'_> {
             changes.push(entry.0);
             decided.push(entry.1);
         }
+        problems.extend(self.not_there_yet(document, &reserved.borrow(), &changes)?);
         for (id, row) in rows {
             if self.options.selection.is_some() && !declared.contains(id.as_str()) {
                 continue;
@@ -876,6 +877,34 @@ impl Engine<'_> {
                 secret_pins,
             },
         })
+    }
+
+    /// A name in a circle that the cloud refuses until its object is there.
+    fn not_there_yet(
+        &self,
+        document: &Document,
+        reserved: &Reservations,
+        changes: &[Change],
+    ) -> Result<Option<Error>> {
+        let named = |id: &str| document.resources.iter().find(|r| r.id == id);
+        let made = |id: &str| {
+            let mut made = changes.iter().filter(|change| change.id == id);
+            made.any(|change| matches!(change.action, Action::Create | Action::Replace))
+        };
+        for (id, reservation) in reserved {
+            for peer in reservation.early.iter().filter(|peer| made(peer)) {
+                let (Some(user), Some(used)) = (named(id), named(peer)) else {
+                    continue;
+                };
+                let provider = self.provider(&used.kind, &used.provider)?;
+                if provider.named_only_there(&user.kind) {
+                    return Ok(Some(Error::invalid(format!(
+                        "{id} and {peer} need each other, and {id} can use the name of {peer} only once {peer} is there. Deploy {id} without it first, then with it"
+                    ))));
+                }
+            }
+        }
+        Ok(None)
     }
 
     async fn leaves(

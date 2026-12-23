@@ -1014,6 +1014,46 @@ impl<B: Bindings<Worker>> Worker<B> {
     }
 }
 
+/// A type that `declare!` made for a [`Worker`], as a binding to another Worker
+/// names it. What that Worker is given is checked where it is declared, and not
+/// here, so two Workers can name each other.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not a Worker",
+    label = "names no Worker",
+    note = "name the type `declare!` made for a Worker"
+)]
+pub trait DeclaredWorker: Declare + Default + 'static {
+    #[doc(hidden)]
+    fn resolve(cx: &Scope) -> spelter::Handle<Worker<()>, spelter::Unsettled>;
+    #[doc(hidden)]
+    fn tails(info: &spelter::StackInfo) -> Vec<crate::tail::Consumer>;
+}
+
+impl<W: Declare + Default + 'static> DeclaredWorker for W
+where
+    W::Resource: AnyWorker,
+{
+    fn resolve(cx: &Scope) -> spelter::Handle<Worker<()>, spelter::Unsettled> {
+        cx.resolve::<W>().alike()
+    }
+
+    fn tails(info: &spelter::StackInfo) -> Vec<crate::tail::Consumer> {
+        W::default().declare(info).tails()
+    }
+}
+
+#[doc(hidden)]
+#[diagnostic::on_unimplemented(message = "`{Self}` is not a Worker")]
+pub trait AnyWorker {
+    fn tails(self) -> Vec<crate::tail::Consumer>;
+}
+
+impl<B> AnyWorker for Worker<B> {
+    fn tails(self) -> Vec<crate::tail::Consumer> {
+        self.tails
+    }
+}
+
 impl<B> Resource for Worker<B>
 where
     B: Bindings<Worker>,

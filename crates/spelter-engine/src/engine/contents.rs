@@ -370,6 +370,7 @@ impl Engine<'_> {
                     props: old.props(),
                     attrs: old.attrs(),
                     expected: None,
+                    circle: &[],
                 };
                 self.ask(row, old.provider(), request).await
             }
@@ -561,6 +562,7 @@ impl Engine<'_> {
                     .then(|| row.current().attrs())
                     .flatten(),
                 expected: None,
+                circle: &[],
             };
             self.ask(row, &at.provider, request).await
         }))

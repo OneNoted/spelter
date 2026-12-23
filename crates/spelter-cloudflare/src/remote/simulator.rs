@@ -125,12 +125,18 @@ impl Script {
     }
 
     fn calls(&self) -> impl Iterator<Item = &str> {
-        self.metadata["bindings"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|binding| binding["type"] == "service")
-            .filter_map(|binding| binding["service"].as_str())
+        self.bound("service", "service")
+    }
+
+    fn hosts(&self) -> impl Iterator<Item = &str> {
+        self.bound("durable_object_namespace", "script_name")
+    }
+
+    fn bound(&self, kind: &'static str, field: &'static str) -> impl Iterator<Item = &str> {
+        let bindings = self.metadata["bindings"].as_array();
+        (bindings.into_iter().flatten())
+            .filter(move |binding| binding["type"] == kind)
+            .filter_map(move |binding| binding[field].as_str())
     }
 }
 
@@ -499,6 +505,8 @@ pub struct Account {
     pub buckets: BTreeMap<String, Bucket>,
     pub databases: BTreeMap<String, Database>,
     pub refuse_uploads: bool,
+    /// It goes right after it kept another Worker from being deleted.
+    pub leaves: Option<String>,
     sql: BTreeMap<String, Arc<Mutex<rusqlite::Connection>>>,
     pub migration_replies_are_lost: bool,
     pub indexes: BTreeMap<String, Index>,
@@ -637,6 +645,36 @@ impl Account {
     /// a tombstone without its type is refused with 100404; a provisioned
     /// class the upload leaves out, a live class not in its code, or a
     /// deleted class another script binds, with 100402.
+    /// What Cloudflare says of a binding to a Worker that is not there, has no code
+    /// or does not export the class.
+    fn unbound(&self, script: &str, bindings: &Value) -> Option<ResponseTemplate> {
+        for binding in bindings.as_array().into_iter().flatten() {
+            let service = binding["type"] == "service";
+            let field = if service { "service" } else { "script_name" };
+            let Some(target) = binding[field].as_str().filter(|target| *target != script) else {
+                continue;
+            };
+            let there = self.scripts.get(target);
+            let code = there.is_some_and(|there| there.metadata.get("main_module").is_some());
+            let refused = match binding["type"].as_str() {
+                Some("service") if there.is_none() => 10143,
+                Some("service") if !code => 10145,
+                Some("durable_object_namespace") if !code => 10061,
+                Some("durable_object_namespace") => {
+                    let hosted = (self.namespaces.values())
+                        .any(|n| n.script == target && binding["class_name"] == *n.class);
+                    if hosted {
+                        continue;
+                    }
+                    10061
+                }
+                _ => continue,
+            };
+            return Some(fail(400, refused));
+        }
+        None
+    }
+
     fn reconcile(&mut self, script: &str, exports: &Value, code: &str) -> Option<ResponseTemplate> {
         let entries = exports.as_object().cloned().unwrap_or_default();
         if entries.values().any(|entry| entry.get("type").is_none()) {
@@ -1783,6 +1821,9 @@ impl Account {
                 if (tails.filter_map(|tail| tail["service"].as_str())).any(|tail| !self.scripts.contains_key(tail)) {
                     return fail(404, 10203);
                 }
+                if let Some(refused) = self.unbound(name, &metadata["bindings"]) {
+                    return refused;
+                }
                 let services = self.plain.get("connectivity/directory/services");
                 let services: Vec<&Value> = services.into_iter().flatten().collect();
                 let bound = metadata["bindings"].as_array().into_iter().flatten();
@@ -1955,6 +1996,31 @@ impl Account {
                 script.schedules = crons;
                 ok(json!({"schedules": body}))
             }
+            ("GET", ["workers", "scripts", name, "references"]) if !self.scripts.contains_key(*name) => {
+                fail(404, 10007)
+            }
+            ("GET", ["workers", "scripts", name, "references"]) => {
+                let users = |by: fn(&Script) -> Vec<&str>| -> Vec<Value> {
+                    let all = self.scripts.iter().filter(|(_, script)| by(script).contains(name));
+                    all.map(|(user, _)| json!({"name": "O", "service": user})).collect()
+                };
+                ok(json!({
+                    "services": {"incoming": users(|s| s.calls().collect()), "outgoing": []},
+                    "durable_objects": users(|s| s.hosts().collect()),
+                    "domains": [],
+                }))
+            }
+            ("GET", ["workers", "tails", "by-consumer", name]) => {
+                let tailed = (self.scripts.iter()).filter(|(_, s)| s.tails().any(|s| s == *name));
+                ok(json!(tailed.map(|(user, _)| json!({"producer": {"script": user}})).collect::<Vec<_>>()))
+            }
+            ("DELETE", ["workers", "workers", name]) if query(req, "force").is_some() => {
+                self.namespaces.retain(|_, namespace| namespace.script != *name);
+                match self.scripts.remove(*name) {
+                    Some(_) => ok(Value::Null),
+                    None => fail(404, 10007),
+                }
+            }
             ("DELETE", ["workers", "workers", name]) => {
                 if self.domains.values().any(|(_, service, _)| service == name) {
                     return fail(400, 100117);
@@ -1965,13 +2031,18 @@ impl Account {
                 if self.scripts.values().any(|script| script.tails().any(|s| s == *name)) {
                     return fail(422, 100109);
                 }
-                let force = query(req, "force").as_deref() == Some("true");
-                let called = self
-                    .scripts
-                    .iter()
-                    .any(|(other, script)| other != name && script.calls().any(|s| s == *name));
-                if called && !force {
-                    return fail(400, 10064);
+                let used = |by: fn(&Script) -> Vec<&str>| {
+                    let mut others = self.scripts.iter().filter(|(other, _)| other != name);
+                    others.any(|(_, script)| by(script).contains(name))
+                };
+                if used(|script| script.calls().collect()) {
+                    if let Some(leaves) = &self.leaves {
+                        self.scripts.remove(leaves);
+                    }
+                    return fail(400, 10142);
+                }
+                if used(|script| script.hosts().collect()) {
+                    return fail(403, 10064);
                 }
                 self.namespaces.retain(|_, namespace| namespace.script != *name);
                 match self.scripts.remove(*name) {

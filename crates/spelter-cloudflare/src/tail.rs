@@ -32,13 +32,13 @@
 use std::collections::BTreeMap;
 
 use serde_json::Value;
+use spelter::Given;
 use spelter::prelude::*;
-use spelter::{Bindings, Given};
 #[cfg(not(spelter_function))]
 use spelter::{Grant, Input, StackInfo};
 use wasm_bindgen::{JsCast, JsValue};
 
-use crate::worker::{Answer, Respond, Trigger, Worker, slot};
+use crate::worker::{Answer, DeclaredWorker, Respond, Trigger, Worker, slot};
 
 /// What ended in the Workers this one is the consumer of, in one delivery.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -455,22 +455,18 @@ pub trait Watches: 'static {
     fn consumer() -> Consumer;
 }
 
-impl<W, B> Watches for W
-where
-    W: Declare<Resource = Worker<B>> + Default + 'static,
-    B: Bindings<Worker>,
-{
+impl<W: DeclaredWorker> Watches for W {
     fn consumer() -> Consumer {
         Consumer {
             path: std::any::type_name::<W>(),
             #[cfg(spelter_function)]
-            resolve: |cx| drop(cx.resolve::<W>()),
+            resolve: |cx| drop(W::resolve(cx)),
             #[cfg(not(spelter_function))]
             name: crate::binding::declared_name::<W>(),
             #[cfg(not(spelter_function))]
-            grant: grant::<W, B>,
+            grant: grant::<W>,
             #[cfg(not(spelter_function))]
-            tailed_by: |info| W::default().declare(info).tails,
+            tailed_by: W::tails,
         }
     }
 }
@@ -569,12 +565,8 @@ fn circle(
 }
 
 #[cfg(not(spelter_function))]
-fn grant<W, B>(cx: &Scope, worker: &str) -> spelter::Result<Given>
-where
-    W: Declare<Resource = Worker<B>> + Default + 'static,
-    B: Bindings<Worker>,
-{
-    let target = cx.resolve::<W>();
+fn grant<W: DeclaredWorker>(cx: &Scope, worker: &str) -> spelter::Result<Given> {
+    let target = W::resolve(cx);
     let worker = worker.to_owned();
     cx.require(&target, "events", move |id, events| {
         let events = events.and_then(|events| events.as_array());

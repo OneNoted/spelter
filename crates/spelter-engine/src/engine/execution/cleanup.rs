@@ -1,5 +1,5 @@
 use super::super::{Engine, Event, Standing, approval};
-use super::{Doomed, Rows};
+use super::{Doomed, Gone, Rows};
 use crate::plan::Action;
 use futures_util::future::join_all;
 use spelter_core::{
@@ -19,7 +19,7 @@ impl Engine<'_> {
                 return Ok(());
             };
             if !row.retain() {
-                self.delete_retired(rows, &row, &old, DeleteReason::MakingWay)
+                self.delete_retired(rows, &row, &old, DeleteReason::MakingWay, &[])
                     .await?;
             }
             rows.record(
@@ -87,6 +87,7 @@ impl Engine<'_> {
         row: &Row,
         old: &Retired,
         reason: DeleteReason,
+        circle: &[Identity<'_>],
     ) -> Result<()> {
         if rows.forgets(row, old.instance()) {
             return Ok(());
@@ -123,6 +124,7 @@ impl Engine<'_> {
             props: old.props(),
             attrs: old.attrs(),
             expected: found.map(|found| &found.evidence),
+            circle,
         };
         match &standing {
             Standing::Recorded(found) if matches!(found.verdict, Verdict::Ours | Verdict::Made) => {
@@ -173,7 +175,7 @@ impl Engine<'_> {
         done: &mut Vec<(String, Action)>,
         failures: &mut Vec<Error>,
     ) {
-        order_circles(&mut doomed);
+        order_circles(&mut doomed, rows);
         while !doomed.is_empty() {
             let names: BTreeSet<String> =
                 doomed.iter().map(|item| item.row.id().to_owned()).collect();
@@ -243,6 +245,15 @@ impl Engine<'_> {
 
     async fn delete_one(&self, rows: &Rows<'_>, item: &Doomed) -> Result<Option<Action>> {
         let row = &item.row;
+        let circle: Vec<Identity<'_>> = (item.circle.iter())
+            .map(|gone| Identity {
+                stack: rows.stack,
+                stage: rows.stage,
+                id: &gone.id,
+                instance: &gone.instance,
+                naming_id: gone.naming_id.as_deref(),
+            })
+            .collect();
         let since = Instant::now();
         let forgets = row.retain() || rows.forgets(row, row.current().instance());
         let removal = if forgets {
@@ -260,7 +271,7 @@ impl Engine<'_> {
         }
         for old in row.retired() {
             if !row.retain() {
-                self.delete_retired(rows, row, old, DeleteReason::Replaced)
+                self.delete_retired(rows, row, old, DeleteReason::Replaced, &circle)
                     .await?;
             }
             rows.record(
@@ -276,7 +287,7 @@ impl Engine<'_> {
         }
         if !forgets {
             let current = row.current().clone().retire(false);
-            self.delete_retired(rows, row, &current, DeleteReason::Removed)
+            self.delete_retired(rows, row, &current, DeleteReason::Removed, &circle)
                 .await?;
         }
         rows.record(row.id(), Transition::Forget).await?;
@@ -291,7 +302,26 @@ impl Engine<'_> {
     }
 }
 
-fn order_circles(doomed: &mut [Doomed]) {
+/// The generations of a row that this run deletes.
+fn going(item: &Doomed, rows: &Rows<'_>) -> Vec<Gone> {
+    let row = &item.row;
+    let gone = |instance: &str, naming_id: Option<&str>| Gone {
+        id: row.id().to_owned(),
+        instance: instance.to_owned(),
+        naming_id: naming_id.map(str::to_owned),
+    };
+    let current = item.orphan.then(|| row.current());
+    let current = current.map(|now| (now.instance(), now.naming_id()));
+    let retired = (row.retired().iter()).map(|old| (old.instance(), old.naming_id()));
+    let all = current.into_iter().chain(retired);
+    all.filter(|(instance, _)| !row.retain() && !rows.forgets(row, instance))
+        .map(|(instance, naming_id)| gone(instance, naming_id))
+        .collect()
+}
+
+/// Break each circle at the names known beforehand. Nothing of it goes before all
+/// that needs one of its members.
+fn order_circles(doomed: &mut [Doomed], rows: &Rows<'_>) {
     let ids: Vec<String> = doomed.iter().map(|item| item.row.id().to_owned()).collect();
     let mut edges = vec![vec![]; ids.len()];
     let mut reverse = vec![vec![]; ids.len()];
@@ -301,8 +331,19 @@ fn order_circles(doomed: &mut [Doomed]) {
             reverse[j].push(i);
         }
     }
-    let (_, component) = crate::graph::components(&edges, &reverse);
+    let (groups, component) = crate::graph::components(&edges, &reverse);
     for (i, item) in doomed.iter_mut().enumerate() {
+        for &j in edges[i].iter().filter(|&&j| component[i] != component[j]) {
+            let group = &groups[component[j]];
+            item.upstream.extend(group.iter().map(|&k| ids[k].clone()));
+        }
+    }
+    let going: Vec<Vec<Gone>> = doomed.iter().map(|item| going(item, rows)).collect();
+    for (i, item) in doomed.iter_mut().enumerate() {
+        let group = &groups[component[i]];
+        if group.len() > 1 {
+            item.circle = group.iter().flat_map(|&j| going[j].clone()).collect();
+        }
         for j in (0..ids.len()).filter(|&j| component[i] == component[j]) {
             if item.early.contains(&ids[j]) {
                 item.upstream.remove(&ids[j]);

@@ -358,6 +358,14 @@ struct Doomed {
     early: BTreeSet<String>,
     orphan: bool,
     upstream: BTreeSet<String>,
+    circle: Vec<Gone>,
+}
+
+#[derive(Clone)]
+struct Gone {
+    id: String,
+    instance: String,
+    naming_id: Option<String>,
 }
 
 impl Engine<'_> {
@@ -853,6 +861,7 @@ impl Engine<'_> {
                     early: self.early(links, &upstream, &rows.rows.borrow()),
                     orphan,
                     upstream,
+                    circle: Vec::new(),
                 });
             }
             for change in planned.iter() {

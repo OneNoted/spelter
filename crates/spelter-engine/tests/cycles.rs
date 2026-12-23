@@ -850,6 +850,30 @@ fn a_replaced_circle_is_deleted_in_the_order_it_was_built_for() {
 }
 
 #[test]
+fn what_needs_one_of_a_circle_goes_before_all_of_it() {
+    let mut world = nodes();
+    world.options.concurrency = 1;
+    let mut deployed = pair("eu");
+    let mut user = peer("C", "B", "name", false);
+    user["type"] = json!("Test.Node");
+    user["props"] = json!({"region": "eu"});
+    deployed["resources"].as_array_mut().unwrap().push(user);
+    world.deploy(&deployed).unwrap();
+    world.recorder.0.lock().unwrap().clear();
+    world.deploy(&document(json!([]))).unwrap();
+    let mut heard = world.recorder.0.lock().unwrap().clone();
+    heard.retain(|line| line.starts_with("finished "));
+    assert_eq!(
+        heard,
+        [
+            "finished C Delete",
+            "finished A Delete",
+            "finished B Delete"
+        ]
+    );
+}
+
+#[test]
 fn a_saved_plan_writes_a_circle_in_the_same_order() {
     let mut world = nodes();
     world.options.concurrency = 8;
