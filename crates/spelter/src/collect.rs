@@ -9,6 +9,7 @@ use spelter_core::{
 
 use crate::binding::Given;
 use crate::resource::{Declaration, RemovalPolicy};
+use crate::secret::computed;
 use crate::value::{Function, Later, Pending, SecretReader, Shared};
 
 type Check = dyn Fn(&Json) -> Result<bool> + Send + Sync;
@@ -51,6 +52,12 @@ pub(crate) struct Kept {
 
 impl Kept {
     fn register(&mut self, reader: SecretReader, errors: &mut Vec<String>) {
+        if computed(reader.name).is_some() {
+            errors.push(format!(
+                "the secret {:?} has a name that a provider computes. Use another",
+                reader.name
+            ));
+        }
         let known = self.readers.entry(reader.name).or_insert(reader);
         if known.source != reader.source {
             errors.push(format!(
@@ -98,6 +105,7 @@ impl Kept {
                 self.register(*reader, errors);
                 Tree::Leaf(Hole::Secret(SecretRef::Named(reader.name.to_string())))
             }
+            Later::Computed(name) => Tree::Leaf(Hole::Secret(SecretRef::Named(name.clone()))),
             Later::Held(value) => {
                 let known = self.held.iter().position(|kept| Arc::ptr_eq(kept, value));
                 let number = known.unwrap_or_else(|| {
@@ -144,6 +152,9 @@ impl Program for Kept {
     }
 
     fn secret_help(&self, name: &str) -> Option<String> {
+        if let Some(read) = computed(name) {
+            return read().err().map(|error| error.to_string());
+        }
         Some(
             self.readers
                 .get(name)
@@ -158,7 +169,10 @@ impl Program for Kept {
             match secret {
                 SecretRef::Named(name) => Hidden::try_from(match self.readers.get(name.as_str()) {
                     Some(reader) => (reader.read)()?,
-                    None => crate::secret::lookup(name)?,
+                    None => match computed(name) {
+                        Some(read) => read()?,
+                        None => crate::secret::lookup(name)?,
+                    },
                 }),
                 SecretRef::Held(number) => self
                     .held
@@ -259,7 +273,8 @@ impl Collected {
             .flat_map(|r| r.secret_inputs());
         let outputs = self.document.outputs.values().flat_map(Expr::named_secrets);
         for usage in inputs.chain(outputs) {
-            if !self.kept.readers.contains_key(usage.name.as_str()) {
+            let known = self.kept.readers.contains_key(usage.name.as_str());
+            if !known && computed(&usage.name).is_none() {
                 return Err(Error::invalid(format!(
                     "unregistered secret {:?}. Register the source with Stack::provide_secret on the reviewing host",
                     usage.name

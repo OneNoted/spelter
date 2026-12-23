@@ -35,7 +35,7 @@ jiff = { version = "0.2", default-features = false, features = ["std"] }
 mime_guess = "2"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "multipart"] }
 spelter-core.workspace = true
-spelter-image = { workspace = true, features = ["push"] }
+spelter-image = { workspace = true, features = ["dockerfile", "push"] }
 tempfile = "3"
 tokio = { version = "1", features = ["sync", "rt", "macros", "process", "io-util", "time"] }
 wasm-bindgen-cli-support = "=0.2.130"
@@ -47,6 +47,7 @@ rusqlite = { version = "0.44", features = ["bundled","limits"], optional = true 
 rustix = { version = "1.1.6", features = ["process"] }
 
 [dev-dependencies]
+flate2 = "1"
 spelter-image = { workspace = true, features = ["testing"] }
 tokio = { version = "1", features = ["macros", "rt"] }
 trybuild = "1.0.127"

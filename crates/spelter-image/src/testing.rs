@@ -59,6 +59,10 @@ impl StandIn {
             } else {
                 404
             }),
+            ("HEAD", "/manifests/") => {
+                let held = self.holds(&repository, rest);
+                ResponseTemplate::new(if held { 200 } else { 404 })
+            }
             ("POST", "/blobs/uploads/") => {
                 self.open.push(Vec::new());
                 session(self.open.len() - 1, 0)
@@ -121,3 +125,39 @@ impl StandIn {
         }
     }
 }
+
+/// Writes a stand-in for Docker into `dir` and gives its path. It answers as
+/// Docker does, makes a layer of whatever it is given to build, twice as Docker
+/// before 25 does, and keeps the arguments of each call in `calls` beside it, and the files of each build in
+/// `seen`.
+#[cfg(feature = "dockerfile")]
+pub fn engine(dir: &std::path::Path) -> std::ffi::OsString {
+    use std::os::unix::fs::PermissionsExt;
+    let program = dir.join("docker");
+    std::fs::write(&program, ENGINE).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    program.into()
+}
+
+#[cfg(feature = "dockerfile")]
+const ENGINE: &str = r#"#!/bin/sh
+set -e
+here=$(dirname "$0")
+echo "$@" >> "$here/calls"
+for last; do :; done
+case "$1" in
+  version) echo "Server: Podman Engine, which Docker can talk to" ;;
+  --version) echo "Docker version 29, a stand-in" ;;
+  build)
+    if grep -q "RUN false" "$last/Dockerfile"; then echo "RUN false: exit 1" >&2; exit 1; fi
+    (cd "$last" && find . -type f | sort) >> "$here/seen"
+    mkdir -p "$here/image/one" "$here/image/two"
+    tar --sort=name --mtime=@0 -cf "$here/image/one/layer.tar" -C "$last" .
+    ln -sf ../one/layer.tar "$here/image/two/layer.tar"
+    layer=$(sha256sum "$here/image/one/layer.tar" | cut -d" " -f1)
+    echo "{\"os\":\"linux\",\"architecture\":\"amd64\",\"config\":{},\"rootfs\":{\"type\":\"layers\",\"diff_ids\":[\"sha256:$layer\",\"sha256:$layer\"]}}" > "$here/image/config.json"
+    echo "[{\"Config\":\"config.json\",\"RepoTags\":[],\"Layers\":[\"one/layer.tar\",\"two/layer.tar\"]}]" > "$here/image/manifest.json"
+    ;;
+  save) tar -cf "$3" -C "$here/image" one/layer.tar two/layer.tar config.json manifest.json ;;
+esac
+"#;

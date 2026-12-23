@@ -389,6 +389,11 @@ impl durable::Object for Echo {
   deploy, without Docker. It needs
   `rustup target add x86_64-unknown-linux-musl`. `Image::registry` names an image by digest that
   Cloudflare pulls [from Docker Hub, Amazon ECR or Google Artifact Registry](https://developers.cloudflare.com/containers/platform-details/image-management/#use-pre-built-container-images).
+- `Image::dockerfile("server")` builds the Dockerfile in that directory, named
+  by its path from the package and inside the workspace, with the Docker or
+  Podman of the machine that deploys, for Linux on x86-64. Spelter takes the
+  image out of the engine and pushes it itself, so the engine is never given
+  a login.
 - `Start::command` runs in place of the image's command. An image with an
   `ENTRYPOINT` runs it in place of that on Cloudflare, and gets it as
   arguments in local Wrangler.
@@ -419,6 +424,35 @@ and `--repair` starts it again. A container is asked to stop with SIGTERM and
 Linux ignores a signal the first process of a container does not handle, so
 handle SIGTERM in your server or a rollout waits for the kill.
 
+A Dockerfile that downloads something, such as a `FROM` by tag or an
+`apt-get install`, makes another image each time. Spelter builds it when a
+file the build sees changed, and otherwise keeps the image it deployed last,
+so **a new version of what it downloads comes in only with a change of
+yours**. Pin a base image by its digest and the change shows in the file.
+
+- The build sees the files of the directory that its `.dockerignore` leaves
+  in, and is given a copy of exactly those. An empty directory is not one of
+  them, nor are Spelter's own files in `.spelter`. A deploy refuses files that
+  changed since the plan, and so does the `apply` of a saved plan, on a
+  machine that has the directory too. When the directory is the package
+  itself, name `target` in `.dockerignore`: a deploy writes to it.
+- As in Git, a file can be run or it cannot. Other permissions differ between
+  two clones, so a build sees 755 or 644, whatever yours are. Use
+  `COPY --chmod` for others.
+- The plan says that a build is due and does not run it, so it cannot say
+  whether the image will differ. The digest of the files is a secret,
+  `files of server`, since one of them can hold one: no plan shows it, and
+  the state keeps it sealed. That needs `.state_passphrase_env(…)` on the
+  stack.
+- Podman keeps the layers of each build as untagged images, so that the next
+  one is quick. `podman image prune` removes them.
+- What you copy into an image is in the image. Name a secret in
+  `.dockerignore` and give it to the container with `Start::secret`.
+
+A deploy of an unchanged program does not look whether the application is
+still there. `cargo spelter drift` does, and `cargo spelter deploy --force`
+makes one that is gone again.
+
 The registry keeps two images of a class: the one its containers run and the
 one before it. A deploy that changes the application deletes older ones once
 its rollout is through. When a rollout outlasts its deploy, they stay until
@@ -426,7 +460,8 @@ the next deploy that changes the application. Rolling a Worker back to a
 version whose image is gone fails.
 
 Local Wrangler runs the same image with Docker, or with another engine
-whose socket `DOCKER_HOST` names. `dev` says when none answers, and then
+whose socket `DOCKER_HOST` names. A changed Dockerfile is built again when
+you start `dev` again or change the program. `dev` says when none answers, and then
 `state.container()` fails. In a native test, `Container::answering` stands in
 for a container.
 

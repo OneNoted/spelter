@@ -1,8 +1,13 @@
 //! Builds a binary of a Cargo workspace for Linux and packs it into an OCI
 //! image: the executable alone, with the system roots and users it needs. The
-//! feature `push` uploads an image to a registry.
+//! feature `push` uploads an image to a registry, and `dockerfile` has Docker
+//! or Podman build one.
 
 mod binary;
+#[cfg(feature = "dockerfile")]
+mod context;
+#[cfg(feature = "dockerfile")]
+mod engine;
 mod image;
 #[cfg(feature = "push")]
 mod push;
@@ -11,7 +16,11 @@ mod push;
 pub mod testing;
 
 pub use binary::{Binary, UNFLAGGED, executable, inspect};
-pub use image::{Blob, Image, Runs};
+#[cfg(feature = "dockerfile")]
+pub use context::Context;
+#[cfg(feature = "dockerfile")]
+pub use engine::Engine;
+pub use image::{Blob, Content, Image, Runs};
 #[cfg(feature = "push")]
 pub use push::Registry;
 

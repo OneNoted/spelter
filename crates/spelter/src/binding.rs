@@ -352,6 +352,7 @@ impl Given {
                             json!({"$shared": address(Arc::as_ptr(shared).cast())})
                         }
                         Later::Named(reader) => json!({"$secret": reader.name}),
+                        Later::Computed(name) => json!({"$secret": name}),
                         Later::Held(held) => {
                             let number = values.iter().position(|known|known==held).unwrap_or_else(|| {
                                 values.push(held.clone());

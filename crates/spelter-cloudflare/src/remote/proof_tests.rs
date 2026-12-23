@@ -7,7 +7,7 @@ use spelter::{Artifact, Options};
 use super::simulator::ACCOUNT;
 use super::{Cloudflare, CustomDomain, WorkerScript};
 use crate::binding::{Binding, RateLimit};
-use crate::container::{Image, InstanceType, Spec};
+use crate::container::{Application, Image, ImageSource, InstanceType, Spec};
 use crate::cron::Tick;
 use crate::durable::{Object, Objects, On, State};
 use crate::flags::{App, Flag};
@@ -298,7 +298,18 @@ async fn everything() -> spelter::Permissions {
                 cx.add(RefundRuns);
                 cx.add(Colour);
                 cx.add(Watch);
-                cx.add(Api);
+                let api = cx.add(Api);
+                cx.add(
+                    Application::new(
+                        "Built",
+                        &api.name,
+                        "Built",
+                        ImageSource::Directory {
+                            path: "server".into(),
+                        },
+                    )
+                    .files(Token),
+                );
                 cx.add(Worker::new("Gateway").assets(directory).handler(front));
                 let script = cx.add(
                     WorkerScript::new("Script", ACCOUNT, "script", bundle, "2026-10-01")

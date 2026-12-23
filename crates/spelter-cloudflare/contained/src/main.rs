@@ -14,6 +14,29 @@ spelter::secret! {
 pub struct FrontDeps {
     key: SecretValue<ApiKey>,
     echoes: Objects<Echo>,
+    pages: Objects<Page>,
+}
+
+pub struct Page {
+    container: Container,
+}
+
+impl durable::Object for Page {
+    const CLASS: &'static str = "Page";
+    const CONTAINER: Option<Spec> = Some(Spec::new(Image::dockerfile("page")).max_instances(1));
+    type Given = FrontDeps;
+
+    async fn start(state: State, _: &FrontDeps) -> Result<Self> {
+        let container = state.container()?;
+        Ok(Page { container })
+    }
+
+    async fn fetch(&self, _: &FrontDeps, request: Request) -> Result<Response> {
+        self.container.start(Start::new()).await?;
+        let server = self.container.port(8080)?;
+        server.ready().await?;
+        server.fetch(request).await
+    }
 }
 
 pub struct Echo {
@@ -56,6 +79,9 @@ impl durable::Object for Echo {
 }
 
 async fn front(deps: &FrontDeps, request: Request) -> Result<Response> {
+    if request.path() == "/index.html" {
+        return deps.pages.named("one")?.fetch(request).await;
+    }
     deps.echoes.named("one")?.fetch(request).await
 }
 
@@ -63,7 +89,12 @@ fn main() -> App {
     Stack::new("worker-container")
         .state_passphrase_env("STATE_PASSPHRASE")
         .program(|cx| async move {
-            cx.add(Worker::new("Front").handler(front).hosts::<Echo>());
+            cx.add(
+                Worker::new("Front")
+                    .handler(front)
+                    .hosts::<Echo>()
+                    .hosts::<Page>(),
+            );
             Ok(Outputs::default())
         })
 }

@@ -32,13 +32,19 @@ def engine(scratch):
     if not shutil.which("podman") or not shutil.which("docker"):
         yield None
         return
-    env["DOCKER_HOST"] = f"unix://{scratch}/podman.sock"
+    env.update(DOCKER_HOST=f"unix://{scratch}/podman.sock", DOCKER_CONFIG=f"{scratch}/docker",
+               BUILDX_CONFIG=f"{scratch}/buildx")
     storage = Path(scratch) / "podman"
     podman = ["podman", "--root", str(storage / "root"), "--runroot", str(storage / "run")]
     # crun refuses the memory swappiness workerd asks for, which cgroup v2 does not have.
     # https://github.com/containers/crun/blob/main/src/libcrun/cgroup-resources.c
     podman += ["--runtime", "runc"] if shutil.which("runc") else []
-    service = subprocess.Popen([*podman, "system", "service", "--time=0", env["DOCKER_HOST"]])
+    # Otherwise Podman cleans up after a container five minutes later, and makes the storage anew.
+    # https://github.com/containers/common/blob/main/docs/containers.conf.5.md#engine-table
+    settings = Path(scratch) / "containers.conf"
+    settings.write_text("[engine]\nexit_command_delay = 0\n")
+    service = subprocess.Popen([*podman, "system", "service", "--time=0", env["DOCKER_HOST"]],
+                               env=dict(os.environ, CONTAINERS_CONF_OVERRIDE=str(settings)))
     try:
         deadline = time.monotonic() + 20
         while not (ready := answers(env)) and service.poll() is None and time.monotonic() < deadline:
@@ -69,6 +75,9 @@ def probe():
         raise SystemExit(f"A container that cannot start did not say why: {broken}")
     if not get("/again").startswith("GET /again "):
         raise SystemExit("The container did not start again.")
+    page = get("/index.html")
+    if page != "a page from a Dockerfile\n":
+        raise SystemExit(f"The container of a Dockerfile did not answer: {page}")
     print("A container answered with its secret, said why it ended and started again.")
 
 
@@ -84,8 +93,12 @@ def main():
             print(f"{said}. Skipping the container check.")
             return
         env.update(SPELTER_DIR=str(Path(scratch) / "state"), SPELTER_STAGE="local", CONTAINER_API_KEY=KEY,
-                   STATE_PASSPHRASE=secrets.token_urlsafe(32), CARGO_BUILD_WARNINGS="deny")
+                   STATE_PASSPHRASE=secrets.token_urlsafe(32))
         env.pop("SPELTER_FUNCTION", None)
+        run_suite(["cargo", "test", "--locked", "-p", "spelter-cloudflare", "--lib",
+                   "remote::container_tests::an_image_of_a_real_engine_reaches_the_registry_whole",
+                   "--", "--ignored", "--exact"], cwd=ROOT, env=env)
+        env["CARGO_BUILD_WARNINGS"] = "deny"
         run_suite(["cargo", "run", "--quiet", "--locked", "-p", "worker-container", "--bin", "worker-container",
                    "--", "dev", "--", sys.executable, __file__, "--probe"], cwd=ROOT, env=env)
 

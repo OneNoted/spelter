@@ -53,6 +53,28 @@ macro_rules! secret {
     };
 }
 
+/// Secrets a provider computes from what follows `prefix` in their name, which
+/// is public. A name can come from a document of someone else's, so `read`
+/// decides what it may look at, and its error is shown.
+#[doc(hidden)]
+#[cfg(not(spelter_function))]
+pub struct Computed {
+    pub prefix: &'static str,
+    pub read: fn(&str) -> Result<Secret<String>>,
+}
+
+#[cfg(not(spelter_function))]
+inventory::collect!(Computed);
+
+/// Reads `name` if a linked provider computes it.
+#[cfg(not(spelter_function))]
+pub(crate) fn computed(name: &str) -> Option<impl Fn() -> Result<Secret<String>>> {
+    let mut all = inventory::iter::<Computed>.into_iter();
+    let (computed, of) = all.find_map(|one| Some((one, name.strip_prefix(one.prefix)?)))?;
+    let of = of.to_owned();
+    Some(move || (computed.read)(&of))
+}
+
 fn parse_dotenv(contents: &str) -> HashMap<String, String> {
     let mut values = HashMap::new();
     for line in contents.lines() {
