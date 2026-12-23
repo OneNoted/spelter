@@ -210,7 +210,8 @@ impl Retries {
 
 impl<W: Workflow> Step<W> {
     /// Run `step` once and keep its value; a run that resumes gets the kept
-    /// value without running it again.
+    /// value without running it again. Cloudflare documents a limit of
+    /// [1 MiB](https://developers.cloudflare.com/workflows/reference/limits/) for it.
     pub async fn run<T, F, Fut>(&self, name: &str, step: F) -> spelter::Result<T>
     where
         T: Serialize + DeserializeOwned,
@@ -302,7 +303,7 @@ impl<W: Workflow> Step<W> {
                         Err(_) => {}
                     }
                 };
-                read(&write(unkept, &value)?)
+                read(&memory::documented(unkept, write(unkept, &value)?)?)
             }
         }
     }
@@ -510,10 +511,8 @@ impl<W: Workflow, H> Workflows<W, H> {
     }
 
     async fn create(&self, id: Option<&str>, params: &W::Params) -> spelter::Result<Instance<W>> {
-        let params = write(
-            || format!("the workflow {} cannot be started", W::NAME),
-            params,
-        )?;
+        let unstarted = || format!("the workflow {} cannot be started", W::NAME);
+        let params = write(unstarted, params)?;
         match &self.engine {
             Engine::Live(workflow, _) => {
                 let mut options = serde_json::json!({ "params": params });
@@ -524,10 +523,14 @@ impl<W: Workflow, H> Workflows<W, H> {
                 Ok(Instance::live(created.unchecked_into()))
             }
             #[cfg(all(feature = "testing", not(spelter_function)))]
-            Engine::Memory(engine) => engine.start(id, params).await.map(|id| Instance {
-                id,
-                engine: Engine::Memory(engine.clone()),
-            }),
+            Engine::Memory(engine) => {
+                let params = memory::documented(unstarted, params)?;
+                let id = engine.start(id, params).await?;
+                Ok(Instance {
+                    id,
+                    engine: Engine::Memory(engine.clone()),
+                })
+            }
         }
     }
 
@@ -636,7 +639,10 @@ impl<W: Workflow> Instance<W> {
                 Ok(())
             }
             #[cfg(all(feature = "testing", not(spelter_function)))]
-            Engine::Memory(engine) => engine.send(&self.id, E::TYPE, &event).await,
+            Engine::Memory(engine) => {
+                let event = memory::documented(unsent, event)?;
+                engine.send(&self.id, E::TYPE, &event).await
+            }
         }
     }
 
@@ -1136,6 +1142,76 @@ mod tests {
             read::<f64>(&write(String::new, &float).unwrap()).unwrap(),
             float
         );
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct Page(String);
+
+    impl Signal for Page {
+        const TYPE: &'static str = "page";
+    }
+
+    struct Pages;
+
+    impl Accepts<Page> for Pages {}
+
+    impl Workflow for Pages {
+        const NAME: &'static str = "Pages";
+        type Given = ();
+        type Params = String;
+        type Output = ();
+
+        async fn run(_: &(), _: Event<String>, step: &Step<Self>) -> spelter::Result<()> {
+            let page = step.wait::<Page>("page", Duration::from_secs(60));
+            page.await.map(|_| ())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_native_test_holds_a_program_to_the_size_cloudflare_documents() {
+        let fits = "x".repeat(memory::LARGEST - 2);
+        let step = Step::<Checkout> {
+            steps: Steps::Memory(Rc::default()),
+            workflow: PhantomData,
+        };
+        let tried = std::cell::Cell::new(0);
+        let run = async |text: &str| {
+            let attempt = || {
+                tried.set(tried.get() + 1);
+                let text = text.to_owned();
+                async move { Ok(text) }
+            };
+            step.run("page", attempt).await
+        };
+        assert_eq!(run(&fits).await.unwrap(), fits);
+        let large = format!("{fits}x");
+        let refused = run(&large).await.unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::Invalid);
+        assert_eq!(
+            refused.to_string(),
+            "the step page of the workflow Checkout cannot keep its value: it is 1048577 bytes of JSON, over the 1 MiB that Cloudflare documents as its limit. Put it in a bucket and pass its key"
+        );
+        assert_eq!(tried.get(), 2);
+        assert!(write(String::new, &large).is_ok());
+
+        let pages = Workflows::<Pages>::running(());
+        let started = pages.start(&large).await.map(|_| ()).unwrap_err();
+        assert!(
+            started
+                .to_string()
+                .starts_with("the workflow Pages cannot be started: it is 1048577 bytes"),
+            "{started}"
+        );
+        let page = pages.start(&fits).await.unwrap();
+        let sent = page.send(&Page(large)).await.unwrap_err();
+        assert!(
+            sent.to_string().starts_with(
+                "the event page cannot be sent to the workflow Pages: it is 1048577 bytes"
+            ),
+            "{sent}"
+        );
+        page.send(&Page(fits)).await.unwrap();
+        assert_eq!(page.status().await.unwrap(), Status::Complete(()));
     }
 
     #[tokio::test]

@@ -6145,11 +6145,11 @@ mod workflows {
             }
             let plan = built(program(false, true).plan(&options)).await.unwrap();
             let text = plan.to_string();
-            assert!(text.contains(taken), "{plan}");
+            assert_eq!(text.matches(taken).count(), 1, "{plan}");
             if !whole {
                 assert!(
                     text.contains("\n    makes the workflow Refund\n")
-                        && text.contains("\n    deletes the workflow Checkout and its instances\n"),
+                        && !text.contains("deletes the workflow"),
                     "{plan}"
                 );
             }
@@ -6432,9 +6432,10 @@ mod workflows {
             "{refused}"
         );
         let plan = built(program(false, true).plan(options)).await.unwrap();
-        assert!(
-            plan.to_string()
-                .contains("\n    deletes the workflow Gate and its instances\n"),
+        let text = plan.to_string();
+        assert_eq!(
+            text.matches("its 1 instance: 1 waiting").count(),
+            1,
             "{plan}"
         );
         built(program(false, true).deploy(options)).await.unwrap();

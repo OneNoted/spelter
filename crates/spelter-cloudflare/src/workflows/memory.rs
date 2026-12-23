@@ -11,6 +11,20 @@ use spelter::futures::future::LocalBoxFuture;
 
 use super::{Command, Event, Status, Step, Steps, Workflow, read, write};
 
+// https://developers.cloudflare.com/workflows/reference/limits/
+pub(super) const LARGEST: usize = 1 << 20;
+
+pub(super) fn documented(what: impl FnOnce() -> String, text: String) -> spelter::Result<String> {
+    if text.len() <= LARGEST {
+        return Ok(text);
+    }
+    Err(spelter::Error::invalid(format!(
+        "{}: it is {} bytes of JSON, over the 1 MiB that Cloudflare documents as its limit. Put it in a bucket and pass its key",
+        what(),
+        text.len()
+    )))
+}
+
 #[derive(Default)]
 pub(super) struct Mailbox {
     events: RefCell<Vec<(String, String)>>,
