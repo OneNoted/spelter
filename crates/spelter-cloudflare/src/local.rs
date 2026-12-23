@@ -12,6 +12,7 @@ use crate::binding::{
     tail_consumers,
 };
 use crate::container::ImageSource;
+use crate::d1::Migrations;
 use crate::worker::WorkerProps;
 
 tokio::task_local! {
@@ -936,6 +937,27 @@ pub(crate) fn deliver(props: &crate::queues::ConsumerProps) -> Result<()> {
     }
     *entry = consumer;
     write_atomic(&config, &serde_json::to_vec_pretty(&document)?)
+}
+
+fn migrations_path(root: &Path, database: &str) -> Result<PathBuf> {
+    Ok(std::path::absolute(root)?
+        .join("local")
+        .join("d1-migrations")
+        .join(format!("{database}.json")))
+}
+
+pub(crate) fn keep_migrations(database: &str, files: Option<&Migrations>) -> Result<()> {
+    let path = migrations_path(&root(), database)?;
+    match files {
+        Some(files) => write_atomic(&path, &serde_json::to_vec_pretty(files)?),
+        None => remove(&path),
+    }
+}
+
+pub(crate) fn kept_migrations(root: &Path, database: &str) -> Result<Option<Migrations>> {
+    read_if_present(&migrations_path(root, database)?)?
+        .map(|bytes| Ok(serde_json::from_slice(&bytes)?))
+        .transpose()
 }
 
 /// Holds what the class's containers run: the path of a Dockerfile, or an

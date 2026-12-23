@@ -847,6 +847,16 @@ fn replication_mode(enabled: bool) -> Value {
 
 impl Remote for Database {
     const KIND: &'static str = "d1";
+    const DRIFTS: bool = true;
+
+    async fn drifted(
+        api: &Api,
+        account: &str,
+        request: &Planning<'_, Self>,
+        name: &str,
+    ) -> Result<Vec<String>> {
+        super::migrations::foresee(api, account, request, name).await
+    }
 
     remote_name!(DatabaseAttrs, name, 64);
 
@@ -897,7 +907,14 @@ impl Remote for Database {
         let created: D1Record = api
             .send(api.request(Method::POST, &path).json(&body))
             .await?;
-        Ok(created.attrs(account))
+        let created = created.attrs(account);
+        match super::migrations::run(api, account, &created, props, true).await {
+            Ok(()) => Ok(created),
+            Err(failed) => Err(match Self::delete(api, account, &created).await {
+                Ok(()) => failed.context(format!("the new database {name} is removed again")),
+                Err(_) => failed.context(format!("the new database {name} is not finished")),
+            }),
+        }
     }
 
     async fn update(
@@ -908,6 +925,7 @@ impl Remote for Database {
         found: DatabaseAttrs,
     ) -> Result<DatabaseAttrs> {
         let props = request.props;
+        super::migrations::run(api, account, &found, props, false).await?;
         let wanted = props.read_replication.unwrap_or(false);
         if found.read_replication == Some(wanted) {
             return Ok(found);

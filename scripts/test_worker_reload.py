@@ -14,7 +14,7 @@ from local_services import handle_cancellation
 
 ROOT = Path(__file__).resolve().parents[1]
 APP = """use spelter::prelude::*;
-use spelter_cloudflare::{ai, cron, kv, worker::{Request, Response, Worker}};
+use spelter_cloudflare::{ai, cron, d1, kv, worker::{Request, Response, Worker}};
 
 vars! {
     pub Enabled: bool = false;
@@ -26,6 +26,7 @@ secret! {
 
 spelter::declare! {
     pub Pages: kv::Namespace = kv::Namespace::new("Pages");
+    pub Orders: d1::Database = d1::Database::new("Orders").migrations("migrations");
     pub Site: Worker<SiteDeps> = Worker::new("Site").handler(fetch).public().handler(tick).cron("0 5 * * *");
 }
 
@@ -34,6 +35,7 @@ pub struct SiteDeps {
     pub enabled: Var<Enabled>,
     pub token: SecretValue<Token>,
     pub pages: kv::Store<Pages>,
+    pub orders: d1::Sql<Orders>,
     pub ai: ai::Run,
 }
 
@@ -43,6 +45,15 @@ async fn fetch(deps: &SiteDeps, request: Request) -> Result<Response> {
     }
     if request.path() == "/infer" {
         return Ok(Response::ok(deps.ai.model("fixture").prompt("test").await?));
+    }
+    if request.path() == "/ran" {
+        #[derive(serde::Deserialize)]
+        struct Ran {
+            name: String,
+        }
+        let ran: Vec<Ran> = deps.orders.query("SELECT name FROM d1_migrations ORDER BY id", &[]).await?;
+        let names: Vec<_> = ran.into_iter().map(|ran| ran.name).collect();
+        return Ok(Response::ok(names.join(" ")));
     }
     if request.path() == "/store" {
         deps.pages.put("page", "local page").await?;
@@ -78,6 +89,11 @@ def exercise(root):
     handler.write_text(APP)
     stack.write_text(ENTRY)
     (root / ".dev.vars").write_text("ENABLED=true\n")
+    migrations = root / "migrations"
+    migrations.mkdir()
+    orders = "CREATE TABLE orders (id INTEGER PRIMARY KEY);\n"
+    (migrations / "0001_orders.sql").write_text(orders)
+    (migrations / "0002_note.sql").write_text("ALTER TABLE orders ADD COLUMN note TEXT; -- a note")
     (root / "Cargo.toml").write_text(f"""
 [workspace]
 [package]
@@ -85,6 +101,7 @@ name = "reload"
 version = "0.0.0"
 edition = "2024"
 [dependencies]
+serde = {{version = "1", features = ["derive"]}}
 spelter = {{path = {json.dumps(str(ROOT / "crates/spelter"))}}}
 spelter-cloudflare = {{path = {json.dumps(str(ROOT / "crates/spelter-cloudflare"))}}}
 """)
@@ -225,6 +242,25 @@ spelter-cloudflare = {{path = {json.dumps(str(ROOT / "crates/spelter-cloudflare"
             handler.write_text(APP)
             transition(b"body", b"false")
             assert get("/read") == b"local page", "the local KV namespace changed on reload"
+            assert get("/ran") == b"0001_orders.sql 0002_note.sql", "the Worker answered before the migrations ran"
+            said = len(log.read_text())
+            (migrations / "0003_lines.sql").write_text("CREATE TABLE lines (n); INSERT INTO nowhere VALUES (1);")
+            wait(lambda: "migrations/0003_lines.sql failed on the local database" in log.read_text()[said:])
+            assert "no such table: nowhere" in log.read_text()[said:]
+            (migrations / "0003_lines.sql").write_text("CREATE TABLE lines (n)")
+            transition(b"0001_orders.sql 0002_note.sql", b"0001_orders.sql 0002_note.sql 0003_lines.sql", "/ran")
+            (migrations / "0001_orders.sql").write_text("CREATE TABLE orders (id TEXT);")
+            wait(lambda: "migrations/0001_orders.sql was changed after this database ran it" in log.read_text()[said:])
+            (migrations / "0001_orders.sql").write_text(orders)
+            tables = root / "tables"
+            shutil.copytree(migrations, tables)
+            handler.write_text(APP.replace('migrations("migrations")', 'migrations("tables")')
+                               .replace("Ok(Response::ok(deps.enabled.to_string()))", 'Ok(Response::ok("tables"))'))
+            transition(b"false", b"tables")
+            (tables / "0004_more.sql").write_text("CREATE TABLE more (n)")
+            transition(b"0001_orders.sql 0002_note.sql 0003_lines.sql",
+                       b"0001_orders.sql 0002_note.sql 0003_lines.sql 0004_more.sql", "/ran")
+            assert get("/read") == b"local page"
             assert not list(builds.rglob("dev.key")), "a rebuild copied the dev key"
             server.terminate()
             if server.wait(15) or get() is not None:
@@ -236,7 +272,7 @@ spelter-cloudflare = {{path = {json.dumps(str(ROOT / "crates/spelter-cloudflare"
             assert main.is_file(), f"shutdown invalidated a prepared Worker: {main}"
             assert prepared.read_bytes() == initial_config, "a reload replaced the durable configuration"
             assert prepare() == prepared and Path(json.loads(prepared.read_bytes())["main"]).is_file()
-            print("Verified prepared config isolation, KV persistence, native edits, cross-target refusal, recovery and shutdown on one URL.")
+            print("Verified prepared config isolation, KV persistence, D1 migrations, native edits, cross-target refusal, recovery and shutdown on one URL.")
         finally:
             if server.poll() is None:
                 server.terminate()

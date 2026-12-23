@@ -6,6 +6,7 @@ mod container;
 mod d1;
 mod domain;
 mod logs;
+mod migrations;
 pub(crate) mod plain;
 mod resources;
 mod sign_in;

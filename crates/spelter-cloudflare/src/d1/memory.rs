@@ -19,7 +19,7 @@ use serde::de::{self, DeserializeOwned, IntoDeserializer, Unexpected, Visitor};
 use super::Value;
 
 // https://developers.cloudflare.com/d1/platform/limits/
-pub(super) fn open() -> rusqlite::Result<rusqlite::Connection> {
+pub(crate) fn open() -> rusqlite::Result<rusqlite::Connection> {
     use rusqlite::limits::Limit::*;
     let connection = rusqlite::Connection::open_in_memory()?;
     connection.set_limit(SQLITE_LIMIT_LENGTH, 2_000_000)?;
@@ -295,6 +295,30 @@ fn all_or_nothing<T>(
     result
 }
 
+#[cfg(feature = "testing")]
+pub(super) fn migrate(
+    connection: &mut rusqlite::Connection,
+    files: &[super::migrations::Migration],
+) -> spelter::Result<()> {
+    use rusqlite::limits::Limit::SQLITE_LIMIT_SQL_LENGTH;
+    let longest = connection.limit(SQLITE_LIMIT_SQL_LENGTH).map_err(refused)?;
+    connection
+        .set_limit(SQLITE_LIMIT_SQL_LENGTH, i32::MAX)
+        .map_err(refused)?;
+    for file in files {
+        let transaction = connection.transaction().map_err(refused)?;
+        transaction
+            .execute_batch(&file.recorded())
+            .map_err(|error| refused(error).context(format!("the migration {}", file.name)))?;
+        transaction.commit().map_err(refused)?;
+    }
+    connection
+        .set_limit(SQLITE_LIMIT_SQL_LENGTH, longest)
+        .map_err(refused)?;
+    Ok(())
+}
+
+#[cfg(feature = "testing")]
 pub(super) fn execute(
     connection: &rusqlite::Connection,
     sql: &str,
@@ -309,7 +333,7 @@ pub(super) fn execute(
     Ok(changed.into_iter().sum())
 }
 
-pub(super) fn query<T: DeserializeOwned>(
+pub(crate) fn query<T: DeserializeOwned>(
     connection: &rusqlite::Connection,
     sql: &str,
     params: &[Value],

@@ -494,6 +494,8 @@ pub struct Account {
     pub queues: BTreeMap<String, Queue>,
     pub buckets: BTreeMap<String, Bucket>,
     pub databases: BTreeMap<String, Database>,
+    sql: BTreeMap<String, Arc<Mutex<rusqlite::Connection>>>,
+    pub migration_replies_are_lost: bool,
     pub indexes: BTreeMap<String, Index>,
     /// Metadata index changes Vectorize accepted and has not applied: index,
     /// property, and new type or `None` to remove it.
@@ -548,6 +550,18 @@ fn ok(result: Value) -> ResponseTemplate {
 
 fn done() -> ResponseTemplate {
     ResponseTemplate::new(200).set_body_json(json!({"success": true, "errors": [], "messages": []}))
+}
+
+impl Account {
+    /// The rows of the last statement, on the database with this ID.
+    pub fn query(&mut self, database: &str, sql: &str) -> spelter::Result<Vec<Value>> {
+        let connection = self.sql.entry(database.to_owned()).or_insert_with(|| {
+            let opened = crate::d1::memory::open().expect("SQLite opens in memory");
+            Arc::new(Mutex::new(opened))
+        });
+        let connection = connection.lock().unwrap();
+        crate::d1::memory::query(&connection, sql, &[])
+    }
 }
 
 fn fail(status: u16, code: u64) -> ResponseTemplate {
@@ -1596,6 +1610,25 @@ impl Account {
                 let json = Self::database_json(&id, &db);
                 self.databases.insert(id, db);
                 ok(json)
+            }
+            ("GET", ["d1", "database", _, "time_travel", "bookmark"]) => {
+                ok(json!({"bookmark": format!("bookmark-{}", self.next)}))
+            }
+            ("POST", ["d1", "database", id, "query"]) => {
+                if !self.databases.contains_key(*id) {
+                    return fail(404, 7404);
+                }
+                let sql = body["sql"].as_str().unwrap_or_default();
+                match self.query(id, sql) {
+                    Ok(_) if self.migration_replies_are_lost && sql.contains("INSERT") => {
+                        ResponseTemplate::new(502)
+                    }
+                    Ok(rows) => ok(json!([{"results": rows, "success": true, "meta": {}}])),
+                    Err(refused) => {
+                        let message = refused.to_string().replace("D1_ERROR: ", "");
+                        fail_saying(400, 7500, &message)
+                    }
+                }
             }
             ("PATCH", ["d1", "database", id]) => match self.databases.get_mut(*id) {
                 Some(db) => {
