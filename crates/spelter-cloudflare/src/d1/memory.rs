@@ -251,13 +251,13 @@ fn each<T>(
             }
             refused(error)
         })? {
-            if took_parameters {
+            let wanted = statement.parameter_count();
+            took_parameters = wanted > 0;
+            if took_parameters && !matches!(statements.next(), Ok(None)) {
                 return Err(spelter::Error::msg(
                     "D1_ERROR: When executing multiple SQL statements in a single call, only the last statement can have parameters.",
                 ));
             }
-            let wanted = statement.parameter_count();
-            took_parameters = wanted > 0;
             let given: &[Sqlite] = if took_parameters { &params } else { &[] };
             if given.len() != wanted {
                 return Err(refused(rusqlite::Error::InvalidParameterCount(

@@ -616,6 +616,8 @@ pub fn the_calls() -> Vec<Call> {
         sql("INSERT INTO u VALUES (6); INSERT INTO u VALUES (7); INSERT INTO u VALUES (0)", vec![]),
         query("SELECT * FROM u", vec![], Read::Json),
         sql("INSERT INTO u VALUES (8); SELEC 9; INSERT INTO u VALUES (10)", vec![]),
+        sql("INSERT INTO u VALUES (?1); INSERT INTO u VALUES (11)", vec![Param::Integer(0)]),
+        sql("INSERT INTO u VALUES (?1); INSERT INTO nope VALUES (1)", vec![Param::Integer(12)]),
         query("SELECT * FROM u", vec![], Read::Json),
         query("SELECT 1 AS z, 2 AS '05'", vec![], Read::Columns),
         query("SELECT 1 AS z, 2 AS '4294967295', 3 AS '4294967294'", vec![], Read::Columns),
