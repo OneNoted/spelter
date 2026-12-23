@@ -125,6 +125,10 @@ pub(super) struct Steps {
     pub(super) jobs: Cell<Option<bool>>,
     /// The object's own alarm, while it rings among the jobs.
     pub(super) rings: Cell<Option<u64>>,
+    /// The number of the job kept last, also of one that is deleted since.
+    pub(super) last_job: Cell<u64>,
+    /// When the one real alarm rings, once that is known.
+    pub(super) real: Cell<Option<Option<u64>>>,
 }
 
 impl Steps {
@@ -135,6 +139,8 @@ impl Steps {
             has_jobs,
             jobs: Cell::default(),
             rings: Cell::default(),
+            last_job: Cell::default(),
+            real: Cell::default(),
         }
     }
 }
@@ -243,6 +249,7 @@ impl State {
     fn undone(&self, due: bool) {
         self.steps.due.set(due);
         self.steps.jobs.set(None);
+        self.steps.real.set(None);
     }
 
     /// Ring [`Object::alarm`](super::Object::alarm) at `at`, or at once when
@@ -458,6 +465,7 @@ impl State {
                 kept.delete_all()?;
                 self.steps.due.set(!self.steps.all.is_empty());
                 self.steps.jobs.set(Some(false));
+                self.steps.real.set(Some(None));
                 return Ok(());
             }
         };
@@ -465,6 +473,7 @@ impl State {
         let all = storage.delete_all().map_err(refused)?;
         self.steps.due.set(!self.steps.all.is_empty());
         self.steps.jobs.set(Some(false));
+        self.steps.real.set(Some(None));
         for deleted in [alarm, all] {
             JsFuture::from(deleted).await.map_err(refused)?;
         }

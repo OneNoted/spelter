@@ -1031,6 +1031,10 @@ async fn calls(deps: &CallsDeps, request: Request) -> Result<Response> {
             deps.errands.named("dying")?.die_once().await?;
             return Ok(Response::ok("dying"));
         }
+        "/errands/wipe" => {
+            deps.errands.named("wiped")?.wipe_once().await?;
+            return Ok(Response::ok("wiped"));
+        }
         path if path.starts_with("/errands/of/") => {
             let one = deps
                 .errands

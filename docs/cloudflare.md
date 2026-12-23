@@ -376,6 +376,8 @@ A job is a method an object calls on itself later. Mark it `#[job]` in the
 class's `#[durable::object]` block, and schedule it by its name:
 
 ```rust
+pub struct Hall(State);
+
 #[durable::object]
 impl durable::Object for Hall {
     const CLASS: &'static str = "Hall";

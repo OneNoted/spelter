@@ -741,8 +741,10 @@ fn jobs_share_the_one_alarm_and_outlive_a_crash() {
     };
     read("/errands/go");
     read("/errands/die");
+    read("/errands/wipe");
     assert_eq!(until("one", NOTED.len()), NOTED);
     assert_eq!(until("dying", 1), ["died Some(2)"]);
+    assert_eq!(until("wiped", 1), ["new"]);
 }
 
 #[tokio::test]

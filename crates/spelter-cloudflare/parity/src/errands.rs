@@ -74,6 +74,13 @@ impl durable::Object for Errands {
         }
     }
 
+    #[job]
+    async fn wipe(&self, _: &()) -> Result<()> {
+        self.0.delete_all().await?;
+        let new = self.0.jobs::<Self>().errand("new");
+        new.after(TICK, "new".to_owned(), false)
+    }
+
     #[call]
     pub async fn go(&self, _: &()) -> Result<()> {
         let jobs = self.0.jobs::<Self>();
@@ -101,6 +108,13 @@ impl durable::Object for Errands {
     #[call]
     pub async fn die_once(&self, _: &()) -> Result<()> {
         self.0.jobs::<Self>().die("x").after(Duration::ZERO)
+    }
+
+    #[call]
+    pub async fn wipe_once(&self, _: &()) -> Result<()> {
+        let jobs = self.0.jobs::<Self>();
+        jobs.wipe("x").after(Duration::ZERO)?;
+        jobs.errand("old").after(TICK, "old".to_owned(), false)
     }
 
     #[call]

@@ -11,7 +11,7 @@ use crate::calls::{Outcome, finite};
 use crate::d1::Value;
 
 const TABLE: &str = "CREATE TABLE IF NOT EXISTS spelter_jobs (
-    n INTEGER PRIMARY KEY AUTOINCREMENT,
+    n INTEGER PRIMARY KEY,
     job TEXT NOT NULL,
     id TEXT NOT NULL,
     arguments TEXT NOT NULL,
@@ -75,6 +75,16 @@ impl Stored {
     pub fn cancel(&self) -> Result<bool> {
         self.state.forget("n = ?1", &[(self.n as i64).into()])
     }
+}
+
+#[derive(Deserialize)]
+struct Number {
+    n: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct Due {
+    due: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -275,6 +285,12 @@ impl State {
         }
         let table = "SELECT name FROM sqlite_master WHERE name = 'spelter_jobs'";
         let known = !self.rows::<serde::de::IgnoredAny>(table, &[])?.is_empty();
+        if known {
+            let last = self.rows::<Number>("SELECT MAX(n) AS n FROM spelter_jobs", &[])?;
+            let last = last.first().and_then(|last| last.n).unwrap_or_default();
+            let before = self.steps.last_job.get();
+            self.steps.last_job.set(before.max(last));
+        }
         self.steps.jobs.set(Some(known));
         Ok(known)
     }
@@ -284,36 +300,64 @@ impl State {
             self.rows::<Row>(TABLE, &[])?;
             self.steps.jobs.set(Some(true));
         }
-        let keep = "INSERT OR REPLACE INTO spelter_jobs (job, id, arguments, first, due)
-            VALUES (?1, ?2, ?3, ?4, ?4)";
-        let due = (due as i64).into();
-        self.rows::<Row>(keep, &[job.into(), id.into(), arguments.into(), due])?;
-        self.rearm()
+        // A job that runs, or that a program has listed, is known by its number. So
+        // no other gets the same while the object runs, whatever was deleted.
+        // https://sqlite.org/autoinc.html
+        let n = self.steps.last_job.get() + 1;
+        self.steps.last_job.set(n);
+        let before = "SELECT due FROM spelter_jobs WHERE job = ?1 AND id = ?2";
+        let before = self.rows::<Due>(before, &[job.into(), id.into()])?;
+        let keep = "INSERT OR REPLACE INTO spelter_jobs (n, job, id, arguments, first, due)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?5)";
+        let (n, at) = ((n as i64).into(), (due as i64).into());
+        self.rows::<Row>(keep, &[n, job.into(), id.into(), arguments.into(), at])?;
+        self.moved(before.first().and_then(|before| before.due), Some(due))
     }
 
     fn forget(&self, which: &str, params: &[Value]) -> Result<bool> {
         if !self.keeps_jobs()? {
             return Ok(false);
         }
-        let forget = format!("DELETE FROM spelter_jobs WHERE {which} RETURNING n");
+        let forget = format!("DELETE FROM spelter_jobs WHERE {which} RETURNING due");
         let forget = super::Statement::unchecked(forget);
-        let gone: Vec<serde::de::IgnoredAny> = self.sql().unprepared(&forget, params)?.all()?;
-        self.rearm()?;
-        Ok(!gone.is_empty())
+        let gone: Vec<Due> = self.sql().unprepared(&forget, params)?.all()?;
+        let Some(gone) = gone.first() else {
+            return Ok(false);
+        };
+        self.moved(gone.due, None)?;
+        Ok(true)
+    }
+
+    /// Set the real alarm anew when a job that was due at `from`, and is now at
+    /// `to`, can change which is the earliest.
+    fn moved(&self, from: Option<u64>, to: Option<u64>) -> Result<()> {
+        match (self.steps.real.get(), to) {
+            (Some(None), to) => self.arm(to),
+            (Some(Some(real)), Some(to)) if to <= real => self.arm(Some(to)),
+            (Some(Some(real)), _) if from.is_none_or(|from| from > real) => Ok(()),
+            _ => self.rearm(),
+        }
+    }
+
+    fn arm(&self, at: Option<u64>) -> Result<()> {
+        if self.steps.real.get() != Some(at) {
+            self.set_real_alarm(at)?;
+            self.steps.real.set(Some(at));
+        }
+        Ok(())
     }
 
     fn earliest(&self) -> Result<Option<u64>> {
-        #[derive(Deserialize)]
-        struct Earliest {
-            due: Option<u64>,
-        }
         let earliest = "SELECT MIN(due) AS due FROM spelter_jobs";
-        let earliest: Vec<Earliest> = self.rows(earliest, &[])?;
+        let earliest = self.rows::<Due>(earliest, &[])?;
         Ok(earliest.first().and_then(|earliest| earliest.due))
     }
 
     fn rearm(&self) -> Result<()> {
-        self.set_real_alarm(self.earliest()?)
+        match self.keeps_jobs()? {
+            true => self.arm(self.earliest()?),
+            false => Ok(()),
+        }
     }
 
     /// Bring the one real alarm and the jobs together, before the object starts:
@@ -324,10 +368,10 @@ impl State {
             return Ok(());
         }
         let real = self.real_alarm().await?;
+        self.steps.real.set(Some(real));
         match (self.keeps_jobs()?, real) {
             (false, Some(due)) => self.keep(ALARM, ALARM, "", due),
-            (true, _) if self.earliest()? != real => self.rearm(),
-            _ => Ok(()),
+            _ => self.rearm(),
         }
     }
 
@@ -352,18 +396,23 @@ impl State {
         given: &C::Given,
         alarm: Alarm,
     ) -> Result<()> {
-        #[derive(Deserialize)]
-        struct Last {
-            n: Option<i64>,
-        }
         let rang = alarm.scheduled.duration_since(UNIX_EPOCH);
         let until = self.now().max(rang.unwrap_or_default().as_millis() as u64);
-        let last: Vec<Last> = self.rows("SELECT MAX(n) AS n FROM spelter_jobs", &[])?;
-        let last = last.first().and_then(|last| last.n).unwrap_or_default();
-        let due = "SELECT * FROM spelter_jobs WHERE due <= ?1 AND n <= ?2 ORDER BY due, n LIMIT 1";
-        let due = || self.rows::<Row>(due, &[(until as i64).into(), last.into()]);
-        while let Some(row) = due()?.into_iter().next() {
-            self.run_job(object, given, row, until).await?;
+        self.steps.real.set(None);
+        let due = "SELECT n FROM spelter_jobs WHERE due <= ?1 ORDER BY due, n";
+        let mut due = self
+            .rows::<Number>(due, &[(until as i64).into()])?
+            .into_iter();
+        while let Some(Number { n: Some(n) }) = due.next() {
+            if !self.keeps_jobs()? {
+                break;
+            }
+            let row = "SELECT * FROM spelter_jobs WHERE n = ?1 AND due <= ?2";
+            let row = self.rows::<Row>(row, &[(n as i64).into(), (until as i64).into()])?;
+            if let Some(row) = row.into_iter().next() {
+                let more = due.len() > 0;
+                self.run_job(object, given, row, (until, more)).await?;
+            }
         }
         self.rearm()
     }
@@ -373,9 +422,11 @@ impl State {
         object: &C,
         given: &C::Given,
         row: Row,
-        until: u64,
+        (until, more): (u64, bool),
     ) -> Result<()> {
-        let (n, failed) = (row.n as i64, row.failed + 1);
+        let own = row.job == ALARM;
+        let given_up = own && row.failed > MOST_RETRIES;
+        let (n, failed) = (row.n as i64, row.failed + u32::from(!given_up));
         let now = self.now().max(until);
         let since = row.since.unwrap_or(now);
         let next = now + pause(failed) * 1000;
@@ -384,12 +435,18 @@ impl State {
         let begun = "UPDATE spelter_jobs SET failed = ?2, since = ?3, due = ?4,
             error = 'the object stopped before it was done' WHERE n = ?1";
         let times = [failed.into(), (since as i64).into(), (next as i64).into()];
-        self.rows::<Row>(begun, &[&[n.into()], &times[..]].concat())?;
-        self.rearm()?;
-        self.synced().await?;
-        let own = row.job == ALARM;
+        if !given_up {
+            self.rows::<Row>(begun, &[&[n.into()], &times[..]].concat())?;
+            match (more, self.steps.real.get()) {
+                (true, Some(Some(real))) if real <= until => {}
+                (true, _) => self.arm(Some(until))?,
+                (false, _) => self.rearm()?,
+            }
+            self.synced().await?;
+        }
         self.steps.rings.set(own.then_some(row.n));
         let done = match own {
+            true if given_up => Err(Error::msg(row.error.clone().unwrap_or_default())),
             true => {
                 let scheduled = moment(row.first);
                 let retries = row.failed;
@@ -401,15 +458,14 @@ impl State {
         let over = done.is_ok() || (own && failed > MOST_RETRIES);
         // It can have been cancelled or scheduled anew while it ran.
         // https://sqlite.org/lang_returning.html
-        let ours = match over {
-            true => self.forget("n = ?1", &[n.into()])?,
-            false => {
-                let error = done.as_ref().err().map(ToString::to_string);
-                let failed = "UPDATE spelter_jobs SET error = ?2 WHERE n = ?1 RETURNING n";
-                let failed = self.rows::<serde::de::IgnoredAny>(failed, &[n.into(), error.into()]);
-                !failed?.is_empty()
-            }
+        let error = done.as_ref().err().map(ToString::to_string);
+        let ended = match over {
+            true => "DELETE FROM spelter_jobs WHERE n = ?1 RETURNING n",
+            false => "UPDATE spelter_jobs SET error = ?2 WHERE n = ?1 RETURNING n",
         };
+        let with = [n.into(), error.into()];
+        let with = if over { &with[..1] } else { &with[..] };
+        let ours = self.keeps_jobs()? && !self.rows::<Number>(ended, with)?.is_empty();
         let error = done.err().map(|error| {
             let what = match own {
                 true => format!("the alarm of the class {}", C::CLASS),
@@ -496,6 +552,18 @@ mod tests {
             match self.0.kv().get::<u64>("alarms")?.unwrap_or(0) {
                 0 => Ok(()),
                 99 => Err(Error::msg("the alarm is broken")),
+                77 => self.0.restart("the alarm is deadly").await?,
+                60 => self.0.delete_all().await,
+                61 => {
+                    self.0.delete_all().await?;
+                    Err(Error::msg("and failed"))
+                }
+                50 => {
+                    self.0.delete_all().await?;
+                    self.0.set_alarm_in(SECOND * 2)?;
+                    let set = self.0.alarm_time().await?.is_some();
+                    self.note(&format!("began anew {set}"))
+                }
                 more => {
                     self.0.kv().put("alarms", &(more - 1))?;
                     self.0.set_alarm_in(SECOND * 2)
@@ -544,6 +612,40 @@ mod tests {
                 true => Err(Error::msg("and failed")),
                 false => Ok(()),
             }
+        }
+
+        /// Deletes every job, itself too, and may schedule the first of a new table.
+        #[job]
+        async fn begin_anew(&self, _: &(), goes_on: bool, fails: bool) -> Result<()> {
+            self.0.delete_all().await?;
+            if goes_on {
+                let new = self.0.jobs::<Self>().errand("new");
+                new.after(SECOND * 5, "new".to_owned())?;
+            }
+            match fails {
+                true => Err(Error::msg("and failed")),
+                false => Ok(()),
+            }
+        }
+
+        #[call]
+        async fn plan_begin_anew(&self, _: &(), goes_on: bool, fails: bool) -> Result<()> {
+            let job = self.0.jobs::<Self>().begin_anew("one");
+            job.after(SECOND, goes_on, fails)
+        }
+
+        #[call]
+        async fn empty(&self, _: &()) -> Result<bool> {
+            Ok(self.0.real_alarm().await?.is_none() && !self.0.keeps_jobs()?)
+        }
+
+        #[call]
+        async fn cancel_from_before(&self, _: &()) -> Result<bool> {
+            let before = self.0.jobs::<Self>().errand("old").stored()?;
+            self.0.delete_all().await?;
+            let new = self.0.jobs::<Self>().errand("new");
+            new.after(SECOND * 5, "new".to_owned())?;
+            before.unwrap().cancel()
         }
 
         #[call]
@@ -811,6 +913,66 @@ mod tests {
             assert_eq!(one.noted().await.unwrap(), ["change"]);
             assert_eq!(one.list().await.unwrap(), []);
         }
+    }
+
+    #[tokio::test]
+    async fn what_was_known_before_delete_all_never_means_a_job_kept_after_it() {
+        let errands = errands();
+        let one = errands.named("one").unwrap();
+        let new = ("errand".to_owned(), "new".to_owned(), 0, None);
+        for fails in [false, true] {
+            one.plan_begin_anew(true, fails).await.unwrap();
+            assert_eq!(errands.advance(SECOND).await.is_err(), fails);
+            assert_eq!(one.list().await.unwrap(), std::slice::from_ref(&new));
+            errands.advance(SECOND * 5).await.unwrap();
+            assert_eq!(one.noted().await.unwrap(), ["new"]);
+            assert_eq!(one.list().await.unwrap(), []);
+        }
+        one.plan("old".into(), "old".into(), 1).await.unwrap();
+        assert!(!one.cancel_from_before().await.unwrap());
+        assert_eq!(one.list().await.unwrap(), [new]);
+
+        let two = errands.named("two").unwrap();
+        two.alarms(50).await.unwrap();
+        errands.advance(SECOND).await.unwrap();
+        assert_eq!(two.noted().await.unwrap(), ["began anew true"]);
+        errands.advance(SECOND * 2).await.unwrap();
+        assert_eq!(two.noted().await.unwrap(), ["alarm 0 true"]);
+    }
+
+    #[tokio::test]
+    async fn who_deletes_all_is_done_and_leaves_nothing() {
+        let errands = errands();
+        for fails in [false, true] {
+            let (job, alarm) = (errands.unique().unwrap(), errands.unique().unwrap());
+            job.plan("later".into(), "later".into(), 1).await.unwrap();
+            job.plan_begin_anew(false, fails).await.unwrap();
+            job.plan("last".into(), "last".into(), 1).await.unwrap();
+            alarm.alarms(60 + u64::from(fails)).await.unwrap();
+            alarm.plan("a".into(), "a".into(), 1).await.unwrap();
+            assert_eq!(errands.advance(SECOND).await.is_err(), fails);
+            errands.advance(SECOND * 10_000).await.unwrap();
+            for one in [job, alarm] {
+                assert_eq!(one.noted().await.unwrap(), <[&str; 0]>::default());
+                assert!(one.empty().await.unwrap());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_alarm_that_stops_the_object_each_time_is_given_up_too() {
+        let errands = errands();
+        let one = || errands.named("one").unwrap();
+        one().alarms(77).await.unwrap();
+        let failed = errands.advance(SECOND * 1000).await.unwrap_err();
+        let failed = failed.to_string();
+        let begins = "the alarm of the class Errands failed 7 times since ";
+        assert!(failed.starts_with(begins), "{failed}");
+        let ends = " and is given up, as Cloudflare does: the object stopped before it was done";
+        assert!(failed.ends_with(ends), "{failed}");
+        assert_eq!(one().noted().await.unwrap().len(), 7);
+        errands.advance(SECOND * 10_000).await.unwrap();
+        assert_eq!(one().noted().await.unwrap().len(), 0);
     }
 
     #[tokio::test]
