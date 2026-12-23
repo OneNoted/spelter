@@ -544,6 +544,7 @@ fn an_objects_storage_does_what_it_says() {
         "Wrong number of parameter bindings for SQL query.",
         "the integer 9223372036854775807 is beyond 2^53 - 1, up to where Cloudflare keeps one exactly: pass it as text and write CAST(?1 AS INTEGER)",
         "true",
+        r#"true [Object {"n": Number(9007199254740992.0)}]"#,
         "(Some(Big { _n: 1 }), Some(Big { _n: 1 })) Some(Big { _n: 1 }) enough undone 4",
         "0",
         "true Some(4294967295)",

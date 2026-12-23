@@ -231,9 +231,13 @@ fn noted(promise: Promise, what: &'static str) {
 /// from [`State::sql`].
 ///
 /// A statement is text of the program, or [`Statement::unchecked`]. Its
-/// parameters are numbered, `?1`, `?2`. SQLite keeps an integer exactly, and
-/// Cloudflare hands it over as a JavaScript number, so one beyond 2^53 - 1 is
-/// an error both ways: write and read it as text, with `CAST`.
+/// parameters are numbered, `?1`, `?2`.
+///
+/// SQLite keeps an integer exactly, and Cloudflare hands it over as a JavaScript
+/// number, which is exact up to 2^53 - 1. A larger one is an error as a
+/// parameter and in a field of an integer type. **Any other type gets it
+/// rounded**, such as `f64` or `serde_json::Value`, since it cannot be told from
+/// a `REAL`. Write and read it as text, with `CAST`.
 pub struct Sql {
     sql: SqlStorage,
     state: State,

@@ -188,6 +188,12 @@ impl durable::Object for Shelf {
                 .is_err()
         ));
 
+        let rounded = "SELECT 9007199254740993 AS n";
+        say(format!(
+            "{} {:?}",
+            sql.query::<Big>(rounded, &[]).is_err(),
+            sql.query::<serde_json::Value>(rounded, &[])?
+        ));
         // What is left of a statement that is not read to its end.
         // https://sqlite.org/lang_returning.html
         let (four, one) = (

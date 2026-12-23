@@ -352,8 +352,10 @@ impl durable::Object for Theatre {
 - `transaction` keeps all that its closure did, or nothing when it returns an
   error: rows, keys and the alarm. Without one, Cloudflare already keeps all
   writes up to the next `await` or none of them.
-- An integer beyond 2^53 − 1 is an error in both directions, since Cloudflare
-  keeps one exactly only up to there. Keep it as text.
+- An integer beyond 2^53 − 1 is an error as a parameter and in a field of an
+  integer type, since Cloudflare keeps one exactly only up to there. A field of
+  any other type, such as `f64` or `serde_json::Value`, gets it rounded without
+  an error. Keep it as text.
 - An object has one alarm. One that fails rings again up to six times, and
   `Alarm` says how often it did.
 - `delete_all` deletes everything, the alarm too. Cloudflare forgets an object
