@@ -149,7 +149,8 @@ nothing for it.
 - **Rights.** The role may call the model and its profile, in the regions the
   plan lists, and nothing else. A model that also runs in one of those regions
   by itself can be called there directly. A policy file asks for it with
-  `stack.holders .converse (.resource "Claude")`.
+  `stack.holders .converse (.resource "Claude")`, which also counts whoever asks
+  the same model under another ID.
 - The deployer needs `bedrock:GetFoundationModel`,
   `bedrock:ListInferenceProfiles` and
   `bedrock:GetFoundationModelAvailability`.

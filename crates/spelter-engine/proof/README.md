@@ -15,7 +15,10 @@ for selecting and protecting the policy. Lean accepts arbitrary axioms.
 - Compare `stack.holders` with the exact intended list. A universal
   restriction can pass when a grant or resource is missing. Principals
   include declared resources without grants.
-- Check physical aliases as well as logical IDs.
+- An object the program looks up under two IDs is one object to every question
+  (`lookupsAlike`), unless both names are literal and differ. A declared AWS
+  object that is also looked up, and one that another stack reaches, are for
+  you to check.
 - `stack.secretRoutes` and `stack.readersOfSecret` cover explicit inputs
   only. Check `stack.report.secretOutputs` separately; other credentials may
   give indirect access.

@@ -378,7 +378,7 @@ impl Graph {
     pub fn declared(doc: &Document, providers: &Providers, sources: &Sources) -> Result<Self> {
         Self::assemble(doc, sources, false, |r| {
             let provider = providers.select(&r.kind, &r.provider);
-            let description = provider
+            let mut description = provider
                 .map(|p| {
                     p.describe(&Inspection {
                         props: &r.inputs.props.write(),
@@ -388,6 +388,19 @@ impl Graph {
                     })
                 })
                 .unwrap_or_default();
+            if r.lookup && description.access == Some(serde_json::json!({})) {
+                let identity = spelter_core::Identity {
+                    stack: &doc.stack,
+                    stage: &doc.stage,
+                    id: &r.id,
+                    instance: "lookup",
+                    naming_id: None,
+                };
+                let props = r.inputs.props.try_map(&mut |_| Err(())).ok();
+                let key = provider.zip(props);
+                let key = key.and_then(|(p, props)| p.physical_key(identity, &props).ok());
+                description.access = Some(serde_json::json!({ "lookup": key }));
+            }
             Details {
                 version: provider.map(|p| p.version()),
                 target: None,

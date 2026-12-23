@@ -662,6 +662,9 @@ def decode : Decoder := fun s b => do
         | .ok statements => pure (statements ++ Cloudflare.object s (Json.parse text).toOption)
         | .error why => unknown why
     let j ← Json.parse text
+    if let some key := optional j "lookup" then
+      fields j ["lookup"]
+      return [.object s.kind s.lookup key.getStr?.toOption]
     if ["AWS.Worker.Role", "AWS.Worker.Policy"].contains s.kind then return ← AWS.worker s j
     if (← j.getObj?).isEmpty then return []
     match s.kind with

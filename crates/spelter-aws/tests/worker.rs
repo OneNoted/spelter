@@ -14,6 +14,10 @@ spelter::declare! {
     pub Photos: s3::Bucket = s3::Bucket::new("Photos").name("photos");
     pub Jobs: sqs::Queue<String> = sqs::Queue::new("Jobs");
     pub Claude: bedrock::Model = bedrock::Model::new("Claude", "anthropic.claude-haiku-5-5");
+    pub Fast: bedrock::Model = bedrock::Model::new("Fast", "anthropic.claude-haiku-5-5").through("global");
+    pub Old: s3::Bucket = s3::Bucket::new("Old").name("archive");
+    pub Archive: s3::Bucket = s3::Bucket::new("Archive").name("archive");
+    pub Other: s3::Bucket = s3::Bucket::new("Other").name("other");
 }
 
 #[derive(Default)]
@@ -787,6 +791,47 @@ async fn a_policy_file_holds_a_worker_to_what_is_written_to_aws() {
     access[0]["actions"] = json!(["s3:PutObject"]);
     let refused = check(&permissions).unwrap_err().to_string();
     assert!(refused.contains("nobody_deletes_photos"), "{refused}");
+}
+
+#[tokio::test]
+#[ignore = "runs Lean. Use scripts/check proof"]
+async fn an_object_looked_up_under_two_ids_is_one_to_a_policy_file() {
+    #[derive(Bindings)]
+    #[allow(dead_code)]
+    struct Quick {
+        fast: bedrock::Converse<Fast>,
+        old: s3::GetObject<Old>,
+    }
+    let project = Project::new().await;
+    let app = project.app(|cx| async move {
+        cx.lookup(Claude);
+        cx.lookup(Fast);
+        cx.lookup(Old);
+        cx.lookup(Archive);
+        cx.lookup(Other);
+        cx.add(Worker::new("Quick").handler(answer::<Quick>));
+        Ok(())
+    });
+    let graph = app.graph(&stage("prod")).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("spelter.lean");
+    let policy = r#"import Spelter
+open Spelter
+
+theorem quick_asks_claude :
+    stack.holders .converse (.resource "Claude") = ["Quick"] := by decide
+
+theorem quick_reads_the_archive :
+    stack.holders .getObject (.objects "Archive") = ["Quick"] := by decide
+
+theorem nobody_reads_another : stack.holders .getObject (.objects "Other") = [] := by decide
+"#;
+    std::fs::write(&file, policy).unwrap();
+    let checked = graph
+        .permissions()
+        .check_theorems_with(&file, |_| "install Lean".to_owned());
+    let report = checked.unwrap();
+    assert!(!report.contains("may do anything"), "{report}");
 }
 
 #[tokio::test]

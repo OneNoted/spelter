@@ -141,6 +141,34 @@ def models := iam r#"[{"actions":["bedrock:InvokeModel","bedrock:InvokeModelWith
 #guard !(models.mayDo "App" .converse (.resource "Other"))
 #guard !(models.mayDo "App" .invokeFunction (.resource "Claude"))
 
+def lookedUp (id kind key : String) : Access :=
+  ⟨{lambda with id, kind, lookup := true, additional := some ("{\"lookup\":" ++ key ++ "}")}, [], [], []⟩
+def twice (kind first second statement : String) : Stack :=
+  let p : Policy := ⟨"spelter.permissions.v1", "test", "dev", false, [⟨lambda, [⟨"test", statement⟩], [], []⟩,
+    lookedUp "Claude" kind first, lookedUp "Fast" kind second], [], []⟩
+  p.interpret decode
+def asked := r#"[{"actions":["bedrock:InvokeModel"],"effect":"Allow","resources":{"$ref":["Fast","arns"]}}]"#
+def holdsClaude (first second : String) : List String :=
+  (twice "AWS.Bedrock.Model" first second asked).holders .converse (.resource "Claude")
+#guard holdsClaude "\"m\"" "\"m\"" == ["App"]
+#guard holdsClaude "\"m\"" "\"other\"" == []
+#guard holdsClaude "\"m\"" "null" == ["App"]
+#guard known (twice "AWS.Bedrock.Model" "\"m\"" "\"m\"" asked)
+def reads := r#"[{"actions":["s3:GetObject"],"effect":"Allow","resources":[{"$concat":[{"$ref":["Fast","arn"]},"/*"]}]},{"actions":["s3:ListBucket"],"effect":"Allow","resources":[{"$ref":["Fast","arn"]}]}]"#
+#guard (twice "AWS.S3.Bucket" "\"b\"" "\"b\"" reads).mayRead "App" "Claude"
+#guard (twice "AWS.S3.Bucket" "\"b\"" "\"b\"" reads).mayList "App" "Claude"
+#guard !((twice "AWS.S3.Bucket" "\"b\"" "\"b\"" reads).mayWrite "App" "Claude")
+#guard !((twice "AWS.S3.Bucket" "\"b\"" "\"c\"" reads).mayRead "App" "Claude")
+def polls : Stack :=
+  let wires := r#"{"source":{"$ref":["Fast","arn"]},"function":{"$ref":["App","arn"]}}"#
+  let mapping : Subject := {lambda with
+    id := "Polls", kind := "AWS.Lambda.EventSourceMapping", additional := some wires}
+  let p : Policy := ⟨"spelter.permissions.v1", "test", "dev", false, [⟨lambda, [], [], []⟩, ⟨mapping, [], [], []⟩,
+    lookedUp "Claude" "AWS.SQS.Queue" "\"q\"", lookedUp "Fast" "AWS.SQS.Queue" "\"q\""], [], []⟩
+  p.interpret decode
+#guard polls.consumers "Claude" == polls.consumers "Fast" && !(polls.consumers "Fast").isEmpty
+#print axioms lookupsAlike
+
 def basic := provider lambda.kind r#"{"publicUrl":{"principal":"*","actions":["lambda:InvokeFunctionUrl","lambda:InvokeFunction"],"viaFunctionUrl":true}}"#
 #guard known basic
 #guard !(basic.mayDo "App" .putLogEvents (.logGroup "AppLogs"))
