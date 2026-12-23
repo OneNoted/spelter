@@ -716,6 +716,39 @@ mod circle {
     }
 
     #[tokio::test]
+    async fn an_empty_worker_is_refused_where_somebody_else_has_one() {
+        let (server, account) = simulator::account().await;
+        let cloud = Cloudflare::mock(server.uri()).account(ACCOUNT);
+        let identity = spelter::Identity {
+            stack: "web",
+            stage: "prod",
+            id: "Api",
+            instance: "0123456789abcdef0123456789abcdef",
+            naming_id: None,
+        };
+        let props = serde_json::json!({
+            "module": {"path": "/nowhere", "digest": "0"},
+            "compatibility_date": "2026-10-01",
+        });
+        let props = serde_json::from_value(props).unwrap();
+        cloud.worker_stand_in(identity, &props).await.unwrap();
+        cloud.worker_stand_in(identity, &props).await.unwrap();
+        {
+            let mut account = account.lock().unwrap();
+            assert_eq!((account.scripts.len(), account.empty), (1, 1));
+            let script = account.scripts.values_mut().next().unwrap();
+            script.metadata["tags"] = serde_json::json!(["spelter-owner-somebody"]);
+        }
+        let refused = cloud.worker_stand_in(identity, &props).await.unwrap_err();
+        let refused = refused.to_string();
+        assert!(
+            refused.contains("somebody else has a Worker of the name web-api-prod-"),
+            "{refused}"
+        );
+        assert_eq!(account.lock().unwrap().empty, 1);
+    }
+
+    #[tokio::test]
     async fn a_worker_of_a_circle_stays_while_anything_else_uses_it() {
         let services =
             |name: &str| serde_json::json!([{"type": "service", "name": "O", "service": name}]);

@@ -566,8 +566,13 @@ impl Cloudflare {
         match service.read(api).await? {
             None => drop(service.create(api, &marks).await?),
             Some((script, _, worker)) => {
-                let ours = carries(&service.owner, &owner_mark(&worker.tags));
-                if !ours || script.version.is_some() {
+                if !carries(&service.owner, &owner_mark(&worker.tags)) {
+                    return Err(Error::conflict(format!(
+                        "somebody else has a Worker of the name {} by now",
+                        service.name
+                    )));
+                }
+                if script.version.is_some() {
                     return Ok(());
                 }
             }

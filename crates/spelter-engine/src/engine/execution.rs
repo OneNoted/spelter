@@ -500,7 +500,8 @@ impl Engine<'_> {
         for &i in waiting.iter().filter(|i| group.contains(i)) {
             let resource = &plan.document.resources[i];
             let provider = self.provider(&resource.kind, &resource.provider)?;
-            let Some(row) = rows.get(&resource.id) else {
+            let adopted = plan.decisions[i].adoption.is_some();
+            let Some(row) = rows.get(&resource.id).filter(|_| !adopted) else {
                 continue;
             };
             let effect = self.written(
