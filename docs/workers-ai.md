@@ -60,7 +60,9 @@ instance: files, the index over them and a search. Use compatibility date
   and borrow it with `cx.lookup` and `.name("help-center")`. Spelter never
   changes or deletes what it only looks up.
 - **What replaces it:** another name, website or embedding model. The index and
-  every uploaded file go with the old one, and the plan says so.
+  every uploaded file go with the old one, and the plan says so. With a fixed
+  `.name(…)` the old one has to go first, and a Worker gets errors from the new
+  one for up to a minute. Without a name the new one is made first.
 - **What changes in place:** patterns, passages, metadata fields such as
   `.metadata([("team", FieldType::Text)])`, what a search compares, and
   reranking. New metadata fields index every file again, which
