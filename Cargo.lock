@@ -4052,12 +4052,15 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "sha2",
  "spelter",
  "spelter-aws",
+ "spelter-cloudflare",
  "tempfile",
  "tokio",
  "tokio-rustls",
  "trybuild",
+ "wiremock",
  "zip",
 ]
 

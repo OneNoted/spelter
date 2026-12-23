@@ -842,6 +842,7 @@ pub(crate) struct Work {
     pub(crate) outputs: Option<spelter_core::Sealed>,
     pub(crate) leaves: Option<Option<spelter_core::Sealed>>,
     pub(crate) decided: Vec<Decided>,
+    pub(crate) open: BTreeMap<String, std::collections::BTreeSet<String>>,
     pub(crate) secret_pins: BTreeMap<String, Sealed>,
 }
 

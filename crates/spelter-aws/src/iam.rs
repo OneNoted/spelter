@@ -4,7 +4,7 @@
 //! statements they need to the function's role, so you rarely write these.
 
 use serde::{Deserialize, Serialize};
-use spelter::Input;
+use spelter::{Declare, Grant, Host, Input, Output, Result, Scope};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Effect {
@@ -34,12 +34,71 @@ impl Statement {
         A: Into<String>,
         R: Into<Input<String>>,
     {
-        let actions: Vec<String> = actions.into_iter().map(Into::into).collect();
+        Needs::new(actions, resources).statement()
+    }
+}
+
+pub(crate) struct Needs {
+    pub(crate) actions: Vec<String>,
+    pub(crate) resources: Vec<Input<String>>,
+}
+
+impl Needs {
+    pub(crate) fn new<A, R>(
+        actions: impl IntoIterator<Item = A>,
+        resources: impl IntoIterator<Item = R>,
+    ) -> Self
+    where
+        A: Into<String>,
+        R: Into<Input<String>>,
+    {
+        Needs {
+            actions: actions.into_iter().map(Into::into).collect(),
+            resources: resources.into_iter().map(Into::into).collect(),
+        }
+    }
+
+    pub(crate) fn statement<T>(&self) -> Input<T> {
         Input::fields([
             ("effect", Input::from(Effect::Allow).erase()),
-            ("actions", Input::from(actions).erase()),
-            ("resources", Input::<Vec<String>>::list(resources).erase()),
+            ("actions", Input::from(self.actions.clone()).erase()),
+            (
+                "resources",
+                Input::<Vec<String>>::list(self.resources.clone()).erase(),
+            ),
         ])
+    }
+}
+
+pub(crate) trait Reaches: Host + Sized {
+    fn wired<D: Declare>(
+        capability: &str,
+        what: &str,
+        value: &Output<String>,
+    ) -> Grant<Self, String>;
+
+    fn reach<D: Declare, W>(
+        cx: &Scope,
+        capability: &str,
+        needs: &[Needs],
+        grant: Grant<Self, W>,
+    ) -> Result<Grant<Self, W>>;
+}
+
+impl Reaches for crate::lambda::Function {
+    fn wired<D: Declare>(capability: &str, _: &str, value: &Output<String>) -> Grant<Self, String> {
+        Grant::new(capability, value)
+    }
+
+    fn reach<D: Declare, W>(
+        _: &Scope,
+        _: &str,
+        needs: &[Needs],
+        grant: Grant<Self, W>,
+    ) -> Result<Grant<Self, W>> {
+        Ok(needs
+            .iter()
+            .fold(grant, |grant, needs| grant.allow(needs.statement())))
     }
 }
 

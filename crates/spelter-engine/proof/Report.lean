@@ -156,6 +156,35 @@ private def parameterArn (s : Subject) : Read String := do
     | throw "missing parameter destination"
   return s!"arn:{partition}:ssm:{region}:{account}:parameter/spelter/{name}/secrets"
 
+private def named (j : Json) (key name : String) : Read String := do
+  let value ← j.getObjVal? key
+  fields value ["$ref"]
+  match ← strings value "$ref" with
+  | [id, attr] =>
+    requireShape (!id.isEmpty && attr == name) s!"unsupported {key} {value.compress}"
+    return id
+  | _ => throw s!"unsupported {key} {value.compress}"
+
+private def lent (s : Subject) (role : String) (j : Json) : Read Statement := do
+  match ← statement s j with
+  | .allow actions resources => return .lends role actions resources
+  | _ => throw s!"unsupported statement {j.compress}"
+
+def worker (s : Subject) (j : Json) : Read (List Statement) := do
+  if s.kind == "AWS.Worker.Role" then
+    fields j ["issuer", "subject"]
+    discard <| named j "issuer" "arn"
+    return [.trusts (← named j "subject" "subject")]
+  fields j ["role", "statements"]
+  let role ← named j "role" "name"
+  let read : Read (List Statement) := do
+    let statements ← j.getObjValAs? (List Json) "statements"
+    requireShape (!statements.isEmpty) "empty policy"
+    statements.mapM (lent s role)
+  match read with
+  | .ok statements => return statements
+  | .error why => return [.obscure role why]
+
 def additional (s : Subject) (j : Json) : Read (List Statement) := do
   if s.kind == "AWS.Lambda.EventSourceMapping" then
     fields j ["source", "function"]
@@ -321,6 +350,9 @@ private def remote (name : String) (j : Json) : Read (List Statement) := do
 
 /-- A binding of a typed Worker `self`. -/
 private def bound (self : String) (j : Json) : Read (List Statement) := do
+  if (optional j "after").isSome then
+    fields j ["after"]
+    return []
   let kind ← string j "type"
   if !["queue_consumer", "tail_consumer"].contains kind then discard <| string j "name"
   if kind == "service" && (optional j "entrypoint").isSome then
@@ -381,6 +413,12 @@ private def bound (self : String) (j : Json) : Read (List Statement) := do
         let value ← j.getObjVal? field
         if (reference value).isNone then discard value.getStr?
       return [anyOf kind]
+  | "federated_credential" =>
+    fields j ["type", "name", "provider", "role_arn", "region"]
+    requireShape ((← string j "provider") == "aws") "unsupported federated provider"
+    match reference (← j.getObjVal? "role_arn") with
+    | some (role, "arn") => return [exact kind [role]]
+    | _ => throw "names a role outside the program"
   | "version_metadata" | "assets" =>
     fields j ["type", "name"]
     return [exact kind []]
@@ -472,11 +510,12 @@ def inert : List (String × List String) := [
   ("Cloudflare.Flagship.App", ["name"]),
   ("Cloudflare.Flagship.Flag", ["app_id", "name", "kind", "default", "variations", "description"])]
 
-/-- Kinds that deliver, route or publish, with every field they may disclose. -/
+/-- Kinds that deliver, route, publish or identify, with every field they may disclose. -/
 def granting : List (String × List String) := [
   ("Cloudflare.Queue.Consumer", ["queue", "script", "batch_size", "batch_window", "max_retries",
     "retry_delay", "max_concurrency", "dead_letter_queue"]),
   ("Cloudflare.Worker.Domain", ["hostname", "worker", "owner"]),
+  ("Cloudflare.Worker.Identity", ["worker", "name", "owner"]),
   ("Cloudflare.Tunnel.Ingress", ["tunnel_id", "rules", "otherwise"]),
   ("Cloudflare.SecretsStore.ManagedSecret", ["store_id", "value", "name", "scopes", "comment"]),
   ("Cloudflare.Container.Application", ["script", "class", "owner", "image", "files", "instance", "max_instances", "internet"])]
@@ -506,6 +545,8 @@ private def manages (s : Subject) (props : Json) : Read (List Statement) := do
     match queue, reference failed with
     | some (queue, _), some (failed, "name") => return [delivery, .forwards queue failed]
     | _, _ => throw s!"a dead-letter queue names {failed.compress}"
+  | "Cloudflare.Worker.Identity" =>
+    return [.identifies (← worker? (← props.getObjVal? "name"))]
   | "Cloudflare.Worker.Domain" =>
     return [.route (← worker? (← props.getObjVal? "worker"))]
   | "Cloudflare.Container.Application" =>
@@ -605,6 +646,7 @@ def decode : Decoder := fun s b => do
         | .ok statements => pure (statements ++ Cloudflare.object s (Json.parse text).toOption)
         | .error why => unknown why
     let j ← Json.parse text
+    if ["AWS.Worker.Role", "AWS.Worker.Policy"].contains s.kind then return ← AWS.worker s j
     if (← j.getObj?).isEmpty then return []
     match s.kind with
     | "AWS.Lambda.Function" | "AWS.Lambda.EventSourceMapping" => AWS.additional s j

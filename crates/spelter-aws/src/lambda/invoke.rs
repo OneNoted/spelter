@@ -6,10 +6,14 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use spelter::{Error, Grant, prelude::*};
 
 use super::{Env, Function, Trigger};
-use crate::iam::Statement;
+use crate::iam::{Needs, Reaches};
+#[cfg(feature = "cloudflare")]
+use spelter_cloudflare::worker::Worker;
 
 #[cfg(not(target_arch = "wasm32"))]
 mod live;
+#[cfg(feature = "cloudflare")]
+mod signed;
 
 /// `lambda:InvokeFunction` on `F`, typed by its declaration: for
 /// `lambda::Function<PublishDeps, Job, String>`, [`invoke`](Invoke::invoke)
@@ -39,6 +43,24 @@ enum Target {
     Live { client: Client, arn: String },
     #[cfg(all(feature = "testing", not(spelter_function)))]
     Answering(Answer),
+    #[cfg(feature = "cloudflare")]
+    Signed {
+        client: crate::worker::Client,
+        arn: String,
+    },
+}
+
+fn invoke<H, F, R>(cx: &Scope) -> Result<Grant<H, String>>
+where
+    H: Reaches,
+    F: Declare<Resource = R> + Default + 'static,
+    R: spelter::Resource<Attrs = super::FunctionAttrs>,
+{
+    let target = cx.resolve::<F>();
+    let capability = "AWS.Lambda.InvokeFunction";
+    let needs = [Needs::new(["lambda:InvokeFunction"], [&target.arn])];
+    let grant = H::wired::<F>(capability, "FUNCTION", &target.arn).may("invoke", &target);
+    H::reach::<F, _>(cx, capability, &needs, grant)
 }
 
 /// Only a function invoked with JSON can be called.
@@ -52,10 +74,7 @@ where
     type Wiring = String;
 
     fn grant(cx: &Scope) -> Result<Grant<Function, String>> {
-        let target = cx.resolve::<F>();
-        Ok(Grant::new("AWS.Lambda.InvokeFunction", &target.arn)
-            .may("invoke", &target)
-            .allow(Statement::allow(["lambda:InvokeFunction"], [&target.arn])))
+        invoke::<_, F, _>(cx)
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -70,6 +89,29 @@ where
                 client: Client::new(env.config()),
                 arn,
             },
+            function: PhantomData,
+        })
+    }
+}
+
+#[cfg(feature = "cloudflare")]
+impl<F, B, E, R> Bindings<Worker> for Invoke<F>
+where
+    F: Declare<Resource = Function<B, E, R>> + Default + 'static,
+    B: Bindings<Function> + Send + Sync,
+    E: Trigger<R> + Serialize,
+    R: DeserializeOwned + 'static,
+{
+    type Wiring = String;
+
+    fn grant(cx: &Scope) -> Result<Grant<Worker, String>> {
+        invoke::<_, F, _>(cx)
+    }
+
+    async fn connect(wired: String, env: &spelter_cloudflare::worker::Env) -> Result<Self> {
+        let (client, arn) = crate::worker::Client::connect(env, &wired)?;
+        Ok(Self {
+            target: Target::Signed { client, arn },
             function: PhantomData,
         })
     }
@@ -157,7 +199,7 @@ pub enum InvokeError {
     /// The function ran past its timeout (`Sandbox.Timedout`).
     TimedOut { message: String },
     /// Concurrency or the request rate is at its limit
-    /// (`TooManyRequestsException`). The SDK has already retried.
+    /// (`TooManyRequestsException`). It was tried three times.
     Throttled { message: String },
     /// The event is over Lambda's 6 MB synchronous limit
     /// (`RequestTooLargeException`).
@@ -208,6 +250,22 @@ impl std::error::Error for InvokeError {
     }
 }
 
+#[cfg(any(feature = "cloudflare", not(target_arch = "wasm32")))]
+fn refusal(code: Option<&str>, described: Error) -> InvokeError {
+    let message = described.message().to_owned();
+    match code {
+        Some("TooManyRequestsException") => InvokeError::Throttled { message },
+        Some("RequestTooLargeException" | "SerializedRequestEntityTooLargeException") => {
+            InvokeError::RequestTooLarge { message }
+        }
+        Some(code) if cannot_start(code) => InvokeError::CouldNotRun {
+            kind: code.to_owned(),
+            message,
+        },
+        _ => InvokeError::Other(described),
+    }
+}
+
 /// Lambda's error codes for a function it cannot start, from
 /// <https://docs.aws.amazon.com/lambda/latest/api/API_Invoke.html>.
 fn cannot_start(code: &str) -> bool {
@@ -249,6 +307,14 @@ where
             } => {
                 let event = serde_json::to_vec(event).map_err(|e| InvokeError::Other(e.into()))?;
                 live::call(client, arn, event).await?
+            }
+            #[cfg(feature = "cloudflare")]
+            Target::Signed {
+                ref client,
+                ref arn,
+            } => {
+                let event = serde_json::to_vec(event).map_err(|e| InvokeError::Other(e.into()))?;
+                signed::call(client, arn, event).await?
             }
             #[cfg(all(feature = "testing", not(spelter_function)))]
             Target::Answering(ref answer) => {

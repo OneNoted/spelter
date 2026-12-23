@@ -31,7 +31,12 @@ pub enum RemovalPolicy {
 
 /// A resource's ID and props. Resource types hold one and fill it through their
 /// setters.
-#[derive(Clone, Default)]
+///
+/// Two are equal when the same was declared: every prop, by what it refers to
+/// where its value is not known yet, what is given to its code, and every
+/// choice such as the removal policy. What cannot be shown to be equal, such as
+/// two closures, is different.
+#[derive(Clone, Default, PartialEq)]
 pub struct Declaration {
     pub(crate) id: String,
     pub(crate) removal: Option<RemovalPolicy>,
@@ -178,7 +183,9 @@ pub trait Resource: Sized + 'static {
     ///
     /// - It takes the parent's removal policy, protection, adoption and local
     ///   mode, and its provider configuration when the same kind of provider
-    ///   manages both. Setting any of these to something else is an error.
+    ///   manages both. Setting any of these to something else is an error,
+    ///   except that a companion may be [retained](ResourceExt::retain) where
+    ///   its parent is destroyed, when others share it.
     /// - Its ID starts with the parent's ID, as `ConsumeSubscription` for
     ///   `Consume`. Each former ID of the parent gives it a matching former ID,
     ///   so renaming the parent renames it. It may add former IDs of its own.

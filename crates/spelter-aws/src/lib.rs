@@ -26,6 +26,9 @@
 //! - [`spelter::SecretValue`], a secret declared with `spelter::secret!`,
 //!   read at cold start from a pinned version of an encrypted parameter
 //!
+//! With the `cloudflare` feature, a Worker of `spelter-cloudflare` can hold the
+//! S3, SQS and Lambda bindings too, and calls AWS without a key.
+//!
 //! A handler returns [`spelter::Result`]. With the `testing` feature every
 //! capability has a form in memory, so a handler can be called in a native
 //! test: `s3::GetObject::memory(&bucket)` on an [`s3::Memory`] bucket,
@@ -80,15 +83,23 @@ pub mod lambda;
 pub mod logs;
 #[cfg(not(spelter_function))]
 mod ownership;
+#[cfg(any(feature = "cloudflare", not(target_arch = "wasm32")))]
+mod refusal;
 pub mod s3;
 #[cfg(feature = "sqs")]
 pub mod sqs;
+#[cfg(feature = "cloudflare")]
+mod worker;
 
 pub use aws::Aws;
 #[cfg(not(spelter_function))]
 pub use aws::DeploymentClient;
 
-#[cfg(feature = "sqs")]
+#[cfg(all(feature = "sqs", not(feature = "cloudflare")))]
 spelter::manages!(Aws: s3::Bucket, lambda::Function<(), (), ()>, logs::Group, sqs::Queue<()>, sqs::Subscription);
-#[cfg(not(feature = "sqs"))]
+#[cfg(not(any(feature = "sqs", feature = "cloudflare")))]
 spelter::manages!(Aws: s3::Bucket, lambda::Function<(), (), ()>, logs::Group);
+#[cfg(all(feature = "sqs", feature = "cloudflare"))]
+spelter::manages!(Aws: s3::Bucket, lambda::Function<(), (), ()>, logs::Group, sqs::Queue<()>, sqs::Subscription, worker::Issuer, worker::Role, worker::Policy);
+#[cfg(all(feature = "cloudflare", not(feature = "sqs")))]
+spelter::manages!(Aws: s3::Bucket, lambda::Function<(), (), ()>, logs::Group, worker::Issuer, worker::Role, worker::Policy);

@@ -78,14 +78,39 @@ pub(crate) async fn unredirected(
     fetcher: &::worker::Fetcher,
     request: Request,
 ) -> spelter::Result<Response> {
+    let init = ::worker::worker_sys::web_sys::RequestInit::new();
+    with(fetcher, request, init).await
+}
+
+// Cloudflare may answer a fetch from its cache, so a read could miss the last write.
+// https://developers.cloudflare.com/workers/examples/cache-using-fetch/
+// The runtime adds a Cache-Control to a request that must not be cached, and S3 keeps that of a PUT.
+// https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutObject.html
+pub(crate) async fn uncached(
+    fetcher: &::worker::Fetcher,
+    request: Request,
+) -> spelter::Result<Response> {
+    use ::worker::worker_sys::web_sys;
+    let init = web_sys::RequestInit::new();
+    if request.method() == http::Method::GET {
+        init.set_cache(web_sys::RequestCache::NoStore);
+    }
+    with(fetcher, request, init).await
+}
+
+async fn with(
+    fetcher: &::worker::Fetcher,
+    request: Request,
+    init: ::worker::worker_sys::web_sys::RequestInit,
+) -> spelter::Result<Response> {
     use ::worker::worker_sys::web_sys;
     let request = ::worker::request_to_wasm(request.into_inner())?;
-    let init = web_sys::RequestInit::new();
     init.set_redirect(web_sys::RequestRedirect::Manual);
     let request = crate::js(web_sys::Request::new_with_request_and_init(&request, &init))?;
     let response = fetcher
         .fetch_request(::worker::Request::from(request))
-        .await?;
+        .await
+        .map_err(crate::refusal::worker)?;
     Ok(Response::from(response.map(Body::stream)))
 }
 

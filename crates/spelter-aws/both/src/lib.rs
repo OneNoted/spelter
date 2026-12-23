@@ -2,7 +2,7 @@ use spelter::prelude::*;
 use spelter_aws::lambda::{self, Body, RequestExt};
 use spelter_aws::{s3, sqs};
 use spelter_cloudflare::kv;
-use spelter_cloudflare::worker::{Request, Response, Worker};
+use spelter_cloudflare::worker::{Request, Response, StatusCode, Worker};
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct Photo {
@@ -24,6 +24,7 @@ spelter::declare! {
         lambda::Function::new("Resize").build(code()).handler(resize);
     pub Pages: kv::Namespace = kv::Namespace::new("Pages");
     pub Front: Worker<FrontDeps> = Worker::new("Front").handler(front);
+    pub Gallery: Worker<GalleryDeps> = Worker::new("Gallery").handler(gallery);
 }
 
 fn code() -> lambda::Build {
@@ -101,6 +102,54 @@ async fn front(deps: &FrontDeps, request: Request) -> Result<Response> {
     Ok(match deps.pages.get(request.path()).await? {
         Some(page) => Response::ok(page),
         None => Response::error("missing", 404),
+    })
+}
+
+#[derive(Bindings)]
+pub struct GalleryDeps {
+    photos: s3::GetObject<Photos>,
+    kept: s3::ListObjects<Photos>,
+    save: s3::PutObject<Photos>,
+    remove: s3::DeleteObject<Photos>,
+    uploaded: sqs::Send<Uploaded>,
+    resize: lambda::Invoke<Resize>,
+}
+
+async fn gallery(deps: &GalleryDeps, request: Request) -> Result<Response> {
+    let answered = change(deps, request).await;
+    answered.or_else(|error| Ok(Response::error(error.to_string(), 502)))
+}
+
+async fn change(deps: &GalleryDeps, request: Request) -> Result<Response> {
+    let key = request.path().trim_start_matches('/').to_owned();
+    let key = key.replace("%20", " ");
+    let method = request.method().clone();
+    Ok(match method.as_str() {
+        "PUT" => {
+            let body = request.into_inner().into_body().bytes().await?;
+            let save = deps.save.request(&key, body.to_vec());
+            let save = save.content_type("image/png");
+            match key.starts_with("kept") {
+                true => save.cache_control("max-age=60").send().await?,
+                false => save.send().await?,
+            }
+            Response::ok(deps.uploaded.send(&Photo { key }).await?)
+        }
+        "DELETE" => {
+            deps.remove.delete(&key).await?;
+            Response::ok("gone")
+        }
+        "POST" => {
+            let size = deps.resize.invoke(&Photo { key }).await?;
+            Response::ok(size.to_string())
+        }
+        _ => match key.strip_suffix('*') {
+            Some(prefix) => Response::ok(deps.kept.keys(prefix).await?.join(" ")),
+            None => match deps.photos.get(&key).await? {
+                Some(photo) => Response::new(StatusCode::OK, photo),
+                None => Response::error("missing", 404),
+            },
+        },
     })
 }
 

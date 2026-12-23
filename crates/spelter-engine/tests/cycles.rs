@@ -872,6 +872,17 @@ fn a_saved_plan_writes_a_circle_in_the_same_order() {
 }
 
 #[test]
+fn a_plan_that_waits_for_a_value_is_not_saved_and_says_which() {
+    let world = unforeseen();
+    let doc = spelter_core::Document::read(&ordered("eu", 1)).unwrap();
+    let error = block_on(world.engine().save(&doc)).map(drop).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "a saved plan holds every value, and Front needs Role.arn, which is known only after a deploy. Deploy once without saving the plan, or save it without what needs that value"
+    );
+}
+
+#[test]
 fn the_props_of_a_member_known_by_name_cannot_wait_for_the_circle() {
     let world = nodes();
     let mut doc = ordered("eu", 1);

@@ -7,6 +7,8 @@ use spelter::Result;
 use spelter::{Error, ErrorKind};
 use tokio::sync::OnceCell;
 
+use crate::refusal::kind_of;
+
 #[cfg(not(spelter_function))]
 #[derive(Clone, Debug)]
 pub(crate) struct Identity {
@@ -234,56 +236,6 @@ pub(crate) fn is_missing<E: ProvideErrorMetadata>(
         .raw_response()
         .map(|response| response.status().as_u16());
     kind_of(code(error), status) == ErrorKind::NotFound
-}
-
-fn kind_of(code: Option<&str>, status: Option<u16>) -> ErrorKind {
-    match code {
-        Some(
-            "NoSuchBucket"
-            | "NoSuchKey"
-            | "NoSuchVersion"
-            | "QueueDoesNotExist"
-            | "AWS.SimpleQueueService.NonExistentQueue"
-            | "NoSuchEntity"
-            | "NoSuchEntityException"
-            | "NoSuchTagSet"
-            | "NotFound"
-            | "ParameterNotFound"
-            | "ResourceNotFoundException",
-        ) => ErrorKind::NotFound,
-        Some(
-            "Throttling"
-            | "ThrottlingException"
-            | "TooManyRequestsException"
-            | "RequestLimitExceeded"
-            // https://docs.aws.amazon.com/AWSSimpleQueueService/latest/APIReference/API_CreateQueue.html
-            | "QueueDeletedRecently"
-            | "AWS.SimpleQueueService.QueueDeletedRecently"
-            | "SlowDown"
-            | "ServiceUnavailable"
-            | "ServiceException"
-            | "InternalError",
-        ) => ErrorKind::NotReady,
-        Some(
-            "BucketAlreadyExists"
-            | "BucketAlreadyOwnedByYou"
-            | "EntityAlreadyExists"
-            | "ResourceConflictException"
-            | "OperationAborted",
-        ) => ErrorKind::Conflict,
-        Some(
-            "ValidationException"
-            | "ValidationError"
-            | "InvalidParameterValueException"
-            | "InvalidBucketName"
-            | "MalformedPolicyDocument",
-        ) => ErrorKind::Invalid,
-        _ => match status {
-            Some(404) => ErrorKind::NotFound,
-            Some(429 | 500 | 502 | 503 | 504) => ErrorKind::NotReady,
-            _ => ErrorKind::Other,
-        },
-    }
 }
 
 fn waits_for_iam(code: Option<&str>, message: Option<&str>) -> bool {

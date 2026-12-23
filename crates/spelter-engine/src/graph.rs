@@ -53,6 +53,16 @@ fn references<'a>(expr: &'a Expr, found: &mut Vec<&'a Ref>) {
     });
 }
 
+pub(crate) fn taken(resource: &Resource) -> Vec<&Ref> {
+    let mut found = Vec::new();
+    references(&resource.inputs.props, &mut found);
+    for given in resource.inputs.given.values() {
+        references(&given.allow, &mut found);
+        references(&given.wiring, &mut found);
+    }
+    found
+}
+
 pub(crate) fn foretold(stable: &Value, path: &[String]) -> bool {
     let found = path.iter().try_fold(stable, |value, key| value.get(key));
     !path.is_empty() && found.is_some()
@@ -217,13 +227,7 @@ fn ordered(
         })
         .collect();
     let taken = |i: usize, j: usize| {
-        let inputs = &resources[i].inputs;
-        let mut found = Vec::new();
-        references(&inputs.props, &mut found);
-        for given in inputs.given.values() {
-            references(&given.allow, &mut found);
-            references(&given.wiring, &mut found);
-        }
+        let mut found = taken(&resources[i]);
         found.retain(|reference| reference.resource == resources[j].id);
         found
     };

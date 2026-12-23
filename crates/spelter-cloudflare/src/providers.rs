@@ -62,6 +62,21 @@ impl Standing for crate::worker::Domain {
     }
 }
 
+impl Standing for crate::identity::Identity {
+    const KIND: &'static str = "worker-ids";
+    fn local_attrs(
+        _: spelter::Identity<'_>,
+        props: &Self::Props,
+    ) -> Result<crate::identity::IdentityAttrs> {
+        let id = local::id(&props.name);
+        Ok(crate::identity::IdentityAttrs::new(
+            id,
+            props.name.clone(),
+            None,
+        ))
+    }
+}
+
 impl Standing for crate::container::Application {
     const KIND: &'static str = "containers";
     fn local_attrs(
@@ -336,6 +351,7 @@ managed_provider!(Bucket; None::<&str>);
 managed_provider!(Database; Some("every table and row in it"));
 managed_provider!(Index; Some("every vector in it"));
 managed_provider!(crate::worker::Domain; None::<&str>);
+managed_provider!(crate::identity::Identity; None::<&str>);
 managed_provider!(crate::container::Application; Some("the disk of every container it runs"));
 
 macro_rules! lookup_provider {
@@ -670,10 +686,20 @@ impl<B: Bindings<Worker>> Provider<Worker<B>> for Cloudflare {
         Ok(format!("{}/workers/{name}", self.account_id()?))
     }
 
+    fn stable_identity(&self, identity: spelter::Identity<'_>) -> Option<Forecast<Worker<B>>> {
+        let forecast = Forecast::<Worker<B>>::update()
+            .know(|w| &w.name, &local::name(identity))
+            .know(|w| &w.owner, &crate::remote::owner_tag(identity));
+        Some(forecast)
+    }
+
     async fn plan(&self, request: Planning<'_, Worker<B>>) -> Result<Forecast<Worker<B>>> {
         let owner = crate::remote::owner_tag(request.identity);
         if let Some(files) = request.props.and_then(|props| props.assets.as_ref()) {
             crate::remote::worker::check_files(files)?;
+        }
+        if self.is_local() {
+            local::check_signed(request.given())?;
         }
         if !self.is_local() {
             crate::remote::tags(request.identity)?;

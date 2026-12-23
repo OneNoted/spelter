@@ -637,6 +637,22 @@ impl Engine<'_> {
         )
         .await;
 
+        let mut open = BTreeMap::<String, BTreeSet<String>>::new();
+        for (resource, planned) in document.resources.iter().zip(planned.borrow().iter()) {
+            if (planned.as_ref()).is_none_or(|(_, decided)| decided.expect.is_some()) {
+                continue;
+            }
+            let known = self.known_inputs(resource, &attrs.borrow(), &reserved.borrow());
+            for wanted in crate::graph::taken(resource) {
+                let found = known.get(&wanted.resource);
+                let found = found.map(|found| crate::resolve::pick(found, &wanted.path));
+                if found.is_none_or(|found| crate::resolve::has_unknown(&found)) {
+                    let path = [std::slice::from_ref(&wanted.resource), &wanted.path[..]];
+                    let names = open.entry(resource.id.clone()).or_default();
+                    names.insert(path.concat().join("."));
+                }
+            }
+        }
         let leaves = match approved {
             Some(_) => self.leaves(document, &resolver, &attrs.into_inner()).await,
             None => None,
@@ -840,6 +856,7 @@ impl Engine<'_> {
                 rows: saved,
                 outputs,
                 leaves,
+                open,
                 migration,
                 imports,
                 reserved: reserved.into_inner(),

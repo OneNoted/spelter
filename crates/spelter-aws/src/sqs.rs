@@ -40,13 +40,17 @@ use spelter::futures::future::LocalBoxFuture;
 use spelter::{Data, Declaration, Given, Grant, prelude::*};
 
 use crate::Aws;
-use crate::iam::Statement;
+use crate::iam::{Needs, Reaches, Statement};
 use crate::lambda::{self, Answer, Diagnostic, Function, Respond, Trigger};
+#[cfg(feature = "cloudflare")]
+use spelter_cloudflare::worker::Worker;
 
 #[cfg(not(spelter_function))]
 mod deploy;
 #[cfg(not(target_arch = "wasm32"))]
 mod live;
+#[cfg(feature = "cloudflare")]
+mod signed;
 
 #[spelter::attrs]
 pub struct QueueAttrs {
@@ -167,6 +171,24 @@ enum Sink {
     },
     #[cfg(all(feature = "testing", not(spelter_function)))]
     Memory(Arc<Mutex<Vec<serde_json::Value>>>),
+    #[cfg(feature = "cloudflare")]
+    Signed {
+        client: crate::worker::Client,
+        url: String,
+    },
+}
+
+fn send<H, Q, T>(cx: &Scope) -> Result<Grant<H, String>>
+where
+    H: Reaches,
+    Q: Declare<Resource = Queue<T>> + Default + 'static,
+    T: 'static,
+{
+    let queue = cx.resolve::<Q>();
+    let capability = "AWS.SQS.SendMessage";
+    let needs = [Needs::new(["sqs:SendMessage"], [&queue.arn])];
+    let grant = H::wired::<Q>(capability, "QUEUE", &queue.url).may("send to", &queue);
+    H::reach::<Q, _>(cx, capability, &needs, grant)
 }
 
 impl<Q, T> Bindings<Function> for Send<Q>
@@ -177,10 +199,7 @@ where
     type Wiring = String;
 
     fn grant(cx: &Scope) -> Result<Grant<Function, String>> {
-        let queue = cx.resolve::<Q>();
-        Ok(Grant::new("AWS.SQS.SendMessage", &queue.url)
-            .may("send to", &queue)
-            .allow(Statement::allow(["sqs:SendMessage"], [&queue.arn])))
+        send::<_, Q, T>(cx)
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -195,6 +214,27 @@ where
                 client: aws_sdk_sqs::Client::new(env.config()),
                 url,
             },
+            queue: PhantomData,
+        })
+    }
+}
+
+#[cfg(feature = "cloudflare")]
+impl<Q, T> Bindings<Worker> for Send<Q>
+where
+    Q: Declare<Resource = Queue<T>> + Default + 'static,
+    T: 'static,
+{
+    type Wiring = String;
+
+    fn grant(cx: &Scope) -> Result<Grant<Worker, String>> {
+        send::<_, Q, T>(cx)
+    }
+
+    async fn connect(wired: String, env: &spelter_cloudflare::worker::Env) -> Result<Self> {
+        let (client, url) = crate::worker::Client::connect(env, &wired)?;
+        Ok(Self {
+            sink: Sink::Signed { client, url },
             queue: PhantomData,
         })
     }
@@ -243,6 +283,11 @@ where
                 sent.push(serde_json::to_value(message)?);
                 Ok(format!("00000000-0000-4000-8000-{:012x}", sent.len()))
             }
+            #[cfg(feature = "cloudflare")]
+            Sink::Signed {
+                ref client,
+                ref url,
+            } => signed::send(client, url, &serde_json::to_string(message)?).await,
         }
     }
 
@@ -254,6 +299,8 @@ where
     {
         match &self.sink {
             Sink::Live { .. } => Vec::new(),
+            #[cfg(feature = "cloudflare")]
+            Sink::Signed { .. } => Vec::new(),
             Sink::Memory(sent) => sent
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())

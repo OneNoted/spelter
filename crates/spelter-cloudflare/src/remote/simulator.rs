@@ -90,6 +90,8 @@ pub struct Index {
 /// A Worker script as uploaded.
 #[derive(Clone, Debug, Default)]
 pub struct Script {
+    /// Cloudflare's own ID of the Worker.
+    pub id: String,
     /// The metadata as uploaded, without [secret values](https://developers.cloudflare.com/workers/configuration/secrets/#compare-secrets-and-environment-variables).
     pub metadata: Value,
     /// The text of each secret binding the last upload carried.
@@ -496,6 +498,7 @@ pub struct Account {
     pub queues: BTreeMap<String, Queue>,
     pub buckets: BTreeMap<String, Bucket>,
     pub databases: BTreeMap<String, Database>,
+    pub refuse_uploads: bool,
     sql: BTreeMap<String, Arc<Mutex<rusqlite::Connection>>>,
     pub migration_replies_are_lost: bool,
     pub indexes: BTreeMap<String, Index>,
@@ -1761,6 +1764,7 @@ impl Account {
                 Some(subdomain) => ok(json!({"subdomain": subdomain})),
                 None => fail(404, 10007),
             },
+            ("PUT", ["workers", "scripts", _]) if self.refuse_uploads => fail(500, 10013),
             ("PUT", ["workers", "scripts", name]) => {
                 let text = String::from_utf8_lossy(&req.body).into_owned();
                 let mut metadata = text
@@ -1824,7 +1828,9 @@ impl Account {
                             namespace.script == *name && class["class_name"] == namespace.class;
                     }
                 }
-                let script = self.scripts.entry(name.to_string()).or_default();
+                let id = self.id(32);
+                let new = || Script { id, ..Script::default() };
+                let script = self.scripts.entry(name.to_string()).or_insert_with(new);
                 let kept: Vec<Value> = script.metadata["bindings"]
                     .as_array()
                     .into_iter()
@@ -1844,12 +1850,19 @@ impl Account {
             }
             ("POST", ["workers", "workers"]) => {
                 let name = body["name"].as_str().unwrap().to_owned();
-                let script = self.scripts.entry(name.clone()).or_default();
-                script.metadata["tags"] = body["tags"].clone();
-                ok(json!({"id": format!("{:0>32}", name.len()), "name": name, "tags": body["tags"]}))
+                if self.scripts.contains_key(&name) {
+                    return fail_saying(409, 10040, "already exists");
+                }
+                let id = self.id(32);
+                let answer = json!({"id": id, "name": name, "tags": body["tags"]});
+                let metadata = json!({"tags": body["tags"]});
+                self.scripts.insert(name, Script { id, metadata, ..Script::default() });
+                ok(answer)
             }
             ("POST", ["workers", "scripts", name, "assets-upload-session"]) => {
-                let script = self.scripts.entry(name.to_string()).or_default();
+                let id = self.id(32);
+                let new = || Script { id, ..Script::default() };
+                let script = self.scripts.entry(name.to_string()).or_insert_with(new);
                 script.assets = body["manifest"].clone();
                 let hashes: Vec<Value> = (body["manifest"].as_object().into_iter())
                     .flat_map(|files| files.values().map(|file| file["hash"].clone()))
@@ -1885,7 +1898,7 @@ impl Account {
             },
             ("GET", ["workers", "workers", name]) => match self.scripts.get(*name) {
                 Some(script) => ok(json!({
-                    "id": format!("{:0>32}", name.len()), "name": name,
+                    "id": script.id, "name": name,
                     "tags": script.metadata.get("tags").cloned().unwrap_or(json!([])),
                     "subdomain": {"enabled": script.workers_dev, "previews_enabled": false},
                     "tail_consumers": script.tails().map(|name| json!({"name": name})).collect::<Vec<_>>(),
@@ -1901,7 +1914,7 @@ impl Account {
                     return fail(403, 100103);
                 }
                 script.metadata["tags"] = body["tags"].clone();
-                ok(json!({"id": format!("{:0>32}", name.len()), "name": name, "tags": body["tags"]}))
+                ok(json!({"id": script.id, "name": name, "tags": body["tags"]}))
             }
             ("GET", ["workers", "workers", name, "versions", id]) => match self.scripts.get(*name) {
                 Some(script) => ok(json!({
@@ -2016,6 +2029,34 @@ impl Account {
             _ => panic!("unexpected Cloudflare call {method} {path}"),
         }
     }
+}
+
+/// Runs `deploy` with a module for a handler that is given `B`, without
+/// compiling the program.
+pub async fn prebuilt<B: spelter::Bindings<crate::worker::Worker>, T>(
+    deploy: impl Future<Output = T>,
+) -> T {
+    static MODULES: Mutex<BTreeMap<Vec<u8>, (tempfile::TempDir, spelter::Artifact)>> =
+        Mutex::new(BTreeMap::new());
+    let wasm = crate::build::evidence(&B::CONTRACT);
+    let module = MODULES
+        .lock()
+        .unwrap()
+        .entry(wasm)
+        .or_insert_with_key(|wasm| {
+            let dir = tempfile::tempdir().unwrap();
+            let write = |name: &str, bytes: &[u8]| {
+                std::fs::write(dir.path().join(name), bytes).unwrap();
+            };
+            write("index.js", b"import * as b from './bindings.js';");
+            write("bindings.js", b"export function fetch() {}");
+            write("index_bg.wasm", wasm);
+            let module = spelter::Artifact::from_path(dir.path()).unwrap();
+            (dir, module)
+        })
+        .1
+        .clone();
+    crate::build::PREBUILT.scope(module, deploy).await
 }
 
 /// Behind a local server.

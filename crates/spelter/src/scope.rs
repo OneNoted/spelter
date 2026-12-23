@@ -138,15 +138,17 @@ impl Parent {
         #[cfg(spelter_function)]
         let _ = scope;
         if !declaration.lookup {
-            if declaration
-                .removal
-                .is_some_and(|removal| removal != self.removal.unwrap_or_default())
-            {
+            let removal = self.removal.unwrap_or_default();
+            let stays = declaration.removal == Some(RemovalPolicy::Retain);
+            let kept = stays && removal == RemovalPolicy::Destroy;
+            if !stays && declaration.removal.is_some_and(|own| own != removal) {
                 chosen.push("removal policy");
             }
-            declaration.removal = self.removal;
-            declaration.destroys = self.destroys;
-            declaration.retains = self.retains;
+            if !kept {
+                declaration.removal = self.removal;
+            }
+            declaration.destroys = self.destroys && !kept;
+            declaration.retains = self.retains || stays;
             if declaration.adopt.is_some() && declaration.adopt != self.adopt {
                 chosen.push("adoption");
             }
@@ -680,7 +682,10 @@ impl Scope {
         declared.origin(&id, None, caller);
         match given {
             Ok(given) => declared.record(id, kind, resource.declaration(), &given),
-            Err(error) => declared.errors.push(format!("{kind} {id:?}: {error}")),
+            Err(error) => {
+                declared.errors.push(format!("{kind} {id:?}: {error}"));
+                declared.refused.insert(id);
+            }
         }
     }
 

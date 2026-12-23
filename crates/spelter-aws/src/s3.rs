@@ -12,8 +12,10 @@ use spelter::prelude::*;
 use spelter::{Error, Grant};
 
 use crate::Aws;
-use crate::iam::Statement;
+use crate::iam::{Needs, Reaches};
 use crate::lambda::{self, Function};
+#[cfg(feature = "cloudflare")]
+use spelter_cloudflare::worker::{Env, Worker};
 
 #[spelter::attrs]
 pub struct BucketAttrs {
@@ -56,29 +58,31 @@ pub struct Bucket {
 mod deploy;
 #[cfg(not(target_arch = "wasm32"))]
 mod live;
+#[cfg(feature = "cloudflare")]
+mod signed;
 
-fn grant<B>(
+fn grant<H, B>(
     cx: &Scope,
     capability: &str,
     may: &str,
     actions: &[&str],
     list_bucket: bool,
-) -> Result<Grant<Function, String>>
+) -> Result<Grant<H, String>>
 where
+    H: Reaches,
     B: Declare<Resource = Bucket> + Default + 'static,
 {
     let bucket = cx.resolve::<B>();
-    let mut grant = Grant::new(capability, &bucket.name).may(may, &bucket);
+    let mut needs = Vec::new();
     if !actions.is_empty() {
-        grant = grant.allow(Statement::allow(
-            actions.iter().copied(),
-            [interpolate!("{}/*", bucket.arn)],
-        ));
+        let objects = interpolate!("{}/*", bucket.arn);
+        needs.push(Needs::new(actions.iter().copied(), [objects]));
     }
     if list_bucket {
-        grant = grant.allow(Statement::allow(["s3:ListBucket"], [&bucket.arn]));
+        needs.push(Needs::new(["s3:ListBucket"], [&bucket.arn]));
     }
-    Ok(grant)
+    let grant = H::wired::<B>(capability, "BUCKET", &bucket.name).may(may, &bucket);
+    H::reach::<B, _>(cx, capability, &needs, grant)
 }
 
 #[derive(Clone)]
@@ -87,6 +91,8 @@ enum Backend {
     Live(aws_sdk_s3::Client),
     #[cfg(all(feature = "testing", not(spelter_function)))]
     Memory(Memory),
+    #[cfg(feature = "cloudflare")]
+    Signed(crate::worker::Client),
 }
 
 impl Backend {
@@ -106,6 +112,8 @@ impl Backend {
             Backend::Live(ref client) => live::read(client, bucket, key, read).await,
             #[cfg(all(feature = "testing", not(spelter_function)))]
             Backend::Memory(ref memory) => memory.read(key, &read),
+            #[cfg(feature = "cloudflare")]
+            Backend::Signed(ref client) => signed::read(client, bucket, key, read).await,
         }
     }
 
@@ -115,6 +123,8 @@ impl Backend {
             Backend::Live(ref client) => live::put(client, bucket, key, write).await,
             #[cfg(all(feature = "testing", not(spelter_function)))]
             Backend::Memory(ref memory) => memory.put(key, write.body).map(drop),
+            #[cfg(feature = "cloudflare")]
+            Backend::Signed(ref client) => signed::put(client, bucket, key, write).await,
         }
     }
 
@@ -127,6 +137,8 @@ impl Backend {
                 memory.delete(key);
                 Ok(())
             }
+            #[cfg(feature = "cloudflare")]
+            Backend::Signed(ref client) => signed::delete(client, bucket, key).await,
         }
     }
 
@@ -136,6 +148,8 @@ impl Backend {
             Backend::Live(ref client) => live::keys(client, bucket, prefix).await,
             #[cfg(all(feature = "testing", not(spelter_function)))]
             Backend::Memory(ref memory) => Ok(memory.keys(prefix)),
+            #[cfg(feature = "cloudflare")]
+            Backend::Signed(ref client) => signed::keys(client, bucket, prefix).await,
         }
     }
 }
@@ -210,7 +224,7 @@ macro_rules! bucket_capability {
             type Wiring = String;
 
             fn grant(cx: &Scope) -> Result<Grant<Function, String>> {
-                grant::<B>(
+                grant::<_, B>(
                     cx,
                     concat!("AWS.S3.", stringify!($name)),
                     $may,
@@ -222,6 +236,33 @@ macro_rules! bucket_capability {
             async fn connect(bucket: String, env: &lambda::Env) -> Result<Self> {
                 Ok($name {
                     backend: Backend::connect(env)?,
+                    bucket,
+                    declared: PhantomData,
+                })
+            }
+        }
+
+        #[cfg(feature = "cloudflare")]
+        impl<B> Bindings<Worker> for $name<B>
+        where
+            B: Declare<Resource = Bucket> + Default + 'static,
+        {
+            type Wiring = String;
+
+            fn grant(cx: &Scope) -> Result<Grant<Worker, String>> {
+                grant::<_, B>(
+                    cx,
+                    concat!("AWS.S3.", stringify!($name)),
+                    $may,
+                    &$actions,
+                    $list,
+                )
+            }
+
+            async fn connect(wired: String, env: &Env) -> Result<Self> {
+                let (client, bucket) = crate::worker::Client::connect(env, &wired)?;
+                Ok($name {
+                    backend: Backend::Signed(client),
                     bucket,
                     declared: PhantomData,
                 })
@@ -464,7 +505,7 @@ impl<B> DeleteObject<B> {
 /// <https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-keys.html>
 /// advises. S3 encodes them as a form does: a space is `+`, and `+` itself
 /// is `%2B`.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(feature = "cloudflare", not(target_arch = "wasm32")))]
 pub(crate) fn listed_key(key: Option<&str>) -> Result<String> {
     let key = key.ok_or_else(|| Error::invalid("S3 omitted an object key"))?;
     percent_encoding::percent_decode_str(&key.replace('+', " "))

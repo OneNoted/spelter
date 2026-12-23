@@ -84,12 +84,12 @@ def key_policies():
 
 
 def rust_samples():
-    for page, compiled in [("README.md", "examples/links/src"),
-                           ("docs/cloudflare.md", "crates/spelter-cloudflare/tests/pass")]:
-        sources = [path.read_text() for path in (ROOT / compiled).glob("*.rs")]
+    for page, *compiled in [("README.md", "examples/links/src"),
+                            ("docs/cloudflare.md", "crates/spelter-cloudflare/tests/pass", "crates/spelter-aws/tests")]:
+        sources = [path.read_text() for home in compiled for path in (ROOT / home).glob("*.rs")]
         for sample in re.findall(r"```rust\n(.*?)```", (ROOT / page).read_text(), re.S):
             if not any(sample in source for source in sources):
-                raise SystemExit(f"{page} shows Rust that {compiled} does not have:\n{sample}")
+                raise SystemExit(f"{page} shows Rust that {' and '.join(compiled)} does not have:\n{sample}")
 
 
 def docs():
@@ -294,6 +294,7 @@ def proof():
     run("cargo", "test", "--locked", "-p", "spelter-cloudflare", "--features", "postgres", "--lib", "--", "--ignored",
         "remote::refused::", "remote::proof_tests::")
     run("cargo", "test", "--locked", "-p", "spelter-cloudflare", "--test", "refused", "--", "--ignored")
+    run("cargo", "test", "--locked", "-p", "spelter-aws", "--test", "worker", "--", "--ignored")
     check_lean("spelter-core", "Recovery", {
         "wellFormed", "noOrphan", "releaseOnly", "releasedSurvives", "retainedSurvives",
         "protectedCurrent", "retiredExit", "acceptedPath", "recoveryConverges", "recreationNeedsPermission", "availability",
@@ -305,7 +306,8 @@ def proof():
         "exactAuthorization", "authorized", "composition", "noPermissionExpansion", "exactCompletion",
         "noReplay", "resumedAuthorization",
         "exactCoverage", "exactPolicy", "authorizedSecret", "authorizedBinding",
-        "addingGrant", "unknownAllows", "permitsMayDo",
+        "addingGrant", "unknownAllows", "permitsMayDo", "roleComplete",
+        "roleUnderstood", "unreadPolicy", "obscurePolicy",
         "bindersComplete", "boundComplete", "consumersComplete", "scheduledComplete",
         "publicComplete", "readersComplete", "bindsExactlyComplete", "publishedComplete",
         "onlineComplete", "onlineSaid",
@@ -326,6 +328,7 @@ def kubernetes():
 
 def edge():
     run("workerd", "--version")
+    run("cargo", "test", "--locked", "-p", "both-clouds", "--test", "gallery", "--", "--ignored")
     run("python3", "scripts/test_verify_worker.py")
     run("cargo", "test", "--locked", "-p", "edge-notes", "--test", "simulated", "--", "--ignored")
     run("cargo", "test", "--locked", "-p", "spelter-cloudflare", "--lib",
@@ -378,13 +381,13 @@ USES = {
     "postgres": (["spelter-postgres", "files"], []),
     "aws": (["notes", "jobs", "cargo-spelter"],
             ["scripts/aws-local", "scripts/verify-aws", "scripts/test_aws_reload.py"]),
-    "edge": (["edge-notes", "triage", "worker-parity", "worker-container", "cargo-spelter"],
+    "edge": (["both-clouds", "edge-notes", "triage", "worker-parity", "worker-container", "cargo-spelter"],
              ["state-worker/", "scripts/edge-local", "scripts/test_worker_reload.py", "scripts/test_worker_ai.py",
               "scripts/test_container.py",
               "scripts/verify-worker", "scripts/test_verify_worker.py"]),
-    "proof": (["cargo-spelter", "files", "links", "notes", "jobs", "edge-notes", "spelter-cloudflare"],
+    "proof": (["cargo-spelter", "files", "links", "notes", "jobs", "edge-notes", "spelter-aws", "spelter-cloudflare"],
               ["scripts/test_prove.py"]),
-    "kubernetes": (["links", "cargo-spelter"],
+    "kubernetes": (["spelter-kubernetes", "links", "cargo-spelter"],
                    ["docs/kubernetes.md", "scripts/test_kubernetes.py", "scripts/test_links.py",
                     "scripts/test_links_reload.py"]),
 }
@@ -393,14 +396,19 @@ USES = {
 def needed(changed):
     metadata = json.loads(subprocess.check_output(
         ["cargo", "metadata", "--locked", "--no-deps", "--format-version=1"], cwd=ROOT))
-    links = {package["name"]: {d["name"] for d in package["dependencies"] if d.get("path")}
-             for package in metadata["packages"]}
+
+    def links(names, counts):
+        return {d["name"] for package in metadata["packages"] if package["name"] in names
+                for d in package["dependencies"] if d.get("path") and counts(d)}
+
     homes = {Path(package["manifest_path"]).parent.relative_to(ROOT): package["name"]
              for package in metadata["packages"]}
 
+    # A crate that a suite names counts with its tests and features, and what it links without them.
+    # https://doc.rust-lang.org/cargo/reference/specifying-dependencies.html#development-dependencies
     def builds(names):
-        found = set(names)
-        while more := {link for name in found for link in links[name]} - found:
+        found = set(names) | links(names, lambda d: True)
+        while more := links(found, lambda d: not d["optional"] and d["kind"] != "dev") - found:
             found |= more
         return found
 

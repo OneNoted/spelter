@@ -71,6 +71,22 @@ pub(crate) enum Later {
     Failed(String),
 }
 
+impl PartialEq for Later {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Later::Ref(a), Later::Ref(b)) => a == b,
+            (Later::External(a), Later::External(b)) => a == b,
+            (Later::Concat(a), Later::Concat(b)) => a == b,
+            (Later::Call(f, a), Later::Call(g, b)) => Arc::ptr_eq(f, g) && a == b,
+            (Later::Shared(a), Later::Shared(b)) => a.same(&**b),
+            (Later::Named(a), Later::Named(b)) => a.source == b.source,
+            (Later::Computed(a), Later::Computed(b)) => a == b,
+            (Later::Held(a), Later::Held(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
 pub(crate) type Pending = Tree<Later>;
 
 pub(crate) fn holds_secret(pending: &Pending) -> bool {
