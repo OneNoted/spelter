@@ -135,6 +135,40 @@ def logs := iam r#"[{"actions":["logs:CreateLogStream","logs:PutLogEvents"],"eff
 #guard !(logs.confined "App" .putLogEvents (some "Other"))
 #guard !((provider lambda.kind r#"{"managedPolicy":"arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"}"#).confined "App" .putLogEvents (some "AppLogs"))
 
+def models := iam r#"[{"actions":["bedrock:InvokeModel","bedrock:InvokeModelWithResponseStream"],"effect":"Allow","resources":{"$ref":["Claude","arns"]}}]"#
+#guard known models
+#guard models.holders .converse (.resource "Claude") == ["App"]
+#guard !(models.mayDo "App" .converse (.resource "Other"))
+#guard !(models.mayDo "App" .invokeFunction (.resource "Claude"))
+
+def lookedUp (id kind key : String) : Access :=
+  ⟨{lambda with id, kind, lookup := true, additional := some ("{\"lookup\":" ++ key ++ "}")}, [], [], []⟩
+def twice (kind first second statement : String) : Stack :=
+  let p : Policy := ⟨"spelter.permissions.v1", "test", "dev", false, [⟨lambda, [⟨"test", statement⟩], [], []⟩,
+    lookedUp "Claude" kind first, lookedUp "Fast" kind second], [], []⟩
+  p.interpret decode
+def asked := r#"[{"actions":["bedrock:InvokeModel"],"effect":"Allow","resources":{"$ref":["Fast","arns"]}}]"#
+def holdsClaude (first second : String) : List String :=
+  (twice "AWS.Bedrock.Model" first second asked).holders .converse (.resource "Claude")
+#guard holdsClaude "\"m\"" "\"m\"" == ["App"]
+#guard holdsClaude "\"m\"" "\"other\"" == []
+#guard holdsClaude "\"m\"" "null" == ["App"]
+#guard known (twice "AWS.Bedrock.Model" "\"m\"" "\"m\"" asked)
+def reads := r#"[{"actions":["s3:GetObject"],"effect":"Allow","resources":[{"$concat":[{"$ref":["Fast","arn"]},"/*"]}]},{"actions":["s3:ListBucket"],"effect":"Allow","resources":[{"$ref":["Fast","arn"]}]}]"#
+#guard (twice "AWS.S3.Bucket" "\"b\"" "\"b\"" reads).mayRead "App" "Claude"
+#guard (twice "AWS.S3.Bucket" "\"b\"" "\"b\"" reads).mayList "App" "Claude"
+#guard !((twice "AWS.S3.Bucket" "\"b\"" "\"b\"" reads).mayWrite "App" "Claude")
+#guard !((twice "AWS.S3.Bucket" "\"b\"" "\"c\"" reads).mayRead "App" "Claude")
+def polls : Stack :=
+  let wires := r#"{"source":{"$ref":["Fast","arn"]},"function":{"$ref":["App","arn"]}}"#
+  let mapping : Subject := {lambda with
+    id := "Polls", kind := "AWS.Lambda.EventSourceMapping", additional := some wires}
+  let p : Policy := ⟨"spelter.permissions.v1", "test", "dev", false, [⟨lambda, [], [], []⟩, ⟨mapping, [], [], []⟩,
+    lookedUp "Claude" "AWS.SQS.Queue" "\"q\"", lookedUp "Fast" "AWS.SQS.Queue" "\"q\""], [], []⟩
+  p.interpret decode
+#guard polls.consumers "Claude" == polls.consumers "Fast" && !(polls.consumers "Fast").isEmpty
+#print axioms lookupsAlike
+
 def basic := provider lambda.kind r#"{"publicUrl":{"principal":"*","actions":["lambda:InvokeFunctionUrl","lambda:InvokeFunction"],"viaFunctionUrl":true}}"#
 #guard known basic
 #guard !(basic.mayDo "App" .putLogEvents (.logGroup "AppLogs"))
@@ -156,6 +190,10 @@ def basic := provider lambda.kind r#"{"publicUrl":{"principal":"*","actions":["l
   provider lambda.kind r#"{"logs":{"actions":["logs:*"],"effect":"Allow","resources":["arn:{partition}:logs:{region}:{account}:log-group:/aws/lambda/{function}:*"]}}"#,
   iam r#"[{"actions":["s3:GetObject"],"effect":"Allow","resources":[{"$concat":[{"$ref":["Data","arn"]},":*"]}]}]"#,
   iam r#"[{"actions":["logs:PutLogEvents"],"effect":"Allow","resources":[{"$concat":[{"$ref":["AppLogs","arn"]},":log-stream:*"]}]}]"#,
+  iam r#"[{"actions":["bedrock:InvokeModel"],"effect":"Allow","resources":{"$ref":["Claude","id"]}}]"#,
+  iam r#"[{"actions":["bedrock:InvokeModel"],"effect":"Allow","resources":"*"}]"#,
+  iam r#"[{"actions":["bedrock:InvokeModel"],"effect":"Allow","resources":[]}]"#,
+  iam r#"[{"actions":["bedrock:DeleteCustomModel"],"effect":"Allow","resources":{"$ref":["Claude","arns"]}}]"#,
   stackFor {lambda with additional := none}
 ].all fun s => s.mayDo "App" .deleteMessage (.resource "Queue") &&
                s.mayDo "App" .deleteObject (.objects "Elsewhere")
@@ -187,6 +225,22 @@ def invoker : Policy :=
 #guard (invoker.interpret decode).mayDo "App" .invokeFunction (.resource "Target")
 #guard !((invoker.interpret decode).mayDo "App" .invokeFunction (.resource "App"))
 #guard !((invoker.interpret decode).mayDo "App" .deleteObject (.objects "Anything"))
+
+def asking (arn : String) : Stack :=
+  let nova := {lambda with id := "Nova", kind := "AWS.Bedrock.Model", target := some "amazon.nova-micro-v1:0"}
+  let ask : Binding := ⟨"nova", "[{\"actions\":[\"bedrock:InvokeModel\"],\"effect\":\"Allow\",\"resources\":[\"" ++ arn ++ "\"]}]"⟩
+  let p : Policy := ⟨"spelter.permissions.v1", "test", "dev", true, [⟨{lambda with target := some "demo-app"}, [ask], [], []⟩,
+    ⟨nova, [], [], []⟩, ⟨{nova with id := "Claude", target := some "anthropic.claude-sonnet-5-5"}, [], [], []⟩], [], []⟩
+  p.interpret decode
+
+#guard ["arn:aws:bedrock:west:123:inference-profile/eu.amazon.nova-micro-v1:0",
+  "arn:aws:bedrock:west::foundation-model/amazon.nova-micro-v1:0",
+  "arn:aws:bedrock:::foundation-model/amazon.nova-micro-v1:0"].all fun arn =>
+    known (asking arn) && (asking arn).holders .converse (.resource "Nova") == ["App"] &&
+      (asking arn).holders .converse (.resource "Claude") == []
+#guard ["arn:aws:bedrock:west::foundation-model/*", "arn:aws:bedrock:west:123:project/default",
+  "arn:aws:bedrock:west::foundation-model/", "arn:aws:bedrock:west:123:inference-profile/eu"].all fun arn =>
+    !(known (asking arn))
 
 #guard permits ⟨resolved, resolved⟩
 #guard (resolved.interpret decode).mayDo "App" .getObject (.objects "Data")
@@ -418,6 +472,10 @@ def inAws : Stack := stackOf mine
 #guard inAws.bindsExactly "Api" [.awsRole "ApiRole"]
 #guard (stackOf (policy "ApiWrites" "s3:PutObject" :: mine)).holders .putObject (.objects "Photos") == ["Api"]
 #guard known (stackOf (policy "ApiWrites" "s3:PutObject" :: mine))
+def asks : Access := entry "ApiConverseClaude" "AWS.Worker.Policy" (some
+  r#"{"role":{"$ref":["ApiRole","name"]},"statements":[{"actions":["bedrock:InvokeModel"],"effect":"Allow","resources":{"$ref":["Claude","arns"]}}]}"#)
+#guard known (stackOf (asks :: mine))
+#guard (stackOf (asks :: mine)).holders .converse (.resource "Claude") == ["Api"]
 
 def anything (s : Stack) (id : String) : Bool :=
   !(known s) && s.mayDo id .putObject (.objects "Photos") && s.mayDo id .bind (.d1 "History")

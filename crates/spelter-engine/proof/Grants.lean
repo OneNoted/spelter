@@ -15,7 +15,7 @@ deriving instance Lean.ToExpr for Policy
 inductive Action where
   | getObject | getObjectVersion | putObject | deleteObject | listBucket
   | sendMessage | receiveMessage | deleteMessage | getQueueAttributes
-  | invokeFunction | invokeFunctionUrl | getParameter
+  | invokeFunction | invokeFunctionUrl | converse | getParameter
   | createLogGroup | createLogStream | putLogEvents
   | deliver | mountSecret | mountConfig | verb (name : String) | bind | watchedBy
   deriving BEq, Lean.ToExpr
@@ -350,12 +350,21 @@ def mayBe (gs : List Grant) (family id : String) : List String :=
 private def family (kind : String) : String :=
   if ["durable_object_namespace", "workflow", "calls", "tail_consumer"].contains kind then "service" else kind
 
-private def pairs (gs : List Grant) (f a g b : String) : List (String × String) :=
-  (mayBe gs g b).map (a, ·) ++ (mayBe gs f a).flatMap fun x => (b :: mayBe gs g b).map (x, ·)
+/-- Every other subject that may be the object `id` is, of whatever family it is. -/
+def alike (gs : List Grant) (id : String) : List String :=
+  gs.flatMap fun g => match g.statement with
+    | .object family _ _ => if g.id = id then mayBe gs family id else []
+    | _ => []
+
+private def pairs (gs : List Grant) (a b : String) : List (String × String) :=
+  (alike gs b).map (a, ·) ++ (alike gs a).flatMap fun x => (b :: alike gs b).map (x, ·)
 
 private def aliases (gs : List Grant) : Target → List Target
+  | .resource id => (alike gs id).map .resource
+  | .objects id => (alike gs id).map .objects
+  | .logGroup id => (alike gs id).map .logGroup
   | .bound kind (id :: rest) => (mayBe gs (family kind) id).map fun j => .bound kind (j :: rest)
-  | .delivery queue w => (pairs gs "queue" queue "service" w).map fun (q, w) => .delivery q w
+  | .delivery queue w => (pairs gs queue w).map fun (q, w) => .delivery q w
   | _ => []
 
 private def Grant.aliased (gs : List Grant) (g : Grant) : List Grant :=
@@ -364,7 +373,7 @@ private def Grant.aliased (gs : List Grant) (g : Grant) : List Grant :=
     (resources.flatMap fun | .exact t => aliases gs t | _ => []).map fun t =>
       ⟨g.id, .allow actions [.exact t]⟩
   | .route w => (mayBe gs "service" w).map fun w => ⟨g.id, .route w⟩
-  | .forwards q d => (pairs gs "queue" q "queue" d).map fun (q, d) => ⟨g.id, .forwards q d⟩
+  | .forwards q d => (pairs gs q d).map fun (q, d) => ⟨g.id, .forwards q d⟩
   | _ => []
 
 /-- The grants, each checked against the kinds of what it names, then each again for
@@ -458,15 +467,26 @@ private theorem mayBeMono {xs ys : List Grant} (sub : ∀ g ∈ xs, g.statement.
     exact e
   · exact absurd e (by simp)
 
+private theorem alikeMono {xs ys : List Grant} (sub : ∀ g ∈ xs, g.statement.isObject → g ∈ ys)
+    {id j : String} (h : j ∈ alike xs id) : j ∈ alike ys id := by
+  obtain ⟨g, hg, hit⟩ := List.mem_flatMap.mp h
+  cases hs : g.statement <;> simp only [hs, List.not_mem_nil] at hit
+  split at hit
+  · next same =>
+    refine List.mem_flatMap.mpr ⟨g, sub g hg (by simp [hs, Statement.isObject]), ?_⟩
+    simp only [hs, same, ↓reduceIte]
+    exact mayBeMono sub hit
+  · exact absurd hit List.not_mem_nil
+
 private theorem pairsMono {xs ys : List Grant} (sub : ∀ g ∈ xs, g.statement.isObject → g ∈ ys)
-    {f a g b : String} {x : String × String} (h : x ∈ pairs xs f a g b) : x ∈ pairs ys f a g b := by
+    {a b : String} {x : String × String} (h : x ∈ pairs xs a b) : x ∈ pairs ys a b := by
   simp only [pairs, List.mem_append, List.mem_map, List.mem_flatMap] at h ⊢
   rcases h with ⟨y, hy, e⟩ | ⟨z, hz, y, hy, e⟩
-  · exact .inl ⟨y, mayBeMono sub hy, e⟩
-  · refine .inr ⟨z, mayBeMono sub hz, y, ?_, e⟩
+  · exact .inl ⟨y, alikeMono sub hy, e⟩
+  · refine .inr ⟨z, alikeMono sub hz, y, ?_, e⟩
     rcases List.mem_cons.mp hy with same | later
     · exact List.mem_cons.mpr (.inl same)
-    · exact List.mem_cons_of_mem _ (mayBeMono sub later)
+    · exact List.mem_cons_of_mem _ (alikeMono sub later)
 
 private theorem aliasesMono {xs ys : List Grant} (sub : ∀ g ∈ xs, g.statement.isObject → g ∈ ys)
     {t u : Target} (h : u ∈ aliases xs t) : u ∈ aliases ys t := by
@@ -477,8 +497,11 @@ private theorem aliasesMono {xs ys : List Grant} (sub : ∀ g ∈ xs, g.statemen
   | .delivery queue w =>
     obtain ⟨x, hx, e⟩ := List.mem_map.mp h
     exact List.mem_map.mpr ⟨x, pairsMono sub hx, e⟩
-  | .bound _ [] | .resource _ | .objects _ | .physical .. | .parameter _ | .logGroup _ | .key ..
-  | .api .. | .worker .. => simp [aliases] at h
+  | .resource _ | .objects _ | .logGroup _ =>
+    obtain ⟨j, hj, e⟩ := List.mem_map.mp h
+    exact List.mem_map.mpr ⟨j, alikeMono sub hj, e⟩
+  | .bound _ [] | .physical .. | .parameter _ | .key .. | .api .. | .worker .. =>
+    simp [aliases] at h
 
 private theorem aliasedMono {xs ys : List Grant} (sub : ∀ g ∈ xs, g.statement.isObject → g ∈ ys)
     {g h : Grant} (mem : h ∈ g.aliased xs) : h ∈ g.aliased ys := by
@@ -685,6 +708,38 @@ private theorem mayDoOf {p : Policy} {d : Decoder} {g : Grant} {who : String} {a
     (yes : g.allows who a t = true) : (p.interpret d).mayDo who a t := by
   obtain ⟨g', mem, covers⟩ := resolveKeeps (p := p) h
   exact List.any_eq_true.mpr ⟨g', mem, Bool.or_eq_true_iff.mpr (.inl (covers _ _ _ yes))⟩
+
+/-- The grants of a policy, each checked against the kinds of what it names. -/
+def Policy.checked (p : Policy) (d : Decoder) : List Grant :=
+  (p.join (p.resources.flatMap (·.grants d))).flatMap p.check
+
+/-- Whoever may do something to an object the program looks up may do it to the same object
+under every other ID it is looked up as. -/
+theorem lookupsAlike {p : Policy} {d : Decoder} {g one other : Grant} {family : String}
+    {name name' : Option String} {actions : List Action} {resources : List Pattern} {a : Action}
+    (grant : g ∈ p.checked d) (allows : g.statement = .allow actions resources)
+    (does : actions.contains a = true) (names : .exact (.resource one.id) ∈ resources)
+    (first : one ∈ p.checked d) (called : one.statement = .object family true name)
+    (second : other ∈ p.checked d) (known : other.statement = .object family true name')
+    (same : differ name name' = false) (apart : other.id ≠ one.id) :
+    (p.interpret d).mayDo g.id a (.resource other.id) := by
+  have self (text : String) : (text == text) = true := decide_eq_true rfl
+  have hit : (other.id != one.id && (p.checked d).any fun i =>
+      i.id == one.id && i.statement.sameAs family other.statement) = true :=
+    Bool.and_eq_true_iff.mpr ⟨bne_iff_ne.mpr apart,
+      List.any_eq_true.mpr ⟨one, first, by
+        simp only [called, known, Statement.sameAs, same, self, Bool.true_or, Bool.not_false,
+          Bool.true_and]⟩⟩
+  have found : other.id ∈ alike (p.checked d) one.id := List.mem_flatMap.mpr ⟨one, first, by
+    simp only [called, ↓reduceIte]
+    exact List.mem_filterMap.mpr ⟨other, second, by simp only [hit, ↓reduceIte]⟩⟩
+  refine List.any_eq_true.mpr ⟨⟨g.id, .allow actions [.exact (.resource other.id)]⟩,
+    List.mem_append_right _ (List.mem_flatMap.mpr ⟨g, grant, ?_⟩), ?_⟩
+  · simp only [Grant.aliased, allows]
+    exact List.mem_map.mpr ⟨_, List.mem_flatMap.mpr
+      ⟨_, names, List.mem_map.mpr ⟨_, found, rfl⟩⟩, rfl⟩
+  · simp only [Grant.allows, Statement.allows, Pattern.matches, does, List.any_cons, BEq.rfl,
+      decide_true, Bool.true_or, Bool.true_and]
 
 private theorem doubtful {p : Policy} {d : Decoder} {w : Grant}
     (worker : w ∈ p.resources.flatMap (·.grants d))

@@ -106,6 +106,7 @@ impl Provider for Net {
         let (serial, exists) = *self.0.lock().unwrap();
         Box::pin(async move {
             Ok(exists.then(|| Observed {
+                notes: Vec::new(),
                 attrs: json!({ "serial": serial, "address": format!("net-{serial}") }),
                 evidence: spelter_engine::Evidence {
                     named_for_instance: true,

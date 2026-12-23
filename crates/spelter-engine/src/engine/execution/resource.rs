@@ -166,10 +166,10 @@ impl Engine<'_> {
         }
         let provider = self.checked_provider(resource)?;
         if resource.lookup {
-            let attrs = self
+            let found = self
                 .lookup(provider, identity(&decided.instance), &sealed.props)
                 .await?;
-            return Ok((Action::Read, Data::from(attrs)));
+            return Ok((Action::Read, Data::from(found.attrs)));
         }
         let confirm = |attrs: &Data,
                        encrypted_attrs,

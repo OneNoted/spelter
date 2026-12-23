@@ -8,7 +8,7 @@ use spelter_core::{
     BoxFuture, Data, Error, Hidden, Identity, Inputs, Opaque, Result, Seal, Sealed, Tree, from_tree,
 };
 
-use crate::provider::{Apply, Changes, Delete, Found, Observe, Planning, Prior, Provider};
+use crate::provider::{Apply, Changes, Delete, Observe, Planning, Prior, Provider};
 use crate::resource::{Attrs, Resource};
 
 /// The resource types a provider manages. The engine needs them to delete a
@@ -326,12 +326,13 @@ impl<R: Resource> spelter_core::Provider for Typed<R> {
                 props: &props,
                 attrs: known.as_ref(),
             };
-            let Some(Found { attrs, evidence }) = self.provider.observe(observe()).await? else {
+            let Some(found) = self.provider.observe(observe()).await? else {
                 return Ok(None);
             };
             Ok(Some(spelter_core::Observed {
-                attrs: observed::<R>(attrs, request.attrs)?,
-                evidence,
+                attrs: observed::<R>(found.attrs, request.attrs)?,
+                evidence: found.evidence,
+                notes: found.notes,
             }))
         })
     }

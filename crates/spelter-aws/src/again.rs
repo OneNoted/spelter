@@ -1,11 +1,13 @@
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::time::Duration;
 
+use bytes::Bytes;
+use http::{HeaderMap, Request, Response};
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC};
+use spelter::futures::stream::{self, BoxStream, StreamExt, TryStreamExt};
 use spelter::{Error, ErrorKind, Result};
-use spelter_cloudflare::identity::Signer;
-use spelter_cloudflare::worker::{Body, Request, Response, header::HeaderMap};
 
-use super::code_of;
+use crate::refusal::code_of;
 
 #[cfg(test)]
 mod tests;
@@ -13,13 +15,32 @@ mod tests;
 const ATTEMPTS: u32 = 3;
 const LONGEST: Duration = Duration::from_secs(20);
 
+// https://datatracker.ietf.org/doc/html/rfc3986#section-2.3
+pub(crate) const SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~');
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Service {
+    Bedrock,
+    #[cfg(any(feature = "cloudflare", test))]
     S3,
-    #[cfg(any(feature = "sqs", test))]
+    #[cfg(any(all(feature = "cloudflare", feature = "sqs"), test))]
     Sqs,
-    #[cfg(any(feature = "invoke", test))]
+    #[cfg(any(all(feature = "cloudflare", feature = "invoke"), test))]
     Lambda,
+}
+
+impl Service {
+    fn fails_by_itself(self) -> bool {
+        match self {
+            #[cfg(any(feature = "cloudflare", test))]
+            Service::S3 => true,
+            _ => false,
+        }
+    }
 }
 
 // https://docs.rs/crate/aws-smithy-runtime/1.17.1/source/src/client/retries/token_bucket.rs
@@ -39,7 +60,7 @@ impl Quota {
     }
 
     fn of(service: Service) -> &'static Quota {
-        static QUOTAS: [Quota; 3] = [Quota::new(), Quota::new(), Quota::new()];
+        static QUOTAS: [Quota; 4] = [const { Quota::new() }; 4];
         &QUOTAS[service as usize]
     }
 
@@ -59,24 +80,23 @@ impl Quota {
     }
 }
 
-trait Line {
-    fn fetch(&self, request: Request) -> impl Future<Output = Result<Response>> + Send;
+pub(crate) type Unread = BoxStream<'static, Result<Bytes>>;
+
+pub(crate) trait Line {
+    fn fetch(
+        &self,
+        request: Request<Bytes>,
+    ) -> impl Future<Output = Result<Response<Unread>>> + Send;
     fn pause(&self, duration: Duration) -> impl Future<Output = ()> + Send;
     fn chance(&self) -> f64;
 }
 
-impl Line for Signer {
-    fn fetch(&self, request: Request) -> impl Future<Output = Result<Response>> + Send {
-        Signer::fetch(self, request)
-    }
-
-    fn pause(&self, duration: Duration) -> impl Future<Output = ()> + Send {
-        Signer::pause(self, duration)
-    }
-
-    fn chance(&self) -> f64 {
-        Signer::chance(self)
-    }
+pub(crate) async fn read(unread: Unread) -> Result<Bytes> {
+    let mut parts: Vec<Bytes> = unread.try_collect().await?;
+    Ok(match parts.len() {
+        1 => parts.remove(0),
+        _ => parts.concat().into(),
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -129,7 +149,7 @@ fn again(service: Service, status: u16, headers: &HeaderMap, body: &[u8]) -> Opt
             | "EC2ThrottledException",
         ) => because(true),
         Some("RequestTimeout" | "RequestTimeoutException") => because(false),
-        Some("InternalError") if service == Service::S3 => because(false),
+        Some("InternalError") if service.fails_by_itself() => because(false),
         _ => match status {
             429 => because(true),
             500 | 502 | 503 | 504 => because(false),
@@ -138,23 +158,37 @@ fn again(service: Service, status: u16, headers: &HeaderMap, body: &[u8]) -> Opt
     }
 }
 
-pub(crate) async fn send(line: &Signer, service: Service, request: Request) -> Result<Response> {
-    attempts(line, Quota::of(service), service, request).await
+#[cfg(feature = "cloudflare")]
+pub(crate) async fn send(
+    line: &impl Line,
+    service: Service,
+    request: Request<Bytes>,
+) -> Result<Response<Bytes>> {
+    let answered = attempts(line, Quota::of(service), service, request, true).await?;
+    let (head, body) = answered.into_parts();
+    let body = match body {
+        Ok(unread) => read(unread).await?,
+        Err(refusal) => refusal,
+    };
+    Ok(Response::from_parts(head, body))
 }
+
+pub(crate) async fn open(line: &impl Line, service: Service, request: Request<Bytes>) -> Answered {
+    attempts(line, Quota::of(service), service, request, false).await
+}
+
+type Answered = Result<Response<Result<Unread, Bytes>>>;
 
 async fn attempts(
     line: &impl Line,
     quota: &Quota,
     service: Service,
-    request: Request,
-) -> Result<Response> {
-    let (head, body) = request.into_inner().into_parts();
-    let body = body.bytes().await?;
+    request: Request<Bytes>,
+    whole: bool,
+) -> Answered {
     for attempt in 1.. {
-        let mut request = Request::new(head.method.clone(), "/", Body::from(body.clone()));
-        *request.uri_mut() = head.uri.clone();
-        *request.headers_mut() = head.headers.clone();
-        let (answered, again) = answer(service, line.fetch(request).await).await;
+        let fetched = line.fetch(request.clone()).await;
+        let (answered, again) = answer(service, fetched, whole).await;
         let Some(again) = again else {
             if answered
                 .as_ref()
@@ -172,7 +206,11 @@ async fn attempts(
     Err(Error::invalid("a request to AWS was never sent"))
 }
 
-async fn answer(service: Service, answered: Result<Response>) -> (Result<Response>, Option<Again>) {
+async fn answer(
+    service: Service,
+    answered: Result<Response<Unread>>,
+    whole: bool,
+) -> (Answered, Option<Again>) {
     let response = match answered {
         Ok(response) => response,
         Err(error) => {
@@ -180,20 +218,23 @@ async fn answer(service: Service, answered: Result<Response>) -> (Result<Respons
             return (Err(error), again);
         }
     };
-    let (head, body) = response.into_inner().into_parts();
-    let body = match body.bytes().await {
+    let (head, body) = response.into_parts();
+    let succeeded = head.status.is_success();
+    if succeeded && !whole {
+        return (Ok(Response::from_parts(head, Ok(body))), None);
+    }
+    let body = match read(body).await {
         Ok(body) => body,
         Err(error) => {
             let error = Error::not_ready(format!("the answer of AWS broke off: {error}"));
             return (Err(error), Some(Again::PASSING));
         }
     };
-    let status = head.status;
-    let again = match status.is_success() {
-        true => None,
-        false => again(service, status.as_u16(), &head.headers, &body),
-    };
-    let mut response = Response::new(status, Body::from(body));
-    *response.headers_mut() = head.headers;
-    (Ok(response), again)
+    let status = head.status.as_u16();
+    if succeeded {
+        let body = stream::iter([Ok(body)]).boxed();
+        return (Ok(Response::from_parts(head, Ok(body))), None);
+    }
+    let again = again(service, status, &head.headers, &body);
+    (Ok(Response::from_parts(head, Err(body))), again)
 }

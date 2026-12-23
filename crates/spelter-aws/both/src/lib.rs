@@ -1,6 +1,6 @@
 use spelter::prelude::*;
 use spelter_aws::lambda::{self, Body, RequestExt};
-use spelter_aws::{s3, sqs};
+use spelter_aws::{bedrock, s3, sqs};
 use spelter_cloudflare::kv;
 use spelter_cloudflare::worker::{Request, Response, StatusCode, Worker};
 
@@ -22,6 +22,7 @@ spelter::declare! {
     pub Uploaded: sqs::Queue<Photo> = sqs::Queue::new("Uploaded");
     pub Resize: lambda::Function<ResizeDeps, Photo, u64> =
         lambda::Function::new("Resize").build(code()).handler(resize);
+    pub Nova: bedrock::Model = bedrock::Model::new("Nova", "amazon.nova-micro-v1:0");
     pub Pages: kv::Namespace = kv::Namespace::new("Pages");
     pub Front: Worker<FrontDeps> = Worker::new("Front").handler(front);
     pub Gallery: Worker<GalleryDeps> = Worker::new("Gallery").handler(gallery);
@@ -113,6 +114,7 @@ pub struct GalleryDeps {
     remove: s3::DeleteObject<Photos>,
     uploaded: sqs::Send<Uploaded>,
     resize: lambda::Invoke<Resize>,
+    nova: bedrock::Converse<Nova>,
 }
 
 async fn gallery(deps: &GalleryDeps, request: Request) -> Result<Response> {
@@ -124,6 +126,16 @@ async fn change(deps: &GalleryDeps, request: Request) -> Result<Response> {
     let key = request.path().trim_start_matches('/').to_owned();
     let key = key.replace("%20", " ");
     let method = request.method().clone();
+    if let Some(question) = key.strip_prefix("ask/") {
+        let question = [bedrock::Message::User(question)];
+        return Ok(match method.as_str() {
+            "POST" => Response::ok(deps.nova.chat(&question).await?.text()),
+            _ => {
+                let pieces = deps.nova.stream(&question).await?;
+                Response::streaming(pieces.text())
+            }
+        });
+    }
     Ok(match method.as_str() {
         "PUT" => {
             let body = request.into_inner().into_body().bytes().await?;

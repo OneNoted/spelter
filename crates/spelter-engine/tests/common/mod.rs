@@ -354,6 +354,7 @@ impl Provider for Cloud {
                     recorded.get("uid").and_then(Value::as_u64).unwrap_or(0) == live.uid
                 });
                 Observed {
+                    notes: Vec::new(),
                     attrs: attrs(&name, live),
                     evidence: Evidence {
                         recorded: match recorded {
@@ -683,6 +684,7 @@ impl Provider for Functions {
                 .get(&req.identity.physical_name())
                 .cloned()
                 .map(|attrs| Observed {
+                    notes: Vec::new(),
                     attrs,
                     evidence: Evidence {
                         named_for_instance: true,

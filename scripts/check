@@ -85,6 +85,7 @@ def key_policies():
 
 def rust_samples():
     for page, *compiled in [("README.md", "examples/links/src"),
+                            ("docs/aws.md", "crates/spelter-aws/tests"),
                             ("docs/cloudflare.md", "crates/spelter-cloudflare/tests/pass", "crates/spelter-aws/tests")]:
         sources = [path.read_text() for home in compiled for path in (ROOT / home).glob("*.rs")]
         for sample in re.findall(r"```rust\n(.*?)```", (ROOT / page).read_text(), re.S):
@@ -117,8 +118,9 @@ def core():
     if os.name == "posix":
         run("cargo", "build", "--locked", "--workspace", "--all-features", "--bins", "--tests")
         run("python3", "scripts/test_auth.py")
-    runtime = dict(os.environ, RUSTFLAGS="--cfg spelter_function")
-    run("cargo", "check", "--locked", "-p", "spelter", "--target", "wasm32-unknown-unknown", env=runtime)
+    runtime = dict(os.environ, RUSTFLAGS="--cfg spelter_function -Dwarnings")
+    run("cargo", "check", "--locked", "-p", "spelter", "-p", "spelter-aws", "--features", "spelter-aws/invoke,spelter-aws/sqs",
+        "--target", "wasm32-unknown-unknown", env=runtime)
     run("cargo", "test", "--locked", "-p", "both-clouds", "--test", "both", "--", "--ignored")
     run("cargo", "check", "--locked", "-p", "both-clouds", "--bin", "both-clouds", env=runtime)
     for package in ("notes", "jobs", "links"):
@@ -307,7 +309,7 @@ def proof():
         "noReplay", "resumedAuthorization",
         "exactCoverage", "exactPolicy", "authorizedSecret", "authorizedBinding",
         "addingGrant", "unknownAllows", "permitsMayDo", "roleComplete",
-        "roleUnderstood", "unreadPolicy", "obscurePolicy",
+        "roleUnderstood", "unreadPolicy", "obscurePolicy", "lookupsAlike",
         "bindersComplete", "boundComplete", "consumersComplete", "scheduledComplete",
         "publicComplete", "readersComplete", "bindsExactlyComplete", "publishedComplete",
         "onlineComplete", "onlineSaid",

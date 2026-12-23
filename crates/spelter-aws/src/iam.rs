@@ -40,7 +40,7 @@ impl Statement {
 
 pub(crate) struct Needs {
     pub(crate) actions: Vec<String>,
-    pub(crate) resources: Vec<Input<String>>,
+    pub(crate) resources: Input<Vec<String>>,
 }
 
 impl Needs {
@@ -54,7 +54,14 @@ impl Needs {
     {
         Needs {
             actions: actions.into_iter().map(Into::into).collect(),
-            resources: resources.into_iter().map(Into::into).collect(),
+            resources: Input::list(resources.into_iter().map(Into::into)),
+        }
+    }
+
+    pub(crate) fn on_all(actions: &[&str], resources: &Output<Vec<String>>) -> Self {
+        Needs {
+            actions: actions.iter().map(|action| (*action).to_owned()).collect(),
+            resources: resources.into(),
         }
     }
 
@@ -62,10 +69,7 @@ impl Needs {
         Input::fields([
             ("effect", Input::from(Effect::Allow).erase()),
             ("actions", Input::from(self.actions.clone()).erase()),
-            (
-                "resources",
-                Input::<Vec<String>>::list(self.resources.clone()).erase(),
-            ),
+            ("resources", self.resources.clone().erase()),
         ])
     }
 }

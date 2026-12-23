@@ -112,6 +112,8 @@ pub struct Observe<'a> {
 pub struct Observed {
     pub attrs: Value,
     pub evidence: crate::Evidence,
+    /// What a plan says under a lookup.
+    pub notes: Vec<String>,
 }
 
 /// History defaults to 100 lines. A live tail without a limit runs until the
