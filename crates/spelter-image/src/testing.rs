@@ -126,7 +126,7 @@ impl StandIn {
                         (Some(last), Some(_)) => {
                             let list = format!("/v2/{repository}/tags/list");
                             let links = format!(
-                                "<{list}>; rel=\"first\", <{list}?last={last}>; rel=\"next\", <{list}>; rel=\"up\""
+                                "<{list}>; rel=\"first\"; title=\"no; rel=next\", <{list}?last={last}>; rel=\"next\", <{list}>; rel=\"up\""
                             );
                             answer.insert_header("link", links)
                         }

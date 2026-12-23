@@ -230,11 +230,16 @@ fn next(answer: &Response) -> Result<Option<Url>> {
         .flat_map(|links| links.split('<').skip(1))
         .filter_map(|link| link.split_once('>'));
     let next = links.find(|(_, about)| {
-        let about = about.replace('"', "").to_ascii_lowercase();
-        let mut about = about.split([';', ',']);
+        let mut quoted = false;
+        let mut about = about.split(|c| {
+            quoted ^= c == '"';
+            !quoted && matches!(c, ';' | ',')
+        });
         about.any(|part| {
-            let relations = part.trim().strip_prefix("rel=").unwrap_or_default();
-            relations.split(' ').any(|relation| relation == "next")
+            let relations = part.trim().to_ascii_lowercase();
+            let relations = relations.strip_prefix("rel=").unwrap_or_default();
+            let mut relations = relations.trim_matches('"').split(' ');
+            relations.any(|relation| relation == "next")
         })
     });
     next.map(|(target, _)| join(answer.url(), target))
