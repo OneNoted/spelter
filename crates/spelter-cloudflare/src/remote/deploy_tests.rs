@@ -1156,6 +1156,26 @@ mod flags {
     }
 
     #[tokio::test]
+    async fn a_flag_bound_to_another_in_a_scope_is_refused() {
+        let (server, _account) = simulator::account().await;
+        let app = Stack::new("web")
+            .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+            .state(MemoryState::new())
+            .program(|cx| async move {
+                let old = cx.add(Flag::<bool, Flags>::new(&cx, "OldCheckout", false));
+                let front = cx.scope("front").bind::<NewCheckout>(&old);
+                front.add(Worker::new("Api").handler(api));
+                Ok(())
+            });
+        let refused = app.plan(&Options::stage("prod")).await.map(|_| ());
+        let refused = refused.unwrap_err().to_string();
+        assert!(
+            refused.contains("a Worker reads the flag NewCheckout by the key and default of its own type, and this scope binds it to OldCheckout"),
+            "{refused}"
+        );
+    }
+
+    #[tokio::test]
     async fn two_flags_of_an_app_share_its_binding_and_the_worker_lets_go_first() {
         use spelter::Bindings;
         let (server, account) = simulator::account().await;

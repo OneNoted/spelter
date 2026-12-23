@@ -502,6 +502,17 @@ where
         let binding = binding_name_of::<A>();
         let flag = F::default().declare_in(cx);
         let (declared, app) = (cx.resolve::<F>(), cx.resolve::<A>());
+        for (prop, own) in [
+            ("name", flag.key.clone().into()),
+            ("default", flag.default.clone()),
+        ] {
+            let key = flag.key.clone();
+            cx.require(&declared, prop, move |id, bound| {
+                (bound != Some(&own)).then(|| {
+                    format!("a Worker reads the flag {key} by the key and default of its own type, and this scope binds it to {id}, which has others. Read {id} by its type instead")
+                })
+            });
+        }
         let wired = Wired {
             binding: binding.clone(),
             key: flag.key,
