@@ -188,7 +188,8 @@ pub trait Resource: Sized + 'static {
     ///   its parent is destroyed, when others share it.
     /// - Its ID starts with the parent's ID, as `ConsumeSubscription` for
     ///   `Consume`. Each former ID of the parent gives it a matching former ID,
-    ///   so renaming the parent renames it. It may add former IDs of its own.
+    ///   so renaming the parent renames it. It may add former IDs of its own,
+    ///   and those that start with the parent's ID follow the parent too.
     ///
     /// `cx` is otherwise the scope the parent was added to.
     ///

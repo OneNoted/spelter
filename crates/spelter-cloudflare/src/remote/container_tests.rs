@@ -675,6 +675,49 @@ async fn built<F: Future>(dir: &std::path::Path, run: F) -> F::Output {
 }
 
 #[tokio::test]
+async fn a_worker_and_its_class_renamed_at_once_keep_their_objects_and_containers() {
+    let (server, account) = simulator::account().await;
+    let (dir, state) = (tempfile::tempdir().unwrap(), MemoryState::new());
+    let options = Options::stage("prod");
+    let app = |renamed: bool| {
+        let cloud = Cloudflare::mock(server.uri()).account(ACCOUNT);
+        let app = Stack::new("shop").provide(cloud).state(state.clone());
+        app.program(move |cx| async move {
+            if renamed {
+                let site = Worker::new("Site").renamed_from("Web").handler(page);
+                cx.add(site.hosts::<Loud>().class_renamed_from("Echo"));
+            } else {
+                cx.add(Worker::new("Web").handler(page).hosts::<Echo>());
+            }
+            Ok(())
+        })
+    };
+    built(dir.path(), app(false).deploy(&options))
+        .await
+        .unwrap();
+    let kept = || {
+        let account = account.lock().unwrap();
+        let [application] = account.containers.applications.as_slice() else {
+            panic!("{:?}", account.containers.applications);
+        };
+        let namespaces: Vec<String> = account.namespaces.keys().cloned().collect();
+        (application["id"].clone(), namespaces, account.scripts.len())
+    };
+    let before = kept();
+    let plan = built(dir.path(), app(true).plan(&options)).await.unwrap();
+    let application = plan.change("SiteLoudContainer").unwrap();
+    assert_eq!(
+        application.renamed_from.as_deref(),
+        Some("WebEchoContainer"),
+        "{plan}"
+    );
+    built(dir.path(), app(true).deploy(&options)).await.unwrap();
+    assert_eq!(kept(), before);
+    let plan = built(dir.path(), app(true).plan(&options)).await.unwrap();
+    assert!(plan.is_noop(), "{plan}");
+}
+
+#[tokio::test]
 async fn a_hosted_class_brings_the_application_of_its_container() {
     let (server, account) = simulator::account().await;
     let (dir, state) = (tempfile::tempdir().unwrap(), MemoryState::new());

@@ -154,9 +154,13 @@ impl Parent {
             }
             declaration.adopt = self.adopt;
         }
-        declaration
-            .former
-            .extend(self.former.iter().map(|old| format!("/{old}{suffix}")));
+        let own = declaration.former.iter().map(|old| former_id(id, old));
+        let own = own.filter_map(|old| Some(old.strip_prefix(self.id.as_str())?.to_owned()));
+        let suffixes: Vec<String> = std::iter::once(suffix.to_owned()).chain(own).collect();
+        for old in &self.former {
+            let renamed = suffixes.iter().map(|suffix| format!("/{old}{suffix}"));
+            declaration.former.extend(renamed);
+        }
         if chosen.is_empty() {
             return Ok(());
         }
