@@ -742,6 +742,48 @@ mod private {
     }
 }
 
+mod flags {
+    use super::*;
+    use crate::flags::{App, Flag, Read};
+
+    spelter::declare! {
+        pub Flags: App = App::new("Flags");
+        pub Others: App = App::new("Others");
+        pub NewCheckout: Flag<bool, Flags> = |cx: &Scope| Flag::new(cx, "NewCheckout", false);
+    }
+
+    #[allow(dead_code)]
+    #[derive(spelter::Bindings)]
+    pub struct ApiDeps {
+        checkout: Read<NewCheckout>,
+    }
+
+    async fn api(_: &ApiDeps, _: Request) -> spelter::Result<Response> {
+        Ok(Response::ok(""))
+    }
+
+    #[tokio::test]
+    #[ignore = "runs Lean. Use scripts/check proof"]
+    async fn a_worker_reads_the_flags_of_one_app_and_no_other() {
+        let app = Stack::new("edge").program(|cx| async move {
+            cx.add(Others);
+            cx.add(Worker::new("Api").handler(api));
+            Ok(())
+        });
+        let permissions = report(app, "prod").await;
+        proves(
+            &permissions,
+            "the_api_reads_one_app",
+            r#"stack.bindsExactly "Api" [.flags "Flags"] ∧ stack.binders (.flags "Others") = []"#,
+        );
+        refuses(
+            &permissions,
+            "nobody_reads_the_flags",
+            r#"stack.binders (.flags "Flags") = []"#,
+        );
+    }
+}
+
 mod without_a_resource {
     use super::*;
     use crate::{browser, images, loader, media, tail};

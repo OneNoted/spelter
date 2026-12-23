@@ -335,6 +335,9 @@ def edge():
         "dev::tests::a_worker_reads_its_managed_secret_under_local_wrangler",
         "--", "--ignored", "--exact")
     run("cargo", "test", "--locked", "-p", "spelter-cloudflare", "--lib",
+        "dev::tests::a_changed_flag_keeps_the_rules_local_wrangler_has_for_it",
+        "--", "--ignored", "--exact")
+    run("cargo", "test", "--locked", "-p", "spelter-cloudflare", "--lib",
         "remote::tests::a_hyperdrive_binding_matches_wrangler_dry_run", "--", "--ignored", "--exact")
     run("cargo", "clippy", "--locked", "-p", "spelter-cloudflare", "--lib",
         "-p", "edge-notes", "--bin", "edge-notes", "-p", "triage", "--bin", "triage",

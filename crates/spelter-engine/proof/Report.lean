@@ -267,7 +267,7 @@ def named : List (String × String × String) := [
   ("r2_bucket", "bucket_name", "name"), ("queue", "queue_name", "name"),
   ("service", "service", "name"), ("hyperdrive", "id", "id"),
   ("vectorize", "index_name", "name"), ("ai_search", "instance_name", "name"),
-  ("vpc_service", "service_id", "service_id")]
+  ("vpc_service", "service_id", "service_id"), ("flagship", "app_id", "id")]
 
 private def reference (j : Json) : Option (String × String) := do
   let r ← (j.getObjVal? "$ref").toOption
@@ -298,6 +298,7 @@ private def remote (name : String) (j : Json) : Read (List Statement) := do
     | "secrets_store_secret" => some ["store_id", "secret_name"]
     | "mtls_certificate" => some ["certificate_id"]
     | "vpc_service" => some ["service_id"]
+    | "flagship" => some ["app_id"]
     | _ => none
   -- A typed Worker's binding names its resource by `.bound`, and this literal might be any of them.
   let typed := if sourceless.contains kind then [exact kind []]
@@ -467,7 +468,9 @@ def inert : List (String × List String) := [
   ("Cloudflare.Tunnel", ["name"]),
   ("Cloudflare.Private.Service", ["scheme", "host", "tunnel_id", "port", "verify", "authority", "name"]),
   ("Cloudflare.Private.Postgres", ["host", "tunnel_id", "port", "verify", "authority", "name"]),
-  ("Cloudflare.Workflow.Subscription", ["script", "workflow", "events", "destination", "name"])]
+  ("Cloudflare.Workflow.Subscription", ["script", "workflow", "events", "destination", "name"]),
+  ("Cloudflare.Flagship.App", ["name"]),
+  ("Cloudflare.Flagship.Flag", ["app_id", "name", "kind", "default", "variations", "description"])]
 
 /-- Kinds that deliver, route or publish, with every field they may disclose. -/
 def granting : List (String × List String) := [
@@ -568,6 +571,7 @@ def identities : List (String × String × String) := [
   ("Cloudflare.SecretsStore.ManagedSecret", "secrets_store_secret", "name"),
   ("Cloudflare.MtlsCertificate", "mtls_certificate", "name"),
   ("Cloudflare.Private.Service", "vpc_service", "name"),
+  ("Cloudflare.Flagship.App", "flagship", "name"),
   ("Cloudflare.Worker", "service", "name"),
   ("Cloudflare.WorkerScript", "service", "name")]
 

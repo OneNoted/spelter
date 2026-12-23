@@ -232,8 +232,8 @@ impl Cloudflare {
 }
 
 macro_rules! managed_provider {
-    ($resource:ty $(, $generic:ident)?; $holds:expr) => {
-        impl$(<$generic: 'static>)? Provider<$resource> for Cloudflare {
+    ($resource:ty $(, $generic:ident)*; $holds:expr) => {
+        impl<$($generic: 'static),*> Provider<$resource> for Cloudflare {
             fn holds(&self, _: &<$resource as spelter::Resource>::Props) -> Option<String> {
                 $holds.map(str::to_owned)
             }
@@ -358,8 +358,8 @@ macro_rules! lookup_provider {
 lookup_provider!(SearchInstance, crate::remote::find_search_instance);
 
 macro_rules! plain_provider {
-    ($resource:ty, $attrs:ty) => {
-        impl crate::remote::Remote for $resource {
+    ($resource:ty, $attrs:ty $(, $generic:ident)*) => {
+        impl<$($generic: 'static),*> crate::remote::Remote for $resource {
             const KIND: &'static str = <$resource as crate::remote::plain::Plain>::KIND;
             const DRIFTS: bool = true;
 
@@ -472,7 +472,7 @@ macro_rules! plain_provider {
             }
         }
 
-        impl Standing for $resource {
+        impl<$($generic: 'static),*> Standing for $resource {
             const KIND: &'static str = <$resource as crate::remote::plain::Plain>::KIND;
             fn local_attrs(
                 identity: spelter::Identity<'_>,
@@ -490,7 +490,7 @@ macro_rules! plain_provider {
             }
         }
 
-        managed_provider!($resource; <$resource as crate::remote::plain::Plain>::HOLDS);
+        managed_provider!($resource $(, $generic)*; <$resource as crate::remote::plain::Plain>::HOLDS);
     };
 }
 
@@ -511,6 +511,8 @@ plain_provider!(
     crate::workflows::Subscription,
     crate::workflows::SubscriptionAttrs
 );
+plain_provider!(crate::flags::App, crate::flags::AppAttrs);
+plain_provider!(crate::flags::Flag<T, A>, crate::flags::FlagAttrs, T, A);
 plain_provider!(crate::tunnel::Ingress, crate::tunnel::IngressAttrs);
 plain_provider!(
     crate::secrets_store::ManagedSecret,

@@ -22,6 +22,14 @@ pub(crate) struct User {
     pub(crate) at: &'static [&'static str],
 }
 
+/// How a list is given.
+#[derive(Clone, Copy)]
+pub(crate) enum Paging {
+    Numbered,
+    Cursor,
+    Whole,
+}
+
 pub(crate) trait Plain: Resource<Props: Serialize> {
     const KIND: &'static str;
     const PATH: &'static str;
@@ -45,6 +53,15 @@ pub(crate) trait Plain: Resource<Props: Serialize> {
     const LISTED: &'static [(&'static str, &'static str)] = &[];
     const FIXED: &'static [&'static str] = &[];
     const KEPT: &'static [&'static str] = &[];
+    const PAGING: Paging = Paging::Numbered;
+    /// The ID is the name, which no two objects share.
+    const KEYED: bool = false;
+    /// Others own fields of the object, which a write has to give back:
+    /// [`Plain::joined`].
+    const SHARED: bool = false;
+    /// Its deletion takes these: their path below it, their ID, what they are
+    /// called and their kind.
+    const TAKES: Option<(&'static str, &'static str, &'static str, &'static str)> = None;
     /// Cloudflare deletes the object while these use it, and says nothing.
     const USED_BY: &'static [User] = &[];
     /// Users nothing lists, and why.
@@ -52,6 +69,12 @@ pub(crate) trait Plain: Resource<Props: Serialize> {
 
     /// Why Cloudflare would not do what these say, though it takes them.
     fn check(_: &Self::Props) -> Option<String> {
+        None
+    }
+
+    /// Puts what others own of the `held` object into what is `wanted`, or
+    /// says why the two do not go together.
+    fn joined(_: &mut Map<String, Value>, _: &Value, _: Option<&Self::Props>) -> Option<String> {
         None
     }
 
@@ -121,9 +144,19 @@ pub(super) fn fill(path: &str, fields: &Value) -> std::result::Result<String, St
 pub(crate) struct Place {
     account: String,
     path: String,
+    parents: Map<String, Value>,
 }
 
 impl Place {
+    fn placed(&self, mut record: Value) -> Value {
+        if let Some(fields) = record.as_object_mut() {
+            for (parent, id) in &self.parents {
+                fields.entry(parent).or_insert_with(|| id.clone());
+            }
+        }
+        record
+    }
+
     fn one(&self, id: &str) -> String {
         format!("{}/{id}", self.path)
     }
@@ -184,6 +217,9 @@ fn place<R: Plain>(account: &str, fields: &Value) -> Result<Place> {
     Ok(Place {
         account: account.to_owned(),
         path: format!("/accounts/{account}/{path}"),
+        parents: (holes::<R>())
+            .map(|hole| (hole.to_owned(), fields[hole].clone()))
+            .collect(),
     })
 }
 
@@ -346,7 +382,8 @@ async fn read_one<R: Plain>(api: &Api, at: &Place, id: &str) -> Result<Option<Va
     let missing: Vec<(u16, u64)> = R::MISSING.into_iter().chain(R::PARENT_GONE).collect();
     let read = api.found(&spot::<R>(at, id), &missing).await;
     let gone = |record: &Value| R::GONE_WHEN.is_some_and(|field| !record[field].is_null());
-    read.map(|found| found.filter(|record| !gone(record)).and_then(flattened::<R>))
+    let placed = |record| at.placed(record);
+    read.map(|found| (found.filter(|record| !gone(record)).and_then(flattened::<R>)).map(placed))
         .map_err(|error| match error.kind() {
         spelter::ErrorKind::NotReady => error,
         _ => Error::conflict(format!(
@@ -357,9 +394,35 @@ async fn read_one<R: Plain>(api: &Api, at: &Place, id: &str) -> Result<Option<Va
 }
 
 async fn records<R: Plain>(api: &Api, at: &Place) -> Result<Vec<Value>> {
-    let all = listed(api, &at.path, R::ID, R::PARENT_GONE.as_slice(), R::LISTED).await?;
+    let all = match R::PAGING {
+        Paging::Numbered => {
+            listed(api, &at.path, R::ID, R::PARENT_GONE.as_slice(), R::LISTED).await?
+        }
+        Paging::Cursor => by_cursor(api, &at.path).await?,
+        Paging::Whole => serde_json::from_value(api.get(&at.path).await?)?,
+    };
     let gone = |record: &Value| R::GONE_WHEN.is_some_and(|field| !record[field].is_null());
     Ok(all.into_iter().filter(|record| !gone(record)).collect())
+}
+
+async fn by_cursor(api: &Api, path: &str) -> Result<Vec<Value>> {
+    let mut all: Vec<Value> = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let mut request = api.request(Method::GET, path).query(&[("limit", "200")]);
+        if let Some(cursor) = &cursor {
+            request = request.query(&[("cursor", cursor)]);
+        }
+        let (items, info): (Vec<Value>, Value) = api.send_listing(request).await?;
+        let none = items.is_empty();
+        all.extend(items);
+        match info["cursor"].as_str().filter(|next| !next.is_empty()) {
+            Some(next) if !none && cursor.as_deref() != Some(next) => {
+                cursor = Some(next.to_owned())
+            }
+            _ => return Ok(all),
+        }
+    }
 }
 
 async fn listed(
@@ -435,6 +498,10 @@ pub(crate) async fn find<R: Plain>(
         && let Some(found) = read_one::<R>(api, &at, id).await?
     {
         return Ok(Some(read(found, account)?));
+    }
+    if R::KEYED {
+        let found = read_one::<R>(api, &at, name).await?;
+        return found.map(|found| read(found, account)).transpose();
     }
     let all = records::<R>(api, &at).await?;
     let named: Vec<&Value> = all.iter().filter(|r| r["name"] == name).collect();
@@ -600,7 +667,7 @@ async fn complete<R: Plain>(api: &Api, at: &Place, record: Value) -> Result<Valu
     {
         record[field] = api.get(&format!("{}/{below}", at.one(&id))).await?;
     }
-    Ok(record)
+    Ok(at.placed(record))
 }
 
 pub(crate) async fn create<R: Plain>(
@@ -661,6 +728,9 @@ pub(crate) async fn update<R: Plain>(
     }
     let current = match R::READY {
         Some(_) => settled::<R>(api, &at, current).await?,
+        None if R::SHARED => read_one::<R>(api, &at, &id).await?.ok_or_else(|| {
+            Error::not_found(format!("{name} no longer exists. Plan again to create it"))
+        })?,
         None => current,
     };
     let mut wanted = desired::<R>(name, request.props);
@@ -669,6 +739,13 @@ pub(crate) async fn update<R: Plain>(
         for field in cleared_props::<R>(prior.props, request.props) {
             wanted.entry(field).or_insert(Value::Null);
         }
+    }
+    if let Some(why) = R::joined(
+        &mut wanted,
+        &current,
+        request.prior.map(|prior| prior.props),
+    ) {
+        return Err(Error::conflict(format!("{} {name}: {why}", R::TYPE)));
     }
     let held = compared::<R>(current.as_object().cloned().unwrap_or_default());
     let differs: Vec<String> = (compared::<R>(wanted.clone()).iter())
@@ -812,6 +889,15 @@ pub(crate) async fn contents<R: Plain>(
     if let Some((what, why)) = R::UNSEEN_USERS {
         contents.spared.push(unseen(what, why));
     }
+    if let Some((below, key, noun, kind)) = R::TAKES {
+        for item in by_cursor(api, &format!("{}/{below}", at.one(&id))).await? {
+            let name = item[key].as_str().unwrap_or_default();
+            contents.objects.push(spelter::Inside {
+                kind: Some(noun.to_owned()),
+                ..spelter::Inside::at(format!("{account}/{kind}/{id}/{name}"))
+            });
+        }
+    }
     let Some((below, noun, kind)) = R::INSIDE else {
         return Ok(contents);
     };
@@ -894,8 +980,12 @@ pub(crate) async fn drifted<R: Plain>(
     let Some(found) = read_one::<R>(api, &at, &id::<R>(prior.attrs)).await? else {
         return Ok(Vec::new());
     };
+    let mut wanted = desired::<R>(name, props);
+    if let Some(why) = R::joined(&mut wanted, &found, Some(prior.props)) {
+        return Err(Error::conflict(format!("{} {name}: {why}", R::TYPE)));
+    }
     let held = compared::<R>(found.as_object().cloned().unwrap_or_default());
-    let notes = compared::<R>(desired::<R>(name, props))
+    let notes = compared::<R>(wanted)
         .into_iter()
         .filter_map(|(field, value)| {
             let held = held
@@ -919,7 +1009,10 @@ pub(crate) fn local<R: Plain>(identity: Identity<'_>, props: &R::Props) -> Resul
         record[hole] = fields[hole].clone();
     }
     if !holes::<R>().any(|hole| hole == R::ID) {
-        record[R::ID] = json!(crate::local::id(&name));
+        record[R::ID] = match R::KEYED {
+            true => json!(name),
+            false => json!(crate::local::id(&name)),
+        };
     }
     if let Some((field, _)) = R::DOCUMENT {
         record["name"] = json!(field);

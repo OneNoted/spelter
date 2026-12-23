@@ -280,6 +280,39 @@ pub(crate) fn kept_secret(root: &Path, store: &str, name: &str) -> Result<Option
     read_if_present(&kept_secret_in(root, store, name)?)
 }
 
+fn flags_in(root: &Path, app: &str) -> Result<PathBuf> {
+    if app.is_empty() || !app.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return Err(Error::invalid(format!(
+            "{app:?} cannot name an app of flags in local development"
+        )));
+    }
+    let kept = std::path::absolute(root)?.join("local").join("flag-values");
+    Ok(kept.join(app))
+}
+
+pub(crate) fn keep_flag(app: &str, key: &str, flag: &Value) -> Result<()> {
+    let flag = serde_json::to_vec(flag)?;
+    write_private(&flags_in(&root(), app)?.join(key), &flag)
+}
+
+pub(crate) fn forget_flag(app: &str, key: &str) -> Result<()> {
+    remove(&flags_in(&root(), app)?.join(key))
+}
+
+/// The flags declared in the app, each as [`keep_flag`] was given it.
+pub(crate) fn kept_flags(root: &Path, app: &str) -> Result<Vec<Value>> {
+    let mut flags = Vec::new();
+    let kept = match fs::read_dir(flags_in(root, app)?) {
+        Ok(kept) => kept,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(flags),
+        Err(e) => return Err(e.into()),
+    };
+    for flag in kept {
+        flags.push(serde_json::from_slice(&fs::read(flag?.path())?)?);
+    }
+    Ok(flags)
+}
+
 pub(crate) fn name(identity: Identity<'_>) -> String {
     identity.physical_name_with(&NameOptions::default().lowercase().max_length(60))
 }
@@ -630,6 +663,11 @@ impl LocalWorker {
                         json!({"binding": name, "store_id": store_id, "secret_name": secret_name}),
                     );
                 }
+                Binding::Flagship { app_id } => listed(
+                    &mut optional,
+                    "flagship",
+                    json!({"binding": name, "app_id": app_id}),
+                ),
                 Binding::Hyperdrive { id } => {
                     if read_if_present(&connection_in(&root(), id)?)?.is_none() {
                         return Err(Error::invalid(format!(

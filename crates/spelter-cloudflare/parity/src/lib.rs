@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use spelter::prelude::*;
 use spelter_cloudflare::browser::{self, Page, Screenshot};
 use spelter_cloudflare::durable::{self, Close, Message, Objects, On, Socket, State};
+use spelter_cloudflare::flags;
 use spelter_cloudflare::images::{self, Draw, Format, Image, Output, Resize, Turn};
 use spelter_cloudflare::loader::{self, Code};
 use spelter_cloudflare::media;
@@ -31,6 +32,10 @@ spelter::declare! {
         .hosts::<Bare>()
         .tailed_by::<Watch>();
     pub Heard: kv::Namespace = kv::Namespace::new("Heard");
+    pub Flags: flags::App = flags::App::new("Flags");
+    pub NewCheckout: flags::Flag<bool, Flags> = |cx: &Scope| flags::Flag::new(cx, "NewCheckout", true);
+    pub Limit: flags::Flag<f64, Flags> = |cx: &Scope| flags::Flag::new(cx, "Limit", 2.5).variant("high", 100.0);
+    pub Colours: flags::Flag<Vec<String>, Flags> = |cx: &Scope| flags::Flag::new(cx, "Colours", vec!["blue=1".to_owned()]);
     pub Wiki: private::Service = private::Service::http("Wiki", "127.0.0.1", "none").port(47391);
     pub Watch: Worker<WatchDeps> = Worker::new("Watch").handler(watch);
     pub Calls: Worker<CallsDeps> = Worker::new("Calls")
@@ -241,6 +246,9 @@ pub struct CallsDeps {
     pub loader: loader::Load,
     pub media: media::Convert,
     pub wiki: private::Client<Wiki>,
+    pub checkout: flags::Read<NewCheckout>,
+    pub limit: flags::Read<Limit>,
+    pub colours: flags::Read<Colours>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -991,6 +999,12 @@ async fn calls(deps: &CallsDeps, request: Request) -> Result<Response> {
             return Ok(Response::ok(heard.unwrap_or_default()));
         }
         "/loader" => return Ok(Response::ok(load(deps).await?)),
+        "/flags" => {
+            let who = flags::Who::new("user-42").with("country", "SE");
+            let (checkout, limit) = (deps.checkout.get(&who).await?, deps.limit.get(&who).await?);
+            let colours = deps.colours.get(&who).await?;
+            return Ok(Response::ok(format!("{checkout} {limit} {colours:?}")));
+        }
         "/wiki" => {
             let answered = match deps.wiki.fetch(Request::get("/page?of=notes")).await {
                 Ok(response) => response.text_body().await?,

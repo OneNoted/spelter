@@ -117,6 +117,7 @@ fn kind(binding: &Binding, label: &str) -> String {
         Binding::Service { .. } => "Service",
         Binding::MtlsCertificate { .. } | Binding::VpcService { .. } => "Client",
         Binding::SecretsStoreSecret { .. } => "Secret",
+        Binding::Flagship { .. } => "Read",
         Binding::Hyperdrive { .. } => "Hyperdrive",
         Binding::DurableObjectNamespace { .. } => "Objects",
         Binding::Workflow { .. } => "Workflows",

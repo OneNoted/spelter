@@ -3,7 +3,9 @@ use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
 use spelter_cloudflare::worker::{Response, Service};
-use spelter_cloudflare::{browser, d1, durable, images, kv, loader, media, private, queues, r2};
+use spelter_cloudflare::{
+    browser, d1, durable, flags, images, kv, loader, media, private, queues, r2,
+};
 use worker_parity::{Answer, Call, CallsDeps, Delivery, Letters, echo};
 
 fn memory() -> CallsDeps {
@@ -23,6 +25,9 @@ fn memory() -> CallsDeps {
         loader: loader::Load::answering(|_, _| async { Ok(Response::ok("")) }),
         media: media::Convert::answering(|_, _| unreachable!()),
         wiki: private::Client::answering("http://127.0.0.1", |_| async { unreachable!() }),
+        checkout: flags::Read::answering(|_| unreachable!()),
+        limit: flags::Read::answering(|_| unreachable!()),
+        colours: flags::Read::answering(|_| unreachable!()),
         images: images::Edit::answering(|_| unreachable!(), |_, _| unreachable!()),
     }
 }
@@ -432,6 +437,50 @@ fn loaded_code_is_kept_by_its_id_and_reaches_no_network() {
         "{said}"
     );
     assert!(said.contains("SyntaxError"), "{said}");
+}
+
+#[test]
+#[ignore = "scripts/check edge runs it inside local Wrangler"]
+fn a_flag_is_the_programs_default_until_someone_adds_a_rule_in_local_wrangler() {
+    const API: &str = "/cdn-cgi/local/explorer/api/flagship/apps";
+    let read = || String::from_utf8(answer("/flags", Duration::from_secs(30)).1).unwrap();
+    let told = |path: &str| {
+        let answered = answer(path, Duration::from_secs(30)).1;
+        let answered: serde_json::Value = serde_json::from_slice(&answered).unwrap();
+        answered["result"].clone()
+    };
+    assert_eq!(read(), "true 2.5 [\"blue=1\"]");
+    let app = told(API)[0]["id"].as_str().unwrap().to_owned();
+    let flags = told(&format!("{API}/{app}/flags"));
+    let mut keys: Vec<_> = (flags.as_array().unwrap().iter())
+        .map(|flag| flag["key"].as_str().unwrap())
+        .collect();
+    keys.sort();
+    assert_eq!(keys, ["Colours", "Limit", "NewCheckout"]);
+
+    let path = format!("{API}/{app}/flags/Limit");
+    let mut limit = told(&path);
+    let limit = limit.as_object_mut().unwrap();
+    limit.retain(|field, _| !["type", "updated_at"].contains(&field.as_str()));
+    let asks = |name: &str, value: &str| serde_json::json!({"attribute": name, "operator": "equals", "value": value});
+    limit["rules"] = serde_json::json!([{
+        "priority": 1, "serve_variation": "high",
+        "conditions": [asks("targetingKey", "user-42"), asks("country", "SE")],
+    }]);
+    let body = serde_json::to_string(limit).unwrap();
+    let url = std::env::var("SPELTER_URL").unwrap();
+    let address = url.strip_prefix("http://").unwrap().trim_end_matches('/');
+    let mut stream = TcpStream::connect(address).unwrap();
+    write!(
+        stream,
+        "PUT {path} HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut answered = String::new();
+    stream.read_to_string(&mut answered).unwrap();
+    assert!(answered.starts_with("HTTP/1.1 200"), "{answered}");
+    assert_eq!(read(), "true 100 [\"blue=1\"]");
 }
 
 #[test]

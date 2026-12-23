@@ -114,7 +114,67 @@ async fn prepare(app: &App, stage: &str, first: Option<&str>) -> Result<Vec<Stri
         })
         .collect::<Result<Vec<_>>>()?;
     seed(&root, &configs).await?;
+    seed_flags(&root, &configs).await?;
     Ok(configs)
+}
+
+/// Gives local Wrangler the declared flags. Rules someone gave them there
+/// stay, and a flag that did not change is left alone.
+// https://developers.cloudflare.com/flagship/configuration/#local-development
+async fn seed_flags(root: &Path, configs: &[String]) -> Result<()> {
+    let Some(dir) = configs.first().and_then(|first| Path::new(first).parent()) else {
+        return Ok(());
+    };
+    let mut apps = std::collections::BTreeSet::new();
+    for config in configs {
+        let config: serde_json::Value = serde_json::from_slice(&std::fs::read(config)?)?;
+        let bound = config["flagship"].as_array().into_iter().flatten();
+        apps.extend(bound.filter_map(|app| Some(app["app_id"].as_str()?.to_owned())));
+    }
+    if apps.is_empty() {
+        return Ok(());
+    }
+    let record = dir.join(".wrangler").join("spelter-flags.json");
+    let mut given: std::collections::BTreeMap<String, serde_json::Value> = (std::fs::read(&record)
+        .ok())
+    .and_then(|kept| serde_json::from_slice(&kept).ok())
+    .unwrap_or_default();
+    let home = tempfile::tempdir()?;
+    for app in apps {
+        for flag in crate::local::kept_flags(root, &app)? {
+            let key = flag["key"].as_str().unwrap_or_default();
+            let place = format!("{app}/{key}");
+            if given.get(&place) == Some(&flag) {
+                continue;
+            }
+            let run = async |verb: &str, value: &str| {
+                let mut wrangler = wrangler_in(dir, home.path());
+                wrangler
+                    .args(["flagship", "flags", verb, &app, key, "--local"])
+                    .args(["--type", flag["type"].as_str().unwrap_or_default()])
+                    .args(["--default", flag["default"].as_str().unwrap_or_default()])
+                    .stdin(Stdio::null());
+                for named in flag["values"].as_array().into_iter().flatten() {
+                    wrangler.arg(format!("{value}={}", named.as_str().unwrap_or_default()));
+                }
+                wrangler.output().await.map_err(wrangler_error)
+            };
+            let made = run("create", "--variation").await?;
+            if !made.status.success() {
+                let updated = run("update", "--set-variation").await?;
+                if !updated.status.success() {
+                    return Err(Error::msg(format!(
+                        "local Wrangler did not take the flag {key}: {}",
+                        String::from_utf8_lossy(&updated.stderr).trim()
+                    )));
+                }
+            }
+            given.insert(place, flag);
+        }
+    }
+    std::fs::create_dir_all(dir.join(".wrangler"))?;
+    std::fs::write(record, serde_json::to_vec(&given)?)?;
+    Ok(())
 }
 
 // Without --remote, Wrangler keeps the secret unencrypted in the project's local data directory.
@@ -609,6 +669,53 @@ mod tests {
         let own = "unix:///run/podman.sock";
         assert_eq!(socket(Some(own)), Some(std::ffi::OsString::from(own)));
         assert_eq!(socket(None), None);
+    }
+
+    #[tokio::test]
+    #[ignore = "runs local Wrangler. Use scripts/check edge"]
+    async fn a_changed_flag_keeps_the_rules_local_wrangler_has_for_it() {
+        const APP: &str = "bb11cffc74f555f9e36b226c723c41af";
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("worker");
+        std::fs::create_dir(&dir).unwrap();
+        let config = dir.join("wrangler.json");
+        let bound =
+            serde_json::json!({"name": "api", "flagship": [{"binding": "FLAGS", "app_id": APP}]});
+        std::fs::write(&config, bound.to_string()).unwrap();
+        let configs = vec![config.to_str().unwrap().to_owned()];
+        let seed = async |colour: &str| {
+            let flag = serde_json::json!({
+                "key": "colour", "type": "string", "default": "default",
+                "values": [format!("default={colour}"), "warm=red".to_owned()],
+            });
+            let kept = async { crate::local::keep_flag(APP, "colour", &flag) };
+            let kept = crate::local::ROOT.scope(root.path().to_path_buf(), kept);
+            kept.await.unwrap();
+            super::seed_flags(root.path(), &configs).await.unwrap();
+        };
+        let home = tempfile::tempdir().unwrap();
+        let wrangler = async |args: &[&str]| {
+            let mut wrangler = super::wrangler_in(&dir, home.path());
+            wrangler.args(["flagship", "flags"]).args(args);
+            let ran = wrangler.args(["--local", "--json"]).output().await.unwrap();
+            assert!(
+                ran.status.success(),
+                "{}",
+                String::from_utf8_lossy(&ran.stderr)
+            );
+            serde_json::from_slice::<serde_json::Value>(&ran.stdout).unwrap()
+        };
+        seed("blue").await;
+        let rule = "serve=warm; when=country equals SE";
+        let ruled = wrangler(&["update", APP, "colour", "--add-rule", rule]).await;
+        seed("green").await;
+        let now = wrangler(&["get", APP, "colour"]).await;
+        assert_eq!(
+            now["variations"],
+            serde_json::json!({"default": "green", "warm": "red"})
+        );
+        assert_eq!(now["rules"], ruled["rules"]);
+        assert_eq!(now["rules"][0]["serve_variation"], "warm");
     }
 
     #[tokio::test]

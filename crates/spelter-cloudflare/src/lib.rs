@@ -66,6 +66,7 @@ pub mod container;
 pub mod cron;
 pub mod d1;
 pub mod durable;
+pub mod flags;
 pub mod hyperdrive;
 pub mod images;
 pub mod kv;
@@ -176,6 +177,8 @@ spelter::manages!(
     private::Service,
     private::Postgres,
     workflows::Subscription,
+    flags::App,
+    flags::Flag<(), ()>,
     worker::Domain,
     container::Application,
     remote::WorkerScript,

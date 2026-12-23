@@ -220,6 +220,31 @@ struct Service {
 
 const SERVICES: &[Service] = &[
     Service {
+        path: "flagship/apps",
+        id: "id",
+        created: 201,
+        gone: (404, 0),
+        missing: (404, 0),
+        unique: None,
+        uuid: true,
+        soft: None,
+        document: None,
+        public_origin: false,
+        put: true,
+        patch: false,
+        many: false,
+        ready: None,
+        deleted: 200,
+        made: &[],
+        write_only: &[],
+        defaults: &[],
+        holds_secrets: false,
+        one_per_account: false,
+        emptied: &[],
+        sorted: &[],
+        orphaned: (404, 0),
+    },
+    Service {
         path: "event_subscriptions/subscriptions",
         id: "id",
         created: 200,
@@ -669,6 +694,12 @@ impl Account {
         req: &Request,
         body: &Value,
     ) -> Option<ResponseTemplate> {
+        if let Some(rest) = path.strip_prefix("flagship/apps") {
+            let parts: Vec<&str> = rest.split('/').skip(1).collect();
+            if let Some(answer) = self.flags(method, &parts, req, body) {
+                return Some(answer);
+            }
+        }
         let (service, collection, one) = SERVICES.iter().find_map(|service| {
             let (collection, one) = collection(service.path, path)?;
             Some((service, collection, one))
@@ -1033,6 +1064,112 @@ impl Account {
             ("DELETE", _, None) => fail(gone, code),
             _ => panic!("the simulator has no {method} for {path}"),
         })
+    }
+
+    /// What the flags of an app answer, and where an app differs from other
+    /// kinds.
+    fn flags(
+        &mut self,
+        method: &str,
+        parts: &[&str],
+        req: &Request,
+        body: &Value,
+    ) -> Option<ResponseTemplate> {
+        let said = |status: u16, said: &str| {
+            Some(ResponseTemplate::new(status).set_body_json(json!({
+                "success": false, "messages": [], "result": null, "errors": [{"message": said}],
+            })))
+        };
+        let apps = self.plain.entry("flagship/apps".to_owned()).or_default();
+        let known = parts
+            .first()
+            .is_none_or(|app| apps.iter().any(|a| a["id"] == *app));
+        if !known {
+            return said(404, "App not found");
+        }
+        let (app, key) = match (method, parts) {
+            ("GET", []) => return Some(ok(json!(apps))),
+            ("DELETE", [app]) => {
+                let bound = |script: &Script| {
+                    let bindings = script.metadata["bindings"].as_array().into_iter().flatten();
+                    bindings
+                        .into_iter()
+                        .any(|b| b["type"] == "flagship" && b["app_id"] == *app)
+                };
+                let scripts: Vec<&str> = (self.scripts.iter())
+                    .filter(|(_, script)| bound(script))
+                    .map(|(name, _)| name.as_str())
+                    .collect();
+                if !scripts.is_empty() {
+                    let scripts = scripts.join(", ");
+                    return said(
+                        409,
+                        &format!(
+                            "Cannot delete app '{app}': it is referenced by Worker script(s): {scripts}"
+                        ),
+                    );
+                }
+                self.plain.remove(&format!("flagship/apps/{app}/flags"));
+                return None;
+            }
+            (_, [app, "flags"]) => (app, ""),
+            (_, [app, "flags", key]) => (app, *key),
+            _ => return None,
+        };
+        let page = self.per_page_cap.unwrap_or(200);
+        let lose = method == "POST" && std::mem::take(&mut self.lose_next_create);
+        let flags = self
+            .plain
+            .entry(format!("flagship/apps/{app}/flags"))
+            .or_default();
+        let at = flags.iter().position(|flag| flag["key"] == key);
+        if ["POST", "PUT"].contains(&method) {
+            if !body["rules"].is_array() {
+                return said(
+                    400,
+                    "Validation error: Invalid input: expected array, received undefined",
+                );
+            }
+            let served = body["rules"].as_array().into_iter().flatten();
+            let served = served.map(|rule| &rule["serve_variation"]);
+            for name in served.chain([&body["default_variation"]]) {
+                assert!(
+                    body["variations"].get(name.as_str().unwrap()).is_some(),
+                    "{body}"
+                );
+            }
+        }
+        match (method, at) {
+            ("GET", None) if key.is_empty() => {
+                let from: usize = query(req, "cursor").map_or(0, |at| at.parse().unwrap());
+                let listed: Vec<Value> = flags.iter().skip(from).take(page).cloned().collect();
+                let next = from + listed.len();
+                let cursor = (next < flags.len()).then(|| next.to_string());
+                Some(ResponseTemplate::new(200).set_body_json(json!({
+                    "success": true, "errors": [], "messages": [], "result": listed,
+                    "result_info": {"count": listed.len(), "cursor": cursor},
+                })))
+            }
+            ("POST", _) if flags.iter().any(|flag| flag["key"] == body["key"]) => {
+                said(409, "Flag already exists")
+            }
+            ("POST", _) => {
+                flags.push(body.clone());
+                match lose {
+                    true => Some(fail(500, 10000)),
+                    false => Some(ResponseTemplate::new(201).set_body_json(
+                        json!({"success": true, "errors": [], "messages": [], "result": body}),
+                    )),
+                }
+            }
+            (_, None) => said(404, "Flag not found"),
+            ("PUT", Some(at)) => {
+                flags[at] = body.clone();
+                Some(ok(body.clone()))
+            }
+            ("DELETE", Some(at)) => Some(ok(flags.remove(at))),
+            (_, Some(at)) => Some(ok(flags[at].clone())),
+        }
     }
 
     /// One made by hand in a Secrets Store, which is made if missing.

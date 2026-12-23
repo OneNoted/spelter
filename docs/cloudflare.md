@@ -587,9 +587,10 @@ pub struct WatchDeps {
 
 async fn watch(deps: &WatchDeps, runs: Batch<Runs>) -> Result<()> {
     runs.process(|run| async move {
-        let refund = deps.refunds.get(&run.body.instance).await?;
-        if let Status::Errored(why) = refund.status().await? {
-            log!("the refund {} failed: {why}", run.body.instance);
+        let id = &run.body.instance;
+        match deps.refunds.get(id).await?.status().await? {
+            Status::Errored(why) => log!("the refund {id} failed: {why}"),
+            _ => log!("the refund {id} is {:?}", run.body.change),
         }
         Ok(())
     })
@@ -664,6 +665,67 @@ call per ten seconds or per minute. A `Limiter<Logins>` field binds it as
   program are refused.
 - `Limiter::memory()` counts in memory for a native test, in windows of the
   period aligned to the clock.
+
+## Feature flags
+
+A flag is a value that someone changes [within seconds](https://developers.cloudflare.com/flagship/concepts/#flag-propagation)
+and without a deploy, for everyone, for some countries or for 5% of users:
+
+```rust
+use spelter::prelude::*;
+use spelter_cloudflare::flags::{App, Flag, Read, Who};
+use spelter_cloudflare::worker::{Request, Response, Worker};
+
+declare! {
+    pub Flags: App = App::new("Flags");
+    pub NewCheckout: Flag<bool, Flags> = |cx: &Scope| Flag::new(cx, "NewCheckout", false);
+    pub Api: Worker<ApiDeps> = Worker::new("Api").handler(checkout);
+}
+
+#[derive(Bindings)]
+pub struct ApiDeps {
+    new_checkout: Read<NewCheckout>,
+}
+
+async fn checkout(deps: &ApiDeps, request: Request) -> Result<Response> {
+    let user = request.path().trim_start_matches('/');
+    let who = Who::new(user).with("country", "SE");
+    Ok(Response::ok(match deps.new_checkout.get(&who).await? {
+        true => "the new checkout",
+        false => "the old checkout",
+    }))
+}
+```
+
+**The program owns the key, the type and the default.** The switch and the
+rules belong to whoever operates the flag, in Cloudflare's dashboard or with
+`wrangler flagship`. A deploy leaves them as they are, and drift does not
+report them. The two meet when a deploy writes a changed flag: it reads the
+rules right before and gives them back, so a rule saved in that same moment
+can be lost.
+
+- A flag holds a `bool`, text, a number, or anything JSON writes as an object
+  or an array. `.variant("warm", Shade::Red)` names another value for rules to
+  serve, and an operator can add more. A value that a rule still serves cannot
+  be taken out of the program.
+- `Who::new` takes the ID that a share of users is counted by. The same ID
+  always gets the same answer. `.with("country", "SE")` says what else rules
+  can ask about. A rule about a name that the program never gives matches
+  nobody, and nothing says so.
+- When Cloudflare does not know a flag yet, for up to 30 seconds after the
+  first deploy, or cannot answer, `get` gives the program's default and the
+  Worker's log says why. A value that is not the flag's type is an error.
+- A Worker that reads one flag can read every flag of that app, and the plan
+  says so. Put flags it must not see in another app. In a policy this is
+  `.flags "Flags"`.
+- A changed key, type or app makes a new flag, and removing a flag or its app
+  takes the rules along. The plan says so, and names the flags of the app
+  that the program does not declare.
+- `cargo spelter dev` gives local Wrangler each flag with its default. Change
+  them there in its [local explorer](https://developers.cloudflare.com/workers/local-development/local-explorer/)
+  or with `wrangler flagship flags update --local`. In a native test,
+  `Read::answering(|who| who.id() == "user-42")` answers.
+- An API token needs the permission Flagship Write.
 
 ## Analytics
 
@@ -930,8 +992,8 @@ any other database.
 Some of what an account keeps is configuration:
 `secrets_store::Store`, `secrets_store::ManagedSecret`, `turnstile::Widget`,
 `mtls::Certificate`, `hyperdrive::Config`, `tunnel::Tunnel`,
-`tunnel::Ingress`, `private::Service` and `private::Postgres`. Each is a
-typed resource like the others.
+`tunnel::Ingress`, `private::Service`, `private::Postgres` and
+`flags::App`. Each is a typed resource like the others.
 
 - Spelter knows an object by the ID Cloudflare gave it, read directly.
   After a deploy that lost Cloudflare's reply it knows one by the name it

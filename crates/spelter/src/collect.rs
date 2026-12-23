@@ -356,6 +356,18 @@ impl Declared {
         }
     }
 
+    /// The resource whose output the prop is.
+    pub(crate) fn source(&self, id: &str, name: &str) -> Option<String> {
+        let resource = &self.resources[*self.index.get(id)?];
+        match &resource.inputs.props {
+            Tree::Map(props) => match props.get(name)? {
+                Tree::Leaf(Hole::Ref(reference)) => Some(reference.resource.clone()),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     pub(crate) fn provide_secret<S: crate::SecretSource>(&mut self) {
         self.kept
             .register(SecretReader::of::<S>(), &mut self.errors);
