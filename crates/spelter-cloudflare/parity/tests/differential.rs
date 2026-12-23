@@ -564,7 +564,7 @@ fn an_objects_storage_does_what_it_says() {
         r#"Err("the call panic of the Durable Object class Shelf stopped because the Worker's code panicked; it starts again with its next event")"#,
         r#"["Emma"]"#,
         "0",
-        r#"step 1 of the schema, "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT UNIQUE, cover, price);", was changed after this object ran it. Put it back as it was, and add another step for the change"#,
+        r#"step 1 of the schema, "CREATE TABLE books (id TEXT)", was changed after this object ran it. Put it back as it was, and add another step for the change"#,
         "[]",
         r#"Err("step 3 of the schema, \"CREATE TABLE half (a);\" failed: near \"SELEC\": syntax error at offset 0: SQLITE_ERROR") true Some(true)"#,
     ];

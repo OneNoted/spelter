@@ -266,11 +266,11 @@ impl Sql {
         let ran: Vec<Ran> = self.query("SELECT text FROM spelter_steps ORDER BY step", &[])?;
         for (index, step) in steps.iter().enumerate() {
             let text = step.replace("\r\n", "\n");
-            let named = || super::step(index, super::begins(&text));
+            let named = |step| super::step(index, super::begins(step));
             match ran.get(index) {
                 Some(ran) if ran.text == text => continue,
-                Some(_) => {
-                    let step = format!("{},", named());
+                Some(ran) => {
+                    let step = format!("{},", named(&ran.text));
                     return Err(crate::refusal::changed(&step, "this object", "step"));
                 }
                 None => {}
@@ -281,7 +281,7 @@ impl Sql {
                 self.execute(record, &[Value::from(&text)])
             };
             (self.state.transaction(step_and_record))
-                .map_err(|error| error.context(format!("{} failed", named())))?;
+                .map_err(|error| error.context(format!("{} failed", named(&text))))?;
         }
         Ok(())
     }
