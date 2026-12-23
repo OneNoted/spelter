@@ -1001,6 +1001,9 @@ impl Account {
             if req.method.as_str() == "DELETE" {
                 self.writes.push(format!("DELETE {}", req.url.path()));
             }
+            if self.containers.hides_images && req.url.path().ends_with("/tags/list") {
+                return fail(500, 1000);
+            }
             return self.containers.registry.answer(req);
         }
         if req.url.path() == "/zones" {

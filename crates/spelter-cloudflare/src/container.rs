@@ -91,6 +91,9 @@ pub struct ApplicationAttrs {
     /// `None` for a size that is none of Cloudflare's names.
     pub instance: Option<InstanceType>,
     pub max_instances: Option<u32>,
+    /// Whether its last rollout opened the internet to its containers. `None`
+    /// before the first, after one that was given up, or in local development.
+    pub internet: Option<bool>,
     /// The namespace of its class, `None` once that is gone, as when its
     /// Worker was deleted, or in local development.
     pub namespace_id: Option<String>,
@@ -696,9 +699,23 @@ impl Port<'_> {
     /// Waits up to a minute until something answers HTTP here. A container
     /// that cannot start, or stops before that, is an error that says why.
     pub async fn ready(&self) -> spelter::Result<()> {
+        use spelter::futures::future::{Either, select};
+        const PATIENCE: Duration = Duration::from_secs(60);
+        let answered = std::pin::pin!(self.answered());
+        let late = std::pin::pin!(::worker::Delay::from(PATIENCE));
+        match select(answered, late).await {
+            Either::Left((answered, _)) => answered,
+            Either::Right(_) => Err(Error::not_ready(format!(
+                "nothing answered on port {} of the container of the class {} for a minute",
+                self.number, self.container.declared.class
+            ))),
+        }
+    }
+
+    async fn answered(&self) -> spelter::Result<()> {
         const PAUSE: Duration = Duration::from_millis(300);
         let (class, number) = (self.container.declared.class, self.number);
-        for _ in 0..200 {
+        loop {
             let mut request = Request::get("/");
             *request.method_mut() = http::Method::HEAD;
             let Err(error) = self.fetch(request).await else {
@@ -720,9 +737,6 @@ impl Port<'_> {
             }
             ::worker::Delay::from(PAUSE).await;
         }
-        Err(Error::not_ready(format!(
-            "nothing answers on port {number} of the container of the class {class}"
-        )))
     }
 }
 

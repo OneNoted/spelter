@@ -300,11 +300,11 @@ async fn an_unfinished_rollout_deletes_no_image_and_a_later_deploy_does() {
     assert_eq!(live.kept(), sorted(&["one", "two", "three"]));
 
     live.lock().containers.reads = Some(0);
-    live.lock().containers.hides_rollouts = true;
+    live.lock().containers.hides_images = true;
     live.deploy("four").await.unwrap();
     assert_eq!(live.kept(), sorted(&["one", "two", "three", "four"]));
 
-    live.lock().containers.hides_rollouts = false;
+    live.lock().containers.hides_images = false;
     live.deploy("five").await.unwrap();
     assert_eq!(live.kept(), sorted(&["four", "five"]));
 }
@@ -412,6 +412,36 @@ async fn opening_or_closing_the_internet_restarts_the_containers_even_after_a_st
     app(false).deploy(&options).await.unwrap();
     assert_eq!(rollouts(), 3);
     assert_eq!(live.kept(), [digest("one")]);
+}
+
+#[tokio::test]
+async fn a_restart_given_up_after_the_deploy_is_drift_and_a_stopped_deploy_goes_on_with_its_own() {
+    let (_server, live) = Live::new().await;
+    live.lock().containers.running = 1;
+    let options = Options::stage("prod");
+    let app = |open: bool| {
+        let own = live.clone();
+        live.app(move || own.application("one").internet(open))
+    };
+    let rollouts = || live.lock().containers.rollouts.len();
+    app(true).deploy(&options).await.unwrap();
+    live.lock().containers.reads = None;
+    app(false).deploy(&options).await.unwrap();
+    assert_eq!(app(false).drift(&options).await.unwrap().exit_code(), 0);
+    live.lock().containers.rollouts[0]["status"] = json!("reverted");
+    let drift = app(false).drift(&options).await.unwrap();
+    assert_eq!(drift.resources["Echo"], Drift::Changed);
+    live.lock().containers.reads = Some(0);
+    app(false).repair(&options).await.unwrap();
+    assert_eq!(rollouts(), 2);
+    assert_eq!(app(false).drift(&options).await.unwrap().exit_code(), 0);
+
+    let id = live.runs()["id"].as_str().unwrap().to_owned();
+    live.lock().fail_once = Some(format!("GET containers/applications/{id}/rollouts/"));
+    app(true).deploy(&options).await.unwrap_err();
+    app(true).deploy(&options).await.unwrap();
+    assert_eq!(rollouts(), 3);
+    assert_eq!(app(true).drift(&options).await.unwrap().exit_code(), 0);
 }
 
 #[tokio::test]

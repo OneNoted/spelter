@@ -32,8 +32,6 @@ struct Record {
     max_instances: Option<u32>,
     configuration: Runs,
     #[serde(default)]
-    active_rollout_id: Option<String>,
-    #[serde(default)]
     health: Value,
     #[serde(default)]
     durable_objects: Value,
@@ -55,6 +53,7 @@ impl Record {
 pub(super) struct Watched {
     wanted: Wanted,
     rollout: String,
+    internet: Option<bool>,
     since: Instant,
     said: String,
 }
@@ -63,6 +62,8 @@ pub(super) struct Watched {
 struct Rollout {
     id: String,
     status: String,
+    #[serde(default)]
+    description: String,
     current_configuration: Runs,
     target_configuration: Runs,
     #[serde(default)]
@@ -73,9 +74,25 @@ struct Rollout {
     health: Value,
 }
 
+/// A container keeps the access to the internet it was started with, and
+/// Cloudflare does not say which. The rollout that starts them again says it in
+/// its description.
+fn described(internet: bool) -> &'static str {
+    match internet {
+        true => "spelter, internet open",
+        false => "spelter, internet closed",
+    }
+}
+
 impl Rollout {
     fn under_way(&self) -> bool {
         matches!(self.status.as_str(), "pending" | "progressing")
+    }
+
+    fn internet(&self) -> Option<bool> {
+        let stands = self.under_way() || self.status == "completed";
+        let mut both = [true, false].into_iter();
+        both.find(|internet| stands && self.description == described(*internet))
     }
 
     fn standing(&self) -> String {
@@ -174,11 +191,19 @@ fn paces(wanted: &Wanted, record: &Record) -> &'static [u32] {
     }
 }
 
-/// A container keeps the access to the internet it was started with, and
-/// Cloudflare does not say which. State keeps the old one until the rollout is
-/// through or on its way.
-fn restarts(changes: &Changes) -> bool {
-    changes.prop("internet")
+/// Whether containers may run that were started with another access to the
+/// internet than `wanted`, going by what the last rollout `found` and `before`
+/// this change said of it.
+fn restarts(
+    wanted: &Wanted,
+    found: Option<bool>,
+    before: Option<&ApplicationAttrs>,
+    changes: &Changes,
+) -> bool {
+    match found {
+        Some(internet) => internet != wanted.internet,
+        None => changes.prop("internet") || before.is_some_and(|before| before.internet.is_some()),
+    }
 }
 
 /// The image to push, unless Cloudflare pulls it from elsewhere.
@@ -274,13 +299,18 @@ async fn remove(api: &Api, account: &str, id: &str) -> Result<()> {
     api.send_or_refused(request, GONE).await.map(drop)
 }
 
-async fn under_way(api: &Api, account: &str, record: &Record) -> Result<Option<Rollout>> {
-    let Some(rollout) = &record.active_rollout_id else {
-        return Ok(None);
-    };
-    let path = format!("{}/{}/rollouts/{rollout}", applications(account), record.id);
-    let rollout: Rollout = api.get(&path).await?;
-    Ok(rollout.under_way().then_some(rollout))
+/// Of an application, the latest first.
+async fn rollouts(api: &Api, account: &str, id: &str) -> Result<Vec<Rollout>> {
+    api.get(&format!("{}/{id}/rollouts", applications(account)))
+        .await
+}
+
+/// What its containers run once a rollout under way is through.
+fn runs<'a>(record: &'a Record, last: Option<&'a Rollout>) -> &'a Runs {
+    match last {
+        Some(last) if last.under_way() => &last.target_configuration,
+        _ => &record.configuration,
+    }
 }
 
 async fn attrs(
@@ -289,13 +319,14 @@ async fn attrs(
     namespace: Option<String>,
     record: Record,
 ) -> Result<ApplicationAttrs> {
-    let rollout = under_way(api, account, &record).await?;
-    let runs = rollout.map_or(record.configuration, |rollout| rollout.target_configuration);
+    let rollouts = rollouts(api, account, &record.id).await?;
+    let runs = runs(&record, rollouts.first());
     Ok(ApplicationAttrs {
+        instance: InstanceType::sized(runs),
+        image: runs.image.clone(),
+        internet: rollouts.first().and_then(Rollout::internet),
         id: record.id,
         name: record.name,
-        instance: InstanceType::sized(&runs),
-        image: runs.image,
         max_instances: record.max_instances,
         namespace_id: namespace.filter(|id| record.durable_objects["namespace_id"] == **id),
         account_id: Some(account.to_owned()),
@@ -344,7 +375,7 @@ async fn through(api: &Api, path: &str, name: &str, watched: Watched) -> Result<
         if watched.since.elapsed() >= PATIENCE {
             api.watch(path, None);
             eprintln!(
-                "The rollout of the container application {name} goes on without this deploy: {said}. A container not replaced yet runs the image before"
+                "The rollout of the container application {name} goes on without this deploy: {said}. A container not replaced yet runs as before, with the image and the internet access it was started with"
             );
             return Ok(false);
         }
@@ -358,13 +389,8 @@ async fn through(api: &Api, path: &str, name: &str, watched: Watched) -> Result<
     }
 }
 
-async fn rollouts(api: &Api, account: &str, id: &str) -> Result<Vec<Rollout>> {
-    api.get(&format!("{}/{id}/rollouts", applications(account)))
-        .await
-}
-
-/// The image containers ran before `image`. Cloudflare lists the latest
-/// rollout first, and one that changed only the size ran the same.
+/// The image containers ran before `image`. A rollout that changed only the
+/// size ran the same.
 fn before<'a>(rollouts: &'a [Rollout], image: &str) -> Option<&'a str> {
     let ran = rollouts.iter();
     let mut ran = ran.map(|rollout| &*rollout.current_configuration.image);
@@ -512,19 +538,23 @@ impl Remote for Application {
             let request = api.request(Method::PATCH, &path).json(&most);
             send(api, request, &format!("change {name}")).await?;
         }
-        let active = under_way(api, account, &record).await?;
-        let runs = (active.as_ref()).map_or(&record.configuration, |r| &r.target_configuration);
-        let watched = |rollout: String| Watched {
+        let last = rollouts(api, account, &found.id).await?.into_iter().next();
+        let before = request.prior.map(|prior| prior.attrs);
+        let restarts = restarts(&wanted, found.internet, before, request.changes);
+        let same = wanted.is(runs(&record, last.as_ref())) && !restarts;
+        let watched = |rollout: String, internet: Option<bool>| Watched {
             wanted: wanted.clone(),
             rollout,
+            internet,
             since: Instant::now(),
             said: String::new(),
         };
         let own = api.watched(&path);
         let rollout = if let Some(own) = own.filter(|own| own.wanted == wanted) {
             Some(own)
-        } else if wanted.is(runs) && !restarts(request.changes) {
-            active.map(|rollout| watched(rollout.id))
+        } else if same {
+            last.filter(Rollout::under_way)
+                .map(|rollout| watched(rollout.id, found.internet))
         } else {
             push(api, account, name, pack(name, request.props)?).await?;
             let steps: Vec<_> = paces(&wanted, &record)
@@ -532,7 +562,7 @@ impl Remote for Application {
                 .map(|percentage| json!({"step_size": {"percentage": percentage}, "description": format!("{percentage}%")}))
                 .collect();
             let body = json!({
-                "description": "spelter",
+                "description": described(wanted.internet),
                 "strategy": "rolling",
                 "kind": "full_auto",
                 "steps": steps,
@@ -543,8 +573,9 @@ impl Remote for Application {
                 .json(&body);
             let started = send(api, start, &format!("roll out {name}")).await?;
             let started: Rollout = serde_json::from_value(started)?;
-            Some(watched(started.id))
+            Some(watched(started.id, Some(wanted.internet)))
         };
+        let internet = (rollout.as_ref()).map_or(found.internet, |rollout| rollout.internet);
         let settled = match rollout {
             Some(rollout) => {
                 let through = through(api, &path, name, rollout).await;
@@ -562,6 +593,7 @@ impl Remote for Application {
             image: wanted.image,
             instance: Some(wanted.instance),
             max_instances: Some(wanted.max_instances),
+            internet,
             ..found
         })
     }
@@ -606,9 +638,11 @@ impl Remote for Application {
             return Ok(notes);
         }
         let wanted = Wanted::new(account, name, props);
-        let active = under_way(api, account, &record).await?;
-        let runs = (active.as_ref()).map_or(&record.configuration, |r| &r.target_configuration);
-        let same = wanted.is(runs) && !restarts(request.changes);
+        let rollouts = rollouts(api, account, &record.id).await?;
+        let last = rollouts.first();
+        let found = last.and_then(Rollout::internet);
+        let restarts = restarts(&wanted, found, Some(prior.attrs), request.changes);
+        let same = wanted.is(runs(&record, last)) && !restarts;
         if same || request.changes.prop("script") {
             return Ok(notes);
         }
@@ -619,7 +653,6 @@ impl Remote for Application {
         });
         let old = async {
             let running = &*record.configuration.image;
-            let rollouts = rollouts(api, account, &record.id).await?;
             let kept = match running == wanted.image {
                 true => before(&rollouts, running),
                 false => Some(running),

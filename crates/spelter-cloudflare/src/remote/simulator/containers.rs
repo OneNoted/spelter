@@ -22,8 +22,8 @@ pub struct Containers {
     pub ends: Option<(&'static str, &'static str)>,
     /// How many containers of each application run.
     pub running: u32,
-    /// Every list of rollouts is refused.
-    pub hides_rollouts: bool,
+    /// Every list of the images of an application is refused.
+    pub hides_images: bool,
 }
 
 fn said(status: u16, code: u64, message: &str) -> ResponseTemplate {
@@ -122,7 +122,6 @@ impl Containers {
                 self.applications.remove(held);
                 ok(json!({"message": format!("Application {id} has been deleted.")}))
             }
-            ("GET", [_, "rollouts"]) if self.hides_rollouts => said(500, 1000, "simulated"),
             ("GET", [id, "rollouts"]) => {
                 let theirs = self.rollouts.iter().filter(|r| r["application"] == *id);
                 ok(json!(theirs.rev().collect::<Vec<_>>()))
@@ -145,6 +144,7 @@ impl Containers {
                 }
                 let made = json!({
                     "id": uuid, "application": id, "created_at": now, "status": "progressing",
+                    "description": body["description"],
                     "current_configuration": held["configuration"],
                     "target_configuration": sized(&body["target_configuration"]),
                     "steps": steps,
