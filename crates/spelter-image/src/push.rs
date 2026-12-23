@@ -41,9 +41,20 @@ impl Registry {
                 self.at(repository, &format!("manifests/{tag}"))?,
             )
             .header(header::CONTENT_TYPE, manifest.media)
-            .body(manifest.bytes.clone());
+            .body(manifest.bytes()?);
         self.send(request, repository, StatusCode::CREATED).await?;
         Ok(())
+    }
+
+    /// Whether `repository` has the image with this digest.
+    pub async fn holds(&self, repository: &str, digest: &str) -> Result<bool> {
+        let at = self.at(repository, &format!("manifests/{digest}"))?;
+        let answer = self.answer(self.request(Method::HEAD, at)).await?;
+        match answer.status() {
+            StatusCode::OK => Ok(true),
+            StatusCode::NOT_FOUND => Ok(false),
+            _ => Err(self.refusal(answer, repository).await),
+        }
     }
 
     /// The tags of `repository`, none when it does not exist.
@@ -105,13 +116,14 @@ impl Registry {
         let most = most.and_then(|most| most.to_str().ok()?.parse().ok());
         let most = most.filter(|most| *most > 0).unwrap_or(usize::MAX);
         let mut start = 0;
-        for chunk in blob.bytes.chunks(most) {
+        while start < blob.size {
+            let chunk = blob.read(start, most)?;
             let end = start + chunk.len();
             let request = self
                 .request(Method::PATCH, session)
                 .header(header::CONTENT_TYPE, "application/octet-stream")
                 .header(header::CONTENT_RANGE, format!("{start}-{}", end - 1))
-                .body(chunk.to_vec());
+                .body(chunk);
             session = self.session(&self.send(request, repository, StatusCode::ACCEPTED).await?)?;
             start = end;
         }
@@ -251,10 +263,10 @@ mod tests {
         {
             let stored = stored.lock().unwrap();
             for blob in &image.blobs {
-                assert_eq!(stored.blobs[&blob.digest], blob.bytes);
+                assert_eq!(stored.blobs[&blob.digest], blob.bytes().unwrap());
             }
             assert_eq!(stored.tags["team/echo"]["one"], image.manifest.digest);
-            assert!(image.blobs[1].bytes.len() > StandIn::CHUNK && stored.patches > 2);
+            assert!(image.blobs[1].size > StandIn::CHUNK && stored.patches > 2);
         }
         registry.push("team/echo", "two", &image).await.unwrap();
         assert_eq!(stored.lock().unwrap().uploads(), image.blobs.len());

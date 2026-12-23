@@ -352,7 +352,7 @@ mod build {
         std::fs::create_dir_all(&kept)?;
         let mut files = vec![("app", bytes)];
         if local {
-            files.push(("layer.tar", image.blobs[1].bytes.clone()));
+            files.push(("layer.tar", image.blobs[1].bytes()?));
             files.push(("Dockerfile", image.dockerfile("layer.tar")?.into_bytes()));
         }
         for (name, bytes) in files {

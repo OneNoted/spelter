@@ -1,4 +1,8 @@
-use std::{io::Write, sync::OnceLock};
+use std::{
+    io::{Read, Seek, SeekFrom, Write},
+    path::PathBuf,
+    sync::OnceLock,
+};
 
 use flate2::{Compression, write::GzEncoder};
 use serde_json::{Value, json};
@@ -20,20 +24,47 @@ pub struct Blob {
     pub media: &'static str,
     /// Starts with `sha256:`.
     pub digest: String,
-    pub bytes: Vec<u8>,
+    pub size: usize,
+    pub content: Content,
+}
+
+/// Where the bytes of a [`Blob`] are.
+pub enum Content {
+    Here(Vec<u8>),
+    File(PathBuf),
 }
 
 impl Blob {
-    fn new(media: &'static str, bytes: Vec<u8>) -> Self {
+    pub(crate) fn new(media: &'static str, bytes: Vec<u8>) -> Self {
         Blob {
             media,
             digest: format!("sha256:{}", Artifact::content_digest(&bytes)),
-            bytes,
+            size: bytes.len(),
+            content: Content::Here(bytes),
         }
     }
 
+    /// At most `most` bytes from `start` on.
+    pub fn read(&self, start: usize, most: usize) -> Result<Vec<u8>> {
+        let end = start.saturating_add(most).min(self.size);
+        match &self.content {
+            Content::Here(bytes) => Ok(bytes[start..end].to_vec()),
+            Content::File(path) => {
+                let mut file = std::fs::File::open(path)?;
+                file.seek(SeekFrom::Start(start as u64))?;
+                let mut bytes = vec![0; end - start];
+                file.read_exact(&mut bytes)?;
+                Ok(bytes)
+            }
+        }
+    }
+
+    pub fn bytes(&self) -> Result<Vec<u8>> {
+        self.read(0, self.size)
+    }
+
     fn descriptor(&self) -> Value {
-        json!({"mediaType":self.media,"size":self.bytes.len(),"digest":self.digest})
+        json!({"mediaType":self.media,"size":self.size,"digest":self.digest})
     }
 }
 
@@ -52,6 +83,8 @@ pub struct Image {
     pub blobs: Vec<Blob>,
     pub manifest: Blob,
     architecture: Architecture,
+    #[cfg(feature = "dockerfile")]
+    pub(crate) files: Option<crate::engine::Files>,
 }
 
 impl Image {
@@ -110,15 +143,22 @@ impl Image {
         } else {
             Blob::new("application/vnd.oci.image.layer.v1.tar", layer)
         };
+        Self::of(config, vec![layer], architecture)
+    }
+
+    pub(crate) fn of(config: Blob, layers: Vec<Blob>, architecture: Architecture) -> Result<Self> {
         let media = "application/vnd.oci.image.manifest.v1+json";
+        let described: Vec<_> = layers.iter().map(Blob::descriptor).collect();
         let manifest = json!({
             "schemaVersion":2, "mediaType":media,
-            "config":config.descriptor(), "layers":[layer.descriptor()]
+            "config":config.descriptor(), "layers":described
         });
         Ok(Image {
             manifest: Blob::new(media, serde_json::to_vec(&manifest)?),
-            blobs: vec![config, layer],
+            blobs: std::iter::once(config).chain(layers).collect(),
             architecture,
+            #[cfg(feature = "dockerfile")]
+            files: None,
         })
     }
 
@@ -130,7 +170,7 @@ impl Image {
     /// A Dockerfile that makes this image of its layer, kept beside it as
     /// `layer`.
     pub fn dockerfile(&self, layer: &str) -> Result<String> {
-        let config: Value = serde_json::from_slice(&self.blobs[0].bytes)?;
+        let config: Value = serde_json::from_slice(&self.blobs[0].bytes()?)?;
         let run = &config["config"];
         let user = run["User"].as_str().unwrap_or_default();
         let runs = match run.get("Cmd") {
@@ -148,7 +188,7 @@ impl Image {
         let mut archive = tar::Builder::new(Vec::new());
         for blob in self.blobs.iter().chain([&self.manifest]) {
             let path = format!("blobs/sha256/{}", &blob.digest["sha256:".len()..]);
-            entry(&mut archive, &path, &blob.bytes, 0o644)?;
+            entry(&mut archive, &path, &blob.bytes()?, 0o644)?;
         }
         let manifests = names.iter().map(|name| {
             let mut manifest = self.manifest.descriptor();
@@ -232,7 +272,8 @@ mod tests {
 
     fn layer(image: &Image) -> Vec<(String, u32, Vec<u8>)> {
         use std::io::Read;
-        let mut layer = tar::Archive::new(image.blobs[1].bytes.as_slice());
+        let bytes = image.blobs[1].bytes().unwrap();
+        let mut layer = tar::Archive::new(bytes.as_slice());
         let entries = layer.entries().unwrap().map(|entry| {
             let mut entry = entry.unwrap();
             let mut contents = Vec::new();
@@ -314,7 +355,7 @@ mod tests {
             false,
         )
         .unwrap();
-        assert_eq!(trusted.manifest.bytes, again.manifest.bytes);
+        assert_eq!(trusted.digest(), again.digest());
         assert_ne!(trusted.digest(), plain.digest());
         let bundle = String::from_utf8(find(&layer(&trusted), CA_BUNDLE).2).unwrap();
         assert!(bundle.ends_with(private));
