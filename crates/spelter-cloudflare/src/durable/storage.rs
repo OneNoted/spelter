@@ -8,7 +8,7 @@ use wasm_bindgen::{JsCast, JsValue};
 
 use ::worker::js_sys::{self, Array, ArrayBuffer, Object, Promise, Reflect, Uint8Array};
 use ::worker::wasm_bindgen_futures::{JsFuture, spawn_local};
-use ::worker::worker_sys::{SqlStorage, SqlStorageCursor};
+use ::worker::worker_sys::SqlStorage;
 
 use super::State;
 use super::socket::refused;
@@ -43,6 +43,17 @@ extern "C" {
 
     #[wasm_bindgen(method, catch, js_name = deleteAll)]
     fn delete_all(this: &JsStorage) -> Result<Promise, JsValue>;
+
+    type JsCursor;
+
+    #[wasm_bindgen(method, catch)]
+    fn next(this: &JsCursor) -> Result<JsValue, JsValue>;
+
+    #[wasm_bindgen(method, catch)]
+    fn close(this: &JsCursor) -> Result<(), JsValue>;
+
+    #[wasm_bindgen(method, catch, js_name = toArray)]
+    fn rest(this: &JsCursor) -> Result<Array, JsValue>;
 
     type JsKv;
 
@@ -221,8 +232,8 @@ fn noted(promise: Promise, what: &'static str) {
 ///
 /// A statement is text of the program, or [`Statement::unchecked`]. Its
 /// parameters are numbered, `?1`, `?2`. SQLite keeps an integer exactly, and
-/// Cloudflare hands it over as a JavaScript number, so one beyond 2^53 is an
-/// error both ways: write and read it as text, with `CAST`.
+/// Cloudflare hands it over as a JavaScript number, so one beyond 2^53 - 1 is
+/// an error both ways: write and read it as text, with `CAST`.
 pub struct Sql {
     sql: SqlStorage,
     state: State,
@@ -305,8 +316,8 @@ impl Sql {
         statement: impl Into<Statement>,
         params: &[Value],
     ) -> spelter::Result<Option<T>> {
-        let first = self.rows(&statement.into(), params)?.iter().next();
-        first.map(row).transpose()
+        let rows = self.run(&statement.into(), params)?;
+        rows.next()?.map(row).transpose()
     }
 
     /// Hand each row to `read` without holding them all in memory. What `read`
@@ -317,10 +328,9 @@ impl Sql {
         params: &[Value],
         mut read: impl FnMut(T) -> spelter::Result<()>,
     ) -> spelter::Result<()> {
-        let cursor = self.run(&statement.into(), params)?;
-        let rows = js_sys::try_iter(&cursor).map_err(refused)?;
-        for next in rows.into_iter().flatten() {
-            read(row(next.map_err(refused)?)?)?;
+        let rows = self.run(&statement.into(), params)?;
+        while let Some(next) = rows.next()? {
+            read(row(next)?)?;
         }
         Ok(())
     }
@@ -330,26 +340,49 @@ impl Sql {
         self.sql.database_size() as u64
     }
 
-    fn run(&self, statement: &Statement, params: &[Value]) -> spelter::Result<SqlStorageCursor> {
+    fn run(&self, statement: &Statement, params: &[Value]) -> spelter::Result<Rows> {
         self.prepare()?;
         let params: spelter::Result<Array> = params.iter().map(bound).collect();
-        self.sql.exec(statement.text(), params?).map_err(refused)
+        let cursor = self.sql.exec(statement.text(), params?);
+        Ok(Rows(cursor.map_err(refused)?.unchecked_into()))
     }
 
     // Cloudflare gives no promise about a cursor that is read later.
     // https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/#exec
     fn rows(&self, statement: &Statement, params: &[Value]) -> spelter::Result<Array> {
-        let rows = js_sys::try_iter(&self.run(statement, params)?.into()).map_err(refused)?;
-        let rows: Result<Array, JsValue> = rows.into_iter().flatten().collect();
-        rows.map_err(refused)
+        self.run(statement, params)?.0.rest().map_err(refused)
+    }
+}
+
+struct Rows(JsCursor);
+
+impl Rows {
+    fn next(&self) -> spelter::Result<Option<JsValue>> {
+        let next = self.0.next().map_err(refused)?;
+        let field = |name: &str| Reflect::get(&next, &name.into()).map_err(refused);
+        match field("done")?.is_truthy() {
+            true => Ok(None),
+            false => field("value").map(Some),
+        }
+    }
+}
+
+impl Drop for Rows {
+    fn drop(&mut self) {
+        // A statement left open locks its tables, and one that writes keeps the
+        // object from storing anything. Before November 2026 there was no close.
+        // https://github.com/cloudflare/workerd/commit/6bf27f03
+        if self.0.close().is_err() {
+            let _ = self.0.rest();
+        }
     }
 }
 
 fn bound(value: &Value) -> spelter::Result<JsValue> {
-    const EXACT: u64 = 1 << f64::MANTISSA_DIGITS;
+    const EXACT: u64 = (1 << f64::MANTISSA_DIGITS) - 1;
     match value {
         Value::Integer(n) if n.unsigned_abs() > EXACT => Err(spelter::Error::invalid(format!(
-            "Cloudflare would round the integer {n}, which is beyond 2^53: pass it as text and write CAST(?1 AS INTEGER)"
+            "the integer {n} is beyond 2^53 - 1, up to where Cloudflare keeps one exactly: pass it as text and write CAST(?1 AS INTEGER)"
         ))),
         value => Ok(value.to_js()),
     }

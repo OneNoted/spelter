@@ -134,6 +134,7 @@ spelter::declare! {
         .public()
         .domain("api.example.com")
         .hosts::<Room>()
+        .object_updates(crate::durable::Updates::AtOnce)
         .runs::<Refund>()
         .tailed_by::<Watch>()
         .answers::<Ledger>()

@@ -151,6 +151,8 @@ pub struct Worker<B = NoHandler> {
     placement: Option<Placement>,
     #[cfg(not(spelter_function))]
     schemas: Schemas,
+    #[cfg_attr(spelter_function, allow(dead_code))]
+    object_updates: Option<crate::durable::Updates>,
     #[cfg_attr(not(all(target_arch = "wasm32", spelter_function)), allow(dead_code))]
     wiring: Arc<std::sync::OnceLock<spelter::Result<spelter::Wired>>>,
 }
@@ -236,6 +238,7 @@ impl Worker {
                 placement: None,
                 #[cfg(not(spelter_function))]
                 schemas: Schemas::new(),
+                object_updates: None,
                 wiring: Arc::default(),
             },
             slots: PhantomData,
@@ -538,6 +541,15 @@ impl<B: 'static, F, Q, S, T> Draft<B, F, Q, S, T> {
                 declaration.set::<Vec<String>>("online", online);
             }
         }
+        self
+    }
+
+    /// When the Durable Objects this Worker hosts take new code while they are
+    /// in use; see [`Updates`](crate::durable::Updates). It counts for each
+    /// upload from the next on.
+    pub fn object_updates(mut self, updates: crate::durable::Updates) -> Self {
+        (self.worker.declaration).set::<crate::durable::Updates>("object_updates", updates);
+        self.worker.object_updates = Some(updates);
         self
     }
 
@@ -936,6 +948,9 @@ pub struct WorkerProps {
     /// The steps of each hosted class's [`SCHEMA`](crate::durable::Object::SCHEMA).
     #[serde(default, skip_serializing_if = "Schemas::is_empty")]
     pub schemas: Schemas,
+    /// When its Durable Objects in use take new code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object_updates: Option<crate::durable::Updates>,
     /// The hosted classes with a container beside each object.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub containers: Vec<String>,
@@ -1002,6 +1017,9 @@ where
             crate::binding::check_known(&known)?;
             let classes = self.classes();
             if let Some(refusal) = crate::durable::invalid(&classes, &self.renamed) {
+                return Err(spelter::Error::invalid(refusal));
+            }
+            if let Some(refusal) = (self.object_updates).and_then(|u| u.refusal(&classes)) {
                 return Err(spelter::Error::invalid(refusal));
             }
             if let Some(refusal) = self.assets.as_ref().and_then(|a| a.refusal()) {
@@ -1154,6 +1172,7 @@ impl<B> Clone for Worker<B> {
             placement: self.placement.clone(),
             #[cfg(not(spelter_function))]
             schemas: self.schemas.clone(),
+            object_updates: self.object_updates,
             assets: self.assets.clone(),
             wiring: self.wiring.clone(),
         }

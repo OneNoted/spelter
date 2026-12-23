@@ -70,8 +70,8 @@ pub struct Visits {
 impl durable::Object for Visits {
     const CLASS: &'static str = "Visits";
     const SCHEMA: &'static [&'static str] = &[
-        "CREATE TABLE visits (at INTEGER)",
-        "CREATE TABLE rang (at INTEGER)",
+        "CREATE TABLE IF NOT EXISTS visits (at INTEGER)",
+        "CREATE TABLE IF NOT EXISTS rang (at INTEGER)",
     ];
     type Given = ApiDeps;
 
