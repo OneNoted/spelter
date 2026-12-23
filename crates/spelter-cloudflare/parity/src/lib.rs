@@ -1020,8 +1020,8 @@ async fn calls(deps: &CallsDeps, request: Request) -> Result<Response> {
             return Ok(Response::ok(format!("{checkout} {limit} {colours:?}")));
         }
         path if path.starts_with("/turns/") => {
-            let how = path.trim_start_matches("/turns/");
-            return Ok(Response::ok(take_turns(&deps.turns, how).await?));
+            let how = path.trim_start_matches("/turns/").replace('-', " ");
+            return Ok(Response::ok(take_turns(&deps.turns, &how).await?));
         }
         "/shelf/rang" => {
             let rang = deps.shelves.named("one")?.rang().await?;

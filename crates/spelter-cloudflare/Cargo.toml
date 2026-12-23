@@ -41,7 +41,7 @@ tokio = { version = "1", features = ["sync", "rt", "macros", "process", "io-util
 wasm-bindgen-cli-support = "=0.2.130"
 wasmparser = { version = "0.245", default-features = false, features = ["std", "validate", "simd"] }
 wiremock = { version = "0.6", optional = true }
-rusqlite = { version = "0.44", features = ["bundled","hooks","limits"], optional = true }
+rusqlite = { version = "0.44", features = ["backup","bundled","hooks","limits"], optional = true }
 
 [target.'cfg(all(unix, not(spelter_function)))'.dependencies]
 rustix = { version = "1.1.6", features = ["process"] }

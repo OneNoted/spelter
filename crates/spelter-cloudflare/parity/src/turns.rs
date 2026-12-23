@@ -58,6 +58,11 @@ impl durable::Object for Turns {
     }
 
     #[call]
+    pub async fn kept(&self, _: &CallsDeps) -> Result<Option<bool>> {
+        self.state.kv().get("kept")
+    }
+
+    #[call]
     pub async fn turn(&self, deps: &CallsDeps, how: String) -> Result<String> {
         let state = &self.state;
         match how.as_str() {
@@ -100,6 +105,21 @@ impl durable::Object for Turns {
                 self.asks(deps, 8).await?;
                 self.say("on");
             }
+            "restarts" => {
+                self.say("lost");
+                state.kv().put("kept", &true)?;
+                state.restart("it was asked to").await?
+            }
+            "restarts alone" => {
+                self.say("lost");
+                state.kv().put("kept", &true)?;
+                let restarts = async { state.restart("nobody was in the way").await? };
+                state.exclusively::<()>(restarts).await?
+            }
+            "restores" => {
+                let to = durable::Bookmark::new("0");
+                state.restore(&to, async |_| Ok(())).await?
+            }
             "panics" => {
                 state
                     .exclusively::<()>(async {
@@ -128,5 +148,8 @@ pub async fn take_turns(turns: &Objects<Turns>, how: &str) -> Result<String> {
     };
     let (turned, _) = join(one.turn(how.to_owned()), quick).await;
     let turned = turned.unwrap_or_else(|error| error.to_string());
-    Ok(format!("{turned}: {}", one.said().await?.join(", ")))
+    let old = one.kept().await.map_err(|error| error.to_string());
+    let one = turns.named(how)?;
+    let (said, kept) = (one.said().await?, one.kept().await?);
+    Ok(format!("{turned}: {} {kept:?} {old:?}", said.join(", ")))
 }

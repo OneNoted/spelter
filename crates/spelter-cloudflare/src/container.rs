@@ -563,6 +563,10 @@ impl Declared {
         }
     }
 
+    pub(crate) fn class(&self) -> &'static str {
+        self.class
+    }
+
     fn options<'a>(&self, start: &'a Start) -> Options<'a> {
         let env = start.env.iter().map(|(name, value)| (&**name, &**value));
         Options {

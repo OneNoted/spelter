@@ -506,7 +506,7 @@ fn a_flag_is_the_programs_default_until_someone_adds_a_rule_in_local_wrangler() 
     assert_eq!(read(), "true 100 [\"blue=1\"]");
 }
 
-const SHELF: [&str; 35] = [
+const SHELF: &[&str] = &[
     r#"Some("one") 64"#,
     "1",
     "1",
@@ -537,6 +537,7 @@ const SHELF: [&str; 35] = [
     "true Some(4294967295)",
     r#"[("card/bob", Card { name: "bob", lent: Some(2) })] 2"#,
     "true false",
+    "1 changes with a key",
     "changed its mind Conflict 2 true None",
     "true 1",
     "true",
@@ -638,30 +639,42 @@ fn an_objects_storage_does_what_it_says() {
     }
 }
 
-const TURNS: [(&str, &str); 4] = [
+const TURNS: [(&str, &str); 6] = [
     (
         "shared",
-        "done: a in, quick, quick, quick, quick, quick, quick, a out",
+        "done: a in, quick, quick, quick, quick, quick, quick, a out None Ok(None)",
     ),
     (
         "exclusive",
-        "done: a in, a out, quick, quick, quick, quick, quick, quick",
+        "done: a in, a out, quick, quick, quick, quick, quick, quick None Ok(None)",
     ),
     (
         "nested",
-        "done: b in, a in, a out, b out, quick, quick, quick, quick, quick, quick",
+        "done: b in, a in, a out, b out, quick, quick, quick, quick, quick, quick None Ok(None)",
     ),
     (
         "fails",
-        "changed its mind: a in, a out, quick, quick, quick, quick, quick, quick",
+        "changed its mind: a in, a out, quick, quick, quick, quick, quick, quick None Ok(None)",
+    ),
+    (
+        "restarts",
+        "an object of the class Turns restarted: it was asked to:  Some(true) Err(\"an object of the class Turns restarted: it was asked to\")",
+    ),
+    (
+        "restarts alone",
+        "an object of the class Turns restarted: nobody was in the way:  Some(true) Err(\"an object of the class Turns restarted: nobody was in the way\")",
     ),
 ];
 
 #[test]
 #[ignore = "scripts/check edge runs it inside local Wrangler"]
-fn exclusive_work_lets_no_other_event_in() {
+fn exclusive_work_lets_no_other_event_in_and_a_restart_ends_them_all() {
     let turn = |how: &str| {
-        let said = answer(&format!("/turns/{how}"), Duration::from_secs(30)).1;
+        let said = answer(
+            &format!("/turns/{}", how.replace(' ', "-")),
+            Duration::from_secs(30),
+        )
+        .1;
         String::from_utf8(said).unwrap()
     };
     for (how, said) in TURNS {
@@ -669,18 +682,22 @@ fn exclusive_work_lets_no_other_event_in() {
     }
     assert_eq!(
         turn("dropped"),
-        "done: dropped, quick, quick, quick, quick, quick, quick, on"
+        "done: dropped, quick, quick, quick, quick, quick, quick, on None Ok(None)"
     );
     assert_eq!(
         turn("beside"),
-        "done: c in, a in, a out, quick, quick, quick, quick, quick, quick, c out"
+        "done: c in, a in, a out, quick, quick, quick, quick, quick, quick, c out None Ok(None)"
     );
     assert!(turn("panics").contains("the Worker's code panicked"));
     assert_eq!(turn("exclusive"), TURNS[1].1);
+    assert_eq!(
+        turn("restores"),
+        "This Durable Object's storage back-end does not implement point-in-time recovery.: quick, quick, quick, quick, quick, quick None Ok(None)"
+    );
 }
 
 #[tokio::test]
-async fn exclusive_work_in_memory_does_the_same() {
+async fn exclusive_work_and_a_restart_in_memory_do_the_same() {
     let turns = durable::Objects::<Turns>::running_with(|turns| CallsDeps {
         turns,
         echo: Service::answering(|_| async {

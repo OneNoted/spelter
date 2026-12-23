@@ -5,6 +5,7 @@ use std::rc::Rc;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use wasm_bindgen::closure::Closure;
+use wasm_bindgen::prelude::wasm_bindgen;
 use wasm_bindgen::{JsCast, JsValue};
 
 use ::worker::js_sys::{Function, Promise};
@@ -154,6 +155,47 @@ impl State {
         done
     }
 
+    /// Stop the object now, and start it again with its next event. What its
+    /// storage holds is on disk before. What it held in memory is gone.
+    ///
+    /// This returns only an error, so a handler can end with it:
+    ///
+    /// ```
+    /// # use spelter_cloudflare::durable::State;
+    /// async fn renew(state: &State) -> spelter::Result<u32> {
+    ///     state.restart("a new plan was bought").await?
+    /// }
+    /// ```
+    ///
+    /// Every event the object is in ends here. Each caller gets an error with
+    /// `reason`, and none gets an answer. Its [`Stub`](super::Stub) gives that
+    /// error [from then on](https://developers.cloudflare.com/durable-objects/best-practices/error-handling/):
+    /// take a new one to reach the object again. An alarm that ends so
+    /// [rings again](https://developers.cloudflare.com/durable-objects/api/state/#abort).
+    pub async fn restart(&self, reason: &str) -> spelter::Result<!> {
+        self.synced().await?;
+        let class = self.container.class();
+        self.stop(&format!(
+            "an object of the class {class} restarted: {reason}"
+        ))
+        .await
+    }
+
+    pub(super) async fn stop(&self, reason: &str) -> ! {
+        match &self.place {
+            Place::Live(raw, _) => {
+                // Called from Rust it would leave the module of every object in
+                // the middle of this call.
+                // https://developers.cloudflare.com/durable-objects/api/state/#abort
+                let raw: &JsState = raw.unchecked_ref();
+                queue_microtask(&raw.abort().bind1(raw, &reason.into()));
+            }
+            #[cfg(all(feature = "testing", not(spelter_function)))]
+            Place::Memory(kept) => kept.stop(reason),
+        }
+        std::future::pending().await
+    }
+
     /// The container beside this object, as its class declares it in
     /// [`Object::CONTAINER`](super::Object::CONTAINER).
     pub fn container(&self) -> spelter::Result<Container> {
@@ -235,6 +277,17 @@ impl State {
             Place::Memory(_) => Ok(()),
         }
     }
+}
+
+#[wasm_bindgen]
+extern "C" {
+    type JsState;
+
+    #[wasm_bindgen(method, getter)]
+    fn abort(this: &JsState) -> Function;
+
+    #[wasm_bindgen(js_name = queueMicrotask)]
+    fn queue_microtask(run: &JsValue);
 }
 
 struct Signal(Function);
