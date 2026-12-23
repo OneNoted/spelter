@@ -388,7 +388,8 @@ impl Engine<'_> {
         for name in uses.iter().map(|used| &used.name) {
             if !secrets.contains_key(name) {
                 let read = self.program.secret(&SecretRef::Named(name.clone())).await;
-                secrets.insert(name.clone(), read.with_context(|| id.to_owned())?);
+                let read = read.map_err(|_| Error::invalid(self.unread(name)).context(id));
+                secrets.insert(name.clone(), read?);
             }
         }
         let mut found = 0;

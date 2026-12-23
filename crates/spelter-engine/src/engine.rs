@@ -812,6 +812,13 @@ impl<'e> Engine<'e> {
         }
     }
 
+    /// Without the reader's own error, which could show what is private.
+    pub(crate) fn unread(&self, name: &str) -> String {
+        let help = self.program.secret_help(name);
+        let help = help.map_or(String::new(), |help| format!(". {help}"));
+        format!("could not read secret {name}{help}")
+    }
+
     async fn secrets(&self, document: &Document) -> Result<BTreeMap<String, Hidden>> {
         let mut values = BTreeMap::new();
         let mut missing = Vec::new();
@@ -821,14 +828,7 @@ impl<'e> Engine<'e> {
                     values.insert(secret_key(&secret), value);
                 }
                 Err(_) => match &secret {
-                    spelter_core::SecretRef::Named(name) => {
-                        let mut message = format!("could not read secret {name}");
-                        if let Some(help) = self.program.secret_help(name) {
-                            message.push_str(". ");
-                            message.push_str(&help);
-                        }
-                        missing.push(message);
-                    }
+                    spelter_core::SecretRef::Named(name) => missing.push(self.unread(name)),
                     spelter_core::SecretRef::Held(_) => {
                         missing.push(format!("could not read the secret for {name}"))
                     }

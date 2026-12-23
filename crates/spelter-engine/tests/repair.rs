@@ -519,7 +519,7 @@ fn a_drifted_row_with_a_secret_is_repaired_with_the_deployed_value_and_no_other(
     world.secret("TOKEN", "another");
     refused("requires a secret that is not what TOKEN holds now");
     world.answers.secrets.lock().unwrap().clear();
-    refused("the secret TOKEN is not set");
+    refused("could not read secret TOKEN");
 
     world.secret("TOKEN", "never-print");
     let shown = Mutex::new(String::new());
