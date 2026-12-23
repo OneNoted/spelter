@@ -386,7 +386,7 @@ USES = {
               "scripts/verify-worker", "scripts/test_verify_worker.py"]),
     "proof": (["cargo-spelter", "files", "links", "notes", "jobs", "edge-notes", "spelter-aws", "spelter-cloudflare"],
               ["scripts/test_prove.py"]),
-    "kubernetes": (["links", "cargo-spelter"],
+    "kubernetes": (["spelter-kubernetes", "links", "cargo-spelter"],
                    ["docs/kubernetes.md", "scripts/test_kubernetes.py", "scripts/test_links.py",
                     "scripts/test_links_reload.py"]),
 }
@@ -395,14 +395,19 @@ USES = {
 def needed(changed):
     metadata = json.loads(subprocess.check_output(
         ["cargo", "metadata", "--locked", "--no-deps", "--format-version=1"], cwd=ROOT))
-    links = {package["name"]: {d["name"] for d in package["dependencies"] if d.get("path")}
-             for package in metadata["packages"]}
+
+    def links(names, counts):
+        return {d["name"] for package in metadata["packages"] if package["name"] in names
+                for d in package["dependencies"] if d.get("path") and counts(d)}
+
     homes = {Path(package["manifest_path"]).parent.relative_to(ROOT): package["name"]
              for package in metadata["packages"]}
 
+    # A crate that a suite names counts with its tests and features, and what it links without them.
+    # https://doc.rust-lang.org/cargo/reference/specifying-dependencies.html#development-dependencies
     def builds(names):
-        found = set(names)
-        while more := {link for name in found for link in links[name]} - found:
+        found = set(names) | links(names, lambda d: True)
+        while more := links(found, lambda d: not d["optional"] and d["kind"] != "dev") - found:
             found |= more
         return found
 
