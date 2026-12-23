@@ -426,13 +426,12 @@ impl RustImage {
         local: bool,
         dev: bool,
     ) -> Result<Built> {
-        let path = if let Some(prebuilt) = self.prebuilt_dev_binary(dev) {
-            prebuilt
+        let bytes = if let Some(prebuilt) = self.prebuilt_dev_binary(dev) {
+            tokio::fs::read(prebuilt).await?
         } else {
             let settings = "RustImage::c_compiler and RustImage::linker";
             self.compiled(architecture).build(settings).await?
         };
-        let bytes = tokio::fs::read(path).await?;
         spelter_image::inspect(&bytes, architecture)?;
         let content = sha(&bytes);
         let location = std::env::var_os("SPELTER_DIR")

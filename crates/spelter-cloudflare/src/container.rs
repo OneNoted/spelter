@@ -373,7 +373,7 @@ pub(crate) use build::PREBUILT;
 
 #[cfg(not(spelter_function))]
 mod build {
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
 
     use spelter::{Artifact, Error, Result};
     use spelter_image::{Architecture, Binary, Image};
@@ -411,11 +411,11 @@ mod build {
                 .unwrap_or(false);
             #[cfg(test)]
             if let Ok(binary) = PREBUILT.try_with(Clone::clone) {
-                return keep(&binary, local);
+                return keep(std::fs::read(binary)?, local);
             }
             let choose = "CC_x86_64_unknown_linux_musl and CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER in the environment";
-            let path = self.binary(local).build(choose).await?;
-            tokio::task::spawn_blocking(move || keep(&path, local)).await?
+            let bytes = self.binary(local).build(choose).await?;
+            tokio::task::spawn_blocking(move || keep(bytes, local)).await?
         }
     }
 
@@ -426,8 +426,7 @@ mod build {
 
     /// Keeps the executable apart from what Cargo builds next and, for local
     /// Wrangler, a Dockerfile beside it that makes the same image.
-    fn keep(binary: &Path, local: bool) -> Result<ImageSource> {
-        let bytes = std::fs::read(binary)?;
+    fn keep(bytes: Vec<u8>, local: bool) -> Result<ImageSource> {
         spelter_image::inspect(&bytes, Architecture::Amd64)?;
         let image = Image::pack(&bytes, EXECUTABLE, None, Architecture::Amd64, !local)?;
         let kept: PathBuf = std::path::absolute(crate::local::root())?
