@@ -218,6 +218,14 @@ impl durable::Object for Shelf {
         }
         sql.execute("DELETE FROM more", &[])?;
 
+        #[derive(Debug, serde::Deserialize)]
+        struct Id(#[allow(dead_code)] u64);
+        #[derive(Debug, serde::Deserialize)]
+        struct Typed {
+            #[allow(dead_code)]
+            id: Id,
+        }
+        say(format!("{:?}", sql.first::<Typed>("SELECT 7 AS id", &[])?));
         // What is left of a statement that is not read to its end.
         // https://sqlite.org/lang_returning.html
         let (four, one) = (

@@ -504,7 +504,7 @@ fn a_flag_is_the_programs_default_until_someone_adds_a_rule_in_local_wrangler() 
     assert_eq!(read(), "true 100 [\"blue=1\"]");
 }
 
-const SHELF: [&str; 33] = [
+const SHELF: [&str; 34] = [
     r#"Some("one") 64"#,
     "1",
     "1",
@@ -528,6 +528,7 @@ const SHELF: [&str; 33] = [
     "true",
     "When executing multiple SQL statements in a single call, only the last statement can have parameters. 1",
     "no such table: less: SQLITE_ERROR 2",
+    "Some(Typed { id: Id(7) })",
     "(Some(Big { _n: 1 }), Some(Big { _n: 1 })) Some(Big { _n: 1 }) enough undone 4",
     "0",
     "true Some(4294967295)",

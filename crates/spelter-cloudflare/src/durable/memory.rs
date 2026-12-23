@@ -545,12 +545,18 @@ impl World {
     }
 
     async fn ring(&self, one: &One, due: Due) -> spelter::Result<Option<Error>> {
-        one.kept.set_due(None)?;
         let alarm = Alarm {
             scheduled: UNIX_EPOCH + Duration::from_millis(due.scheduled),
             retries: due.retries,
         };
-        let rang = match self.started(one).await {
+        let started = self.started(one).await;
+        // The object starts before its alarm rings, and may set another one.
+        // https://developers.cloudflare.com/durable-objects/api/alarms/#setalarm
+        if started.is_ok() && one.kept.alarm()? != Some(due.at) {
+            return Ok(None);
+        }
+        one.kept.set_due(None)?;
+        let rang = match started {
             Ok(running) => running.alarm(alarm).await,
             Err(error) => Err(error),
         };
@@ -597,6 +603,12 @@ mod tests {
         type Given = ();
 
         async fn start(state: State, _: &()) -> spelter::Result<Self> {
+            let due = state.alarm_time().await?.is_some();
+            state.kv().put("due", &due)?;
+            if let Some(again) = state.kv().get("again")? {
+                state.kv().delete("again")?;
+                state.set_alarm_in(Duration::from_secs(again))?;
+            }
             let held = RefCell::default();
             Ok(Clock { state, held })
         }
@@ -653,6 +665,12 @@ mod tests {
             }
             let holds: Vec<Hold> = self.state.sql().query("SELECT n FROM holds", &[])?;
             Ok(holds.into_iter().map(|hold| hold.n).collect())
+        }
+
+        #[call]
+        async fn due(&self, _: &(), again: Option<u64>) -> spelter::Result<Option<bool>> {
+            self.state.kv().put("again", &again)?;
+            self.state.kv().get("due")
         }
 
         #[call]
@@ -727,9 +745,30 @@ mod tests {
         assert_eq!(one.hold().await.unwrap(), 1);
         assert_eq!(one.holds().await.unwrap(), [1, 2, 1]);
         assert_eq!(one.later().await.unwrap(), Some(true));
+        assert_eq!(one.due(None).await.unwrap(), Some(true));
         clocks.restart(&one).unwrap();
         clocks.advance(SECOND).await.unwrap();
         assert_eq!(one.rings().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_object_that_wakes_for_its_alarm_sees_it_and_may_put_it_off() {
+        let clocks = Objects::<Clock>::running(());
+        let one = clocks.named("one").unwrap();
+        assert_eq!(one.due(None).await.unwrap(), Some(false));
+        one.set(0, None).await.unwrap();
+        clocks.restart(&one).unwrap();
+        clocks.advance(SECOND).await.unwrap();
+        assert_eq!(one.due(None).await.unwrap(), Some(true));
+        assert_eq!(one.rings().await.unwrap().len(), 1);
+
+        one.set(0, None).await.unwrap();
+        one.due(Some(5)).await.unwrap();
+        clocks.restart(&one).unwrap();
+        clocks.advance(SECOND * 5).await.unwrap();
+        assert_eq!(one.rings().await.unwrap().len(), 1);
+        clocks.advance(SECOND).await.unwrap();
+        assert_eq!(one.rings().await.unwrap().len(), 2);
     }
 
     struct Wrong(State);
