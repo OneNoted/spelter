@@ -1701,3 +1701,35 @@ fn what_an_update_takes_only_with_another_is_still_named_for_a_later_removal() {
         assert_eq!(plan.contains(later), stays, "{plan}");
     }
 }
+
+#[test]
+fn what_a_deletion_takes_only_with_another_is_still_named_for_a_later_removal() {
+    let world = World::new();
+    let boxed = |retain: bool| {
+        let mut boxed = container("Box", "box");
+        boxed["retain"] = json!(retain);
+        boxed
+    };
+    let set = with(container("Set", "set"), "destroy");
+    world.deploy(&document(json!([boxed(true), set]))).unwrap();
+    stray(&world, "box/claim", None);
+    let extra = ("set".to_owned(), vec!["box/claim".to_owned()]);
+    world.cloud.state().extra.extend([extra]);
+    let later = "removing it then also deletes box/claim";
+    for (needs, stays) in [(vec!["box".to_owned()], true), (Vec::new(), false)] {
+        world
+            .cloud
+            .state()
+            .widgets
+            .get_mut("box/claim")
+            .unwrap()
+            .with = needs;
+        let plan = said(world.plan(&document(json!([boxed(false)]))));
+        assert_eq!(plan.contains(later), stays, "{plan}");
+        assert_eq!(
+            plan.contains("this also deletes box/claim"),
+            !stays,
+            "{plan}"
+        );
+    }
+}

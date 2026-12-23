@@ -106,6 +106,7 @@ struct Decision {
     lines: BTreeMap<usize, Vec<Gone>>,
     refusals: BTreeMap<usize, Vec<Refusal>>,
     after: BTreeMap<usize, BTreeSet<(usize, String)>>,
+    going: BTreeSet<Place>,
 }
 
 impl Decision {
@@ -316,6 +317,7 @@ fn decide(deleting: &[Deleting], kept: &BTreeMap<Place, Kept>) -> Decision {
             }
         }
     }
+    decision.going = going;
     decision
 }
 
@@ -496,7 +498,7 @@ impl Engine<'_> {
             change.after.dedup();
         }
 
-        self.foretell(document, rows, claims, decided, changes, &deleting)
+        self.foretell(document, rows, claims, decided, changes, &decision.going)
             .await
             .map_err(|error| problems.push(error))
             .ok();
@@ -510,7 +512,7 @@ impl Engine<'_> {
         claims: &Claims,
         decided: &[Decided],
         changes: &mut [Change],
-        now: &[Deleting],
+        gone: &BTreeSet<Place>,
     ) -> Result<()> {
         let candidates: BTreeSet<usize> = changes
             .iter()
@@ -530,15 +532,6 @@ impl Engine<'_> {
             return Ok(());
         }
         let later = later(document, rows, claims, decided, changes);
-        let gone: BTreeSet<Place> = now
-            .iter()
-            .flat_map(|d| {
-                let objects = d.contents.objects.iter();
-                let sure = objects.filter(|inside| d.itself || inside.with.is_empty());
-                sure.map(|inside| location(inside, &d.place))
-                    .chain(d.itself.then(|| d.place()))
-            })
-            .collect();
         let mut kept = BTreeMap::new();
         let mut deleted = Vec::new();
         for (place, at) in &later {
