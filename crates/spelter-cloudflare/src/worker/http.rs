@@ -34,8 +34,8 @@ impl Body {
         Body(Inner::Stream(body))
     }
 
-    /// Sends each piece as `stream` gives it, such as the answer of a model
-    /// while it is written. An error breaks the response off.
+    /// Sends each piece as `stream` gives it. An error breaks the response off.
+    /// For text, use [`Response::streaming`], which says that it is text.
     pub fn from_stream<T: Into<Bytes> + 'static>(
         stream: impl stream::Stream<Item = spelter::Result<T>> + Send + 'static,
     ) -> Self {
@@ -305,6 +305,17 @@ impl Response {
         Self::text(StatusCode::OK, text)
     }
 
+    /// `200 OK` with this text, sent on while `stream` still makes it, such as
+    /// the answer of a model. As `text/plain; charset=utf-8`, so that no browser
+    /// runs what is in it.
+    pub fn streaming<T: Into<String> + 'static>(
+        stream: impl stream::Stream<Item = spelter::Result<T>> + Send + 'static,
+    ) -> Self {
+        let mut response = Self::ok("");
+        *response.0.body_mut() = Body::from_stream(stream.map_ok(Into::into));
+        response
+    }
+
     /// A non-2xx status with an explanation. An invalid status becomes 500.
     pub fn error(text: impl Into<String>, status: u16) -> Self {
         let status = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
@@ -406,6 +417,12 @@ mod tests {
             frames
         });
         assert_eq!(frames, [true, true, false]);
+        let response = Response::streaming(stream::iter([Ok("<b>")]));
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "text/plain; charset=utf-8"
+        );
+        assert_eq!(block_on(response.text_body()).unwrap(), "<b>");
         let chunks = Body::from("milk").chunks().try_collect::<Vec<_>>();
         assert_eq!(block_on(chunks).unwrap(), ["milk"]);
         let chunks = Body::empty().chunks().try_collect::<Vec<_>>();

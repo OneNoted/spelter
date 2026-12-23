@@ -109,7 +109,7 @@ without a key. This Worker sends an answer on while the model writes it:
 ```rust
 use spelter::prelude::*;
 use spelter_aws::bedrock::{self, Message};
-use spelter_cloudflare::worker::{Body, Request, Response, StatusCode, Worker};
+use spelter_cloudflare::worker::{Request, Response, Worker};
 
 declare! {
     pub Claude: bedrock::Model = bedrock::Model::new("Claude", "anthropic.claude-sonnet-5-5");
@@ -124,10 +124,7 @@ pub struct ChatDeps {
 async fn chat(deps: &ChatDeps, request: Request) -> Result<Response> {
     let question = request.text().await?;
     let answer = deps.claude.stream(&[Message::User(&question)]).await?;
-    Ok(Response::new(
-        StatusCode::OK,
-        Body::from_stream(answer.text()),
-    ))
+    Ok(Response::streaming(answer.text()))
 }
 ```
 

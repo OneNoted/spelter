@@ -2,7 +2,7 @@ use spelter::prelude::*;
 use spelter_aws::lambda::{self, Body, RequestExt};
 use spelter_aws::{bedrock, s3, sqs};
 use spelter_cloudflare::kv;
-use spelter_cloudflare::worker::{Body as Page, Request, Response, StatusCode, Worker};
+use spelter_cloudflare::worker::{Request, Response, StatusCode, Worker};
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct Photo {
@@ -132,7 +132,7 @@ async fn change(deps: &GalleryDeps, request: Request) -> Result<Response> {
             "POST" => Response::ok(deps.nova.chat(&question).await?.text()),
             _ => {
                 let pieces = deps.nova.stream(&question).await?;
-                Response::new(StatusCode::OK, Page::from_stream(pieces.text()))
+                Response::streaming(pieces.text())
             }
         });
     }
