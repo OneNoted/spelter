@@ -1,4 +1,4 @@
-mod common;
+use crate::common;
 
 use std::collections::BTreeMap;
 use std::marker::PhantomData;
@@ -461,7 +461,7 @@ async fn work_at_the_settle_step_that_keeps_asking_for_more_is_stopped() {
     });
     let error = program.document(&options()).await.unwrap_err().to_string();
     assert!(
-        error.contains("keeps asking for more") && error.contains("tests/functions.rs"),
+        error.contains("keeps asking for more") && error.contains("tests/all/functions.rs"),
         "{error}"
     );
 }
@@ -858,7 +858,7 @@ async fn a_type_cannot_fall_to_the_root_from_a_scope_with_settings_of_its_own() 
         assert_eq!(
             error,
             format!(
-                "functions::Inventory is named in scope \"team\", which has {setting}, but no scope on the way to the root adds it, so it would be declared at the root of the stack without it. Add the type in the scope that should own it, as in `.add(Inventory)`"
+                "all::functions::Inventory is named in scope \"team\", which has {setting}, but no scope on the way to the root adds it, so it would be declared at the root of the stack without it. Add the type in the scope that should own it, as in `.add(Inventory)`"
             )
         );
 
@@ -877,7 +877,7 @@ async fn a_type_cannot_fall_to_the_root_from_a_scope_with_settings_of_its_own() 
     });
     let error = app.document(&options()).await.unwrap_err().to_string();
     assert!(
-        error.starts_with("functions::Inventory is named in a scope at the root of the stack, which has the removal policy Retain"),
+        error.starts_with("all::functions::Inventory is named in a scope at the root of the stack, which has the removal policy Retain"),
         "{error}"
     );
 }
@@ -888,7 +888,7 @@ async fn a_handle_named_by_type_shows_the_type_and_settles_its_outputs() {
         let inventory = cx.scope("team").resolve::<Inventory>();
         assert_eq!(
             format!("{inventory:?}"),
-            "Test.Widget(named by functions::Inventory)"
+            "Test.Widget(named by all::functions::Inventory)"
         );
         cx.scope("team")
             .add(Widget::new("Copy").label(interpolate!("copy of {}", inventory.name)));
@@ -935,7 +935,7 @@ async fn a_type_cannot_fall_to_the_root_beside_a_same_named_resource_elsewhere()
     .await;
     assert_eq!(
         error,
-        "functions::Inventory is named in scope \"team\", but no scope on the way to the root adds it, so it would be declared at the root of the stack as \"Inventory\", apart from the Test.Widget \"team/api/Inventory\" added in another scope. Add the type in the scope that should own it, as in `.add(Inventory)`, at or above scope \"team\", rather than a resource of the same name"
+        "all::functions::Inventory is named in scope \"team\", but no scope on the way to the root adds it, so it would be declared at the root of the stack as \"Inventory\", apart from the Test.Widget \"team/api/Inventory\" added in another scope. Add the type in the scope that should own it, as in `.add(Inventory)`, at or above scope \"team\", rather than a resource of the same name"
     );
 
     let error = refused(|cx| {
@@ -1631,7 +1631,7 @@ async fn a_parent_settled_through_a_declaration_comes_from_the_line_that_added_i
         let file = saved["review"]["sources"][id][0]["file"]
             .as_str()
             .unwrap_or_default();
-        assert!(file.ends_with("tests/functions.rs"), "{id}: {file}");
+        assert!(file.ends_with("tests/all/functions.rs"), "{id}: {file}");
     }
 }
 

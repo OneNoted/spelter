@@ -16,7 +16,8 @@ impl durable::Object for Shop {
     async fn start(state: State, _: &()) -> Result<Self> {
         let jobs = state.jobs::<Self>();
         jobs.sweep("all").every(Duration::from_secs(600))?;
-        jobs.report("daily").cron(cron!("0 9 * * MON-FRI", "Europe/Stockholm"), 7)?;
+        jobs.report("daily")
+            .cron(cron!("0 9 * * MON-FRI", "Europe/Stockholm"), 7)?;
         Ok(Shop(state))
     }
 
@@ -30,5 +31,3 @@ impl durable::Object for Shop {
         self.0.kv().put("report", &days)
     }
 }
-
-fn main() {}

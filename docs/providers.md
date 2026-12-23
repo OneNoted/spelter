@@ -191,7 +191,7 @@ and Spelter checks for loss even on an unchanged plan. Recover the object
 or rotate the credential explicitly. A protected resource keeps its name and
 cannot rotate: `state delete` forgets it once its object is gone, together
 with the private attributes state holds for it. State-only drift repair
-cannot issue new credentials. See the [provider tests](../crates/spelter/tests/encrypted.rs)
+cannot issue new credentials. See the [provider tests](../crates/spelter/tests/all/encrypted.rs)
 and [state key setup](stacks.md#secrets).
 
 ## Share a build across declarations
@@ -240,7 +240,7 @@ public.
 
 For logs, return a lazy stream, check the cutoff and return the newest
 bounded history. The engine checks every source before polling and applies
-the combined limit. See the [log tests](../crates/spelter/tests/logs.rs).
+the combined limit. See the [log tests](../crates/spelter/tests/all/logs.rs).
 
 ## Evolve state
 
@@ -251,7 +251,7 @@ new version writes on an object version `from` recorded, which the plan
 prints under the update; otherwise it says the update brings the object to
 the new version. The next deploy records the new version, and a program
 with an older provider refuses a stage a newer one saved. See the
-[upgrade and configuration tests](../crates/spelter/tests/providers.rs).
+[upgrade and configuration tests](../crates/spelter/tests/all/providers.rs).
 
 Run the fixture against a disposable service first. For an existing
 deployment, review the target, ownership marker and removal list before

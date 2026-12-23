@@ -93,6 +93,14 @@ def rust_samples():
                 raise SystemExit(f"{page} shows Rust that {' and '.join(compiled)} does not have:\n{sample}")
 
 
+def test_files():
+    for main in ROOT.glob("crates/*/tests/*/main.rs"):
+        named = re.findall(r"^mod (\w+);", main.read_text(), re.M)
+        for path in main.parent.glob("*.rs"):
+            if path != main and path.stem not in named:
+                raise SystemExit(f"{path.relative_to(ROOT)} runs nowhere. Add it to {main.relative_to(ROOT)}")
+
+
 def docs():
     guide_links()
     rust_samples()
@@ -103,6 +111,7 @@ def docs():
 
 def core():
     docs()
+    test_files()
     run("python3", "scripts/test_selection.py")
     if os.name == "posix":
         run("bash", "scripts/test_ci_base")
@@ -212,8 +221,8 @@ def conformance(build):
     run("rustfmt", "--edition", "2024", "--check", ROOT / "crates/spelter-core/proof/capture.rs")
     for name, crate, args in [
         ("core", "spelter-core", ["--lib", "state::tests"]),
-        ("lifecycle", "spelter-engine", ["--test", "lifecycle"]),
-        ("simulation", "spelter-engine", ["--test", "simulation", "--", "--nocapture"]),
+        ("lifecycle", "spelter-engine", ["--test", "all", "lifecycle::"]),
+        ("simulation", "spelter-engine", ["--test", "all", "simulation::", "--", "--nocapture"]),
         ("enumerated", "spelter-core", ["--test", "conformance", "--", "--ignored", "--nocapture"]),
     ]:
         run("cargo", "test", "--locked", "-p", crate, *args,
@@ -319,7 +328,7 @@ def proof():
         "exactBindings", "confinedWrites", "unchangedDomain", "noSideEffects",
         "updateAuthorized", "unchangedIsReadOnly", "uploadMatchesPlan",
     })
-    run("cargo", "test", "--locked", "-p", "spelter", "--test", "approval", "--", "--include-ignored")
+    run("cargo", "test", "--locked", "-p", "spelter", "--test", "all", "approval::", "--", "--include-ignored")
     run("cargo", "test", "--locked", "-p", "spelter-cloudflare", "--lib",
         "remote::website::", "--", "--ignored")
 

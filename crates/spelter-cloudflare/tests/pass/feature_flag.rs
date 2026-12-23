@@ -21,5 +21,3 @@ async fn checkout(deps: &ApiDeps, request: Request) -> Result<Response> {
         false => "the old checkout",
     }))
 }
-
-fn main() {}

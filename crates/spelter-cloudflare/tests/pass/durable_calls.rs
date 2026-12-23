@@ -26,7 +26,12 @@ impl durable::Object for Room {
     }
 
     #[call]
-    pub async fn said(&self, _: &(), n: u32, mut from: Option<u64>) -> Result<Result<Vec<String>, String>> {
+    pub async fn said(
+        &self,
+        _: &(),
+        n: u32,
+        mut from: Option<u64>,
+    ) -> Result<Result<Vec<String>, String>> {
         from.take();
         Ok(Ok(vec![n.to_string()]))
     }
@@ -61,5 +66,3 @@ pub async fn caller(rooms: &Objects<Room>, request: Request) -> Result<Response>
     drop(said);
     room.fetch(request).await
 }
-
-fn main() {}

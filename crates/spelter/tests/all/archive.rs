@@ -1,4 +1,4 @@
-mod common;
+use crate::common;
 use common::{Cloud, Widget, options};
 use spelter::{LocalState, MemoryState, Options, StateStore, prelude::*};
 use std::fs;

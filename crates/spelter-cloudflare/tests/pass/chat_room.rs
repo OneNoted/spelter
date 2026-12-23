@@ -58,15 +58,18 @@ impl durable::Object for Room {
     }
 }
 
-#[cfg(not(feature = "testing"))]
-fn main() {}
-
-#[cfg(feature = "testing")]
+#[tokio::test]
 async fn everyone_in_the_room_hears_what_is_said() -> Result<()> {
     let rooms = Objects::<Room>::running_with(|rooms| ChatDeps { rooms });
-    let deps = ChatDeps { rooms: rooms.clone() };
-    let ada = join(&deps, Request::websocket("/lobby/ada")).await?.client()?;
-    let bob = join(&deps, Request::websocket("/lobby/bob")).await?.client()?;
+    let deps = ChatDeps {
+        rooms: rooms.clone(),
+    };
+    let ada = join(&deps, Request::websocket("/lobby/ada"))
+        .await?
+        .client()?;
+    let bob = join(&deps, Request::websocket("/lobby/bob"))
+        .await?
+        .client()?;
 
     ada.send("hello").await?;
     assert_eq!(bob.heard()?, ["ada: hello"]);
@@ -76,12 +79,9 @@ async fn everyone_in_the_room_hears_what_is_said() -> Result<()> {
     assert_eq!(ada.heard()?, ["ada: hello", "bob: still there?"]);
 
     ada.close(&Close::new(1000, "bye")?).await?;
-    assert_eq!(bob.heard()?, ["bob: still there?", "ada: closed with 1000: bye"]);
+    assert_eq!(
+        bob.heard()?,
+        ["bob: still there?", "ada: closed with 1000: bye"]
+    );
     Ok(())
-}
-
-#[cfg(feature = "testing")]
-#[tokio::main]
-async fn main() {
-    everyone_in_the_room_hears_what_is_said().await.unwrap();
 }

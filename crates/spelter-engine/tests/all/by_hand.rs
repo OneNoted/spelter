@@ -1,4 +1,4 @@
-mod common;
+use crate::common;
 
 use common::{World, document, widget};
 use futures::executor::block_on;

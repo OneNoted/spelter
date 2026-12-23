@@ -334,7 +334,7 @@ A lookup never takes ownership. Cross-stack reads use the last deployed
 state. `cx.action("Migrate", input, run)` is a deploy step with a typed
 output. Include every dependency in the input. Results are reused until
 inputs change or you pass `--force`, and an interrupted action can run
-again. [Command and build examples](../crates/spelter/tests/actions.rs)
+again. [Command and build examples](../crates/spelter/tests/all/actions.rs)
 show how to include file contents and verify the artifact.
 
 Both plan and deploy accept `--adopt` and `--force`. `drift --json`

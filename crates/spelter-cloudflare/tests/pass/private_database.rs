@@ -16,5 +16,3 @@ declare! {
         Config::new("Notes", Origin::private(&cx.resolve::<Db>(), "notes", "app"), DbPassword)
     };
 }
-
-fn main() {}

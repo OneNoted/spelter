@@ -12,5 +12,3 @@ declare! {
         .cron(cron!("0 3 * * *"))
         .cron(cron!("0 18 * * FRIL"));
 }
-
-fn main() {}

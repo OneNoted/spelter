@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-mod entropy;
+pub mod entropy;
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
