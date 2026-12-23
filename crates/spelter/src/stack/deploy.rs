@@ -4,6 +4,7 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
+use futures::future::LocalBoxFuture;
 use serde::de::DeserializeOwned;
 use serde_json::Value as Json;
 use spelter_core::{Data, Document, Error, LocalState, Result, ResultExt, Row, Sealed, StateStore};
@@ -193,45 +194,51 @@ impl App {
 
     /// Run a dev session with private state and a provider connected to its
     /// local service. Explicit remote resources are refused before any write.
-    pub async fn deploy_dev<P: crate::Manages>(
-        &self,
-        stage: &str,
+    pub fn deploy_dev<'a, P: crate::Manages>(
+        &'a self,
+        stage: &'a str,
         provider: P,
-        state: &dyn StateStore,
-    ) -> Result<Deployment> {
-        self.deploy_dev_with(stage, provider, state, scratch_runtime()?)
-            .await
+        state: &'a dyn StateStore,
+    ) -> LocalBoxFuture<'a, Result<Deployment>> {
+        Box::pin(async move {
+            self.deploy_dev_with(stage, provider, state, scratch_runtime()?)
+                .await
+        })
     }
 
-    pub async fn deploy_dev_cached<P: crate::Manages>(
-        &self,
-        stage: &str,
+    pub fn deploy_dev_cached<'a, P: crate::Manages>(
+        &'a self,
+        stage: &'a str,
         provider: P,
-        directory: &Path,
-    ) -> Result<Deployment> {
-        self.deploy_dev_cached_in(stage, provider, directory, directory)
-            .await
+        directory: &'a Path,
+    ) -> LocalBoxFuture<'a, Result<Deployment>> {
+        Box::pin(async move {
+            self.deploy_dev_cached_in(stage, provider, directory, directory)
+                .await
+        })
     }
 
-    pub async fn deploy_dev_cached_in<P: crate::Manages>(
-        &self,
-        stage: &str,
+    pub fn deploy_dev_cached_in<'a, P: crate::Manages>(
+        &'a self,
+        stage: &'a str,
         provider: P,
-        directory: &Path,
-        keys: &Path,
-    ) -> Result<Deployment> {
-        let root = directory.join("state");
-        let state = LocalState::new(&root);
-        let path = root.join(&self.name).join(stage);
-        let advice = format!(
-            "Dev cache {}. If you only ran local tools, delete that directory. Otherwise stop. Its state may track remote objects",
-            path.display()
-        );
-        let mut runtime = cached_runtime(keys)
-            .with_context(|| format!("opening the dev key in {}. {advice}", keys.display()))?;
-        runtime.state_context = Some(advice);
-        self.deploy_dev_with(stage, provider, &state, &runtime)
-            .await
+        directory: &'a Path,
+        keys: &'a Path,
+    ) -> LocalBoxFuture<'a, Result<Deployment>> {
+        Box::pin(async move {
+            let root = directory.join("state");
+            let state = LocalState::new(&root);
+            let path = root.join(&self.name).join(stage);
+            let advice = format!(
+                "Dev cache {}. If you only ran local tools, delete that directory. Otherwise stop. Its state may track remote objects",
+                path.display()
+            );
+            let mut runtime = cached_runtime(keys)
+                .with_context(|| format!("opening the dev key in {}. {advice}", keys.display()))?;
+            runtime.state_context = Some(advice);
+            self.deploy_dev_with(stage, provider, &state, &runtime)
+                .await
+        })
     }
 
     async fn deploy_dev_with<P: crate::Manages>(
@@ -254,57 +261,63 @@ impl App {
 
     /// Rebuild an isolated dev declaration in a fresh process. The document
     /// carries no credentials, state or callbacks.
-    pub async fn dev_document(&self, stage: &str) -> Result<Document> {
-        let stage = self.stage(&Options::stage(stage))?;
-        let scope = Scope::new(&self.name, &stage, Phase::Dev, true);
-        let outputs = (self.program)(scope.clone()).await?;
-        let mut collected = scope.collect(outputs.0)?;
-        collected.materialize().await?;
-        let document = collected.document;
-        document.check_isolated()?;
-        Ok(document)
+    pub fn dev_document<'a>(&'a self, stage: &'a str) -> LocalBoxFuture<'a, Result<Document>> {
+        Box::pin(async move {
+            let stage = self.stage(&Options::stage(stage))?;
+            let scope = Scope::new(&self.name, &stage, Phase::Dev, true);
+            let outputs = (self.program)(scope.clone()).await?;
+            let mut collected = scope.collect(outputs.0)?;
+            collected.materialize().await?;
+            let document = collected.document;
+            document.check_isolated()?;
+            Ok(document)
+        })
     }
 
     /// Deploy a closed dev declaration against the parent's isolated provider
     /// only. Never runs the program or its callbacks.
-    pub async fn deploy_dev_document<P: crate::Manages>(
-        &self,
-        stage: &str,
+    pub fn deploy_dev_document<'a, P: crate::Manages>(
+        &'a self,
+        stage: &'a str,
         document: Document,
         provider: P,
-        state: &dyn StateStore,
-    ) -> Result<Deployment> {
-        document.check_isolated()?;
-        if document.stack != self.name || document.stage != stage {
-            return Err(Error::invalid(
-                "the development stack or stage changed. Restart the session",
-            ));
-        }
-        let scope = Scope::new(&self.name, stage, Phase::Dev, true);
-        scope.provide_local(provider);
-        let mut collected = scope.collect(Vec::new())?;
-        collected.document = document;
-        dev_engine(&collected, state, scratch_runtime()?)
-            .deploy(&collected.document, &ApproveAll)
-            .await
-            .map(Into::into)
+        state: &'a dyn StateStore,
+    ) -> LocalBoxFuture<'a, Result<Deployment>> {
+        Box::pin(async move {
+            document.check_isolated()?;
+            if document.stack != self.name || document.stage != stage {
+                return Err(Error::invalid(
+                    "the development stack or stage changed. Restart the session",
+                ));
+            }
+            let scope = Scope::new(&self.name, stage, Phase::Dev, true);
+            scope.provide_local(provider);
+            let mut collected = scope.collect(Vec::new())?;
+            collected.document = document;
+            dev_engine(&collected, state, scratch_runtime()?)
+                .deploy(&collected.document, &ApproveAll)
+                .await
+                .map(Into::into)
+        })
     }
 
     /// Destroy what a dev session's isolated state records, for a session that
     /// reuses a long-lived local cluster.
-    pub async fn destroy_dev_document<P: crate::Manages>(
-        &self,
-        stage: &str,
+    pub fn destroy_dev_document<'a, P: crate::Manages>(
+        &'a self,
+        stage: &'a str,
         provider: P,
-        state: &dyn StateStore,
-    ) -> Result<Deployment> {
-        let scope = Scope::new(&self.name, stage, Phase::Dev, true);
-        scope.provide_local(provider);
-        let collected = scope.collect(Vec::new())?;
-        dev_engine(&collected, state, scratch_runtime()?)
-            .destroy(&self.name, stage, &ApproveAll)
-            .await
-            .map(Into::into)
+        state: &'a dyn StateStore,
+    ) -> LocalBoxFuture<'a, Result<Deployment>> {
+        Box::pin(async move {
+            let scope = Scope::new(&self.name, stage, Phase::Dev, true);
+            scope.provide_local(provider);
+            let collected = scope.collect(Vec::new())?;
+            dev_engine(&collected, state, scratch_runtime()?)
+                .destroy(&self.name, stage, &ApproveAll)
+                .await
+                .map(Into::into)
+        })
     }
 
     /// Without evaluating the program. Provider configuration on the stack
@@ -314,25 +327,27 @@ impl App {
     }
 
     /// Without selecting a default client.
-    pub async fn list_config(
-        &self,
-        kind: &str,
-        name: Option<&str>,
-        options: &Options,
-    ) -> Result<Vec<Json>> {
-        let scope = self.configured_scope(&self.stage(options)?, options, Phase::Plan);
-        if name.is_none() {
-            scope.ensure_kind(kind, options.local)?;
-        }
-        let config = crate::ProviderConfig {
-            local: options.local,
-            name: name.map(String::from),
-        };
-        scope
-            .collect(Vec::new())?
-            .providers
-            .list_config(kind, &config)
-            .await
+    pub fn list_config<'a>(
+        &'a self,
+        kind: &'a str,
+        name: Option<&'a str>,
+        options: &'a Options,
+    ) -> LocalBoxFuture<'a, Result<Vec<Json>>> {
+        Box::pin(async move {
+            let scope = self.configured_scope(&self.stage(options)?, options, Phase::Plan);
+            if name.is_none() {
+                scope.ensure_kind(kind, options.local)?;
+            }
+            let config = crate::ProviderConfig {
+                local: options.local,
+                name: name.map(String::from),
+            };
+            scope
+                .collect(Vec::new())?
+                .providers
+                .list_config(kind, &config)
+                .await
+        })
     }
 
     fn configured_scope(&self, stage: &str, options: &Options, phase: Phase) -> Scope {
@@ -418,12 +433,14 @@ impl App {
         )
     }
 
-    pub async fn plan(&self, options: &Options) -> Result<Plan> {
-        let stage = self.stage(options)?;
-        let collected = self.collect(&stage, options).await?;
-        self.engine(&collected, options, &Silent)
-            .plan(&collected.document)
-            .await
+    pub fn plan<'a>(&'a self, options: &'a Options) -> LocalBoxFuture<'a, Result<Plan>> {
+        Box::pin(async move {
+            let stage = self.stage(options)?;
+            let collected = self.collect(&stage, options).await?;
+            self.engine(&collected, options, &Silent)
+                .plan(&collected.document)
+                .await
+        })
     }
 
     async fn closed(&self, document: Document, options: &Options) -> Result<Collected> {
@@ -447,125 +464,145 @@ impl App {
     }
 
     /// No action callbacks or held secret values cross into the saved plan.
-    pub async fn save_plan(&self, options: &Options) -> Result<(Plan, crate::SavedPlan)> {
-        let mut declaration = self.declaration(options).await?;
-        declaration.materialize().await?;
-        let mut collected = self.closed(declaration.document, options).await?;
-        collected.selection = declaration.selection;
-        collected.kept = declaration.kept;
-        let engine = self.engine(&collected, options, &Silent);
-        engine
-            .save_with_sources(&collected.document, declaration.sources)
-            .await
+    pub fn save_plan<'a>(
+        &'a self,
+        options: &'a Options,
+    ) -> LocalBoxFuture<'a, Result<(Plan, crate::SavedPlan)>> {
+        Box::pin(async move {
+            let mut declaration = self.declaration(options).await?;
+            declaration.materialize().await?;
+            let mut collected = self.closed(declaration.document, options).await?;
+            collected.selection = declaration.selection;
+            collected.kept = declaration.kept;
+            let engine = self.engine(&collected, options, &Silent);
+            engine
+                .save_with_sources(&collected.document, declaration.sources)
+                .await
+        })
     }
 
     /// Review a closed declaration without evaluating the program. Register
     /// each named secret with
     /// [`Stack::provide_secret`](crate::Stack::provide_secret). Restrict
     /// allowed resources and destinations before reviewing external input.
-    pub async fn review_document(
-        &self,
+    pub fn review_document<'a>(
+        &'a self,
         document: Document,
-        options: &Options,
-    ) -> Result<(Plan, crate::SavedPlan)> {
-        let mut collected = self.closed(document, options).await?;
-        collected.select(options)?;
-        collected.require_registered_sources()?;
-        let engine = self.engine(&collected, options, &Silent);
-        engine.save(&collected.document).await
+        options: &'a Options,
+    ) -> LocalBoxFuture<'a, Result<(Plan, crate::SavedPlan)>> {
+        Box::pin(async move {
+            let mut collected = self.closed(document, options).await?;
+            collected.select(options)?;
+            collected.require_registered_sources()?;
+            let engine = self.engine(&collected, options, &Silent);
+            engine.save(&collected.document).await
+        })
     }
 
     /// Apply under the stage lock without re-entering the program. The digest
     /// must come from the trusted review.
-    pub async fn apply_saved(
-        &self,
-        saved: &crate::SavedPlan,
-        expected: &str,
+    pub fn apply_saved<'a>(
+        &'a self,
+        saved: &'a crate::SavedPlan,
+        expected: &'a str,
         proof: bool,
-    ) -> Result<(Deployment, crate::Receipt)> {
-        self.apply_saved_with(saved, expected, proof, &Silent).await
+    ) -> LocalBoxFuture<'a, Result<(Deployment, crate::Receipt)>> {
+        self.apply_saved_with(saved, expected, proof, &Silent)
     }
 
     /// [`App::apply_saved`], reporting progress.
-    pub async fn apply_saved_with(
-        &self,
-        saved: &crate::SavedPlan,
-        expected: &str,
+    pub fn apply_saved_with<'a>(
+        &'a self,
+        saved: &'a crate::SavedPlan,
+        expected: &'a str,
         proof: bool,
-        reporter: &dyn Reporter,
-    ) -> Result<(Deployment, crate::Receipt)> {
-        saved.expect(expected)?;
-        let document = saved.document()?;
-        let options = Options::stage(&document.stage);
-        let collected = self.closed(document, &options).await?;
-        let engine = self.engine(&collected, &options, reporter);
-        let (deployment, receipt) = engine.apply_saved(saved, expected, proof).await?;
-        Ok((deployment.into(), receipt))
+        reporter: &'a dyn Reporter,
+    ) -> LocalBoxFuture<'a, Result<(Deployment, crate::Receipt)>> {
+        Box::pin(async move {
+            saved.expect(expected)?;
+            let document = saved.document()?;
+            let options = Options::stage(&document.stage);
+            let collected = self.closed(document, &options).await?;
+            let engine = self.engine(&collected, &options, reporter);
+            let (deployment, receipt) = engine.apply_saved(saved, expected, proof).await?;
+            Ok((deployment.into(), receipt))
+        })
     }
 
     /// Without asking.
-    pub async fn deploy(&self, options: &Options) -> Result<Deployment> {
-        self.deploy_with(options, &Silent, &ApproveAll).await
+    pub fn deploy<'a>(&'a self, options: &'a Options) -> LocalBoxFuture<'a, Result<Deployment>> {
+        self.deploy_with(options, &Silent, &ApproveAll)
     }
 
     /// [`App::deploy`], reporting progress and asking `approver` before any
     /// change.
-    pub async fn deploy_with(
-        &self,
-        options: &Options,
-        reporter: &dyn Reporter,
-        approver: &dyn Approver,
-    ) -> Result<Deployment> {
-        let stage = self.stage(options)?;
-        let collected = self.collect(&stage, options).await?;
-        self.engine(&collected, options, reporter)
-            .deploy(&collected.document, approver)
-            .await
-            .map(Into::into)
+    pub fn deploy_with<'a>(
+        &'a self,
+        options: &'a Options,
+        reporter: &'a dyn Reporter,
+        approver: &'a dyn Approver,
+    ) -> LocalBoxFuture<'a, Result<Deployment>> {
+        Box::pin(async move {
+            let stage = self.stage(options)?;
+            let collected = self.collect(&stage, options).await?;
+            self.engine(&collected, options, reporter)
+                .deploy(&collected.document, approver)
+                .await
+                .map(Into::into)
+        })
     }
 
-    pub async fn plan_destroy(&self, options: &Options) -> Result<Plan> {
-        options.require_full("destroy")?;
-        let stage = self.stage(options)?;
-        let collected = self.collect(&stage, options).await?;
-        let mut engine = self.engine(&collected, options, &Silent);
-        engine.options.destroying = true;
-        engine.plan(&Document::empty(&self.name, &stage)).await
+    pub fn plan_destroy<'a>(&'a self, options: &'a Options) -> LocalBoxFuture<'a, Result<Plan>> {
+        Box::pin(async move {
+            options.require_full("destroy")?;
+            let stage = self.stage(options)?;
+            let collected = self.collect(&stage, options).await?;
+            let mut engine = self.engine(&collected, options, &Silent);
+            engine.options.destroying = true;
+            engine.plan(&Document::empty(&self.name, &stage)).await
+        })
     }
 
     /// Save a reviewed destroy of the stage for a later apply.
-    pub async fn review_destroy(&self, options: &Options) -> Result<(Plan, crate::SavedPlan)> {
-        options.require_full("destroy")?;
-        let stage = self.stage(options)?;
-        let collected = self
-            .closed(Document::empty(&self.name, &stage), options)
-            .await?;
-        let mut engine = self.engine(&collected, options, &Silent);
-        engine.options.destroying = true;
-        engine.save(&collected.document).await
+    pub fn review_destroy<'a>(
+        &'a self,
+        options: &'a Options,
+    ) -> LocalBoxFuture<'a, Result<(Plan, crate::SavedPlan)>> {
+        Box::pin(async move {
+            options.require_full("destroy")?;
+            let stage = self.stage(options)?;
+            let collected = self
+                .closed(Document::empty(&self.name, &stage), options)
+                .await?;
+            let mut engine = self.engine(&collected, options, &Silent);
+            engine.options.destroying = true;
+            engine.save(&collected.document).await
+        })
     }
 
     /// Dependents first. Resources marked `retain` are forgotten and left in
     /// the cloud.
-    pub async fn destroy(&self, options: &Options) -> Result<Deployment> {
-        self.destroy_with(options, &Silent, &ApproveAll).await
+    pub fn destroy<'a>(&'a self, options: &'a Options) -> LocalBoxFuture<'a, Result<Deployment>> {
+        self.destroy_with(options, &Silent, &ApproveAll)
     }
 
     /// [`App::destroy`], reporting progress and asking `approver` before any
     /// deletion.
-    pub async fn destroy_with(
-        &self,
-        options: &Options,
-        reporter: &dyn Reporter,
-        approver: &dyn Approver,
-    ) -> Result<Deployment> {
-        options.require_full("destroy")?;
-        let stage = self.stage(options)?;
-        let collected = self.collect(&stage, options).await?;
-        self.engine(&collected, options, reporter)
-            .destroy(&self.name, &stage, approver)
-            .await
-            .map(Into::into)
+    pub fn destroy_with<'a>(
+        &'a self,
+        options: &'a Options,
+        reporter: &'a dyn Reporter,
+        approver: &'a dyn Approver,
+    ) -> LocalBoxFuture<'a, Result<Deployment>> {
+        Box::pin(async move {
+            options.require_full("destroy")?;
+            let stage = self.stage(options)?;
+            let collected = self.collect(&stage, options).await?;
+            self.engine(&collected, options, reporter)
+                .destroy(&self.name, &stage, approver)
+                .await
+                .map(Into::into)
+        })
     }
 
     /// Objects visible in this provider's account and region, including ones
@@ -588,23 +625,33 @@ impl App {
 
     /// Compare live objects with recorded attributes without running the
     /// program.
-    pub async fn drift(&self, options: &Options) -> Result<crate::DriftReport> {
-        options.require_full("drift")?;
-        let stage = self.stage(options)?;
-        let collected = self.scope(&stage, options).await?.collect(Vec::new())?;
-        self.engine(&collected, options, &Silent)
-            .drift(&self.name, &stage)
-            .await
+    pub fn drift<'a>(
+        &'a self,
+        options: &'a Options,
+    ) -> LocalBoxFuture<'a, Result<crate::DriftReport>> {
+        Box::pin(async move {
+            options.require_full("drift")?;
+            let stage = self.stage(options)?;
+            let collected = self.scope(&stage, options).await?.collect(Vec::new())?;
+            self.engine(&collected, options, &Silent)
+                .drift(&self.name, &stage)
+                .await
+        })
     }
 
     /// Restore the last deployed inputs. Recorded stack outputs stay.
-    pub async fn repair(&self, options: &Options) -> Result<crate::DriftReport> {
-        options.require_full("repair")?;
-        let stage = self.stage(options)?;
-        let collected = self.scope(&stage, options).await?.collect(Vec::new())?;
-        self.engine(&collected, options, &Silent)
-            .repair(&self.name, &stage)
-            .await
+    pub fn repair<'a>(
+        &'a self,
+        options: &'a Options,
+    ) -> LocalBoxFuture<'a, Result<crate::DriftReport>> {
+        Box::pin(async move {
+            options.require_full("repair")?;
+            let stage = self.stage(options)?;
+            let collected = self.scope(&stage, options).await?.collect(Vec::new())?;
+            self.engine(&collected, options, &Silent)
+                .repair(&self.name, &stage)
+                .await
+        })
     }
 
     async fn snapshot(&self, store: &dyn StateStore, stage: &str) -> Result<crate::StateArchive> {
@@ -661,17 +708,17 @@ impl App {
     }
 
     /// The next deploy needs the new source.
-    pub async fn rewrap_state(
-        &self,
-        options: &Options,
-        destination: &dyn crate::KeySource,
-    ) -> Result<()> {
-        self.rotate(options, Some(destination)).await
+    pub fn rewrap_state<'a>(
+        &'a self,
+        options: &'a Options,
+        destination: &'a dyn crate::KeySource,
+    ) -> LocalBoxFuture<'a, Result<()>> {
+        Box::pin(async move { self.rotate(options, Some(destination)).await })
     }
 
     /// Replace the data key and re-encrypt the stage under the same source.
-    pub async fn rotate_state_key(&self, options: &Options) -> Result<()> {
-        self.rotate(options, None).await
+    pub fn rotate_state_key<'a>(&'a self, options: &'a Options) -> LocalBoxFuture<'a, Result<()>> {
+        Box::pin(async move { self.rotate(options, None).await })
     }
 
     pub(crate) async fn rewrap_configured(
@@ -727,31 +774,34 @@ impl App {
     }
 
     /// Into an empty stage only. Never replaces different state.
-    pub async fn import_state(
-        &self,
-        options: &Options,
-        archive: &crate::StateArchive,
-    ) -> Result<()> {
-        let stage = self.stage(options)?;
-        archive.check(&self.name, &stage)?;
-        let state = &self.deploy.state;
-        let lock = state.lock(&self.name, &stage).await?;
-        lock.run(async |writer| self.install(writer, state.as_ref(), archive).await)
-            .await
+    pub fn import_state<'a>(
+        &'a self,
+        options: &'a Options,
+        archive: &'a crate::StateArchive,
+    ) -> LocalBoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let stage = self.stage(options)?;
+            archive.check(&self.name, &stage)?;
+            let state = &self.deploy.state;
+            let lock = state.lock(&self.name, &stage).await?;
+            lock.run(async |writer| self.install(writer, state.as_ref(), archive).await)
+                .await
+        })
     }
 
     /// Copy the stage to another store without running providers, with both
     /// stages locked. If interrupted after copying, repeat the same transfer
     /// before deploying. A different destination stage is refused.
-    pub async fn migrate_state(
-        &self,
-        options: &Options,
-        destination: &dyn StateStore,
-    ) -> Result<()> {
-        let stage = self.stage(options)?;
-        let source = self.deploy.state.as_ref();
-        let held = source.lock(&self.name, &stage).await?;
-        held.run(async |source_writer| {
+    pub fn migrate_state<'a>(
+        &'a self,
+        options: &'a Options,
+        destination: &'a dyn StateStore,
+    ) -> LocalBoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let stage = self.stage(options)?;
+            let source = self.deploy.state.as_ref();
+            let held = source.lock(&self.name, &stage).await?;
+            held.run(async |source_writer| {
             let target = destination.lock(&self.name, &stage).await?;
             target.run(async |destination_writer| {
                 let archive = self.snapshot(source, &stage).await?;
@@ -764,54 +814,61 @@ impl App {
                 clear.await.context("the destination was verified but the source could not be cleared. Retry the migration before deploying")
             }).await
         }).await
+        })
     }
 
-    pub async fn forget_state(&self, options: &Options, id: &str) -> Result<()> {
-        self.confirm_forget(options, id, |_| true).await.map(drop)
+    pub fn forget_state<'a>(
+        &'a self,
+        options: &'a Options,
+        id: &'a str,
+    ) -> LocalBoxFuture<'a, Result<()>> {
+        Box::pin(async move { self.confirm_forget(options, id, |_| true).await.map(drop) })
     }
 
     /// Forget `id`, as `cargo spelter state delete` does, once `confirm` agrees
     /// to the question that says what that leaves behind.
-    pub async fn confirm_forget(
-        &self,
-        options: &Options,
-        id: &str,
-        confirm: impl FnOnce(&str) -> bool,
-    ) -> Result<bool> {
-        if let Some(reason) = spelter_core::invalid_id(id) {
-            return Err(Error::invalid(reason));
-        }
-        let stage = self.stage(options)?;
-        let state = &self.deploy.state;
-        let lock = state.lock(&self.name, &stage).await?;
-        lock.run(async |writer| {
-            let archive = self.snapshot(state.as_ref(), &stage).await?;
-            self.deploy.runtime.verify_archive(&archive).await?;
-            let (providers, refused) = self.inspect_state(options, &archive);
-            let Some(row) = archive.rows.get(id) else {
-                return Ok(true);
-            };
-            let exemption = if refused.contains_key(id) {
-                Some(spelter_core::Exemption::Unreadable)
-            } else if archive.exemptable(id) {
-                self.exemption(options, &archive, id)
-                    .await
-                    .map_err(|error| {
-                        Error::conflict(format!(
-                            "could not check whether {id} is still this stack's: {error}"
-                        ))
-                    })?
-            } else {
-                None
-            };
-            let question = archive.forget_question(id, exemption, providers.generator(row))?;
-            if !confirm(&question) {
-                return Ok(false);
+    pub fn confirm_forget<'a>(
+        &'a self,
+        options: &'a Options,
+        id: &'a str,
+        confirm: impl FnOnce(&str) -> bool + 'a,
+    ) -> LocalBoxFuture<'a, Result<bool>> {
+        Box::pin(async move {
+            if let Some(reason) = spelter_core::invalid_id(id) {
+                return Err(Error::invalid(reason));
             }
-            writer.remove(id).await?;
-            Ok(true)
+            let stage = self.stage(options)?;
+            let state = &self.deploy.state;
+            let lock = state.lock(&self.name, &stage).await?;
+            lock.run(async |writer| {
+                let archive = self.snapshot(state.as_ref(), &stage).await?;
+                self.deploy.runtime.verify_archive(&archive).await?;
+                let (providers, refused) = self.inspect_state(options, &archive);
+                let Some(row) = archive.rows.get(id) else {
+                    return Ok(true);
+                };
+                let exemption = if refused.contains_key(id) {
+                    Some(spelter_core::Exemption::Unreadable)
+                } else if archive.exemptable(id) {
+                    self.exemption(options, &archive, id)
+                        .await
+                        .map_err(|error| {
+                            Error::conflict(format!(
+                                "could not check whether {id} is still this stack's: {error}"
+                            ))
+                        })?
+                } else {
+                    None
+                };
+                let question = archive.forget_question(id, exemption, providers.generator(row))?;
+                if !confirm(&question) {
+                    return Ok(false);
+                }
+                writer.remove(id).await?;
+                Ok(true)
+            })
+            .await
         })
-        .await
     }
 
     async fn exemption(
