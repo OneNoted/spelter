@@ -33,6 +33,9 @@ use spelter::{Error, Grant, prelude::*};
 #[cfg(feature = "cloudflare")]
 use spelter_cloudflare::worker::Worker;
 
+#[doc(inline)]
+pub use spelter::Message;
+
 use crate::Aws;
 use crate::iam::{Needs, Reaches};
 use crate::lambda::{Env, Function};
@@ -173,14 +176,6 @@ impl<M> From<Target> for Converse<M> {
             declared: PhantomData,
         }
     }
-}
-
-/// One turn of a conversation.
-#[derive(Clone, Copy, Debug)]
-pub enum Message<'a> {
-    System(&'a str),
-    User(&'a str),
-    Assistant(&'a str),
 }
 
 fn said(messages: &[Message<'_>]) -> Value {

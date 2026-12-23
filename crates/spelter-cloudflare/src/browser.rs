@@ -603,7 +603,7 @@ pub(crate) fn too_early(date: &str) -> Option<String> {
     ))
 }
 
-#[cfg(all(test, feature = "testing"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 

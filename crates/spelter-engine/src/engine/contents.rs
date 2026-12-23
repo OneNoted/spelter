@@ -532,8 +532,12 @@ impl Engine<'_> {
         let later = later(document, rows, claims, decided, changes);
         let gone: BTreeSet<Place> = now
             .iter()
-            .filter(|d| d.itself)
-            .flat_map(|d| d.reaches.iter().cloned().chain(std::iter::once(d.place())))
+            .flat_map(|d| {
+                let objects = d.contents.objects.iter();
+                let sure = objects.filter(|inside| d.itself || inside.with.is_empty());
+                sure.map(|inside| location(inside, &d.place))
+                    .chain(d.itself.then(|| d.place()))
+            })
             .collect();
         let mut kept = BTreeMap::new();
         let mut deleted = Vec::new();

@@ -56,6 +56,7 @@ async fn what_a_program_awaits_is_small_however_much_is_inside() {
         list_kind("Test.Widget", &options)
         drift(&options)
         repair(&options)
+        repair_with(&options, &Silent, &ApproveAll)
         state_protection(&options)
         rotate_state_key(&options)
         export_state(&options)

@@ -8,7 +8,9 @@ use futures::future::LocalBoxFuture;
 use serde::de::DeserializeOwned;
 use serde_json::Value as Json;
 use spelter_core::{Data, Document, Error, LocalState, Result, ResultExt, Row, Sealed, StateStore};
-use spelter_engine::{Action, ApproveAll, Approver, Engine, Plan, Reporter, Runtime, Silent};
+use spelter_engine::{
+    Action, ApproveAll, ApprovePlanned, Approver, Engine, Plan, Reporter, Runtime, Silent,
+};
 
 use super::{App, Options, Provide};
 use crate::collect::Collected;
@@ -644,12 +646,23 @@ impl App {
         &'a self,
         options: &'a Options,
     ) -> LocalBoxFuture<'a, Result<crate::DriftReport>> {
+        self.repair_with(options, &Silent, &ApprovePlanned)
+    }
+
+    /// [`App::repair`], reporting progress and asking `approver` before any
+    /// change.
+    pub fn repair_with<'a>(
+        &'a self,
+        options: &'a Options,
+        reporter: &'a dyn Reporter,
+        approver: &'a dyn Approver,
+    ) -> LocalBoxFuture<'a, Result<crate::DriftReport>> {
         Box::pin(async move {
             options.require_full("repair")?;
             let stage = self.stage(options)?;
             let collected = self.scope(&stage, options).await?.collect(Vec::new())?;
-            self.engine(&collected, options, &Silent)
-                .repair(&self.name, &stage)
+            self.engine(&collected, options, reporter)
+                .repair(&self.name, &stage, approver)
                 .await
         })
     }

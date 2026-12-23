@@ -51,6 +51,8 @@ pub use instance::{FieldType, IndexBy, SearchInstance, SearchInstanceAttrs};
 pub use search::{
     Search, SearchAnswer, SearchChunk, SearchInfo, SearchItem, SearchResults, SearchStats,
 };
+#[doc(inline)]
+pub use spelter::Message;
 
 /// Cloudflare allows [one Workers AI binding](https://developers.cloudflare.com/workers/wrangler/configuration/#workers-ai) per Worker.
 const BINDING: &str = "AI";
@@ -155,15 +157,6 @@ pub struct ModelInfo {
     pub id: String,
     pub name: String,
     pub description: String,
-}
-
-/// One turn of a conversation, for models with a messages interface.
-#[derive(Serialize, Debug, Copy, Clone)]
-#[serde(tag = "role", content = "content", rename_all = "lowercase")]
-pub enum Message<'a> {
-    System(&'a str),
-    User(&'a str),
-    Assistant(&'a str),
 }
 
 /// A Clef choice among the supplied alternatives. The scores describe the

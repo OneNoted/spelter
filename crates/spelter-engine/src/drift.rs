@@ -10,11 +10,12 @@ use spelter_core::{
     Row, SecretRef, Status, Tree, Verdict,
 };
 
-use crate::Engine;
 use crate::engine::{Generations, Standing, generations};
 use crate::plan::{Action, Plan};
 use crate::resolve::Attrs;
+use crate::seal::{Location, at_paths};
 use crate::selection::Selection;
+use crate::{Approver, Engine};
 
 /// How one recorded resource compares to the provider's observation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -113,23 +114,6 @@ fn classify(row: &Row, standing: &Standing) -> Drift {
         Standing::Recorded(found) if Some(&found.attrs) != row.current().attrs() => Drift::Changed,
         Standing::Recorded(_) => Drift::Unchanged,
     }
-}
-
-fn recover(
-    current: &spelter_core::Generation,
-    id: &str,
-    advise: fn(&crate::Advice) -> String,
-) -> Result<Inputs<Hole>> {
-    let refused = || {
-        Error::invalid(format!(
-            "{id} requires a secret that state only fingerprints. {}",
-            advise(&crate::Advice::Force { supply: true })
-        ))
-    };
-    if !current.secret_inputs().is_empty() || !current.permission_text().is_empty() {
-        return Err(refused());
-    }
-    current.inputs().try_map(&mut |_| Err(refused()))
 }
 
 pub(crate) fn select(attrs: Option<&Value>, path: &[String]) -> Value {
@@ -236,12 +220,19 @@ impl Engine<'_> {
         Ok(DriftReport { resources, by_hand })
     }
 
-    pub async fn repair(&self, stack: &str, stage: &str) -> Result<DriftReport> {
+    /// Restores the last deployed inputs once `approver` has seen the plan. It
+    /// deletes nothing and changes no permission.
+    pub async fn repair(
+        &self,
+        stack: &str,
+        stage: &str,
+        approver: &dyn Approver,
+    ) -> Result<DriftReport> {
         let lock = self.state.lock(stack, stage).await?;
         lock.run(async |writer| {
             let runtime = self.existing_runtime(stack, stage).await?;
             self.scoped(&runtime)
-                .repair_locked(writer, stack, stage)
+                .repair_locked(writer, (stack, stage), approver)
                 .await
         })
         .await
@@ -250,8 +241,8 @@ impl Engine<'_> {
     async fn repair_locked(
         &self,
         writer: &dyn spelter_core::StateWriter,
-        stack: &str,
-        stage: &str,
+        (stack, stage): (&str, &str),
+        approver: &dyn Approver,
     ) -> Result<DriftReport> {
         let (rows, _) = self.read_stage(stack, stage).await?;
         let mut report = crate::in_pass(self.inspect_rows(stack, stage, &rows)).await?;
@@ -273,6 +264,7 @@ impl Engine<'_> {
         }
         let mut document = Document::empty(stack, stage);
         let mut computed = Vec::new();
+        let mut secrets = BTreeMap::new();
         for &id in &pending {
             let row = &rows[id];
             let provider = self.provider_of(row, row.current().provider())?;
@@ -287,14 +279,19 @@ impl Engine<'_> {
                     "{id} needs a provider upgrade. Run deploy"
                 )));
             }
-            document
-                .resources
-                .push(self.rebuild(row, &rows, &mut computed)?);
+            document.resources.push(
+                self.rebuild(row, &rows, &mut computed, &mut secrets)
+                    .await?,
+            );
         }
         if document.resources.is_empty() {
             return Ok(report);
         }
-        let repair = Repair(Arc::new(Recorded { rows, computed }));
+        let repair = Repair(Arc::new(Recorded {
+            rows,
+            computed,
+            secrets,
+        }));
         let engine = Engine {
             program: &repair,
             options: crate::Options {
@@ -314,9 +311,7 @@ impl Engine<'_> {
                 _ => e,
             })?;
         engine.unreviewed(&plan)?;
-        let deployment = engine
-            .run_plan(writer, plan, &crate::ApprovePlanned)
-            .await?;
+        let deployment = engine.run_plan(writer, plan, approver).await?;
         for (id, action) in deployment.changes {
             if action != Action::Noop {
                 report.resources.insert(id, Drift::Repaired);
@@ -325,14 +320,15 @@ impl Engine<'_> {
         Ok(report)
     }
 
-    fn rebuild(
+    async fn rebuild(
         &self,
         row: &Row,
         rows: &BTreeMap<String, Row>,
         computed: &mut Vec<Computed>,
+        secrets: &mut BTreeMap<String, Hidden>,
     ) -> Result<Resource> {
         let id = row.id();
-        let mut inputs = recover(row.current(), id, self.options.advise)?;
+        let mut inputs = self.recover(row, secrets).await?;
         let mut at = BTreeMap::<&str, Vec<&InputLink>>::new();
         for link in row.links() {
             at.entry(&link.pointer).or_default().push(link);
@@ -374,6 +370,52 @@ impl Engine<'_> {
         })
     }
 
+    async fn recover(
+        &self,
+        row: &Row,
+        secrets: &mut BTreeMap<String, Hidden>,
+    ) -> Result<Inputs<Hole>> {
+        let (id, current) = (row.id(), row.current());
+        let refused = |why: &str| {
+            let advice = (self.options.advise)(&crate::Advice::Force { supply: true });
+            Error::invalid(format!("{id} requires a secret {why}. {advice}"))
+        };
+        const HIDDEN: &str = "that state only fingerprints";
+        if !current.permission_text().is_empty() {
+            return Err(refused(HIDDEN));
+        }
+        let uses = current.secret_inputs();
+        for name in uses.iter().map(|used| &used.name) {
+            if !secrets.contains_key(name) {
+                let read = self.program.secret(&SecretRef::Named(name.clone())).await;
+                let read = read.map_err(|_| Error::invalid(self.unread(name)).context(id));
+                secrets.insert(name.clone(), read?);
+            }
+        }
+        let mut found = 0;
+        let inputs = at_paths(&current.inputs().to_tree(), &mut |seal, path| {
+            let pointer = pointer(path);
+            let mut names = uses.iter().filter(|used| used.pointer == pointer);
+            let (Some(used), None) = (names.next(), names.next()) else {
+                return Err(refused(HIDDEN));
+            };
+            let location = Location::Inputs(id, current.instance());
+            let now = (self.runtime).fingerprint(secrets[&used.name].expose(), location, path)?;
+            if now != *seal {
+                return Err(refused(&format!(
+                    "that is not what {} holds now",
+                    used.name
+                )));
+            }
+            found += 1;
+            Ok(Hole::Secret(SecretRef::Named(used.name.clone())))
+        })?;
+        if found != uses.len() {
+            return Err(refused(HIDDEN));
+        }
+        Inputs::from_tree(inputs)
+    }
+
     fn unreviewed(&self, plan: &Plan) -> Result<()> {
         let asked = |report: &Option<crate::AccessReport>| report.as_ref()?.additional.clone();
         for change in &plan.changes {
@@ -406,6 +448,7 @@ pub struct Repair(Arc<Recorded>);
 struct Recorded {
     rows: BTreeMap<String, Row>,
     computed: Vec<Computed>,
+    secrets: BTreeMap<String, Hidden>,
 }
 
 #[derive(Debug)]
@@ -427,6 +470,14 @@ fn expected(row: &Row, rows: &BTreeMap<String, Row>, source: &Ref) -> Value {
     };
     let input = slot(&mut row.current().inputs().clone(), &link.pointer).and_then(|v| v.as_plain());
     input.unwrap_or_default()
+}
+
+fn pointer(path: &[Value]) -> String {
+    let key = |key: &Value| match key.as_str() {
+        Some(key) => key.replace('~', "~0").replace('/', "~1"),
+        None => key.to_string(),
+    };
+    path.iter().map(|part| format!("/{}", key(part))).collect()
 }
 
 fn slot<'a, L>(inputs: &'a mut Inputs<L>, pointer: &str) -> Option<&'a mut Tree<L>> {
@@ -513,7 +564,13 @@ impl Program for Repair {
         })
     }
 
-    fn secret<'a>(&'a self, _: &'a SecretRef) -> BoxFuture<'a, Result<Hidden>> {
-        Box::pin(async { Err(Error::msg("spelter bug: a repair reads no secret")) })
+    fn secret<'a>(&'a self, secret: &'a SecretRef) -> BoxFuture<'a, Result<Hidden>> {
+        Box::pin(async move {
+            let SecretRef::Named(name) = secret else {
+                return Err(Error::msg("spelter bug: a repair holds no secret"));
+            };
+            let read = self.0.secrets.get(name).cloned();
+            read.ok_or_else(|| Error::msg("spelter bug: a repair did not read this secret"))
+        })
     }
 }

@@ -729,7 +729,8 @@ impl durable::Object for Echo {
 - `Image::rust("echo-server")` is a binary of the workspace, built for
   `x86_64-unknown-linux-musl` and pushed to Cloudflare's registry by the
   deploy, without Docker. It needs
-  `rustup target add x86_64-unknown-linux-musl`. `Image::registry` names an image by digest that
+  `rustup target add x86_64-unknown-linux-musl`. Add `.package("server")` where
+  several packages have a binary of that name. `Image::registry` names an image by digest that
   Cloudflare pulls [from Docker Hub, Amazon ECR or Google Artifact Registry](https://developers.cloudflare.com/containers/platform-details/image-management/#use-pre-built-container-images).
 - `Image::dockerfile("server")` builds the Dockerfile in that directory, named
   by its path from the package and inside the workspace, with the Docker or
@@ -861,10 +862,14 @@ saves a proposed note once someone with its token approves it.
 
 - Params, events, step values and output travel as JSON text, the same in
   a native test, and one that JSON cannot carry, such as a number that is
-  not finite or `Some(None)`, is refused where it is written. Params or an event given
-  outside Spelter, from the dashboard or Wrangler, are read from their
-  JSON, in which JavaScript has put keys that look like integers first, in
-  ascending order.
+  not finite or `Some(None)`, is refused where it is written. Params
+  or an event given outside Spelter, from the dashboard or Wrangler, are read
+  from their JSON, in which JavaScript has put keys that look like integers
+  first, in ascending order.
+- Cloudflare documents a limit of [1 MiB](https://developers.cloudflare.com/workflows/reference/limits/)
+  for params, an event and a step value. A native test holds you to it. A
+  deployed Worker sends what it has and leaves the answer to Cloudflare. Put
+  something larger in a bucket and pass its key.
 - A panic during a run fails the instance without trying it again, as
   local Wrangler shows.
 - An instance finishes with the code it started with: one that sleeps or
@@ -1904,8 +1909,8 @@ still need checking on Cloudflare:
 - Local Wrangler gives version metadata an empty tag. Check what Cloudflare
   gives a version uploaded without one.
 - Workflows: retries and a step refused with `NonRetryableError` on
-  Cloudflare, which local Wrangler passes; the refusal of a step value
-  over 1 MiB; and the instance counts a removal reads past 100 instances.
+  Cloudflare, which local Wrangler passes; and the instance counts a
+  removal reads past 100 instances.
 - A workflow removed and made again under the same name may not list or
   reach its new instances for a while: they can start and then be neither
   listed nor read, which also hides them from a removal. Until this is

@@ -67,10 +67,11 @@ impl Binary<'_> {
         Ok(cargo)
     }
 
-    /// Compiles it, showing Cargo's progress, and gives the executable's path.
+    /// Compiles it, showing Cargo's progress, and gives the executable.
     /// `choose` says how to select a C compiler and a linker, for the error
     /// that asks for them.
-    pub async fn build(&self, choose: &str) -> Result<PathBuf> {
+    pub async fn build(&self, choose: &str) -> Result<Vec<u8>> {
+        static ALONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
         let workspace = CargoWorkspace::discover(std::process::Command::new("cargo")).await?;
         let (name, target) = (self.name, self.architecture.target());
         let mut cargo = self.command(&workspace)?;
@@ -87,6 +88,7 @@ impl Binary<'_> {
         if std::io::IsTerminal::is_terminal(&std::io::stderr()) {
             cargo.arg("--color=always");
         }
+        let _alone = ALONE.lock().await;
         let mut child = cargo.spawn()?;
         let stderr = child.stderr.take().unwrap();
         let (output, missing) = tokio::join!(child.wait_with_output(), relay(stderr));
@@ -99,8 +101,9 @@ impl Binary<'_> {
             }
             bail!("building {name} for {target} failed");
         }
-        executable(&output.stdout, name)
-            .ok_or_else(|| Error::invalid("cargo did not report a Rust executable"))
+        let path = executable(&output.stdout, name)
+            .ok_or_else(|| Error::invalid("cargo did not report a Rust executable"))?;
+        Ok(tokio::fs::read(path).await?)
     }
 }
 

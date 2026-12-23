@@ -524,3 +524,13 @@ async fn a_native_test_can_say_what_a_model_can() {
     assert_eq!(answer.stop_reason(), "tool_use");
     assert_eq!(answer.message()["content"][0]["toolUse"]["name"], "weather");
 }
+
+#[cfg(feature = "cloudflare")]
+#[test]
+fn a_turn_said_to_workers_ai_is_one_for_bedrock() {
+    let turns: [Message; 1] = [spelter_cloudflare::ai::Message::User("Hi")];
+    assert_eq!(
+        said(&turns)["messages"][0]["content"],
+        json!([{ "text": "Hi" }])
+    );
+}

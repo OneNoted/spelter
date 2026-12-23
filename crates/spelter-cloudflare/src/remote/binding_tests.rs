@@ -501,6 +501,15 @@ async fn files_from_a_directory_answer_a_native_test() {
     for missing in ["/nothing", "/../public/index.html", "/app/../index.html"] {
         assert_eq!(files.get(missing).await.unwrap().status(), 404, "{missing}");
     }
+    let head = Request::new(http::Method::HEAD, "/", "");
+    let head = files.fetch(head).await.unwrap();
+    assert_eq!(head.status(), 200);
+    assert_eq!(head.headers()["content-type"], "text/html");
+    assert_eq!(head.text_body().await.unwrap(), "");
+    for (path, status) in [("/", 405), ("/nothing", 404)] {
+        let post = Request::new(http::Method::POST, path, "body");
+        assert_eq!(files.fetch(post).await.unwrap().status(), status, "{path}");
+    }
 }
 
 #[tokio::test]

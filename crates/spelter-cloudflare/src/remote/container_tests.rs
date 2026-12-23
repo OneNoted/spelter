@@ -630,6 +630,7 @@ async fn a_plan_says_when_containers_may_reach_the_internet() {
 struct Echo;
 
 struct Loud;
+struct EchoLoud;
 
 macro_rules! contained {
     ($class:ident, $spec:expr) => {
@@ -657,6 +658,8 @@ contained!(
         .open_internet()
 );
 
+contained!(EchoLoud, Spec::new(Runs::rust("echo-server")));
+
 async fn page(_: &(), _: Request) -> Result<Response> {
     Ok(Response::ok(""))
 }
@@ -672,6 +675,49 @@ async fn built<F: Future>(dir: &std::path::Path, run: F) -> F::Output {
     let run = crate::build::PREBUILT.scope(module, run);
     let run = PREBUILT.scope(dir.join("echo-server"), run);
     crate::local::ROOT.scope(dir.join("local"), run).await
+}
+
+#[tokio::test]
+async fn a_worker_and_its_class_renamed_at_once_keep_their_objects_and_containers() {
+    let (server, account) = simulator::account().await;
+    let (dir, state) = (tempfile::tempdir().unwrap(), MemoryState::new());
+    let options = Options::stage("prod");
+    let app = |renamed: bool| {
+        let cloud = Cloudflare::mock(server.uri()).account(ACCOUNT);
+        let app = Stack::new("shop").provide(cloud).state(state.clone());
+        app.program(move |cx| async move {
+            if renamed {
+                let site = Worker::new("Site").renamed_from("Web").handler(page);
+                cx.add(site.hosts::<Loud>().class_renamed_from("Echo"));
+            } else {
+                cx.add(Worker::new("Web").handler(page).hosts::<Echo>());
+            }
+            Ok(())
+        })
+    };
+    built(dir.path(), app(false).deploy(&options))
+        .await
+        .unwrap();
+    let kept = || {
+        let account = account.lock().unwrap();
+        let [application] = account.containers.applications.as_slice() else {
+            panic!("{:?}", account.containers.applications);
+        };
+        let namespaces: Vec<String> = account.namespaces.keys().cloned().collect();
+        (application["id"].clone(), namespaces, account.scripts.len())
+    };
+    let before = kept();
+    let plan = built(dir.path(), app(true).plan(&options)).await.unwrap();
+    let application = plan.change("SiteLoudContainer").unwrap();
+    assert_eq!(
+        application.renamed_from.as_deref(),
+        Some("WebEchoContainer"),
+        "{plan}"
+    );
+    built(dir.path(), app(true).deploy(&options)).await.unwrap();
+    assert_eq!(kept(), before);
+    let plan = built(dir.path(), app(true).plan(&options)).await.unwrap();
+    assert!(plan.is_noop(), "{plan}");
 }
 
 #[tokio::test]
@@ -1223,4 +1269,49 @@ async fn a_program_cannot_take_the_name_of_what_a_provider_computes() {
         error.contains("a name that a provider computes. Use another"),
         "{error}"
     );
+}
+
+#[tokio::test]
+async fn former_names_of_a_worker_and_its_class_can_meet_in_one_container() {
+    type Program = fn(&Scope);
+    let programs: [(Program, Program); 2] = [
+        (
+            |cx| drop(cx.add(Worker::new("WebEcho").handler(page).hosts::<Loud>())),
+            |cx| {
+                let web = Worker::new("Web").renamed_from("WebEcho").handler(page);
+                cx.add(web.hosts::<EchoLoud>().class_renamed_from("Loud"));
+            },
+        ),
+        (
+            |cx| drop(cx.add(Worker::new("Web").handler(page).hosts::<EchoLoud>())),
+            |cx| {
+                let site = Worker::new("Site").renamed_from("Web");
+                let site = site.renamed_from("WebEcho").handler(page);
+                cx.add(site.hosts::<Loud>().class_renamed_from("EchoLoud"));
+            },
+        ),
+    ];
+    for (before, after) in programs {
+        let (server, account) = simulator::account().await;
+        let (dir, state) = (tempfile::tempdir().unwrap(), MemoryState::new());
+        let options = Options::stage("prod");
+        let applications = || account.lock().unwrap().containers.applications.clone();
+        let app = |program: fn(&Scope)| {
+            let cloud = Cloudflare::mock(server.uri()).account(ACCOUNT);
+            let app = Stack::new("shop").provide(cloud).state(state.clone());
+            app.program(move |cx| {
+                program(&cx);
+                async { Ok(()) }
+            })
+        };
+        built(dir.path(), app(before).deploy(&options))
+            .await
+            .unwrap();
+        let first = applications()[0]["id"].clone();
+        built(dir.path(), app(after).deploy(&options))
+            .await
+            .unwrap();
+        let now = applications();
+        assert!(now.len() == 1 && now[0]["id"] == first, "{now:?}");
+    }
 }

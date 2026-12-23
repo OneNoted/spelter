@@ -234,7 +234,12 @@ fn permissions_compare_the_text_around_a_secret_but_not_its_value() {
     let basic = service("Basic ");
     world.secret("TOKEN", "never-print");
     world.deploy(&bearer).unwrap();
-    block_on(world.engine().repair("test", "unit")).unwrap();
+    block_on(
+        world
+            .engine()
+            .repair("test", "unit", &spelter_engine::ApprovePlanned),
+    )
+    .unwrap();
     assert!(world.plan(&bearer).unwrap().is_noop());
     let allowed = permissions(&bearer);
     world.secret("TOKEN", "rotated-material");
@@ -1004,9 +1009,13 @@ fn a_repair_takes_over_nothing_and_says_so() {
         world.cloud.clear_log();
         world.options.adopt = adopt;
 
-        let error = block_on(world.engine().repair("test", "unit"))
-            .unwrap_err()
-            .to_string();
+        let error = block_on(world.engine().repair(
+            "test",
+            "unit",
+            &spelter_engine::ApprovePlanned,
+        ))
+        .unwrap_err()
+        .to_string();
         assert!(
             error.contains("its recorded object is gone and another is in its place")
                 && error.contains("deploy allowing adoption to take it over")
@@ -1033,9 +1042,13 @@ fn a_repair_takes_over_nothing_and_says_so() {
         widget.writer = Some("let-go".to_owned());
     }
     world.options.adopt = true;
-    let error = block_on(world.engine().repair("test", "unit"))
-        .unwrap_err()
-        .to_string();
+    let error = block_on(
+        world
+            .engine()
+            .repair("test", "unit", &spelter_engine::ApprovePlanned),
+    )
+    .unwrap_err()
+    .to_string();
     assert!(
         error.contains(
             "it already exists: it was kept by an earlier deploy or destroy of this stack and stage; deploy allowing adoption to take it back"
@@ -1057,9 +1070,13 @@ fn a_repair_refuses_a_replaced_object_before_it_repairs_anything() {
         world.cloud.replace_by_hand("gone");
         world.cloud.clear_log();
         world.options.adopt = adopt;
-        let error = block_on(world.engine().repair("test", "unit"))
-            .unwrap_err()
-            .to_string();
+        let error = block_on(world.engine().repair(
+            "test",
+            "unit",
+            &spelter_engine::ApprovePlanned,
+        ))
+        .unwrap_err()
+        .to_string();
         assert!(world.cloud.log().is_empty(), "{:?}", world.cloud.log());
         assert_eq!(world.cloud.get("drifted").unwrap().size, 9);
         assert_eq!(
@@ -2066,9 +2083,13 @@ fn an_object_that_cannot_be_made_again_says_whether_another_stands_in_its_place(
             format!("Data: its object disappeared{occupied}. {open}")
         );
         assert_eq!(
-            block_on(world.engine().repair("test", "unit"))
-                .unwrap_err()
-                .to_string(),
+            block_on(
+                world
+                    .engine()
+                    .repair("test", "unit", &spelter_engine::ApprovePlanned)
+            )
+            .unwrap_err()
+            .to_string(),
             format!("Data: its object disappeared{occupied}. {open}")
         );
     }
@@ -2693,13 +2714,25 @@ fn repair_distinguishes_an_owned_update_from_a_missing_generation() {
     world.deploy(&app).unwrap();
     let original = world.row("Main").unwrap();
     world.cloud.state().widgets.get_mut("main").unwrap().size = 8;
-    block_on(world.engine().repair("test", "unit")).unwrap();
+    block_on(
+        world
+            .engine()
+            .repair("test", "unit", &spelter_engine::ApprovePlanned),
+    )
+    .unwrap();
     assert_eq!(world.cloud.state().updates_with_prior, ["Main"]);
     assert_eq!(world.cloud.get("main").unwrap().size, 3);
 
     world.cloud.state().widgets.clear();
     world.cloud.fail(&["Main"]);
-    assert!(block_on(world.engine().repair("test", "unit")).is_err());
+    assert!(
+        block_on(
+            world
+                .engine()
+                .repair("test", "unit", &spelter_engine::ApprovePlanned)
+        )
+        .is_err()
+    );
     let pending = world.row("Main").unwrap();
     assert_eq!(pending.status(), Status::Pending(Step::Create));
     assert_eq!(pending.current().instance(), original.current().instance());
@@ -2740,7 +2773,12 @@ fn repair_checks_private_forecasts_before_writing_intent() {
     world.cloud.clear_log();
     world.cloud.state().widgets.get_mut("main").unwrap().size = 8;
     world.cloud.state().forecasts_secret = true;
-    let err = block_on(world.engine().repair("test", "unit")).unwrap_err();
+    let err = block_on(
+        world
+            .engine()
+            .repair("test", "unit", &spelter_engine::ApprovePlanned),
+    )
+    .unwrap_err();
     assert!(err.to_string().contains("Stack::state_key"));
     assert_eq!(world.rows("unit"), rows);
     assert_eq!(world.cloud.get("main").unwrap().size, 8);

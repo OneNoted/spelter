@@ -698,7 +698,7 @@ async fn writes_fail_after_manual_unlock() {
     .await;
 }
 
-#[cfg(all(test, feature = "testing"))]
+#[cfg(test)]
 fn rest_rows(
     connection: &rusqlite::Connection,
     sql: &str,
@@ -727,17 +727,17 @@ fn rest_rows(
         .unwrap()
 }
 
-#[cfg(all(test, feature = "testing"))]
+#[cfg(test)]
 type Shared = Arc<std::sync::Mutex<rusqlite::Connection>>;
 
-#[cfg(all(test, feature = "testing"))]
+#[cfg(test)]
 fn answered(results: Vec<Value>) -> wiremock::ResponseTemplate {
     wiremock::ResponseTemplate::new(200).set_body_json(json!({
         "success":true,"result":[{"success":true,"results":results}]
     }))
 }
 
-#[cfg(all(test, feature = "testing"))]
+#[cfg(test)]
 fn op(sql: &str) -> &'static str {
     QUERIES
         .iter()
@@ -746,7 +746,7 @@ fn op(sql: &str) -> &'static str {
         .unwrap()
 }
 
-#[cfg(all(test, feature = "testing"))]
+#[cfg(test)]
 async fn mock_d1(
     db: Shared,
     respond: impl Fn(&rusqlite::Connection, &str, Vec<String>) -> wiremock::ResponseTemplate
@@ -778,7 +778,7 @@ async fn mock_d1(
     (server, store)
 }
 
-#[cfg(all(test, feature = "testing"))]
+#[cfg(test)]
 pub(super) async fn test_store(db: rusqlite::Connection) -> (wiremock::MockServer, D1State) {
     mock_d1(Arc::new(std::sync::Mutex::new(db)), |db, sql, params| {
         answered(rest_rows(db, sql, params.into_iter()))
@@ -980,10 +980,10 @@ async fn a_saved_plan_applies_through_a_new_d1_client() {
         .unwrap();
 }
 
-#[cfg(all(test, feature = "testing"))]
+#[cfg(test)]
 type Kept = Arc<std::sync::Mutex<Option<(String, Vec<String>)>>>;
 
-#[cfg(all(test, feature = "testing"))]
+#[cfg(test)]
 fn stage_of(rows: &[&str]) -> StateArchive {
     let mut archive = StateArchive::empty("app", "prod");
     for id in rows {
@@ -992,7 +992,7 @@ fn stage_of(rows: &[&str]) -> StateArchive {
     archive
 }
 
-#[cfg(all(test, feature = "testing"))]
+#[cfg(test)]
 async fn ids(store: &D1State, stack: &str) -> Vec<String> {
     let rows = store.list(stack, "prod").await.unwrap();
     rows.iter().map(|row| row.id().to_owned()).collect()
@@ -1104,7 +1104,7 @@ async fn an_unanswered_d1_write_for_one_resource_keeps_another_resources_record(
     );
 }
 
-#[cfg(all(test, feature = "testing"))]
+#[cfg(test)]
 #[derive(Default)]
 struct Script {
     hold: std::collections::VecDeque<&'static str>,
@@ -1114,11 +1114,11 @@ struct Script {
     ops: Vec<&'static str>,
 }
 
-#[cfg(all(test, feature = "testing"))]
+#[cfg(test)]
 #[derive(Clone, Default)]
 struct Rig(Arc<std::sync::Mutex<Script>>);
 
-#[cfg(all(test, feature = "testing"))]
+#[cfg(test)]
 impl Rig {
     async fn store(&self, db: &Shared) -> (wiremock::MockServer, D1State) {
         let rig = self.clone();
@@ -1163,7 +1163,7 @@ impl Rig {
     }
 }
 
-#[cfg(all(test, feature = "testing"))]
+#[cfg(test)]
 fn another_deploy(data: &StateArchive, release: bool) -> Vec<(&'static str, Vec<String>)> {
     let params = |more: Option<String>| {
         ["app", "prod", &"b".repeat(32)]
@@ -1182,7 +1182,7 @@ fn another_deploy(data: &StateArchive, release: bool) -> Vec<(&'static str, Vec<
     ops
 }
 
-#[cfg(all(test, feature = "testing"))]
+#[cfg(test)]
 fn held_by(db: &Shared) -> Option<String> {
     let rows = rest_rows(
         &db.lock().unwrap(),
@@ -1192,7 +1192,7 @@ fn held_by(db: &Shared) -> Option<String> {
     rows.first()?["owner"].as_str().map(str::to_owned)
 }
 
-#[cfg(all(test, feature = "testing"))]
+#[cfg(test)]
 fn shared() -> Shared {
     Arc::new(std::sync::Mutex::new(
         rusqlite::Connection::open_in_memory().unwrap(),
@@ -1367,7 +1367,7 @@ async fn a_stage_that_does_not_match_leaves_its_new_lock_id_pending() {
     assert_eq!(held_by(&db), None);
 }
 
-#[cfg(all(test, feature = "testing"))]
+#[cfg(test)]
 async fn a_pending_claim_lands(db: &Shared, rig: &Rig, store: &D1State) -> Lock {
     let guard = store.lock("app", "prod").await.unwrap();
     guard.replace_stage(&stage_of(&["A"])).await.unwrap();
@@ -1526,7 +1526,7 @@ async fn the_d1_client_needs_only_the_a273684_worker() {
     assert!(!refused.load(Ordering::SeqCst));
 }
 
-#[cfg(all(test, feature = "testing"))]
+#[cfg(test)]
 fn worker(origin: &str, token: impl Fn() -> String + Send + Sync + 'static) -> Access {
     Access::Github {
         api: Api::new(origin.to_owned(), String::new()).unwrap(),

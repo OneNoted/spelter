@@ -22,13 +22,7 @@ fn stack_with_key() -> Stack {
 
 pub(super) fn module() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
-    fs::write(
-        dir.path().join("index.js"),
-        "import * as b from './bindings.js';",
-    )
-    .unwrap();
-    fs::write(dir.path().join("bindings.js"), "export function fetch() {}").unwrap();
-    fs::write(dir.path().join("index_bg.wasm"), b"\0asm\x01\0\0\0").unwrap();
+    simulator::write_module(dir.path(), b"\0asm\x01\0\0\0");
     dir
 }
 
@@ -137,13 +131,7 @@ async fn several_workers_a_schedule_and_a_domain_below_the_apex() {
 }
 
 async fn prebuilt<T>(future: impl std::future::Future<Output = T>) -> T {
-    static MODULE: std::sync::OnceLock<(tempfile::TempDir, Artifact)> = std::sync::OnceLock::new();
-    let (_, module) = MODULE.get_or_init(|| {
-        let dir = module();
-        let artifact = Artifact::from_path(dir.path()).unwrap();
-        (dir, artifact)
-    });
-    crate::build::PREBUILT.scope(module.clone(), future).await
+    simulator::with_module(&[], future).await
 }
 
 mod every_binding {
@@ -4793,26 +4781,15 @@ mod durable_objects {
 
     async fn built<T>(future: impl Future<Output = T>) -> T {
         use spelter::Bindings;
-        static MODULE: std::sync::OnceLock<(tempfile::TempDir, Artifact)> =
-            std::sync::OnceLock::new();
-        let (_, module) = MODULE.get_or_init(|| {
-            let dir = module();
-            let mut wasm = b"\0asm\x01\0\0\0".to_vec();
-            for contract in [
-                &<ChatDeps as Bindings<Worker>>::CONTRACT,
-                &<HallDeps as Bindings<Worker>>::CONTRACT,
-                &<FrontDeps as Bindings<Worker>>::CONTRACT,
-                &<LobbyDeps as Bindings<Worker>>::CONTRACT,
-                &<CallerDeps as Bindings<Worker>>::CONTRACT,
-                &<BoothDeps as Bindings<Worker>>::CONTRACT,
-            ] {
-                wasm.extend_from_slice(&crate::build::evidence(contract)[8..]);
-            }
-            fs::write(dir.path().join("index_bg.wasm"), wasm).unwrap();
-            let artifact = Artifact::from_path(dir.path()).unwrap();
-            (dir, artifact)
-        });
-        crate::build::PREBUILT.scope(module.clone(), future).await
+        let contracts = [
+            &<ChatDeps as Bindings<Worker>>::CONTRACT,
+            &<HallDeps as Bindings<Worker>>::CONTRACT,
+            &<FrontDeps as Bindings<Worker>>::CONTRACT,
+            &<LobbyDeps as Bindings<Worker>>::CONTRACT,
+            &<CallerDeps as Bindings<Worker>>::CONTRACT,
+            &<BoothDeps as Bindings<Worker>>::CONTRACT,
+        ];
+        simulator::with_module(&contracts, future).await
     }
 
     fn uploaded(account: &std::sync::Mutex<simulator::Account>, prefix: &str) -> serde_json::Value {
@@ -5612,23 +5589,12 @@ mod entrypoints {
     }
 
     async fn built<T>(future: impl Future<Output = T>) -> T {
-        static MODULE: std::sync::OnceLock<(tempfile::TempDir, Artifact)> =
-            std::sync::OnceLock::new();
-        let (_, module) = MODULE.get_or_init(|| {
-            use spelter::Bindings;
-            let dir = module();
-            let mut wasm = b"\0asm\x01\0\0\0".to_vec();
-            for contract in [
-                &<FrontDeps as Bindings<Worker>>::CONTRACT,
-                &<LostDeps as Bindings<Worker>>::CONTRACT,
-            ] {
-                wasm.extend_from_slice(&crate::build::evidence(contract)[8..]);
-            }
-            fs::write(dir.path().join("index_bg.wasm"), wasm).unwrap();
-            let artifact = Artifact::from_path(dir.path()).unwrap();
-            (dir, artifact)
-        });
-        crate::build::PREBUILT.scope(module.clone(), future).await
+        use spelter::Bindings;
+        let contracts = [
+            &<FrontDeps as Bindings<Worker>>::CONTRACT,
+            &<LostDeps as Bindings<Worker>>::CONTRACT,
+        ];
+        simulator::with_module(&contracts, future).await
     }
 
     fn script(account: &Mutex<simulator::Account>, prefix: &str) -> String {
@@ -5891,22 +5857,11 @@ mod workflows {
 
     async fn built<T>(future: impl Future<Output = T>) -> T {
         use spelter::Bindings;
-        static MODULE: std::sync::OnceLock<(tempfile::TempDir, Artifact)> =
-            std::sync::OnceLock::new();
-        let (_, module) = MODULE.get_or_init(|| {
-            let dir = module();
-            let mut wasm = b"\0asm\x01\0\0\0".to_vec();
-            for contract in [
-                &<ShopDeps as Bindings<Worker>>::CONTRACT,
-                &<FrontDeps as Bindings<Worker>>::CONTRACT,
-            ] {
-                wasm.extend_from_slice(&crate::build::evidence(contract)[8..]);
-            }
-            fs::write(dir.path().join("index_bg.wasm"), wasm).unwrap();
-            let artifact = Artifact::from_path(dir.path()).unwrap();
-            (dir, artifact)
-        });
-        crate::build::PREBUILT.scope(module.clone(), future).await
+        let contracts = [
+            &<ShopDeps as Bindings<Worker>>::CONTRACT,
+            &<FrontDeps as Bindings<Worker>>::CONTRACT,
+        ];
+        simulator::with_module(&contracts, future).await
     }
 
     fn script(account: &Mutex<simulator::Account>, prefix: &str) -> String {
@@ -6145,11 +6100,11 @@ mod workflows {
             }
             let plan = built(program(false, true).plan(&options)).await.unwrap();
             let text = plan.to_string();
-            assert!(text.contains(taken), "{plan}");
+            assert_eq!(text.matches(taken).count(), 1, "{plan}");
             if !whole {
                 assert!(
                     text.contains("\n    makes the workflow Refund\n")
-                        && text.contains("\n    deletes the workflow Checkout and its instances\n"),
+                        && !text.contains("deletes the workflow"),
                     "{plan}"
                 );
             }
@@ -6432,9 +6387,10 @@ mod workflows {
             "{refused}"
         );
         let plan = built(program(false, true).plan(options)).await.unwrap();
-        assert!(
-            plan.to_string()
-                .contains("\n    deletes the workflow Gate and its instances\n"),
+        let text = plan.to_string();
+        assert_eq!(
+            text.matches("its 1 instance: 1 waiting").count(),
+            1,
             "{plan}"
         );
         built(program(false, true).deploy(options)).await.unwrap();

@@ -75,6 +75,7 @@ pub use contributions::{
 #[doc(hidden)]
 pub mod key;
 mod macros;
+mod message;
 mod provider;
 mod reference;
 #[cfg(not(spelter_function))]
@@ -96,6 +97,7 @@ pub use binding::{
     Wired, Wiring, allowed, connect,
 };
 pub use command::{Artifact, Command};
+pub use message::Message;
 pub use provider::{
     Apply, Changes, Delete, Forecast, Found, Observe, Planning, Prior, Provider, PublicAttrs,
 };

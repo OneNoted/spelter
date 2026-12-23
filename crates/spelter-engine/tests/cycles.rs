@@ -321,14 +321,24 @@ fn a_missing_member_of_a_deployed_cycle_can_be_repaired_without_the_program() {
     let b = original.resources["B"]["name"].as_str().unwrap();
     world.cloud.state().widgets.remove(a);
     world.cloud.clear_log();
-    let report = block_on(world.engine().repair("test", "unit")).unwrap();
+    let report = block_on(
+        world
+            .engine()
+            .repair("test", "unit", &spelter_engine::ApprovePlanned),
+    )
+    .unwrap();
     assert_eq!(report.resources["A"], Drift::Repaired);
     assert_eq!(report.resources["B"], Drift::Unchanged);
     assert_eq!(world.cloud.log(), ["create A"]);
     assert!(world.cloud.get(a).is_some());
     world.cloud.state().widgets.remove(a);
     world.cloud.state().widgets.remove(b);
-    let repaired = block_on(world.engine().repair("test", "unit")).unwrap();
+    let repaired = block_on(
+        world
+            .engine()
+            .repair("test", "unit", &spelter_engine::ApprovePlanned),
+    )
+    .unwrap();
     assert!(repaired.resources.values().all(|d| *d == Drift::Repaired));
     assert!(world.plan(&pair("eu")).unwrap().is_noop());
 }
@@ -341,7 +351,12 @@ fn a_changed_member_of_a_deployed_cycle_is_the_only_one_repaired() {
     let rows = world.rows("unit");
     world.cloud.state().widgets.get_mut(a).unwrap().size = 9;
     world.cloud.clear_log();
-    let report = block_on(world.engine().repair("test", "unit")).unwrap();
+    let report = block_on(
+        world
+            .engine()
+            .repair("test", "unit", &spelter_engine::ApprovePlanned),
+    )
+    .unwrap();
     assert_eq!(report.resources["A"], Drift::Repaired);
     assert_eq!(report.resources["B"], Drift::Unchanged);
     assert_eq!(world.cloud.log(), ["update A"]);
