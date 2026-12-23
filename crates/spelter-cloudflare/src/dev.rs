@@ -101,6 +101,10 @@ async fn prepare(app: &App, stage: &str, first: Option<&str>) -> Result<Vec<Stri
     // https://developers.cloudflare.com/workers/local-development/multi-workers/#single-dev-command
     let mut ordered: Vec<_> = workers.into_iter().collect();
     ordered.sort_by_key(|(id, attrs)| (Some(*id) != first, !attrs.public, id.to_string()));
+    let subscriptions = live.resources_of::<crate::workflows::Subscription>()?;
+    crate::workflows::unheard(subscriptions.keys().map(|id| id.as_ref()))
+        .iter()
+        .for_each(|line| eprintln!("{line}"));
     let configs = ordered
         .into_iter()
         .map(|(id, attrs)| {

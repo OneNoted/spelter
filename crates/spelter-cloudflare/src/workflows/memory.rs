@@ -9,7 +9,7 @@ use std::time::SystemTime;
 use serde::de::DeserializeOwned;
 use spelter::futures::future::LocalBoxFuture;
 
-use super::{Change, Event, Status, Step, Steps, Workflow, read, write};
+use super::{Command, Event, Status, Step, Steps, Workflow, read, write};
 
 #[derive(Default)]
 pub(super) struct Mailbox {
@@ -160,11 +160,11 @@ impl<W: Workflow> Engine<W> {
         Ok(())
     }
 
-    pub(super) async fn change(&self, id: &str, change: Change) -> spelter::Result<()> {
+    pub(super) async fn change(&self, id: &str, change: Command) -> spelter::Result<()> {
         let run = self.run(id)?;
         let finished = !matches!(*run.state.borrow(), State::Running | State::Paused);
         match change {
-            Change::Restart => {
+            Command::Restart => {
                 let again = self.begin(id, run.params.clone())?;
                 self.runs.borrow_mut().insert(id.to_owned(), again.clone());
                 drive(&again).await;
@@ -176,12 +176,12 @@ impl<W: Workflow> Engine<W> {
                     W::NAME
                 )));
             }
-            Change::Pause => *run.state.borrow_mut() = State::Paused,
-            Change::Resume => {
+            Command::Pause => *run.state.borrow_mut() = State::Paused,
+            Command::Resume => {
                 *run.state.borrow_mut() = State::Running;
                 drive(&run).await;
             }
-            Change::Terminate => {
+            Command::Terminate => {
                 run.future.borrow_mut().take();
                 *run.state.borrow_mut() = State::Terminated;
             }

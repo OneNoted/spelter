@@ -15,7 +15,7 @@ use crate::private;
 use crate::secrets_store::{ManagedSecret, Read, SecretScope};
 use crate::tunnel::{Ingress, Rule, Tunnel};
 use crate::worker::{Calls, Entrypoint, Placement, Request, Response, Service, Worker};
-use crate::workflows::{Event, Step, Workflow, Workflows};
+use crate::workflows::{Change, Event, Run, Step, Subscription, Workflow, Workflows};
 use crate::{
     ai, analytics, assets, browser, d1, images, kv, loader, media, mtls, queues, r2, ratelimit,
     secrets_store, tail, turnstile, vectorize, version,
@@ -161,6 +161,10 @@ spelter::declare! {
         let origin = Origin::private(&cx.resolve::<Ledgers>(), "books", "app");
         crate::hyperdrive::Config::new("Books", origin, Token)
     };
+    pub Runs: queues::Queue<Run<Refund>> = queues::Queue::new("Runs");
+    pub RefundRuns: Subscription = |cx: &Scope| {
+        Subscription::of::<Refund, Api, Runs>(cx, "RefundRuns", [Change::Errored]).name("runs")
+    };
 }
 
 #[allow(dead_code)]
@@ -283,6 +287,7 @@ async fn everything() -> spelter::Permissions {
                     .otherwise("http_status:404"),
                 );
                 cx.add(Signing);
+                cx.add(RefundRuns);
                 cx.add(Watch);
                 cx.add(Api);
                 cx.add(Worker::new("Gateway").assets(directory).handler(front));

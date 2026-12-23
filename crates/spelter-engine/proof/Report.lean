@@ -466,7 +466,8 @@ def inert : List (String × List String) := [
   ("Cloudflare.Hyperdrive.Config", ["origin", "password", "name", "caching", "origin_connection_limit"]),
   ("Cloudflare.Tunnel", ["name"]),
   ("Cloudflare.Private.Service", ["scheme", "host", "tunnel_id", "port", "verify", "authority", "name"]),
-  ("Cloudflare.Private.Postgres", ["host", "tunnel_id", "port", "verify", "authority", "name"])]
+  ("Cloudflare.Private.Postgres", ["host", "tunnel_id", "port", "verify", "authority", "name"]),
+  ("Cloudflare.Workflow.Subscription", ["script", "workflow", "events", "destination", "name"])]
 
 /-- Kinds that deliver, route or publish, with every field they may disclose. -/
 def granting : List (String × List String) := [

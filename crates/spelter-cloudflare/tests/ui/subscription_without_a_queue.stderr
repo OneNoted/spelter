@@ -1,0 +1,16 @@
+error[E0061]: this function takes 5 arguments but 4 arguments were supplied
+ --> tests/ui/subscription_without_a_queue.rs:4:5
+  |
+4 |     Subscription::new("Failed", "shop", "Refund", vec![Change::Errored]);
+  |     ^^^^^^^^^^^^^^^^^--------------------------------------------------- argument #5 is missing
+  |
+note: associated function defined here
+ --> src/workflows/events.rs
+  |
+  | #[spelter::resource("Cloudflare.Workflow.Subscription", attrs = SubscriptionAttrs, provider = crate::Cloudflare)]
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  = note: this error originates in the attribute macro `spelter::resource` (in Nightly builds, run with -Z macro-backtrace for more info)
+help: provide the argument
+  |
+4 |     Subscription::new("Failed", "shop", "Refund", vec![Change::Errored], /* destination */);
+  |                                                                        +++++++++++++++++++

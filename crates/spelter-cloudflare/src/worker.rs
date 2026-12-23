@@ -93,7 +93,7 @@ pub struct Handlers<B> {
     pub(crate) scheduled: Option<Respond<B, Tick, ()>>,
     pub(crate) tail: Option<Respond<B, crate::tail::Events, ()>>,
     pub(crate) classes: Vec<(String, crate::durable::Start<B>)>,
-    pub(crate) workflows: Vec<(String, crate::workflows::Run<B>)>,
+    pub(crate) workflows: Vec<(String, crate::workflows::Runner<B>)>,
     pub(crate) entrypoints: Vec<(String, rpc::Answer<B>)>,
 }
 

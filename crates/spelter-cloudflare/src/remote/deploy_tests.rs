@@ -5175,6 +5175,84 @@ mod workflows {
         assert!(built(program().plan(&options)).await.unwrap().is_noop());
     }
 
+    mod events {
+        use super::*;
+        use crate::queues::{Batch, Queue};
+        use crate::workflows::{Change, Run, Subscription};
+
+        spelter::declare! {
+            pub Till: Worker<()> = Worker::new("Till").handler(super::super::serve).runs::<Refund>();
+            pub Idle: Worker<()> = Worker::new("Idle").handler(super::super::serve);
+            pub Runs: Queue<Run<Refund>> = Queue::new("Runs");
+            pub Failed: Subscription = |cx: &Scope| {
+                Subscription::of::<Refund, Till, Runs>(cx, "Failed", [Change::Errored])
+            };
+            pub Lost: Subscription = |cx: &Scope| {
+                Subscription::of::<Refund, Idle, Runs>(cx, "Lost", [Change::Errored])
+            };
+        }
+
+        async fn watch(_: &(), _: Batch<Runs>) -> spelter::Result<()> {
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn a_subscription_comes_after_its_workflow_and_goes_before_its_queue() {
+            let (server, account) = simulator::account().await;
+            let state = MemoryState::new();
+            let options = Options::stage("prod");
+            let at = |writes: &[String], prefix: &str| {
+                let found = writes.iter().position(|write| write.starts_with(prefix));
+                found.unwrap_or_else(|| panic!("no {prefix} in {writes:?}"))
+            };
+            let program = |heard: bool| {
+                app(&server, &state, move |cx| {
+                    if heard {
+                        cx.add(Failed);
+                        cx.add(Worker::new("Watch").handler(watch));
+                    }
+                })
+            };
+            built(program(true).deploy(&options)).await.unwrap();
+            let till = script(&account, "web-till-prod-");
+            let named = format!("{till}-refund");
+            let made = writes(&account);
+            let subscribed = at(&made, "POST event_subscriptions/");
+            assert!(at(&made, &format!("PUT workflows/{named}")) < subscribed);
+            assert!(at(&made, "POST queues") < subscribed, "{made:?}");
+            {
+                let account = account.lock().unwrap();
+                let held = &account.plain["event_subscriptions/subscriptions"][0];
+                assert_eq!(held["source"]["workflow_name"], named);
+                let queue = account.queues.keys().next().unwrap();
+                assert_eq!(held["destination"]["queue_id"], *queue);
+            }
+            assert!(built(program(true).plan(&options)).await.unwrap().is_noop());
+            built(program(false).deploy(&options)).await.unwrap();
+            let gone = writes(&account)[made.len()..].to_vec();
+            let unsubscribed = at(&gone, "DELETE event_subscriptions/");
+            assert!(unsubscribed < at(&gone, "DELETE queues/"), "{gone:?}");
+            assert!(
+                unsubscribed < at(&gone, &format!("DELETE workflows/{named}")),
+                "{gone:?}"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_workflow_its_worker_does_not_run_is_refused_before_anything_is_planned() {
+            let (server, _) = simulator::account().await;
+            let lost = app(&server, &MemoryState::new(), |cx| {
+                cx.add(Lost);
+            });
+            let refused = built(lost.plan(&Options::stage("prod"))).await;
+            let refused = refused.map(|_| ()).unwrap_err().to_string();
+            assert!(
+                refused.contains("the subscription Lost hears the workflow Refund of the Worker Idle, which does not run it; run it there with .runs(), or name the Worker that does"),
+                "{refused}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn a_worker_that_runs_one_more_workflow_uploads_its_code_again() {
         let (server, account) = simulator::account().await;

@@ -120,7 +120,7 @@ def smoke(api):
         if time.monotonic() > deadline:
             raise SystemExit("A step refused as invalid was tried again instead of failing the workflow.")
         time.sleep(0.25)
-    if b"a note is at most 4096 bytes" not in request(f"/proposal/{refused}"):
+    if request(f"/proposal/{refused}") != b"errored: a note is at most 4096 bytes":
         raise SystemExit("The failed workflow does not say why.")
     deadline = time.monotonic() + 20
     while request("/ran") != b"alarm, call, cron, queue, request":

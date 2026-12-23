@@ -220,6 +220,31 @@ struct Service {
 
 const SERVICES: &[Service] = &[
     Service {
+        path: "event_subscriptions/subscriptions",
+        id: "id",
+        created: 200,
+        gone: (404, 0),
+        missing: (404, 0),
+        unique: None,
+        uuid: false,
+        soft: None,
+        document: None,
+        public_origin: false,
+        put: false,
+        patch: true,
+        many: false,
+        ready: None,
+        deleted: 200,
+        made: &[],
+        write_only: &[],
+        defaults: &[],
+        holds_secrets: false,
+        one_per_account: false,
+        emptied: &[],
+        sorted: &[],
+        orphaned: (404, 0),
+    },
+    Service {
         path: "connectivity/directory/services",
         id: "service_id",
         created: 200,
@@ -718,6 +743,30 @@ impl Account {
             }
             item
         };
+        if service.path == "event_subscriptions/subscriptions" {
+            assert!(
+                method != "PATCH" || body.get("source").is_none(),
+                "the source of a subscription cannot be changed: {body}"
+            );
+            let source = &body["source"]["workflow_name"];
+            let said = match source.as_str().filter(|_| method == "POST") {
+                Some(name) if !self.workflows.contains_key(name) => {
+                    Some((404, "Resource does not exist on source workflows.workflow"))
+                }
+                Some(_) => (self.plain.get(service.path).into_iter().flatten())
+                    .any(|other| other["source"]["workflow_name"] == *source)
+                    .then_some((
+                        405,
+                        "We currently do not support multiple subscriptions on the same resource.",
+                    )),
+                None => None,
+            };
+            if let Some((status, said)) = said {
+                return Some(ResponseTemplate::new(status).set_body_json(json!({
+                    "success": false, "messages": [], "result": null, "errors": [{"message": said}],
+                })));
+            }
+        }
         let items = self.plain.entry(collection).or_default();
         let at = items
             .iter()

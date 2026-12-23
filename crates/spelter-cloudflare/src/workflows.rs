@@ -86,6 +86,14 @@ use crate::worker::{Env, Worker};
 #[cfg(all(feature = "testing", not(spelter_function)))]
 mod memory;
 
+mod events;
+#[cfg(not(spelter_function))]
+pub(crate) use events::unheard;
+pub use events::{
+    Change, Destination, Run, Runs, Source, Subscription, SubscriptionAttrs,
+    SubscriptionAttrsOutputs, SubscriptionProps,
+};
+
 /// A workflow written in Rust: how one instance runs, from its params to
 /// its output.
 pub trait Workflow: Sized + 'static {
@@ -265,7 +273,7 @@ impl<W: Workflow> Step<W> {
                 let mut done = JsFuture::from(crate::js(started)?);
                 loop {
                     match select(&mut done, asks.next()).await {
-                        Either::Left((kept, _)) => return read(&text(&crate::js(kept)?)),
+                        Either::Left((kept, _)) => return read(&text(&kept.map_err(given_up)?)),
                         Either::Right(((resolve, reject), _)) => {
                             let ran = step().await.and_then(|value| write(unkept, &value));
                             let _ = match ran {
@@ -634,30 +642,30 @@ impl<W: Workflow> Instance<W> {
     }
 
     pub async fn pause(&self) -> spelter::Result<()> {
-        self.change(Change::Pause).await
+        self.change(Command::Pause).await
     }
 
     pub async fn resume(&self) -> spelter::Result<()> {
-        self.change(Change::Resume).await
+        self.change(Command::Resume).await
     }
 
     pub async fn terminate(&self) -> spelter::Result<()> {
-        self.change(Change::Terminate).await
+        self.change(Command::Terminate).await
     }
 
     /// Start the instance again from its first step, with its params.
     pub async fn restart(&self) -> spelter::Result<()> {
-        self.change(Change::Restart).await
+        self.change(Command::Restart).await
     }
 
-    async fn change(&self, change: Change) -> spelter::Result<()> {
+    async fn change(&self, change: Command) -> spelter::Result<()> {
         match &self.engine {
             Engine::Live(instance, _) => {
                 settled(match change {
-                    Change::Pause => instance.pause(),
-                    Change::Resume => instance.resume(),
-                    Change::Terminate => instance.terminate(),
-                    Change::Restart => instance.restart(),
+                    Command::Pause => instance.pause(),
+                    Command::Resume => instance.resume(),
+                    Command::Terminate => instance.terminate(),
+                    Command::Restart => instance.restart(),
                 })
                 .await?;
                 Ok(())
@@ -669,7 +677,7 @@ impl<W: Workflow> Instance<W> {
 }
 
 #[derive(Clone, Copy)]
-enum Change {
+enum Command {
     Pause,
     Resume,
     Terminate,
@@ -751,6 +759,24 @@ fn thrown(non_retryable: &Function, error: &spelter::Error) -> JsValue {
     js_sys::Error::new(&error.to_string()).into()
 }
 
+/// The error of a step that is not tried again, in the program's own words
+/// and of the kind it had. Cloudflare hands back an `Error` whose message
+/// starts with the name of a `NonRetryableError`.
+fn given_up(error: JsValue) -> spelter::Error {
+    let message = js_sys::Reflect::get(&error, &"message".into()).ok();
+    match message.and_then(|message| message.as_string()) {
+        Some(message) => own_words(message),
+        None => js_error(error),
+    }
+}
+
+fn own_words(message: String) -> spelter::Error {
+    match message.strip_prefix("NonRetryableError: ") {
+        Some(refused) => spelter::Error::invalid(refused),
+        None => spelter::Error::msg(message),
+    }
+}
+
 #[wasm_bindgen]
 extern "C" {
     type JsStep;
@@ -807,14 +833,14 @@ extern "C" {
     fn send_event(this: &JsInstance, event: &JsValue) -> Result<Promise, JsValue>;
 }
 
-pub(crate) type Run<B> = Arc<
+pub(crate) type Runner<B> = Arc<
     dyn Fn(Rc<B>, JsValue, JsValue, Function) -> LocalBoxFuture<'static, spelter::Result<JsValue>>
         + Send
         + Sync,
 >;
 
 #[cfg_attr(not(all(target_arch = "wasm32", spelter_function)), allow(dead_code))]
-pub(crate) fn run<W: Workflow>() -> Run<W::Given> {
+pub(crate) fn run<W: Workflow>() -> Runner<W::Given> {
     Arc::new(
         |given: Rc<W::Given>, event: JsValue, step: JsValue, non_retryable: Function| {
             Box::pin(async move {
@@ -1018,6 +1044,15 @@ mod tests {
         let gauges = Workflows::<Gauge>::running(());
         let status = gauges.start(&flaky).await.unwrap().status().await.unwrap();
         (status, TRIED.with(Cell::get))
+    }
+
+    #[test]
+    fn a_step_that_failed_for_good_keeps_its_words_and_its_kind() {
+        let refused = super::own_words("NonRetryableError: never paid".to_owned());
+        assert_eq!(refused.kind(), spelter::ErrorKind::Invalid);
+        assert_eq!(refused.to_string(), "never paid");
+        let late = "WorkflowTimeoutError: Execution timed out after 60ms";
+        assert_eq!(super::own_words(late.to_owned()).to_string(), late);
     }
 
     #[tokio::test]
