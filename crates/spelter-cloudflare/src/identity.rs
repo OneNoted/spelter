@@ -67,8 +67,31 @@ pub struct Identity {
 #[cfg(not(spelter_function))]
 pub(crate) struct Declared {
     id: String,
-    written: String,
-    pub(crate) declare: Box<dyn FnOnce(&Scope) + Send>,
+    resource: Box<dyn Beside>,
+}
+
+#[cfg(not(spelter_function))]
+impl Declared {
+    pub(crate) fn declare(self, cx: &Scope) {
+        self.resource.declare(cx);
+    }
+}
+
+#[cfg(not(spelter_function))]
+trait Beside: Send {
+    fn as_any(&self) -> &dyn std::any::Any;
+    fn declare(self: Box<Self>, cx: &Scope);
+}
+
+#[cfg(not(spelter_function))]
+impl<R: Resource + PartialEq + Send> Beside for R {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn declare(self: Box<Self>, cx: &Scope) {
+        cx.add(*self);
+    }
 }
 
 /// Sends requests that Cloudflare signs as this Worker, through a binding of
@@ -162,8 +185,10 @@ pub fn of(cx: &Scope) -> spelter::Result<Handle<Identity>> {
 /// `declare` is given the ID, which is the Worker's followed by `name`. It
 /// follows the Worker's removal policy, protection and renames. Bindings that
 /// declare the same thing under one name share it, and a different thing under
-/// that name gets a number after it.
-pub fn beside<R: Resource + Send>(
+/// that name gets a number after it. Two are the same when every prop and
+/// choice is, and a value is the same when it refers to the same thing. Values
+/// made with a closure, as by `map`, are the same only as clones of one.
+pub fn beside<R: Resource + PartialEq + Send>(
     cx: &Scope,
     name: &str,
     #[cfg_attr(spelter_function, allow(unused_variables))] declare: impl Fn(&str) -> R,
@@ -177,21 +202,23 @@ pub fn beside<R: Resource + Send>(
 
 #[cfg(not(spelter_function))]
 impl Asking {
-    fn declare<R: Resource + Send>(&mut self, name: &str, declare: impl Fn(&str) -> R) -> String {
+    fn declare<R: Resource + PartialEq + Send>(
+        &mut self,
+        name: &str,
+        declare: impl Fn(&str) -> R,
+    ) -> String {
         let mut id = format!("{}{name}", self.worker);
         let mut number = 1;
         loop {
             let resource = declare(&id);
-            let written = format!("{} {:?}", R::TYPE, resource.declaration());
             let Some(there) = self.beside.iter().find(|there| there.id == id) else {
                 self.beside.push(Declared {
                     id: id.clone(),
-                    written,
-                    declare: Box::new(move |cx| drop(cx.add(resource))),
+                    resource: Box::new(resource),
                 });
                 return id;
             };
-            if there.written == written {
+            if (*there.resource).as_any().downcast_ref() == Some(&resource) {
                 return id;
             }
             number += 1;

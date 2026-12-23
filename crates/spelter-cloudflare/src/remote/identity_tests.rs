@@ -281,3 +281,73 @@ async fn a_first_deploy_that_needs_the_id_is_not_saved() {
         .await
         .unwrap();
 }
+
+type Note = crate::kv::Namespace;
+
+struct Noted<const N: usize>;
+
+impl<const N: usize> Bindings<Worker> for Noted<N> {
+    type Wiring = String;
+
+    fn grant(cx: &Scope) -> Result<Grant<Worker, String>> {
+        let first = cx.reference::<Note>("First");
+        let second = cx.reference::<Note>("Second");
+        let note = identity::beside(cx, "Note", |id| match N {
+            0 => Note::new(id).title(&first.title),
+            1 => Note::new(id).title(&second.title),
+            2 => Note::new(id).title(interpolate!("{}-{}", first.title, second.title)),
+            3 => Note::new(id).title(interpolate!("{}-{}", second.title, first.title)),
+            4 => Note::new(id).title(&first.title).retain(),
+            _ => Note::new(id).title(first.title.map(|title| title)),
+        })?;
+        Ok(Grant::new("Test.Noted", note.id().to_owned()))
+    }
+
+    async fn connect(_: String, _: &Env) -> Result<Self> {
+        Ok(Noted)
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Bindings)]
+struct Notes {
+    a: Noted<0>,
+    again: Noted<0>,
+    b: Noted<1>,
+    c: Noted<2>,
+    c_again: Noted<2>,
+    d: Noted<3>,
+    e: Noted<4>,
+    f: Noted<5>,
+    f_again: Noted<5>,
+}
+
+#[tokio::test]
+async fn companions_of_one_name_are_shared_only_when_the_same_was_declared() {
+    async fn noted(_: &Notes, _: Request) -> Result<Response> {
+        Ok(Response::ok(""))
+    }
+    let project = Project::new().await;
+    let app = Stack::new("shop")
+        .provide(Cloudflare::mock(project.server.uri()).account(ACCOUNT))
+        .program(|cx| async move {
+            cx.add(Note::new("First"));
+            cx.add(Note::new("Second"));
+            cx.add(Worker::new("Api").handler(noted));
+            Ok(())
+        });
+    let document = simulator::prebuilt::<Notes, _>(app.document(&prod())).await;
+    let document = document.unwrap();
+    let api = document.resources.iter().find(|r| r.id == "Api").unwrap();
+    let given = |field: &str| api.inputs.given[field].wiring.as_str().unwrap().to_owned();
+    assert_eq!(given("a"), "ApiNote");
+    assert_eq!(given("again"), "ApiNote");
+    let fields = ["a", "b", "c", "d", "e", "f", "f_again"];
+    let mut ids = Vec::from(fields.map(given));
+    assert_eq!(given("c"), given("c_again"));
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), fields.len(), "{ids:?}");
+    let declared = |id: &String| document.resources.iter().any(|r| r.id == *id);
+    assert!(ids.iter().all(declared));
+}

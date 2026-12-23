@@ -232,6 +232,7 @@ pub(crate) struct Declared {
     kept: Kept,
     pub(crate) errors: Vec<String>,
     pub(crate) references: Vec<(String, &'static str)>,
+    pub(crate) refused: BTreeSet<String>,
     pub(crate) implicit: Vec<String>,
     pub(crate) settle_failed: bool,
     pub(crate) disposable: bool,
@@ -566,7 +567,9 @@ impl Declared {
         }
         let references = std::mem::take(&mut self.references);
         let report = !self.settle_failed;
-        for (id, kind) in references.into_iter().filter(|_| report) {
+        let refused = std::mem::take(&mut self.refused);
+        let unrefused = |(id, _): &(String, _)| report && !refused.contains(id);
+        for (id, kind) in references.into_iter().filter(unrefused) {
             if self
                 .index
                 .get(&id)

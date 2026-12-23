@@ -380,7 +380,7 @@ fn expand_resource(arguments: ResourceArgs, mut item: DeriveInput) -> Result<Tok
 
     Ok(quote! {
         #(#struct_docs)*
-        #[derive(Clone, Debug)]
+        #[derive(Clone, Debug, PartialEq)]
         #visibility struct #name {
             declaration: ::spelter::Declaration,
         }

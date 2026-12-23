@@ -30,6 +30,24 @@ pub(crate) struct Granted {
     pub(crate) wiring: Pending,
 }
 
+impl PartialEq for Granted {
+    fn eq(&self, other: &Self) -> bool {
+        same_owner(&self.owner, &other.owner)
+            && self.capability == other.capability
+            && self.may == other.may
+            && self.on == other.on
+            && self.allow == other.allow
+            && self.wiring == other.wiring
+    }
+}
+
+fn same_owner(one: &Option<Arc<()>>, other: &Option<Arc<()>>) -> bool {
+    match (one, other) {
+        (Some(one), Some(other)) => Arc::ptr_eq(one, other),
+        (one, other) => one.is_none() && other.is_none(),
+    }
+}
+
 #[derive(Clone)]
 enum Node {
     Invalid(String),
@@ -145,6 +163,12 @@ pub struct Given {
     owner: Option<Arc<()>>,
     pub(crate) by_field: BTreeMap<String, Granted>,
     pub(crate) locations: BTreeMap<String, &'static std::panic::Location<'static>>,
+}
+
+impl PartialEq for Given {
+    fn eq(&self, other: &Self) -> bool {
+        same_owner(&self.owner, &other.owner) && self.by_field == other.by_field
+    }
 }
 
 fn flatten(node: Node, path: String, into: &mut Given) -> Result<()> {

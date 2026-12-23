@@ -31,7 +31,12 @@ pub enum RemovalPolicy {
 
 /// A resource's ID and props. Resource types hold one and fill it through their
 /// setters.
-#[derive(Clone, Default)]
+///
+/// Two are equal when the same was declared: every prop, by what it refers to
+/// where its value is not known yet, what is given to its code, and every
+/// choice such as the removal policy. What cannot be shown to be equal, such as
+/// two closures, is different.
+#[derive(Clone, Default, PartialEq)]
 pub struct Declaration {
     pub(crate) id: String,
     pub(crate) removal: Option<RemovalPolicy>,

@@ -682,7 +682,10 @@ impl Scope {
         declared.origin(&id, None, caller);
         match given {
             Ok(given) => declared.record(id, kind, resource.declaration(), &given),
-            Err(error) => declared.errors.push(format!("{kind} {id:?}: {error}")),
+            Err(error) => {
+                declared.errors.push(format!("{kind} {id:?}: {error}"));
+                declared.refused.insert(id);
+            }
         }
     }
 

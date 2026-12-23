@@ -1125,7 +1125,7 @@ where
         let id = this.id().rsplit('/').next().unwrap_or_default();
         #[cfg(not(spelter_function))]
         for declared in std::mem::take(&mut *self.beside.lock().unwrap()) {
-            (declared.declare)(cx);
+            declared.declare(cx);
         }
         for (index, hostname) in self.domains.iter().enumerate() {
             let suffix = if index == 0 {

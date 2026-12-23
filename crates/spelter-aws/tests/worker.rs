@@ -668,3 +668,30 @@ async fn each_worker_has_its_own_role() {
         assert_eq!(trust, trusts(&script.id));
     }
 }
+
+#[tokio::test]
+async fn two_buckets_of_one_name_are_refused_in_one_line() {
+    mod archive {
+        spelter::declare! {
+            pub Photos: super::s3::Bucket = super::s3::Bucket::new("OldPhotos");
+        }
+    }
+    #[derive(Bindings)]
+    #[allow(dead_code)]
+    struct Mixed {
+        new: s3::GetObject<Photos>,
+        old: s3::GetObject<archive::Photos>,
+    }
+    let project = Project::new().await;
+    let app = project.app(|cx| async move {
+        cx.add(Photos);
+        cx.add(archive::Photos);
+        cx.add(Worker::new("Api").handler(answer::<Mixed>));
+        Ok(())
+    });
+    let refused = app.document(&stage("prod")).await.unwrap_err();
+    assert_eq!(
+        refused.to_string(),
+        "Cloudflare.Worker \"Api\": two capabilities need the binding PHOTOS_BUCKET for different things; rename one of the declarations"
+    );
+}
