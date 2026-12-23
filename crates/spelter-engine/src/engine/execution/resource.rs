@@ -69,7 +69,9 @@ impl Engine<'_> {
             instance,
             naming_id: naming_id(row.as_ref(), instance),
         };
-        if reservation.is_some() && decided.expect.as_ref() != Some(&sealed) {
+        if reservation.is_some_and(|reservation| !reservation.late)
+            && decided.expect.as_ref() != Some(&sealed)
+        {
             return Err(Error::conflict(
                 "the inputs of a binding cycle changed after planning. Plan again",
             ));
@@ -242,6 +244,13 @@ impl Engine<'_> {
                 None,
             )
         };
+        if reservation.is_some_and(|reservation| reservation.awaited)
+            && instance != decided.instance
+        {
+            return Err(Error::conflict(
+                "it has to be replaced, and others already use the name it had when planned. Plan again",
+            ));
+        }
         let mut now = Change {
             action,
             conditional: false,

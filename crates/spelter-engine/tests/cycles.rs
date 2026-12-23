@@ -120,15 +120,26 @@ fn the_first_protected_deploy_commits_both_reservations_with_the_key() {
 }
 
 #[test]
-fn circular_use_of_a_late_attribute_fails_before_writes() {
+fn members_that_wait_for_each_other_are_named_before_any_write() {
     let world = World::new();
-    let doc = document(json!([
-        peer("A", "B", "given", false),
-        peer("B", "A", "name", false)
-    ]));
-    let err = world.deploy(&doc).unwrap_err().to_string();
-    assert!(err.contains("stable attribute"), "{err}");
+    let error = |a: &str, b: &str| {
+        let doc = document(json!([peer("A", "B", a, false), peer("B", "A", b, false)]));
+        world.deploy(&doc).unwrap_err().to_string()
+    };
+    assert_eq!(
+        error("given", "given"),
+        "these resources wait for each other, and none can be written first: A needs B.given, B needs A.given. One of them has to use only what is known beforehand instead: A.name, B.name"
+    );
     assert!(world.rows("unit").is_empty());
+
+    let mut bound = peer("A", "B", "name", false);
+    bound["given"]["peer"]["wiring"] = json!("nothing of B");
+    let doc = document(json!([bound, peer("B", "A", "given", false)]));
+    let error = world.deploy(&doc).unwrap_err().to_string();
+    assert!(
+        error.contains("A is bound to B, B needs A.given"),
+        "{error}"
+    );
 }
 
 use futures::executor::block_on;
@@ -141,6 +152,7 @@ use std::sync::Arc;
 
 struct Node {
     cloud: common::Cloud,
+    replaced_by_a_grant: bool,
 }
 
 impl Provider for Node {
@@ -154,7 +166,17 @@ impl Provider for Node {
         self.cloud.observe(req)
     }
     fn plan<'a>(&'a self, req: PlanRequest<'a>) -> BoxFuture<'a, Result<Planned>> {
-        self.cloud.plan(req)
+        Box::pin(async move {
+            let grant = |d: &spelter_core::Difference| d.known && d.path.starts_with("given.");
+            let replaced = self.replaced_by_a_grant && req.differences.iter().any(grant);
+            let mut planned = self.cloud.plan(req).await?;
+            if replaced {
+                planned.effect = spelter_core::Effect::Replace {
+                    delete_first: false,
+                };
+            }
+            Ok(planned)
+        })
     }
     fn apply<'a>(&'a self, req: Apply<'a>) -> BoxFuture<'a, Result<Data>> {
         self.cloud.apply(req)
@@ -171,6 +193,7 @@ fn nodes() -> World {
         None,
         Arc::new(Node {
             cloud: world.cloud.clone(),
+            replaced_by_a_grant: false,
         }),
     );
     world
@@ -665,4 +688,265 @@ fn partial_cycle_reserves_both_peers_and_preserves_every_unselected_row() {
     assert!(world.row("New").is_none());
     assert!(world.plan(&doc.write()).unwrap().is_noop());
     assert!(world.plan(&full).is_err());
+}
+
+fn unforeseen() -> World {
+    let world = nodes();
+    world.cloud.state().foresees_nothing = true;
+    world
+}
+
+/// `Id` knows the name of `Front` beforehand, `Role` needs what the cloud gave
+/// `Id`, and `Front` what it gave `Role`.
+fn ordered(region: &str, size: u32) -> Value {
+    let front = json!({"id": "Front", "type": "Test.Node", "props": {"region": region, "size": size},
+        "given": {"role": {"capability": "Test.Assume", "on": ["Role"], "wiring": reference("Role", "arn"), "allow": []}}});
+    document(json!([
+        front,
+        widget(
+            "Role",
+            json!({"region": reference("Id", "arn"), "size": size})
+        ),
+        widget(
+            "Id",
+            json!({"region": reference("Front", "name"), "size": size})
+        ),
+    ]))
+}
+
+#[test]
+fn a_circle_is_written_in_the_order_of_what_is_not_known_beforehand() {
+    for concurrency in [1, 8] {
+        let mut world = unforeseen();
+        world.options.concurrency = concurrency;
+        let plan = world.plan(&ordered("eu", 1)).unwrap();
+        assert!(plan.changes.iter().all(|c| c.action == Action::Create));
+        let deployed = world.deploy(&ordered("eu", 1)).unwrap();
+        assert_eq!(
+            world.cloud.log(),
+            ["create Id", "create Role", "create Front"]
+        );
+        assert_eq!(
+            world.row("Front").unwrap().current().inputs().given["role"].wiring,
+            deployed.resources["Role"]["arn"].as_str().unwrap().into()
+        );
+        assert!(world.plan(&ordered("eu", 1)).unwrap().is_noop());
+
+        world.cloud.clear_log();
+        world.deploy(&ordered("eu", 2)).unwrap();
+        assert_eq!(
+            world.cloud.log(),
+            ["update Id", "update Role", "update Front"]
+        );
+
+        world.cloud.clear_log();
+        world.destroy("unit").unwrap();
+        assert_eq!(
+            world.cloud.log(),
+            ["delete Front", "delete Role", "delete Id"]
+        );
+        assert!(world.rows("unit").is_empty());
+    }
+}
+
+#[test]
+fn a_member_whose_name_is_used_keeps_it_when_a_deploy_stops_halfway() {
+    for (failing, written) in [
+        ("Id", vec![]),
+        ("Role", vec!["create Id"]),
+        ("Front", vec!["create Id", "create Role"]),
+    ] {
+        let world = unforeseen();
+        world.cloud.fail(&[failing]);
+        world.deploy(&ordered("eu", 1)).unwrap_err();
+        assert_eq!(world.cloud.log(), written);
+        let front = world.row("Front").unwrap();
+        assert_eq!(front.status(), Status::Pending(Step::Create), "{failing}");
+        assert_eq!(
+            front.current().inputs().given.is_empty(),
+            failing != "Front"
+        );
+        assert_eq!(world.row("Role").is_some(), failing != "Id");
+
+        world.cloud.fail(&[]);
+        let deployed = world.deploy(&ordered("eu", 1)).unwrap();
+        assert_eq!(
+            world.cloud.log(),
+            ["create Id", "create Role", "create Front"]
+        );
+        assert_eq!(
+            world.row("Front").unwrap().current().instance(),
+            front.current().instance()
+        );
+        assert_eq!(
+            world
+                .row("Id")
+                .unwrap()
+                .current()
+                .inputs()
+                .props
+                .get("region")
+                .unwrap()
+                .as_str(),
+            deployed.resources["Front"]["name"].as_str()
+        );
+        assert_eq!(world.cloud.names().len(), 3);
+        assert!(world.plan(&ordered("eu", 1)).unwrap().is_noop());
+
+        let world = unforeseen();
+        world.cloud.fail(&[failing]);
+        world.deploy(&ordered("eu", 1)).unwrap_err();
+        world.destroy("unit").unwrap();
+        assert!(
+            world.rows("unit").is_empty() && world.cloud.names().is_empty(),
+            "{failing}"
+        );
+    }
+}
+
+#[test]
+fn replacing_the_member_others_know_by_name_replaces_the_circle_in_order() {
+    let world = unforeseen();
+    let old = world.deploy(&ordered("eu", 1)).unwrap();
+    world.cloud.clear_log();
+    let new = world.deploy(&ordered("west", 1)).unwrap();
+    assert_eq!(
+        world.cloud.log(),
+        [
+            "create Id",
+            "create Role",
+            "create Front",
+            "delete Front",
+            "delete Role",
+            "delete Id"
+        ]
+    );
+    for id in ["Front", "Role", "Id"] {
+        assert_ne!(old.resources[id]["name"], new.resources[id]["name"], "{id}");
+        assert!(world.row(id).unwrap().retired().is_empty());
+    }
+    assert_eq!(world.cloud.names().len(), 3);
+    assert!(world.plan(&ordered("west", 1)).unwrap().is_noop());
+}
+
+#[test]
+fn a_saved_plan_writes_a_circle_in_the_same_order() {
+    let mut world = nodes();
+    world.options.concurrency = 8;
+    world.deploy(&ordered("eu", 1)).unwrap();
+    world.cloud.clear_log();
+    let engine = world.engine();
+    let input = spelter_core::Document::read(&ordered("eu", 2)).unwrap();
+    let (_, saved) = block_on(engine.save(&input)).unwrap();
+    let saved = spelter_engine::SavedPlan::read(serde_json::to_value(saved).unwrap()).unwrap();
+    world.cloud.fail(&["Role"]);
+    let apply = || block_on(engine.apply_saved(&saved, saved.digest(), false));
+    assert!(apply().is_err());
+    assert_eq!(world.cloud.log(), ["update Id"]);
+    world.cloud.fail(&[]);
+    apply().unwrap();
+    assert_eq!(
+        world.cloud.log(),
+        ["update Id", "update Role", "update Front"]
+    );
+}
+
+#[test]
+fn the_props_of_a_member_known_by_name_cannot_wait_for_the_circle() {
+    let world = nodes();
+    let mut doc = ordered("eu", 1);
+    doc["resources"][0]["props"]["label"] = reference("Role", "arn");
+    assert_eq!(
+        world.deploy(&doc).unwrap_err().to_string(),
+        "Id uses the name of Front before Front is written, so state records Front first, and its props cannot wait for Role.arn. Give it to Front through a binding, or take it out of the circle"
+    );
+    assert!(world.rows("unit").is_empty() && world.cloud.log().is_empty());
+}
+
+#[test]
+fn an_existing_member_joins_a_circle_and_leaves_it_without_a_new_name() {
+    let world = unforeseen();
+    let alone = document(json!([{"id": "Front", "type": "Test.Node", "props": {"region": "eu"}}]));
+    let name =
+        |world: &World| world.row("Front").unwrap().current().attrs().unwrap()["name"].clone();
+    world.deploy(&alone).unwrap();
+    let before = name(&world);
+    world.cloud.clear_log();
+    world.deploy(&ordered("eu", 1)).unwrap();
+    assert_eq!(
+        world.cloud.log(),
+        ["create Id", "create Role", "observe Front"]
+    );
+    assert_eq!(name(&world), before);
+    world.cloud.clear_log();
+    world.deploy(&alone).unwrap();
+    assert_eq!(
+        world.cloud.log(),
+        ["observe Front", "delete Role", "delete Id"]
+    );
+    assert_eq!(name(&world), before);
+    assert_eq!(world.cloud.names().len(), 1);
+}
+
+#[test]
+fn a_member_known_by_name_may_have_the_name_of_one_it_waits_for_in_its_props() {
+    let world = unforeseen();
+    let mut doc = ordered("eu", 1);
+    doc["resources"][1]["type"] = json!("Test.Node");
+    doc["resources"][0]["props"]["label"] = reference("Role", "name");
+    world.cloud.fail(&["Role"]);
+    world.deploy(&doc).unwrap_err();
+    let role = world.row("Role").unwrap();
+    let front = world.row("Front").unwrap();
+    assert!(
+        front
+            .current()
+            .inputs()
+            .props
+            .get("label")
+            .unwrap()
+            .as_str()
+            .is_some()
+    );
+    world.cloud.fail(&[]);
+    let deployed = world.deploy(&doc).unwrap();
+    assert_eq!(
+        world.cloud.log(),
+        ["create Id", "create Role", "create Front"]
+    );
+    assert_eq!(
+        world.row("Role").unwrap().current().instance(),
+        role.current().instance()
+    );
+    let name = deployed.resources["Front"]["name"].as_str().unwrap();
+    assert_eq!(
+        world.cloud.get(name).unwrap().label,
+        deployed.resources["Role"]["name"]
+    );
+    assert!(world.plan(&doc).unwrap().is_noop());
+}
+
+#[test]
+fn a_member_that_turns_out_to_need_a_new_name_stops_the_deploy_before_its_write() {
+    let mut world = unforeseen();
+    let node = Node {
+        cloud: world.cloud.clone(),
+        replaced_by_a_grant: true,
+    };
+    world.providers.insert("Test.Node", None, Arc::new(node));
+    world.deploy(&ordered("eu", 1)).unwrap();
+    let before = world.row("Front");
+    let mut next = ordered("eu", 1);
+    next["resources"][1]["props"]["name"] = json!("another-role");
+    let error = world.deploy(&next).unwrap_err().to_string();
+    assert!(
+        error.contains("others already use the name it had when planned. Plan again"),
+        "{error}"
+    );
+    assert_eq!(world.row("Front"), before);
+    let error = world.plan(&next).unwrap_err().to_string();
+    assert!(
+        error.contains("a new name for one of Id, Role, Front leads back to a new name for itself"),
+        "{error}"
+    );
 }

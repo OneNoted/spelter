@@ -1607,7 +1607,7 @@ fn mistakes_in_a_document_are_reported_while_planning() {
     ]));
     assert_eq!(
         world.plan(&cycle).unwrap_err().to_string(),
-        "A (Test.Widget) cannot reserve a stable identity for a binding cycle"
+        "these resources wait for each other, and none can be written first: A needs B.name, B needs A.name. None of them has a name that is known beforehand, so take one of these references out"
     );
 }
 

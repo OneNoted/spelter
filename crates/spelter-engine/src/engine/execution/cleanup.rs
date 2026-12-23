@@ -6,7 +6,7 @@ use spelter_core::{
     Delete, DeleteReason, Error, ErrorKind, Identity, Observe, Result, Retired, Row, Transition,
     Verdict,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
 impl Engine<'_> {
@@ -173,6 +173,7 @@ impl Engine<'_> {
         done: &mut Vec<(String, Action)>,
         failures: &mut Vec<Error>,
     ) {
+        order_circles(&mut doomed);
         while !doomed.is_empty() {
             let names: BTreeSet<String> =
                 doomed.iter().map(|item| item.row.id().to_owned()).collect();
@@ -221,6 +222,26 @@ impl Engine<'_> {
         }
     }
 
+    pub(super) fn early(
+        &self,
+        row: &Row,
+        upstream: &BTreeSet<String>,
+        rows: &BTreeMap<String, Row>,
+    ) -> BTreeSet<String> {
+        let early = upstream.iter().filter(|id| {
+            let Some(peer) = rows.get(*id) else {
+                return false;
+            };
+            let config = peer.current().provider();
+            let stable = crate::graph::foreknown(self.providers, peer.kind(), config);
+            let mut links = (row.links().iter()).filter(|link| link.source.resource == **id);
+            let foretold =
+                |link: &spelter_core::InputLink| crate::graph::foretold(&stable, &link.source.path);
+            links.next().is_some_and(foretold) && links.all(foretold)
+        });
+        early.cloned().collect()
+    }
+
     async fn delete_one(&self, rows: &Rows<'_>, item: &Doomed) -> Result<Option<Action>> {
         let row = &item.row;
         let since = Instant::now();
@@ -267,6 +288,26 @@ impl Engine<'_> {
             elapsed: since.elapsed(),
         });
         Ok(Some(removal))
+    }
+}
+
+fn order_circles(doomed: &mut [Doomed]) {
+    let ids: Vec<String> = doomed.iter().map(|item| item.row.id().to_owned()).collect();
+    let mut edges = vec![vec![]; ids.len()];
+    let mut reverse = vec![vec![]; ids.len()];
+    for (i, item) in doomed.iter().enumerate() {
+        for j in (0..ids.len()).filter(|&j| item.upstream.contains(&ids[j])) {
+            edges[i].push(j);
+            reverse[j].push(i);
+        }
+    }
+    let (_, component) = crate::graph::components(&edges, &reverse);
+    for (i, item) in doomed.iter_mut().enumerate() {
+        for j in (0..ids.len()).filter(|&j| component[i] == component[j]) {
+            if item.early.contains(&ids[j]) {
+                item.upstream.remove(&ids[j]);
+            }
+        }
     }
 }
 

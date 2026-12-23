@@ -51,9 +51,18 @@ resources behind, so check each host's cleanup rules.
 
 ## Dependencies and scopes
 
-Stable peer attributes can break cycles. A cycle that needs a late output
-from a peer fails before any write. Explicit physical names must be unique
-wherever stages share them.
+Resources may refer to each other in a circle, as two functions that call each
+other do. What a resource knows of itself before it is written, such as its
+generated name, can be used at once. Everything else, such as an ID the cloud
+gives, puts the resource that has it first. The circle is written in that order
+and deleted in reverse. When no order is left, the plan fails and names the
+members, what each needs, and which names would break the circle.
+
+A deploy that stops halfway has recorded every member whose name another one
+uses, so the next deploy goes on with the same names. That is why the props of
+such a member cannot wait for another member; its bindings can.
+
+Explicit physical names must be unique wherever stages share them.
 
 The stack program runs again in the host built with `--cfg spelter_function`.
 Keep constructors and declarations safe to repeat, and move migrations to

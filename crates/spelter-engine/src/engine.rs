@@ -339,12 +339,23 @@ impl Engine<'_> {
             .into_iter()
             .filter_map(|id| {
                 if let Some(reservation) = reserved.get(&resource.id)
-                    && reservation.peers.contains(&id)
+                    && reservation.early.contains(&id)
                 {
                     let stable = plain(&reserved[&id].attrs);
                     return Some((id, Rc::new(stable)));
                 }
-                attrs.get(&id).map(|value| (id, value.clone()))
+                if let Some(value) = attrs.get(&id) {
+                    return Some((id, value.clone()));
+                }
+                let open = reserved.get(&resource.id)?.open.get(&id)?;
+                let Partial::Map(mut stable) = plain(&reserved[&id].attrs) else {
+                    return None;
+                };
+                stable.extend(
+                    open.iter()
+                        .map(|field| (field.clone(), crate::resolve::unknown())),
+                );
+                Some((id, Rc::new(Partial::Map(stable))))
             })
             .collect();
         if let Some(repair) = &self.options.repair {

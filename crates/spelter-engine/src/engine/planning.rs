@@ -488,20 +488,24 @@ impl Engine<'_> {
                             &resource.kind,
                             &resource.provider,
                             identity,
-                        )?;
+                        );
                         slot.instance.clone_from(&plan.decided.instance);
                         changed = true;
                     }
                 }
+                let known = Rc::new(plan.attrs.clone());
+                attrs.borrow_mut().insert(resource.id.clone(), known);
                 plans.push(plan);
             }
             if !changed {
                 return Ok(plans);
             }
         }
-        Err(Error::conflict(
-            "the identities required by this binding cycle did not stabilize",
-        ))
+        let members = group.iter().map(|&i| document.resources[i].id.as_str());
+        Err(Error::conflict(format!(
+            "a new name for one of {} leads back to a new name for itself, so this circle cannot be planned. Take one of the references between them out, deploy, and put it back",
+            Vec::from_iter(members).join(", ")
+        )))
     }
 
     pub async fn plan(&self, document: &Document) -> Result<Plan> {
@@ -534,7 +538,7 @@ impl Engine<'_> {
         }
         self.check_targets(document)?;
         self.check_providers(document)?;
-        let graph = Graph::new(document);
+        let graph = Graph::new(document, self.providers)?;
         let (saved, outputs) = self.read_stage(&document.stack, &document.stage).await?;
         let declared: BTreeMap<_, _> = document
             .resources

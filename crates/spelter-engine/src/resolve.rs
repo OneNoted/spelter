@@ -48,7 +48,7 @@ pub(crate) fn secrets_of(document: &Document) -> Vec<(SecretRef, String)> {
     secrets
 }
 
-fn unknown() -> Partial {
+pub(crate) fn unknown() -> Partial {
     Tree::Leaf(Opaque::Unknown)
 }
 
