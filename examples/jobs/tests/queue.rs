@@ -822,6 +822,7 @@ async fn vanished() {
         &aws,
         spelter::Apply {
             adopting: false,
+            unfinished: false,
             protected: false,
             identity: spelter::Identity {
                 stack: "jobs",

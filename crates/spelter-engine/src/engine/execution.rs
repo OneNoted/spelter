@@ -309,14 +309,7 @@ impl Rows<'_> {
                 }) && let Some(row) = self.get(consumer)
                     && row.status() == spelter_core::Status::Live
                 {
-                    self.save(
-                        consumer,
-                        Transition::Update {
-                            upstream: row.current().upstream().to_vec(),
-                            protect: row.protect(),
-                        },
-                    )
-                    .await?;
+                    self.save(consumer, super::rewrite(&row)).await?;
                 }
             }
         }
@@ -496,6 +489,44 @@ impl Engine<'_> {
         step(prior, intent)
     }
 
+    /// Put up what a circle needs to be there before its first member is written.
+    async fn stand_in(
+        &self,
+        plan: &CyclePlan<'_>,
+        rows: &Rows<'_>,
+        group: &[usize],
+        waiting: &[usize],
+    ) -> Result<()> {
+        for &i in waiting.iter().filter(|i| group.contains(i)) {
+            let resource = &plan.document.resources[i];
+            let provider = self.provider(&resource.kind, &resource.provider)?;
+            let Some(row) = rows.get(&resource.id) else {
+                continue;
+            };
+            let effect = self.written(
+                plan.document,
+                resource,
+                &plan.changes[i],
+                &plan.decisions[i],
+            )?;
+            if let Some(effect) = effect {
+                rows.ledger.check(&effect)?;
+            }
+            let identity = Identity {
+                stack: rows.stack,
+                stage: rows.stage,
+                id: &resource.id,
+                instance: row.current().instance(),
+                naming_id: row.current().naming_id(),
+            };
+            let props = &row.current().inputs().props;
+            self.patiently(&resource.id, || provider.stand_in(identity, props))
+                .await
+                .with_context(|| format!("putting up {} empty", resource.id))?;
+        }
+        Ok(())
+    }
+
     fn started_inputs(
         &self,
         resource: &Resource,
@@ -664,6 +695,15 @@ impl Engine<'_> {
             reserved: &work.reserved,
             approver,
         };
+        for (i, _) in self.tied(document, &initial, &planned, &work.decided)? {
+            let row = &initial[&document.resources[i].id];
+            if row.status() == spelter_core::Status::Live
+                && let Some(row) = step(Some(row), super::rewrite(row))?
+            {
+                initial.insert(row.id().to_owned(), row);
+                checkpoint = true;
+            }
+        }
         for (i, resource) in document.resources.iter().enumerate() {
             if !work.reserved.contains_key(&resource.id) || deferred.contains(&graph.group(i)[0]) {
                 continue;
@@ -731,6 +771,13 @@ impl Engine<'_> {
         let done: RefCell<Vec<(String, Action)>> = RefCell::new(Vec::new());
         let failures: RefCell<Vec<Error>> = RefCell::new(Vec::new());
 
+        let opening = self.opening(document, &graph, &work.reserved, &planned)?;
+        for (user, used) in opening.after {
+            graph.upstream[user].push(used);
+            graph.downstream[used].push(user);
+        }
+        let waiting: Vec<usize> = opening.empty.into_keys().collect();
+        let standing = futures_util::lock::Mutex::new(BTreeSet::new());
         let resolved = RefCell::new(BTreeMap::<usize, Planned>::new());
         let visit = |i: usize| -> LocalBoxFuture<'_, bool> {
             if let Some(group) = graph.checkpoint(i) {
@@ -762,25 +809,42 @@ impl Engine<'_> {
                 &planned[i],
                 &work.decided[i],
             );
+            let (group, cycles, waiting, standing) = (graph.group(i), &cycles, &waiting, &standing);
             Box::pin(async move {
+                let stood = async {
+                    let mut standing = standing.lock().await;
+                    if standing.insert(group[0]) {
+                        let stood = self.stand_in(cycles, rows, group, waiting).await;
+                        if stood.is_err() {
+                            standing.remove(&group[0]);
+                        }
+                        return stood;
+                    }
+                    Ok(())
+                };
+                let stood = stood.await;
                 let known = self.known_inputs(resource, &attrs.borrow(), reserved);
                 let reservation = reserved.get(&resource.id);
                 let (planned, decided) = settled
                     .as_ref()
                     .map_or((planned, decided), |p| (&p.change, &p.decided));
-                let outcome = self
-                    .apply_resource(
-                        document,
-                        resource,
-                        rows,
-                        resolver,
-                        &known,
-                        planned,
-                        decided,
-                        approver,
-                        reservation,
-                    )
-                    .await;
+                let outcome = match stood {
+                    Err(error) => Err(error),
+                    Ok(()) => {
+                        self.apply_resource(
+                            document,
+                            resource,
+                            rows,
+                            resolver,
+                            &known,
+                            planned,
+                            decided,
+                            approver,
+                            reservation,
+                        )
+                        .await
+                    }
+                };
                 match outcome {
                     Ok((action, value)) => {
                         attrs

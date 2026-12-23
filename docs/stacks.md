@@ -354,7 +354,9 @@ if one is not the deployed value. Use `deploy --force` for a changed secret, or
 one that is joined to other text or that the program holds itself, and `deploy`
 to recompute mapped outputs or finish interrupted work. Repair can rewire direct
 references, but a changed input to a closure needs the program. Pending
-consumers stop stale inputs from being reused after a stop.
+consumers stop stale inputs from being reused after a stop. `rewritten` marks
+what had not changed itself and was written again because something it uses
+was.
 
 ### Partial deployments
 

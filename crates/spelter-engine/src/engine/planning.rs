@@ -343,7 +343,7 @@ impl Engine<'_> {
                             } else {
                                 Default::default()
                             },
-                            there: true,
+                            there: adopting || result.action != Action::Create,
                         },
                         change: Change {
                             adopting,
@@ -668,8 +668,9 @@ impl Engine<'_> {
                 }
             }
         }
+        let (attrs, reserved) = (attrs.into_inner(), reserved.into_inner());
         let leaves = match approved {
-            Some(_) => self.leaves(document, &resolver, &attrs.into_inner()).await,
+            Some(_) => self.leaves(document, &resolver, &attrs).await,
             None => None,
         };
         let declared: BTreeSet<&str> = document
@@ -699,7 +700,53 @@ impl Engine<'_> {
             changes.push(entry.0);
             decided.push(entry.1);
         }
-        problems.extend(self.not_there_yet(document, &reserved.borrow(), (&changes, &decided))?);
+        if problems.is_empty() {
+            let mut seen = BTreeSet::new();
+            while let Some((i, made)) = (self.tied(document, rows, &changes, &decided)?)
+                .into_iter()
+                .find(|(i, _)| seen.insert(*i))
+            {
+                let resource = &document.resources[i];
+                if changes[i].action == Action::Noop || changes[i].conditional {
+                    let row = &rows[&resource.id];
+                    let row = spelter_core::step(Some(row), super::rewrite(row))?;
+                    let known = self.known_inputs(resource, &attrs, &reserved);
+                    let again = self.plan_resource(
+                        document,
+                        resource,
+                        row.as_ref(),
+                        &resolver,
+                        &known,
+                        reserved.get(&resource.id),
+                        generations,
+                    );
+                    let again = again.await.with_context(|| resource.id.clone())?;
+                    (changes[i], decided[i]) = (again.change, again.decided);
+                }
+                if changes[i].action == Action::Update {
+                    let (are, one) = match made.len() {
+                        1 => ("is", "one"),
+                        _ => ("are", "ones"),
+                    };
+                    changes[i].lines.push(Line::Note(format!(
+                        "is written again, since {} {are} made again and it is still tied to the {one} before",
+                        made.join(" and ")
+                    )));
+                }
+            }
+            let opening = self.opening(document, &graph, &reserved, &changes)?;
+            for (i, users) in opening
+                .empty
+                .into_iter()
+                .filter(|(i, _)| !decided[*i].there)
+            {
+                let uses = if users.len() == 1 { "uses" } else { "use" };
+                changes[i].lines.push(Line::Note(format!(
+                    "goes up empty first, since {} {uses} its name before it is there",
+                    users.join(" and ")
+                )));
+            }
+        }
         for (id, row) in rows {
             if self.options.selection.is_some() && !declared.contains(id.as_str()) {
                 continue;
@@ -878,42 +925,107 @@ impl Engine<'_> {
                 open,
                 migration,
                 imports,
-                reserved: reserved.into_inner(),
+                reserved,
                 decided,
                 secret_pins,
             },
         })
     }
 
-    /// A name in a circle that the cloud refuses until its object is there.
-    fn not_there_yet(
+    /// What is there and tied to an object that is made again here, by the index of its
+    /// resource and with the objects.
+    pub(super) fn tied<'a>(
         &self,
-        document: &Document,
-        reserved: &Reservations,
-        (changes, decided): (&[Change], &[Decided]),
-    ) -> Result<Option<Error>> {
-        let named = |id: &str| document.resources.iter().find(|r| r.id == id);
-        let made = |id: &str| {
-            let mut made = changes.iter().zip(decided);
-            made.any(|(change, decided)| {
-                let makes = matches!(change.action, Action::Create | Action::Replace);
-                change.id == id && makes && !decided.there
-            })
-        };
-        for (id, reservation) in reserved {
-            for peer in reservation.early.iter().filter(|peer| made(peer)) {
-                let (Some(user), Some(used)) = (named(id), named(peer)) else {
-                    continue;
-                };
-                let provider = self.provider(&used.kind, &used.provider)?;
-                if provider.named_only_there(&user.kind) {
-                    return Ok(Some(Error::invalid(format!(
-                        "{id} and {peer} need each other, and {id} can use the name of {peer} only once {peer} is there. Deploy {id} without it first, then with it"
-                    ))));
-                }
+        document: &'a Document,
+        rows: &BTreeMap<String, Row>,
+        changes: &[Change],
+        decided: &[Decided],
+    ) -> Result<Vec<(usize, Vec<&'a str>)>> {
+        let mut made = Vec::new();
+        for (i, resource) in document.resources.iter().enumerate() {
+            if matches!(changes[i].action, Action::Create | Action::Replace) && !decided[i].there {
+                let provider = self.provider(&resource.kind, &resource.provider)?;
+                made.push((resource.id.as_str(), provider));
             }
         }
-        Ok(None)
+        let mut tied = Vec::new();
+        for (id, row) in rows {
+            let uses = |made: &str| row.links().iter().any(|link| link.source.resource == made);
+            let used = made.iter().filter(|(made, _)| uses(made));
+            let used = used.filter(|(_, provider)| provider.ties(row.kind()));
+            let used: Vec<&str> = used.map(|(made, _)| *made).collect();
+            if used.is_empty() {
+                continue;
+            }
+            match document.resources.iter().position(|r| r.id == *id) {
+                Some(i) if matches!(changes[i].action, Action::Noop | Action::Update) => {
+                    tied.push((i, used));
+                }
+                None if self.options.selection.is_some() => {
+                    return Err(Error::conflict(format!(
+                        "cannot make {} again while {id}, which has to be written again with it, is outside the selection. Include it or deploy the full stack",
+                        used.join(" and ")
+                    )));
+                }
+                _ => {}
+            }
+        }
+        Ok(tied)
+    }
+
+    /// Which members of a circle go up empty before the first is written, by index and
+    /// with those that need them there, and which others are written before whom.
+    pub(super) fn opening<'a>(
+        &self,
+        document: &'a Document,
+        graph: &Graph,
+        reserved: &Reservations,
+        changes: &[Change],
+    ) -> Result<Opening<'a>> {
+        let all = &document.resources;
+        let mut left: BTreeSet<usize> = (0..all.len())
+            .filter(|&i| reserved.contains_key(&all[i].id))
+            .collect();
+        let mut needs = Vec::new();
+        for &used in &left {
+            if !matches!(changes[used].action, Action::Create | Action::Replace) {
+                continue;
+            }
+            let provider = self.provider(&all[used].kind, &all[used].provider)?;
+            needs.extend(left.iter().copied().filter_map(|user| {
+                let written = changes[user].action != Action::Noop || changes[user].conditional;
+                let names = reserved[&all[user].id].early.contains(&all[used].id);
+                (written && names && provider.ties(&all[user].kind)).then_some((user, used))
+            }));
+        }
+        let mut empty = BTreeMap::new();
+        while !left.is_empty() {
+            let missing = |&&(user, used): &&(usize, usize)| {
+                left.contains(&user) && left.contains(&used) && !empty.contains_key(&used)
+            };
+            let first = left.iter().copied().find(|i| {
+                !graph.upstream[*i].iter().any(|j| left.contains(j))
+                    && !needs.iter().filter(missing).any(|(user, _)| user == i)
+            });
+            if let Some(first) = first {
+                left.remove(&first);
+                continue;
+            }
+            let Some(&(_, next)) = needs.iter().find(missing) else {
+                return Err(Error::msg("spelter bug: a circle without a first member"));
+            };
+            let users = needs
+                .iter()
+                .filter(missing)
+                .filter(|(_, used)| *used == next);
+            let users = users.map(|&(user, _)| all[user].id.as_str()).collect();
+            empty.insert(next, users);
+        }
+        needs.retain(|(_, used)| !empty.contains_key(used));
+        Ok(Opening {
+            empty,
+            after: needs,
+        })
     }
 
     async fn leaves(
@@ -928,6 +1040,12 @@ impl Engine<'_> {
         }
         crate::seal::recorded(document, &Tree::Map(values), self.runtime).ok()?
     }
+}
+
+pub(super) struct Opening<'a> {
+    pub empty: BTreeMap<usize, Vec<&'a str>>,
+    /// Each with one that is written before it.
+    pub after: Vec<(usize, usize)>,
 }
 
 fn summarize(problems: Vec<Error>) -> String {

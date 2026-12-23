@@ -226,6 +226,17 @@ impl Engine<'_> {
                     "a late replacement needs a new plan to check unselected consumers",
                 ));
             }
+            let tied = || {
+                rows.rows.borrow().values().any(|row| {
+                    provider.ties(row.kind())
+                        && (row.links().iter()).any(|link| link.source.resource == resource.id)
+                })
+            };
+            if settled.action == Action::Create && planned.action != Action::Create && tied() {
+                return Err(Error::conflict(
+                    "it was deleted after planning, and what uses it has to be written again as well. Plan again",
+                ));
+            }
             let instance = match (settled.action, planned.action) {
                 (Action::Replace, Action::Replace) => decided.instance.clone(),
                 (Action::Replace, _) => self.runtime.random_hex(16)?,
@@ -497,6 +508,7 @@ impl Engine<'_> {
                     Apply {
                         sealed: &sealed,
                         adopting,
+                        unfinished: updating.is_some_and(|row| row.status() != Status::Live),
                         protected,
                         previous: previous.as_ref(),
                         identity: identity(instance),

@@ -562,6 +562,7 @@ async fn a_file_changed_since_the_plan_is_refused_before_anything_is_written() {
         let (given, changes) = (Default::default(), spelter::Changes::default());
         let apply = spelter::Apply {
             adopting: false,
+            unfinished: false,
             protected: false,
             identity: spelter::Identity {
                 stack: "web",

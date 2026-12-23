@@ -674,8 +674,19 @@ impl<B: Bindings<Worker>> Provider<Worker<B>> for Cloudflare {
         Ok(format!("{}/workers/{name}", self.account_id()?))
     }
 
-    fn named_only_there(&self, by: &str) -> bool {
+    fn ties(&self, by: &str) -> bool {
         !self.is_local() && by == <Worker<()> as spelter::Resource>::TYPE
+    }
+
+    async fn stand_in(
+        &self,
+        identity: spelter::Identity<'_>,
+        props: &crate::worker::WorkerProps,
+    ) -> Result<()> {
+        match self.is_local() {
+            true => Ok(()),
+            false => self.worker_stand_in(identity, props).await,
+        }
     }
 
     fn stable_identity(&self, identity: spelter::Identity<'_>) -> Option<Forecast<Worker<B>>> {
@@ -845,7 +856,7 @@ impl<B: Bindings<Worker>> Provider<Worker<B>> for Cloudflare {
                     ),
                     allow,
                     &secrets,
-                    request.changes.given(),
+                    (request.changes.given(), request.unfinished),
                     |evidence| request.may_write(evidence),
                 )
                 .await;
@@ -870,7 +881,7 @@ impl<B: Bindings<Worker>> Provider<Worker<B>> for Cloudflare {
     async fn delete(&self, request: Delete<'_, Worker<B>>) -> Result<()> {
         if !self.is_local() {
             let script = crate::remote::script_name(request.identity);
-            self.circle_may_go(&script, request.circle).await?;
+            self.may_go(request.identity, request.circle).await?;
             self.delete_undeclared(&script, &[]).await?;
             let may_write = |evidence: &spelter::Evidence| request.may_write(evidence);
             return self

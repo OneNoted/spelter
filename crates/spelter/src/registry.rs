@@ -243,8 +243,19 @@ impl<R: Resource> spelter_core::Provider for Typed<R> {
         self.provider.physical_key(identity, &props)
     }
 
-    fn named_only_there(&self, by: &str) -> bool {
-        self.provider.named_only_there(by)
+    fn ties(&self, by: &str) -> bool {
+        self.provider.ties(by)
+    }
+
+    fn stand_in<'a>(
+        &'a self,
+        identity: Identity<'a>,
+        inputs: &'a Sealed,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let props = props::<R, _>(&identity, inputs)?;
+            self.provider.stand_in(identity, &props).await
+        })
     }
 
     fn claim(&self, identity: Identity<'_>, inputs: &Sealed) -> Result<String> {
@@ -462,6 +473,7 @@ impl<R: Resource> spelter_core::Provider for Typed<R> {
                 .provider
                 .apply(Apply {
                     adopting: request.adopting,
+                    unfinished: request.unfinished,
                     protected: request.protected,
                     identity: request.identity,
                     props: &news,

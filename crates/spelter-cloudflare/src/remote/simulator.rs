@@ -101,6 +101,8 @@ pub struct Script {
     pub schedules: Vec<String>,
     /// The manifest of the last asset upload session.
     pub assets: Value,
+    /// The ID of each Worker it names, as of its upload: it stays tied to that one.
+    pub tied: BTreeMap<String, String>,
 }
 
 impl Script {
@@ -130,6 +132,12 @@ impl Script {
 
     fn hosts(&self) -> impl Iterator<Item = &str> {
         self.bound("durable_object_namespace", "script_name")
+    }
+
+    fn names(&self) -> Vec<String> {
+        let flows = self.bound("workflow", "script_name");
+        let all = self.tails().chain(self.calls()).chain(self.hosts());
+        all.chain(flows).map(str::to_owned).collect()
     }
 
     fn bound(&self, kind: &'static str, field: &'static str) -> impl Iterator<Item = &str> {
@@ -507,6 +515,12 @@ pub struct Account {
     pub buckets: BTreeMap<String, Bucket>,
     pub databases: BTreeMap<String, Database>,
     pub refuse_uploads: bool,
+    /// How many more uploads it takes.
+    pub uploads_left: Option<usize>,
+    /// How many Workers got the empty code.
+    pub empty: usize,
+    /// Somebody else always has the name first.
+    pub taken: bool,
     /// It goes right after it kept another Worker from being deleted.
     pub leaves: Option<String>,
     sql: BTreeMap<String, Arc<Mutex<rusqlite::Connection>>>,
@@ -649,6 +663,20 @@ impl Account {
     /// a tombstone without its type is refused with 100404; a provisioned
     /// class the upload leaves out, a live class not in its code, or a
     /// deleted class another script binds, with 100402.
+    /// Which Workers still reach one that was deleted since, though its name is taken again.
+    pub fn stranded(&self) -> Vec<&str> {
+        let mut stranded = Vec::new();
+        for (name, script) in &self.scripts {
+            let gone = |(name, id): (&String, &String)| {
+                (self.scripts.get(name)).is_none_or(|there| there.id != *id)
+            };
+            if script.tied.iter().any(gone) {
+                stranded.push(name.as_str());
+            }
+        }
+        stranded
+    }
+
     /// What Cloudflare says of a binding to a Worker that is not there, has no code
     /// or does not export the class.
     fn unbound(&self, script: &str, bindings: &Value) -> Option<ResponseTemplate> {
@@ -1627,6 +1655,14 @@ impl Account {
                 Some(q) => ok(self.queue_json(id, q)),
                 None => fail(404, 11000),
             },
+            ("DELETE", ["queues", id])
+                if self.queues.get(*id).is_some_and(|queue| {
+                    let mut scripts = self.scripts.values();
+                    scripts.any(|script| script.bound("queue", "queue_name").any(|q| q == queue.name))
+                }) =>
+            {
+                fail(400, 11005)
+            }
             ("DELETE", ["queues", id]) => match self.queues.remove(*id) {
                 Some(_) => {
                     self.consumers.remove(*id);
@@ -1915,6 +1951,10 @@ impl Account {
             },
             ("PUT", ["workers", "scripts", _]) if self.refuse_uploads => fail(500, 10013),
             ("PUT", ["workers", "scripts", name]) => {
+                if self.uploads_left == Some(0) {
+                    return fail(400, 10013);
+                }
+                self.uploads_left = self.uploads_left.map(|left| left - 1);
                 let text = String::from_utf8_lossy(&req.body).into_owned();
                 let mut metadata = text
                     .lines()
@@ -1998,11 +2038,20 @@ impl Account {
                 }
                 script.metadata = metadata;
                 script.modules = modules;
+                let names = script.names();
+                let there = |name: String| Some((name.clone(), self.scripts.get(&name)?.id.clone()));
+                let tied = names.into_iter().filter_map(there).collect();
+                let script = self.scripts.get_mut(*name).unwrap();
+                script.tied = tied;
+                if text.contains("this Worker is being deployed") {
+                    assert_eq!(script.metadata["bindings"], json!([]));
+                    self.empty += 1;
+                }
                 ok(json!({}))
             }
             ("POST", ["workers", "workers"]) => {
                 let name = body["name"].as_str().unwrap().to_owned();
-                if self.scripts.contains_key(&name) {
+                if self.taken || self.scripts.contains_key(&name) {
                     return fail_saying(409, 10040, "already exists");
                 }
                 let id = self.id(32);
@@ -2126,6 +2175,9 @@ impl Account {
                 ok(json!(tailed.map(|(user, _)| json!({"producer": {"script": user}})).collect::<Vec<_>>()))
             }
             ("DELETE", ["workers", "workers", name]) if query(req, "force").is_some() => {
+                if self.consumers.values().any(|c| c.script == *name) {
+                    return fail(403, 10064);
+                }
                 self.namespaces.retain(|_, namespace| namespace.script != *name);
                 match self.scripts.remove(*name) {
                     Some(_) => ok(Value::Null),

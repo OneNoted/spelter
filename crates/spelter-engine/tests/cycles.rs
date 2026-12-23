@@ -153,6 +153,7 @@ use std::sync::Arc;
 struct Node {
     cloud: common::Cloud,
     replaced_by_a_grant: bool,
+    ties: bool,
 }
 
 impl Provider for Node {
@@ -161,6 +162,17 @@ impl Provider for Node {
     }
     fn stable_identity(&self, id: Identity<'_>) -> Option<Value> {
         Some(json!({"name": id.physical_name()}))
+    }
+    fn ties(&self, by: &str) -> bool {
+        self.ties && by == "Test.Node"
+    }
+    fn stand_in<'a>(
+        &'a self,
+        id: Identity<'a>,
+        _: &'a spelter_core::Sealed,
+    ) -> BoxFuture<'a, Result<()>> {
+        self.cloud.state().log.push(format!("empty {}", id.id));
+        Box::pin(async { Ok(()) })
     }
     fn observe<'a>(&'a self, req: Observe<'a>) -> BoxFuture<'a, Result<Option<Observed>>> {
         self.cloud.observe(req)
@@ -194,6 +206,7 @@ fn nodes() -> World {
         Arc::new(Node {
             cloud: world.cloud.clone(),
             replaced_by_a_grant: false,
+            ties: false,
         }),
     );
     world
@@ -1002,6 +1015,7 @@ fn a_member_that_turns_out_to_need_a_new_name_stops_the_deploy_before_its_write(
     let node = Node {
         cloud: world.cloud.clone(),
         replaced_by_a_grant: true,
+        ties: false,
     };
     world.providers.insert("Test.Node", None, Arc::new(node));
     world.deploy(&ordered("eu", 1)).unwrap();
@@ -1019,4 +1033,119 @@ fn a_member_that_turns_out_to_need_a_new_name_stops_the_deploy_before_its_write(
         error.contains("a new name for one of Id, Role, Front leads back to a new name for itself"),
         "{error}"
     );
+}
+
+fn tied() -> World {
+    let mut world = nodes();
+    let node = Node {
+        cloud: world.cloud.clone(),
+        replaced_by_a_grant: false,
+        ties: true,
+    };
+    world.providers.insert("Test.Node", None, Arc::new(node));
+    world
+}
+
+/// Each uses the name of the next, and the last that of the first.
+fn ring(ids: &[&str], size: u64) -> Vec<Value> {
+    let next = ids.iter().cycle().skip(1);
+    let nodes = ids.iter().zip(next).map(|(id, next)| {
+        let mut node = peer(id, next, "name", false);
+        node["type"] = json!("Test.Node");
+        node["props"] = json!({"size": if *id == "B" { size } else { 1 }});
+        node
+    });
+    nodes.collect()
+}
+
+#[test]
+fn one_of_a_ring_goes_up_empty_and_the_others_follow_from_its_user_on() {
+    let world = tied();
+    let doc = document(json!(ring(&["A", "B", "C"], 1)));
+    let plan = world.plan(&doc).unwrap().to_string();
+    assert!(
+        plan.contains("goes up empty first, since C uses its name before it is there"),
+        "{plan}"
+    );
+    world.deploy(&doc).unwrap();
+    let log = ["empty A", "create C", "create B", "create A"];
+    assert_eq!(world.cloud.log(), log);
+    assert!(world.plan(&doc).unwrap().is_noop());
+}
+
+#[test]
+fn a_ring_beside_something_that_cannot_be_planned_says_only_that() {
+    let world = tied();
+    let doc = |region: &str, ring: Vec<Value>| {
+        let mut all = vec![widget("Kept", json!({"region": region}))];
+        all[0]["protect"] = json!(true);
+        all.extend(ring);
+        document(json!(all))
+    };
+    world.deploy(&doc("eu", Vec::new())).unwrap();
+    let refused = world.plan(&doc("west", ring(&["A", "B"], 1))).unwrap_err();
+    assert!(refused.to_string().contains("Kept"), "{refused}");
+}
+
+#[test]
+fn what_is_tied_to_one_that_somebody_deleted_is_written_again_after_it() {
+    let world = tied();
+    let doc = |size| document(json!(ring(&["A", "B", "C"], size)));
+    let first = world.deploy(&doc(1)).unwrap();
+    let b = first.resources["B"]["name"].as_str().unwrap().to_owned();
+    let gone = || drop(world.cloud.state().widgets.remove(&b));
+
+    gone();
+    world.cloud.clear_log();
+    let approve = &spelter_engine::ApprovePlanned;
+    let report = block_on(world.engine().repair("test", "unit", approve)).unwrap();
+    assert_eq!(world.cloud.log(), ["create B", "observe A"]);
+    assert_eq!(report.resources["B"], Drift::Repaired);
+    assert_eq!(report.resources["A"], Drift::Rewritten);
+    assert_eq!(report.resources["C"], Drift::Unchanged);
+
+    gone();
+    world.cloud.clear_log();
+    world.deploy(&doc(2)).unwrap();
+    assert_eq!(world.cloud.log(), ["create B", "observe A"]);
+    assert!(world.plan(&doc(2)).unwrap().is_noop());
+
+    let a = first.resources["A"]["name"].as_str().unwrap().to_owned();
+    gone();
+    world.cloud.state().widgets.remove(&a);
+    world.cloud.clear_log();
+    let plan = world.plan(&doc(3)).unwrap().to_string();
+    let says = "is written again, since A is made again and it is still tied to the one before";
+    assert!(plan.contains(says), "{plan}");
+    world.deploy(&doc(3)).unwrap();
+    assert_eq!(world.cloud.log(), ["create B", "create A", "observe C"]);
+}
+
+#[test]
+fn what_others_are_tied_to_is_not_made_again_by_a_plan_that_did_not_know() {
+    let world = tied();
+    let doc = |name: &str| {
+        let mut all = ring(&["A", "B"], 1);
+        all[1] =
+            json!({"id": "B", "type": "Test.Node", "props": {"label": reference("P", "name")}});
+        all.push(widget("P", json!({"name": name, "unknown": true})));
+        document(json!(all))
+    };
+    let first = world.deploy(&doc("one")).unwrap();
+    let b = first.resources["B"]["name"].as_str().unwrap().to_owned();
+    let gone = Meanwhile(
+        |_: &Plan| drop(world.cloud.state().widgets.remove(&b)),
+        true,
+    );
+    let late = world
+        .deploy_with(&doc("two"), &gone)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        late.contains("it was deleted after planning, and what uses it has to be written again as well. Plan again"),
+        "{late}"
+    );
+    world.cloud.clear_log();
+    world.deploy(&doc("two")).unwrap();
+    assert_eq!(world.cloud.log()[..2], ["create B", "observe A"]);
 }

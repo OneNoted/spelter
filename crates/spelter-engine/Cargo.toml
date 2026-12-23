@@ -7,7 +7,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-futures-util = { version = "0.3.34", default-features = false, features = ["alloc"] }
+futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 globset = "0.4"
 ring = "0.17.14"
 argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "zeroize"] }

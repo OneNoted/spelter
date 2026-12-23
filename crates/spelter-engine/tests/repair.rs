@@ -923,7 +923,7 @@ fn a_reference_under_a_dollar_key_takes_the_new_value_of_a_source_that_changed()
 
     let report = repair(&world).unwrap();
     assert_eq!(report.resources["Net"], Drift::Repaired);
-    assert_eq!(report.resources["User"], Drift::Repaired);
+    assert_eq!(report.resources["User"], Drift::Rewritten);
     let user = world.row("User").unwrap();
     assert_eq!(user.status(), spelter_core::Status::Live);
     let meta = user.current().inputs().props.get("meta");

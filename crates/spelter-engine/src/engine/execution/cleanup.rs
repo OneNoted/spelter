@@ -176,6 +176,7 @@ impl Engine<'_> {
         failures: &mut Vec<Error>,
     ) {
         order_circles(&mut doomed, rows);
+        let mut said = BTreeMap::<String, String>::new();
         while !doomed.is_empty() {
             let names: BTreeSet<String> =
                 doomed.iter().map(|item| item.row.id().to_owned()).collect();
@@ -200,14 +201,19 @@ impl Engine<'_> {
                         Ok(Some(action)) => done.push((item.row.id().to_owned(), action)),
                         Ok(None) => {}
                         Err(error) => {
-                            let message = error.to_string();
-                            self.reporter.event(Event::Failed {
-                                id: item.row.id(),
-                                kind: item.row.kind(),
-                                error: &message,
-                            });
-                            failures.push(error.context(item.row.id()));
                             failed = true;
+                            let (id, message) = (item.row.id(), error.to_string());
+                            let first = said.get(&message);
+                            let same = first.map(|first| format!("for the same reason as {first}"));
+                            self.reporter.event(Event::Failed {
+                                id,
+                                kind: item.row.kind(),
+                                error: same.as_ref().unwrap_or(&message),
+                            });
+                            if same.is_none() {
+                                said.insert(message, id.to_owned());
+                                failures.push(error.context(id));
+                            }
                         }
                     }
                 }

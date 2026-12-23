@@ -216,6 +216,9 @@ pub struct Apply<'a> {
     /// The user allowed taking over an unowned target. Check that it is
     /// unchanged.
     pub adopting: bool,
+    /// A write of it began and was never confirmed, or something that it uses was made
+    /// again. So it can look right and still need the write.
+    pub unfinished: bool,
     /// Guard destructive in-place changes.
     pub protected: bool,
     /// Generated attributes restored for an in-place update.
@@ -484,10 +487,22 @@ pub trait Provider: Send + Sync + 'static {
         Ok(identity.instance.to_owned())
     }
 
-    /// Whether the cloud refuses a `by` that uses the name of one of these before
-    /// it is there.
-    fn named_only_there(&self, _by: &str) -> bool {
+    /// Whether the cloud ties a `by` that uses one of these to the object that is
+    /// there when the `by` is written, and not to its name. It then refuses the `by`
+    /// before there is one, so [`Provider::stand_in`] puts something there. And when
+    /// one is made again, the `by` is written again.
+    fn ties(&self, _by: &str) -> bool {
         false
+    }
+
+    /// Put something empty in the place of an object that others name before it is
+    /// written. Never touch one that is there.
+    fn stand_in<'a>(
+        &'a self,
+        _identity: Identity<'a>,
+        _props: &'a Sealed,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
     }
 
     /// What no two resources of a program may both hold. Override it where an

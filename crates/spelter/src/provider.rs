@@ -277,6 +277,9 @@ pub struct Apply<'a, R: Resource> {
     /// The user allowed taking over an unowned target. Check that it is
     /// unchanged.
     pub adopting: bool,
+    /// A write of it began and was never confirmed, or something that it uses was made
+    /// again. So it can look right and still need the write.
+    pub unfinished: bool,
     /// Guard destructive in-place changes, including during repair.
     pub protected: bool,
     pub identity: Identity<'a>,
@@ -428,11 +431,27 @@ pub trait Provider<R: Resource>: Send + Sync + 'static {
         Ok(identity.instance.to_owned())
     }
 
-    /// Whether the cloud refuses a resource of the type `by` that uses the name of
-    /// one of these before it is there. A plan then refuses two that name each
-    /// other while one is still to be made.
-    fn named_only_there(&self, _by: &str) -> bool {
+    /// Whether the cloud ties a resource of the type `by` that uses one of these to
+    /// the object that is there when the `by` is written, and not to its name.
+    ///
+    /// It then refuses the `by` before there is one, so for two that name each other
+    /// [`stand_in`](Provider::stand_in) runs first. And the `by` stays with the old
+    /// object when somebody deletes that and it is made again under its name, so it
+    /// is then written again, with a line in the plan.
+    fn ties(&self, _by: &str) -> bool {
         false
+    }
+
+    /// Put something empty in the place of an object that others name before it is
+    /// written: it carries the marks of its owner, does nothing and is reached by
+    /// nobody. Do nothing when an object is there, whoever has it. The plan says that
+    /// the object goes up empty first.
+    fn stand_in(
+        &self,
+        _identity: Identity<'_>,
+        _props: &R::Props,
+    ) -> impl Future<Output = Result<()>> + Send {
+        async { Ok(()) }
     }
 
     /// What no two resources of a program may both hold, even with adoption.

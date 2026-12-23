@@ -245,14 +245,30 @@ pub(crate) fn metadata(
         let classes = (props.containers.iter()).map(|class| json!({"class_name": class}));
         metadata["containers"] = classes.collect();
     }
+    exported(&mut metadata, props, prior);
+    Ok(metadata)
+}
+
+fn exported(metadata: &mut Value, props: &WorkerProps, prior: Option<&WorkerProps>) {
     if let Some(exports) = crate::durable::exports(props, prior) {
         metadata["exports"] = exports;
     }
     if crate::durable::exports_classes(props) {
         metadata["main_module"] = json!(crate::durable::MAIN);
     }
-    Ok(metadata)
 }
+
+/// What stands in for the program's own module. An object that started from it would
+/// keep it for as long as somebody calls it, so none starts.
+const EMPTY: &str = r#"import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
+const said = "this Worker is being deployed";
+export default { fetch: () => new Response(said, { status: 503 }) };
+export const durable = () => class extends DurableObject {
+  constructor(ctx, env) { super(ctx, env); throw new Error(said); }
+};
+export const entrypoint = () => class extends WorkerEntrypoint {};
+export const workflow = (_, Workflow) => class extends Workflow {};
+"#;
 
 fn modules(module: &Artifact, props: &WorkerProps) -> Result<Form> {
     let mut form = Form::new();
@@ -275,6 +291,10 @@ fn modules(module: &Artifact, props: &WorkerProps) -> Result<Form> {
             Part::bytes(bytes).file_name(name).mime_str(mime)?,
         );
     }
+    with_classes(form, props)
+}
+
+fn with_classes(mut form: Form, props: &WorkerProps) -> Result<Form> {
     if crate::durable::exports_classes(props) {
         let main = crate::durable::main_module("./index.js", props);
         let part = Part::text(main).file_name(crate::durable::MAIN);
@@ -316,6 +336,14 @@ fn with_secrets(mut metadata: Value, secrets: &Secrets) -> Value {
         }
     }
     metadata
+}
+
+/// Whether a binding is tied to another Worker. Cloudflare then keeps the one that
+/// was there at the upload, also when it is made again.
+fn names_another(metadata: &Value) -> bool {
+    let bindings = metadata["bindings"].as_array();
+    (bindings.into_iter().flatten())
+        .any(|b| b.get("service").is_some() || b.get("script_name").is_some())
 }
 
 /// The last finished deploy, and the digest it left.
@@ -392,7 +420,7 @@ impl Cloudflare {
         (props, last): (&WorkerProps, Last<'_>),
         allow: Vec<Allow>,
         secrets: &Secrets,
-        given_changed: bool,
+        (given_changed, unfinished): (bool, bool),
         may_write: impl Fn(&Evidence) -> bool,
     ) -> Result<WorkerAttrs> {
         self.require_general_deploy()?;
@@ -453,6 +481,7 @@ impl Cloudflare {
             .as_ref()
             .is_none_or(|a| a.digest.as_ref() != Some(&digest))
             || tails_differ
+            || (unfinished && (!consumers.is_empty() || names_another(&metadata)))
             || (given_changed && !secrets.is_empty());
         self.delete_undeclared(&service.name, &props.workflows)
             .await?;
@@ -523,10 +552,47 @@ impl Cloudflare {
         })
     }
 
+    /// Cloudflare refuses a binding to a Worker that has no code, or does not export
+    /// the class. So one that others bind before it is written goes up empty.
+    pub(crate) async fn worker_stand_in(
+        &self,
+        identity: Identity<'_>,
+        props: &WorkerProps,
+    ) -> Result<()> {
+        self.require_general_deploy()?;
+        let (account, api) = (self.account_id()?, self.api().await?);
+        let service = service(identity, &account);
+        let marks = tags(identity)?;
+        match service.read(api).await? {
+            None => drop(service.create(api, &marks).await?),
+            Some((script, _, worker)) => {
+                let ours = carries(&service.owner, &owner_mark(&worker.tags));
+                if !ours || script.version.is_some() {
+                    return Ok(());
+                }
+            }
+        }
+        let mut metadata = json!({
+            "main_module": "index.js",
+            "compatibility_date": props.compatibility_date,
+            "bindings": [],
+            "tags": marks,
+        });
+        exported(&mut metadata, props, None);
+        let index = Part::text(EMPTY).file_name("index.js");
+        let form = Form::new().part("index.js", index.mime_str("application/javascript+module")?);
+        let metadata = Part::text(metadata.to_string()).mime_str("application/json")?;
+        let form = with_classes(form, props)?.part("metadata", metadata);
+        let _: Value = api
+            .send(api.request(Method::PUT, &service.path()).multipart(form))
+            .await?;
+        Ok(())
+    }
+
     /// Cloudflare refuses to delete a script that still consumes a queue
-    /// (code 10064, seen on the service on 2026-12-19) unless the request sets
+    /// (code 10064, seen on the service on 2026-12-19), also with
     /// [`force`](https://developers.cloudflare.com/api/workers/legacy/scripts/methods/delete/).
-    /// The same goes for one that another Worker refers to. Workers that refer to each
+    /// One that another Worker refers to goes only with it. Workers that refer to each
     /// other need it, and only when nobody else does and none consumes a queue.
     pub(crate) async fn worker_delete(
         &self,
@@ -543,18 +609,19 @@ impl Cloudflare {
         }
         let request = api.request(Method::DELETE, &service.worker_path());
         let bound = |errors: &Value| STILL_BOUND.iter().any(|code| errors[0]["code"] == *code);
-        let Err(errors) = api.send_or_errors(request, bound).await? else {
+        let Err(_bound) = api.send_or_errors(request, bound).await? else {
             return Ok(());
         };
-        self.circle_may_go(&service.name, circle).await?;
+        if !circle.is_empty() {
+            self.may_go(identity, circle).await?;
+        }
         let users = service.users(api).await?;
         if users.is_empty() {
             return service.delete(api).await;
         }
         let going: BTreeSet<String> = circle.iter().map(|gone| script_name(*gone)).collect();
         if !users.is_subset(&going) {
-            let said = errors[0]["message"].as_str().unwrap_or("no reason given");
-            return Err(kept(&service.name, &users, said));
+            return Err(kept(identity, &[identity], &users));
         }
         let forced = format!("{}?force=true", service.worker_path());
         let _: Value = api.send(api.request(Method::DELETE, &forced)).await?;
@@ -562,8 +629,20 @@ impl Cloudflare {
     }
 
     /// Of Workers that refer to each other none goes when one has to stay, for a
-    /// Worker outside or for a queue.
-    pub(crate) async fn circle_may_go(&self, name: &str, circle: &[Identity<'_>]) -> Result<()> {
+    /// Worker outside or for a queue. One alone is asked for as well when it has
+    /// workflows, which are deleted before it.
+    pub(crate) async fn may_go(
+        &self,
+        identity: Identity<'_>,
+        circle: &[Identity<'_>],
+    ) -> Result<()> {
+        let name = script_name(identity);
+        let alone = [identity];
+        let circle = match circle {
+            [] if self.workflows_of(&name, &[]).await?.is_empty() => return Ok(()),
+            [] => &alone,
+            all => all,
+        };
         let (account, api) = (self.account_id()?, self.api().await?);
         let going: BTreeSet<String> = circle.iter().map(|gone| script_name(*gone)).collect();
         for gone in circle {
@@ -573,34 +652,52 @@ impl Cloudflare {
             };
             if !carries(&member.owner, &owner_mark(&worker.tags)) {
                 return Err(Error::conflict(format!(
-                    "the Worker {} of {} has another owner by now, so {name} stays with it",
-                    member.name, gone.id
+                    "{} ({}) has another owner by now, so {}",
+                    gone.id,
+                    member.name,
+                    staying(circle)
                 )));
             }
             let mut users = member.users(api).await?;
             users.retain(|user| !going.contains(user));
-            if !self
-                .worker_contents(Some(&member.name))
-                .await?
-                .waits
-                .is_empty()
-            {
-                users.insert("a queue it consumes".to_owned());
-            }
             if !users.is_empty() {
-                let whole = format!("{name} and the others that need it stay with it");
-                return Err(kept(&member.name, &users, &whole));
+                return Err(kept(*gone, circle, &users));
+            }
+            if !(self.worker_contents(Some(&member.name)).await?.waits).is_empty() {
+                return Err(Error::conflict(format!(
+                    "{} ({}) still consumes a queue, so {}. Take the queue from it and run this again",
+                    gone.id,
+                    member.name,
+                    staying(circle)
+                )));
             }
         }
         Ok(())
     }
 }
 
-fn kept(name: &str, users: &BTreeSet<String>, why: &str) -> Error {
-    let users: Vec<&str> = users.iter().map(String::as_str).collect();
-    let users = users.join(" and ");
+fn staying(circle: &[Identity<'_>]) -> String {
+    let ids: BTreeSet<&str> = circle.iter().map(|gone| gone.id).collect();
+    let ids: Vec<&str> = ids.into_iter().collect();
+    match ids[..] {
+        [_] => "it stays".to_owned(),
+        [one, other] => format!("{one} and {other} both stay"),
+        _ => format!("{} all stay", ids.join(", ")),
+    }
+}
+
+fn kept(used: Identity<'_>, circle: &[Identity<'_>], users: &BTreeSet<String>) -> Error {
+    let all: Vec<&str> = users.iter().map(String::as_str).collect();
+    let (use_it, binding) = match all.len() {
+        1 => ("uses", "its binding"),
+        _ => ("use", "their bindings"),
+    };
     Error::conflict(format!(
-        "Cloudflare keeps the Worker {name}, used by {users}: {why}"
+        "{} still {use_it} {} ({}), so {}. Remove {binding} and run this again",
+        all.join(" and "),
+        used.id,
+        script_name(used),
+        staying(circle)
     ))
 }
 

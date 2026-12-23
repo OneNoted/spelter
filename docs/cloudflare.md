@@ -830,10 +830,15 @@ A Worker that binds it with `Calls<Accounts, On<Api>>`, bound as
 - A Worker that only answers calls needs no handler. Binding an entrypoint
   the named Worker does not answer is refused before anything is planned.
 - Two Workers can call each other, by an entrypoint, a `Service` or an object.
-  Cloudflare takes such a binding only once the other Worker is there, so the
-  first deploy makes them with one direction and the next one adds the other;
-  a plan that does both at once says so. A destroy deletes both, and keeps both
-  as long as a Worker outside still uses one of them.
+  Cloudflare takes such a binding only once the other Worker is there, so when
+  both are new, one of them goes up empty first. The plan says which. Until it
+  is written it answers 503, no object of it starts, and nobody reaches it by an
+  address. A destroy deletes both, and keeps both as long as a Worker outside
+  still uses one of them.
+- Cloudflare ties such a binding to the Worker that is there, not to its name.
+  When somebody deletes that one, the `drift --repair` or deploy that makes it
+  again also uploads each Worker of the stage that uses it once more. The plan
+  says why.
 - Calls travel as the calls of a Durable Object class do: arguments and
   answer as JSON over Workers RPC, an error with its kind and message, a
   panic as an error that names the entrypoint and the call, and during a
