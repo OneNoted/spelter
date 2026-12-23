@@ -49,6 +49,9 @@ pub enum Binding {
     VpcService {
         service_id: String,
     },
+    Flagship {
+        app_id: String,
+    },
     DurableObjectNamespace {
         class_name: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]

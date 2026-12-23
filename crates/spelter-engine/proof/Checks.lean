@@ -379,7 +379,7 @@ def single (additional : String) (bindings : List Binding := []) : Stack :=
   "Cloudflare.R2.Bucket", "Cloudflare.Queue", "Cloudflare.Vectorize.Index", "Cloudflare.AiSearch.Instance",
   "Cloudflare.SecretsStore.Store", "Cloudflare.SecretsStore.Secret", "Cloudflare.Turnstile.Widget", "Cloudflare.MtlsCertificate", "Cloudflare.Hyperdrive.Config", "Cloudflare.Tunnel",
   "Cloudflare.Private.Service", "Cloudflare.Private.Postgres",
-  "Cloudflare.Workflow.Subscription"]
+  "Cloudflare.Workflow.Subscription", "Cloudflare.Flagship.App", "Cloudflare.Flagship.Flag"]
 
 -- A queue delivering to a Worker outside the program may deliver anywhere.
 #guard (stackOf [inert "C" "Cloudflare.Queue.Consumer" r#"{"queue":{"$ref":["Changes","name"]},"script":"other"}"#, api]).consumers "Changes" == ["C", "Api"]

@@ -10,6 +10,7 @@ use crate::binding::{Binding, RateLimit};
 use crate::container::{Image, InstanceType, Spec};
 use crate::cron::Tick;
 use crate::durable::{Object, Objects, On, State};
+use crate::flags::{App, Flag};
 use crate::hyperdrive::{Caching, Origin};
 use crate::private;
 use crate::secrets_store::{ManagedSecret, Read, SecretScope};
@@ -162,6 +163,13 @@ spelter::declare! {
         crate::hyperdrive::Config::new("Books", origin, Token)
     };
     pub Runs: queues::Queue<Run<Refund>> = queues::Queue::new("Runs");
+    pub Flags: App = App::new("Flags").name("flags");
+    pub Colour: Flag<String, Flags> = |cx: &Scope| {
+        Flag::new(cx, "Colour", "blue".to_owned())
+            .key("colour")
+            .variant("warm", "red".to_owned())
+            .description("Of the button")
+    };
     pub RefundRuns: Subscription = |cx: &Scope| {
         Subscription::of::<Refund, Api, Runs>(cx, "RefundRuns", [Change::Errored]).name("runs")
     };
@@ -288,6 +296,7 @@ async fn everything() -> spelter::Permissions {
                 );
                 cx.add(Signing);
                 cx.add(RefundRuns);
+                cx.add(Colour);
                 cx.add(Watch);
                 cx.add(Api);
                 cx.add(Worker::new("Gateway").assets(directory).handler(front));
@@ -392,6 +401,12 @@ fn script_bindings() -> BTreeMap<String, Binding> {
             "WIKI".into(),
             Binding::VpcService {
                 service_id: "wiki".into(),
+            },
+        ),
+        (
+            "FLAGS".into(),
+            Binding::Flagship {
+                app_id: "flags".into(),
             },
         ),
         (

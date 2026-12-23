@@ -130,7 +130,7 @@ async fn prebuilt<T>(future: impl std::future::Future<Output = T>) -> T {
 mod every_binding {
     use super::*;
     use crate::{
-        ai, analytics, assets, d1, kv, mtls, private, queues, r2, ratelimit, secrets_store,
+        ai, analytics, assets, d1, flags, kv, mtls, private, queues, r2, ratelimit, secrets_store,
         vectorize, version, workflows,
     };
 
@@ -205,6 +205,8 @@ mod every_binding {
         pub Help: ai::SearchInstance = ai::SearchInstance::new("Help", "help-center");
         pub Key: secrets_store::Secret = secrets_store::Secret::new("Key", "b".repeat(32), "stripe-key");
         pub Origin: mtls::Certificate = mtls::Certificate::new("Origin", "PEM");
+        pub Flags: flags::App = flags::App::new("Flags");
+        pub NewCheckout: flags::Flag<bool, Flags> = |cx: &Scope| flags::Flag::new(cx, "NewCheckout", false);
         pub Wiki: private::Service = private::Service::http("Wiki", "wiki.internal", "tunnel");
         pub Backend: Worker<()> = Worker::new("Backend").handler(serve).runs::<Refund>().answers::<Ledger>();
     }
@@ -235,6 +237,7 @@ mod every_binding {
         browser: crate::browser::Run,
         origin: mtls::Client<Origin>,
         wiki: private::Client<Wiki>,
+        checkout: flags::Read<NewCheckout>,
     }
 
     async fn front(_: &Everything, _: Request) -> spelter::Result<Response> {
@@ -312,10 +315,11 @@ mod every_binding {
             let origin = account.plain["mtls_certificates"][0]["id"].clone();
             let services = &account.plain["connectivity/directory/services"];
             let wiki = services[0]["service_id"].clone();
+            let flags = account.plain["flagship/apps"][0]["id"].clone();
             (
                 front.clone(),
                 script.uploaded(),
-                json!({"backend": backend, "notes": notes, "jobs": jobs, "files": files, "orders": orders, "docs": docs, "origin": origin, "wiki": wiki}),
+                json!({"backend": backend, "notes": notes, "jobs": jobs, "files": files, "orders": orders, "docs": docs, "origin": origin, "wiki": wiki, "flags": flags}),
             )
         };
 
@@ -328,6 +332,7 @@ mod every_binding {
             "compatibility_flags": ["nodejs_compat"],
             "vars": {"GREETING": "hello", "SPELTER_BUILD": build, "SPELTER_FUNCTION": "Front", "SPELTER_STAGE": "prod", "WIKI_URL": "http://wiki.internal"},
             "vpc_services": [{"binding": "WIKI", "service_id": values["wiki"]}],
+            "flagship": [{"binding": "FLAGS", "app_id": values["flags"]}],
             "kv_namespaces": [{"binding": "NOTES", "id": values["notes"]}],
             "queues": {"producers": [{"binding": "JOBS", "queue": values["jobs"]}]},
             "r2_buckets": [{"binding": "FILES", "bucket_name": values["files"]}],
@@ -1126,6 +1131,99 @@ mod private {
                 "DELETE cfd_tunnel/",
             ],
         );
+    }
+}
+
+mod flags {
+    use super::*;
+    use crate::flags::{App, Flag, Read};
+
+    spelter::declare! {
+        pub Flags: App = App::new("Flags");
+        pub NewCheckout: Flag<bool, Flags> = |cx: &Scope| Flag::new(cx, "NewCheckout", false);
+        pub Limit: Flag<u32, Flags> = |cx: &Scope| Flag::new(cx, "Limit", 10);
+    }
+
+    #[allow(dead_code)]
+    #[derive(spelter::Bindings)]
+    pub struct ApiDeps {
+        checkout: Read<NewCheckout>,
+        limit: Read<Limit>,
+    }
+
+    async fn api(_: &ApiDeps, _: Request) -> spelter::Result<Response> {
+        Ok(Response::ok(""))
+    }
+
+    #[tokio::test]
+    async fn two_flags_of_an_app_share_its_binding_and_the_worker_lets_go_first() {
+        use spelter::Bindings;
+        let (server, account) = simulator::account().await;
+        let dir = module();
+        let evidence = crate::build::evidence(&<ApiDeps as Bindings<Worker>>::CONTRACT);
+        fs::write(dir.path().join("index_bg.wasm"), evidence).unwrap();
+        let prebuilt = Artifact::from_path(dir.path()).unwrap();
+        let state = MemoryState::new();
+        let app = |program: fn(&mut Scope)| {
+            Stack::new("web")
+                .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+                .state(state.clone())
+                .program(move |mut cx| async move {
+                    program(&mut cx);
+                    Ok(())
+                })
+        };
+        let options = Options::stage("prod");
+        let built = &crate::build::PREBUILT;
+        let reading: fn(&mut Scope) = |cx| {
+            cx.add(Worker::new("Api").handler(api));
+        };
+        let plan = built
+            .scope(prebuilt.clone(), app(reading).plan(&options))
+            .await;
+        let plan = plan.unwrap().to_string();
+        assert!(
+            plan.contains("\n    + may read a flag and the rest of its app: NewCheckout, Flags\n"),
+            "{plan}"
+        );
+        let deploy = async |program| {
+            built
+                .scope(prebuilt.clone(), app(program).deploy(&options))
+                .await
+        };
+        deploy(reading).await.unwrap();
+        let made = {
+            let account = account.lock().unwrap();
+            let script = account.scripts.values().next().unwrap();
+            let bindings = script.metadata["bindings"].as_array().unwrap();
+            let bound: Vec<_> = (bindings.iter().filter(|b| b["type"] == "flagship")).collect();
+            let id = &account.plain["flagship/apps"][0]["id"];
+            assert_eq!(
+                bound,
+                [&serde_json::json!({"name": "FLAGS", "type": "flagship", "app_id": id})]
+            );
+            account.writes.len()
+        };
+        let other = {
+            let mut account = account.lock().unwrap();
+            let script = account.scripts.values().next().unwrap().clone();
+            account.scripts.insert("their-worker".to_owned(), script);
+            made
+        };
+        let refused = deploy(|_| {}).await.map(|_| ()).unwrap_err().to_string();
+        assert!(
+            refused.contains(
+                "a Worker still reads its flags: their-worker. Take that binding away first"
+            ),
+            "{refused}"
+        );
+        account.lock().unwrap().scripts.remove("their-worker");
+        deploy(|_| {}).await.unwrap();
+        let account = account.lock().unwrap();
+        let gone = &account.writes[other..];
+        let at = |prefix: &str| gone.iter().position(|write| write.starts_with(prefix));
+        assert!(at("DELETE workers/") < at("DELETE flagship/"), "{gone:?}");
+        assert!(account.plain["flagship/apps"].is_empty());
     }
 }
 

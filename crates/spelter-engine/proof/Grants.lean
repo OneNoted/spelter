@@ -291,7 +291,8 @@ def boundKinds : List (String × List String) := [
   ("secrets_store_secret", ["Cloudflare.SecretsStore.Secret", "Cloudflare.SecretsStore.ManagedSecret"]),
   ("mtls_certificate", ["Cloudflare.MtlsCertificate"]),
   ("service", workers), ("calls", workers), ("durable_object_namespace", workers), ("workflow", workers),
-  ("tail_consumer", workers), ("vpc_service", ["Cloudflare.Private.Service"])]
+  ("tail_consumer", workers), ("vpc_service", ["Cloudflare.Private.Service"]),
+  ("flagship", ["Cloudflare.Flagship.App"])]
 
 private def Target.claims : Target → List (List String × String)
   | .bound kind (id :: _) => ((boundKinds.find? (·.1 == kind)).map fun (_, kinds) => (kinds, id)).toList
@@ -616,6 +617,7 @@ def browser : Target := .bound "browser" []
 def images : Target := .bound "images" []
 def loader : Target := .bound "worker_loader" []
 def media : Target := .bound "media" []
+def flags (id : String) : Target := .bound "flagship" [id]
 def privateService (id : String) : Target := .bound "vpc_service" [id]
 def watcher (worker : String) : Target := .bound "tail_consumer" [worker]
 def certificate (id : String) : Target := .bound "mtls_certificate" [id]
