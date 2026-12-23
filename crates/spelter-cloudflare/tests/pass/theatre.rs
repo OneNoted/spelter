@@ -53,8 +53,10 @@ impl durable::Object for Theatre {
     }
 }
 
+#[cfg(feature = "testing")]
 use spelter_cloudflare::durable::Objects;
 
+#[cfg(feature = "testing")]
 async fn a_seat_nobody_pays_for_is_free_again() -> Result<()> {
     let theatres = Objects::<Theatre>::running(());
     let royal = theatres.named("royal")?;
@@ -67,6 +69,10 @@ async fn a_seat_nobody_pays_for_is_free_again() -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(feature = "testing"))]
+fn main() {}
+
+#[cfg(feature = "testing")]
 #[tokio::main]
 async fn main() {
     a_seat_nobody_pays_for_is_free_again().await.unwrap();

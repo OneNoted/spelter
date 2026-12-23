@@ -1,8 +1,11 @@
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::BTreeMap;
+use std::future::poll_fn;
+use std::pin::pin;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::task::{Poll, Waker};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
@@ -26,6 +29,39 @@ pub(super) struct Kept {
     clock: Rc<Cell<u64>>,
     database: RefCell<Rc<Database>>,
     going: RefCell<Vec<LocalBoxFuture<'static, ()>>>,
+    life: RefCell<Rc<Life>>,
+    marks: RefCell<Vec<Database>>,
+    next: RefCell<Option<Database>>,
+    only: Mutex<()>,
+    exclusive: Cell<bool>,
+}
+
+/// From one start of the object to the next.
+#[derive(Default)]
+struct Life {
+    ended: RefCell<Option<String>>,
+    waiting: RefCell<Vec<Waker>>,
+}
+
+impl Life {
+    fn end(&self, reason: &str) {
+        self.ended.replace(Some(reason.to_owned()));
+        self.waiting.take().into_iter().for_each(Waker::wake);
+    }
+
+    /// What `work` gives, or why the object stopped before.
+    async fn of<T>(&self, work: impl Future<Output = T>) -> spelter::Result<T> {
+        let mut work = pin!(work);
+        poll_fn(|cx| {
+            let done = work.as_mut().poll(cx);
+            if let Some(reason) = &*self.ended.borrow() {
+                return Poll::Ready(Err(Error::msg(reason.clone())));
+            }
+            self.waiting.borrow_mut().push(cx.waker().clone());
+            done.map(Ok)
+        })
+        .await
+    }
 }
 
 struct Database {
@@ -180,6 +216,18 @@ impl Database {
             }
         }))?;
         Ok(Database { connection, watch })
+    }
+
+    fn copy(&self) -> rusqlite::Result<Self> {
+        use rusqlite::backup::Backup;
+        let mut copy = Database::open()?;
+        self.watch.ours.store(true, Relaxed);
+        copy.watch.ours.store(true, Relaxed);
+        let copied = Backup::new(&self.connection, &mut copy.connection)
+            .and_then(|all| all.run_to_completion(1000, Duration::ZERO, None));
+        self.watch.ours.store(false, Relaxed);
+        copy.watch.ours.store(false, Relaxed);
+        copied.map(|()| copy)
     }
 
     fn ours<T>(&self, run: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> spelter::Result<T> {
@@ -368,6 +416,55 @@ impl Kept {
         }))
     }
 
+    pub(super) fn writes(&self) -> u64 {
+        self.database().connection.total_changes()
+    }
+
+    pub(super) fn bookmark(&self) -> spelter::Result<String> {
+        let mark = self.database().copy().map_err(broken)?;
+        let mut marks = self.marks.borrow_mut();
+        marks.push(mark);
+        Ok(format!("{:08x}-in-memory", marks.len()))
+    }
+
+    pub(super) fn restore_next(&self, to: &str) -> spelter::Result<()> {
+        let at = to
+            .strip_suffix("-in-memory")
+            .and_then(|at| usize::from_str_radix(at, 16).ok());
+        let marks = self.marks.borrow();
+        let mark = at
+            .and_then(|at| marks.get(at.checked_sub(1)?))
+            .ok_or_else(|| {
+                Error::invalid(format!(
+                    "{to} is no bookmark of this object: State::bookmark gives one"
+                ))
+            })?;
+        self.next.replace(Some(mark.copy().map_err(broken)?));
+        Ok(())
+    }
+
+    pub(super) fn stop(&self, reason: &str) {
+        self.life.borrow().end(reason);
+    }
+
+    pub(super) async fn exclusively<T>(
+        &self,
+        work: impl Future<Output = spelter::Result<T>>,
+    ) -> spelter::Result<T> {
+        let _only = match self.exclusive.get() {
+            true => None,
+            false => Some(self.only.lock().await),
+        };
+        let mut work = pin!(work);
+        poll_fn(|cx| {
+            let outer = self.exclusive.replace(true);
+            let polled = work.as_mut().poll(cx);
+            self.exclusive.set(outer);
+            polled
+        })
+        .await
+    }
+
     pub(super) fn go_on(&self, work: LocalBoxFuture<'static, ()>) {
         self.going.borrow_mut().push(work);
     }
@@ -401,6 +498,20 @@ struct One {
     running: RefCell<Option<Rc<dyn Running>>>,
 }
 
+impl One {
+    fn stopped(&self, life: &Rc<Life>) {
+        if !Rc::ptr_eq(life, &self.kept.life.borrow()) {
+            return;
+        }
+        self.kept.life.take();
+        self.kept.going.take();
+        self.running.replace(None);
+        if let Some(next) = self.kept.next.take() {
+            self.kept.database.replace(Rc::new(next));
+        }
+    }
+}
+
 const MOST_RINGS: u32 = 10_000;
 
 impl World {
@@ -432,7 +543,8 @@ impl World {
         let (id, name) = match asked {
             Asked::Named(name) => {
                 let id = spelter::Artifact::content_digest(format!("{}/{name}", self.class));
-                (id, Some(name.to_owned()))
+                // https://developers.cloudflare.com/durable-objects/api/id/#name
+                (id, (name.len() <= 1024).then(|| name.to_owned()))
             }
             Asked::New => {
                 self.made.set(self.made.get() + 1);
@@ -448,23 +560,23 @@ impl World {
             }
         };
         let one = self.one(&id, name)?;
-        let (fetched, called) = ((self.clone(), one.clone()), (self.clone(), one));
+        let stopped: Rc<RefCell<Option<String>>> = Rc::default();
+        let fetched = (self.clone(), one.clone(), stopped.clone());
+        let called = (self.clone(), one, stopped);
         let target = crate::container::answering(move |request| {
-            let (world, one) = fetched.clone();
+            let (world, one, stopped) = fetched.clone();
             Box::pin(async move {
-                let running = world.started(&one).await?;
-                let answer = running.fetch(request).await;
-                one.kept.settled().await;
-                answer
+                let run = async |running: Rc<dyn Running>| running.fetch(request).await;
+                world.reached(&one, &stopped, run).await?
             })
         });
         let calls = Wire::answering(move |name, arguments| {
-            let (world, one) = called.clone();
+            let (world, one, stopped) = called.clone();
             Box::pin(async move {
-                let running = world.started(&one).await?;
-                let answer = running.call(name.to_owned(), arguments, None).await;
-                one.kept.settled().await;
-                Ok(answer)
+                let run = async |running: Rc<dyn Running>| {
+                    running.call(name.to_owned(), arguments, None).await
+                };
+                world.reached(&one, &stopped, run).await
             })
         });
         Ok((id, target, calls))
@@ -481,6 +593,11 @@ impl World {
                 clock: self.clock.clone(),
                 database: RefCell::new(Rc::new(Database::open().map_err(broken)?)),
                 going: RefCell::default(),
+                life: RefCell::default(),
+                marks: RefCell::default(),
+                next: RefCell::default(),
+                only: Mutex::default(),
+                exclusive: Cell::default(),
             }),
             starting: Mutex::default(),
             running: RefCell::default(),
@@ -489,7 +606,60 @@ impl World {
         Ok(one)
     }
 
+    // https://developers.cloudflare.com/durable-objects/best-practices/error-handling/
+    async fn reached<T>(
+        &self,
+        one: &One,
+        stopped: &RefCell<Option<String>>,
+        run: impl AsyncFnOnce(Rc<dyn Running>) -> T,
+    ) -> spelter::Result<T> {
+        if let Some(reason) = &*stopped.borrow() {
+            return Err(Error::msg(reason.clone()));
+        }
+        let life = one.kept.life.borrow().clone();
+        self.event(one, run).await.inspect_err(|_| {
+            stopped.replace(life.ended.borrow().clone());
+        })
+    }
+
+    /// One event of the object, from its start if it does not run, up to the end
+    /// of what it goes on with.
+    async fn event<T>(
+        &self,
+        one: &One,
+        run: impl AsyncFnOnce(Rc<dyn Running>) -> T,
+    ) -> spelter::Result<T> {
+        if one.kept.exclusive.get() {
+            return Err(Error::invalid(format!(
+                "an object of the class {} calls itself in State::exclusively, and would wait for itself until Cloudflare resets it",
+                self.class
+            )));
+        }
+        drop(one.kept.only.lock().await);
+        let life = one.kept.life.borrow().clone();
+        let event = life.of(async {
+            let running = self.started(one).await?;
+            let done = run(running).await;
+            one.kept.settled().await;
+            Ok(done)
+        });
+        event.await.and_then(|done| done).inspect_err(|_| {
+            if life.ended.borrow().is_some() {
+                one.stopped(&life);
+            }
+        })
+    }
+
     async fn started(&self, one: &One) -> spelter::Result<Rc<dyn Running>> {
+        if let Some(running) = one.running.borrow().clone() {
+            return Ok(running);
+        }
+        let started = self.start(one).await;
+        one.kept.settled().await;
+        started
+    }
+
+    async fn start(&self, one: &One) -> spelter::Result<Rc<dyn Running>> {
         let _only = one.starting.lock().await;
         if let Some(running) = one.running.borrow().clone() {
             return Ok(running);
@@ -505,7 +675,9 @@ impl World {
 
     pub(super) fn restart(&self, id: &str) {
         if let Some(one) = self.objects.borrow().get(id) {
-            one.running.replace(None);
+            let life = one.kept.life.borrow().clone();
+            life.end("the test restarted the object");
+            one.stopped(&life);
         }
     }
 
@@ -540,7 +712,7 @@ impl World {
                 None => failed.remove(&one.kept.id),
             };
         }
-        self.clock.set(end);
+        self.clock.set(self.clock.get().max(end));
         failed.into_values().next().map_or(Ok(()), Err)
     }
 
@@ -549,18 +721,21 @@ impl World {
             scheduled: UNIX_EPOCH + Duration::from_millis(due.scheduled),
             retries: due.retries,
         };
-        let started = self.started(one).await;
+        let rung = Cell::new(false);
         // The object starts before its alarm rings, and may set another one.
         // https://developers.cloudflare.com/durable-objects/api/alarms/#setalarm
-        if started.is_ok() && one.kept.alarm()? != Some(due.at) {
-            return Ok(None);
-        }
-        one.kept.set_due(None)?;
-        let rang = match started {
-            Ok(running) => running.alarm(alarm).await,
-            Err(error) => Err(error),
+        let run = async |running: Rc<dyn Running>| {
+            if one.kept.alarm()? != Some(due.at) {
+                return Ok(());
+            }
+            rung.set(true);
+            one.kept.set_due(None)?;
+            running.alarm(alarm).await
         };
-        one.kept.settled().await;
+        let rang = self.event(one, run).await.and_then(|rang| rang);
+        if rang.is_err() && !rung.get() {
+            one.kept.set_due(None)?;
+        }
         let Err(error) = rang else { return Ok(None) };
         let after = 2u64 << due.retries;
         let then = match (one.kept.due()?, due.retries) {
@@ -585,10 +760,12 @@ impl World {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::time::{Duration, UNIX_EPOCH};
 
-    use crate::durable::{Alarm, Object, Objects, State, object};
+    use spelter::futures::future::join;
+
+    use crate::durable::{Alarm, Bookmark, Object, Objects, State, object};
     use crate::worker::Request;
 
     struct Clock {
@@ -614,6 +791,7 @@ mod tests {
         }
 
         async fn alarm(&self, _: &(), alarm: Alarm) -> spelter::Result<()> {
+            tokio::task::yield_now().await;
             let kv = self.state.kv();
             let every: Option<u64> = kv.get("every")?;
             if every == Some(0) {
@@ -785,6 +963,59 @@ mod tests {
         assert_eq!(one.rings().await.unwrap().len(), 2);
     }
 
+    #[tokio::test]
+    async fn two_that_let_time_pass_at_once_never_turn_it_back() {
+        let clocks = Objects::<Clock>::running(());
+        let one = clocks.named("one").unwrap();
+        one.set(0, None).await.unwrap();
+        let (short, long) = (clocks.advance(SECOND), clocks.advance(SECOND * 10));
+        let (short, long) = spelter::futures::future::join(short, long).await;
+        short.and(long).unwrap();
+        one.set(0, None).await.unwrap();
+        clocks.advance(SECOND).await.unwrap();
+        let rings = one.rings().await.unwrap();
+        assert_eq!(rings[1].1 - rings[0].1, 11_000);
+    }
+
+    /// Starts only once what an earlier start left running is over.
+    struct Late(State);
+
+    #[object]
+    impl Object for Late {
+        const CLASS: &'static str = "Late";
+        type Given = ();
+
+        async fn start(state: State, _: &()) -> spelter::Result<Self> {
+            let later = state.clone();
+            state.wait_until(async move {
+                tokio::task::yield_now().await;
+                later.kv().put("ready", &true)
+            })?;
+            match state.kv().get("ready")? {
+                Some(true) => Ok(Late(state)),
+                _ => Err(spelter::Error::msg("not ready")),
+            }
+        }
+
+        #[call]
+        async fn name(&self, _: &()) -> spelter::Result<Option<String>> {
+            Ok(self.0.name())
+        }
+    }
+
+    #[tokio::test]
+    async fn what_a_failed_start_goes_on_with_is_over_before_the_caller_knows() {
+        let late = Objects::<Late>::running(());
+        let one = late.named("one").unwrap();
+        assert_eq!(one.name().await.unwrap_err().to_string(), "not ready");
+        assert_eq!(one.name().await.unwrap().as_deref(), Some("one"));
+        for (length, named) in [(1024, true), (1025, false)] {
+            let long = late.named(&"n".repeat(length)).unwrap();
+            long.name().await.unwrap_err();
+            assert_eq!(long.name().await.unwrap().is_some(), named, "{length}");
+        }
+    }
+
     struct Wrong(State);
 
     #[object]
@@ -878,6 +1109,193 @@ mod tests {
         assert_eq!(
             refused,
             "only objects from Objects::running can be restarted, and have a clock"
+        );
+    }
+
+    spelter::declare! {
+        pub Undo: crate::kv::Namespace = crate::kv::Namespace::new("Undo");
+    }
+
+    #[derive(spelter::Bindings)]
+    struct LedgerDeps {
+        undo: crate::kv::Store<Undo>,
+        own: Objects<Ledger>,
+    }
+
+    struct Ledger {
+        state: State,
+        held: Cell<u32>,
+    }
+
+    #[object]
+    impl Object for Ledger {
+        const CLASS: &'static str = "Ledger";
+        const SCHEMA: &'static [&'static str] = &["CREATE TABLE entries (n INTEGER)"];
+        type Given = LedgerDeps;
+
+        async fn start(state: State, _: &LedgerDeps) -> spelter::Result<Self> {
+            let held = Cell::default();
+            Ok(Ledger { state, held })
+        }
+
+        async fn alarm(&self, _: &LedgerDeps, _: Alarm) -> spelter::Result<()> {
+            self.state.kv().put("rang", &true)
+        }
+
+        #[call]
+        async fn mark(&self, _: &LedgerDeps) -> spelter::Result<Bookmark> {
+            self.state.bookmark().await
+        }
+
+        #[call]
+        async fn add(&self, _: &LedgerDeps, n: u32) -> spelter::Result<u32> {
+            let add = "INSERT INTO entries VALUES (?1)";
+            self.state.sql().execute(add, &[n.into()])?;
+            self.state.kv().put("last", &n)?;
+            self.state.set_alarm_in(SECOND)?;
+            self.held.set(self.held.get() + 1);
+            Ok(self.held.get())
+        }
+
+        #[call]
+        async fn all(&self, _: &LedgerDeps) -> spelter::Result<(Vec<u32>, Option<u32>, bool)> {
+            #[derive(serde::Deserialize)]
+            struct Entry {
+                n: u32,
+            }
+            let all: Vec<Entry> = self.state.sql().query("SELECT n FROM entries", &[])?;
+            let last = self.state.kv().get("last")?;
+            let alarm = self.state.alarm_time().await?.is_some();
+            Ok((all.into_iter().map(|entry| entry.n).collect(), last, alarm))
+        }
+
+        #[call]
+        async fn back(&self, given: &LedgerDeps, to: Bookmark) -> spelter::Result<u32> {
+            let keep = async |before: Bookmark| given.undo.put("ledger", before.to_string()).await;
+            self.state.restore(&to, keep).await?
+        }
+
+        #[call]
+        async fn rang(&self, _: &LedgerDeps) -> spelter::Result<bool> {
+            Ok(self.state.kv().get("rang")?.unwrap_or(false))
+        }
+
+        #[call]
+        async fn way_back(&self, given: &LedgerDeps) -> spelter::Result<Option<String>> {
+            given.undo.get("ledger").await
+        }
+
+        #[call]
+        async fn back_badly(
+            &self,
+            _: &LedgerDeps,
+            to: Bookmark,
+            inside: bool,
+        ) -> spelter::Result<()> {
+            let keep = async |before: Bookmark| match inside {
+                true => self.state.kv().put("undo", &before),
+                false => Err(spelter::Error::msg("nowhere to keep it")),
+            };
+            self.state.restore(&to, keep).await?
+        }
+
+        #[call]
+        async fn restart(&self, _: &LedgerDeps) -> spelter::Result<u32> {
+            self.state.restart("a new plan").await?
+        }
+
+        #[call]
+        async fn wait(&self, _: &LedgerDeps) -> spelter::Result<()> {
+            std::future::pending().await
+        }
+
+        #[call]
+        async fn itself(&self, given: &LedgerDeps) -> spelter::Result<()> {
+            let own = given.own.named("one")?;
+            self.state.exclusively(own.mark()).await.map(drop)
+        }
+    }
+
+    fn ledgers() -> Objects<Ledger> {
+        let undo = crate::kv::Store::memory();
+        Objects::running_with(|own| LedgerDeps { undo, own })
+    }
+
+    #[tokio::test]
+    async fn an_object_goes_back_to_a_moment_and_finds_its_way_again_outside() {
+        let ledgers = ledgers();
+        let one = || ledgers.named("one").unwrap();
+        let empty = one().mark().await.unwrap();
+        one().add(1).await.unwrap();
+        ledgers.advance(SECOND).await.unwrap();
+        let first = one().mark().await.unwrap();
+        assert!(empty < first);
+        assert_eq!(one().add(2).await.unwrap(), 2);
+        assert_eq!(one().all().await.unwrap(), (vec![1, 2], Some(2), true));
+
+        let waiting = one();
+        let caller = one();
+        let (waited, went) = join(waiting.wait(), caller.back(first.clone())).await;
+        let went = went.unwrap_err().to_string();
+        let before = one().way_back().await.unwrap().unwrap();
+        assert_eq!(
+            went,
+            format!(
+                "an object of the class Ledger went back to {first}: restore {before} to undo it"
+            )
+        );
+        assert_eq!(waited.unwrap_err().to_string(), went);
+        assert_eq!(caller.all().await.unwrap_err().to_string(), went);
+        assert_eq!(one().all().await.unwrap(), (vec![1], Some(1), false));
+        assert_eq!(one().add(3).await.unwrap(), 1);
+
+        one().back(Bookmark::new(before)).await.unwrap_err();
+        assert_eq!(one().all().await.unwrap(), (vec![1, 2], Some(2), true));
+        ledgers.advance(SECOND * 10).await.unwrap();
+        assert_eq!(one().all().await.unwrap(), (vec![1, 2], Some(2), false));
+        assert!(one().rang().await.unwrap());
+        one().back(empty).await.unwrap_err();
+        assert_eq!(one().all().await.unwrap(), (vec![], None, false));
+    }
+
+    #[tokio::test]
+    async fn an_object_that_cannot_keep_its_way_back_stays_as_it_is() {
+        let ledgers = ledgers();
+        let one = ledgers.named("one").unwrap();
+        let empty = one.mark().await.unwrap();
+        one.add(1).await.unwrap();
+        let failed = one.back_badly(empty.clone(), false).await.unwrap_err();
+        assert_eq!(failed.to_string(), "nowhere to keep it");
+        let inside = one.back_badly(empty, true).await.unwrap_err();
+        assert_eq!(
+            inside.to_string(),
+            "the object would forget its way back, which it keeps in itself: store it outside, such as in KV"
+        );
+        let unknown = one.back(Bookmark::new("0")).await.unwrap_err();
+        assert_eq!(
+            unknown.to_string(),
+            "0 is no bookmark of this object: State::bookmark gives one"
+        );
+        assert_eq!(one.add(2).await.unwrap(), 2);
+        ledgers.restart(&one).unwrap();
+        assert_eq!(one.all().await.unwrap(), (vec![1, 2], Some(2), true));
+    }
+
+    #[tokio::test]
+    async fn a_restart_ends_every_event_with_its_reason() {
+        let ledgers = ledgers();
+        let one = || ledgers.named("one").unwrap();
+        one().add(1).await.unwrap();
+        let (waiting, asking) = (one(), one());
+        let (waited, asked) = join(waiting.wait(), asking.restart()).await;
+        let says = "an object of the class Ledger restarted: a new plan";
+        assert_eq!(asked.unwrap_err().to_string(), says);
+        assert_eq!(waited.unwrap_err().to_string(), says);
+        assert_eq!(one().all().await.unwrap(), (vec![1], Some(1), true));
+        assert_eq!(one().add(2).await.unwrap(), 1);
+        assert_eq!(
+            one().itself().await.unwrap_err().to_string(),
+            "an object of the class Ledger calls itself in State::exclusively, and would wait for itself until Cloudflare resets it"
         );
     }
 }

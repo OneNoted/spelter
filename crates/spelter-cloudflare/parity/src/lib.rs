@@ -13,7 +13,9 @@ use spelter_cloudflare::worker::{Method, Request, Response, Service, StatusCode,
 use spelter_cloudflare::{d1, kv, queues, r2, tail};
 
 mod shelf;
+mod turns;
 pub use shelf::{BOOKS, Flawed, FlawedCalls, Shelf, ShelfCalls};
+pub use turns::{Turns, TurnsCalls, take_turns};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Letter {
@@ -49,6 +51,7 @@ spelter::declare! {
         .batch_size(10)
         .max_retries(1)
         .max_concurrency(1)
+        .hosts::<Turns>()
         .public();
 }
 
@@ -247,6 +250,7 @@ pub struct CallsDeps {
     pub flawed: Objects<Flawed, On<Echo>>,
     pub rooms: Objects<Room, On<Echo>>,
     pub bares: Objects<Bare, On<Echo>>,
+    pub turns: Objects<Turns>,
     pub images: images::Edit,
     pub loader: loader::Load,
     pub media: media::Convert,
@@ -1014,6 +1018,10 @@ async fn calls(deps: &CallsDeps, request: Request) -> Result<Response> {
             let (checkout, limit) = (deps.checkout.get(&who).await?, deps.limit.get(&who).await?);
             let colours = deps.colours.get(&who).await?;
             return Ok(Response::ok(format!("{checkout} {limit} {colours:?}")));
+        }
+        path if path.starts_with("/turns/") => {
+            let how = path.trim_start_matches("/turns/").replace('-', " ");
+            return Ok(Response::ok(take_turns(&deps.turns, &how).await?));
         }
         "/shelf/rang" => {
             let rang = deps.shelves.named("one")?.rang().await?;

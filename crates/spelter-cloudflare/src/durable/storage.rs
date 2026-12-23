@@ -50,6 +50,18 @@ extern "C" {
     #[wasm_bindgen(method, catch, js_name = deleteAll)]
     fn delete_all(this: &JsStorage) -> Result<Promise, JsValue>;
 
+    #[wasm_bindgen(method, catch)]
+    fn sync(this: &JsStorage) -> Result<Promise, JsValue>;
+
+    #[wasm_bindgen(method, catch, js_name = getCurrentBookmark)]
+    fn current_bookmark(this: &JsStorage) -> Result<Promise, JsValue>;
+
+    #[wasm_bindgen(method, catch, js_name = getBookmarkForTime)]
+    fn bookmark_for(this: &JsStorage, at: f64) -> Result<Promise, JsValue>;
+
+    #[wasm_bindgen(method, catch, js_name = onNextSessionRestoreBookmark)]
+    fn restore_next(this: &JsStorage, to: &str) -> Result<Promise, JsValue>;
+
     type JsCursor;
 
     #[wasm_bindgen(method, catch)]
@@ -74,6 +86,32 @@ extern "C" {
 
     #[wasm_bindgen(method, catch)]
     fn list(this: &JsKv, options: &JsValue) -> Result<JsValue, JsValue>;
+}
+
+async fn marked(asked: Result<Promise, JsValue>) -> spelter::Result<Bookmark> {
+    let mark = JsFuture::from(asked.map_err(refused)?).await;
+    let mark = mark.map_err(refused)?.as_string();
+    mark.map(Bookmark)
+        .ok_or_else(|| spelter::Error::msg("Cloudflare gave no bookmark"))
+}
+
+/// A moment in what an object kept, from [`State::bookmark`]. It is text, so a
+/// program can store it, and an earlier one is less than a later one.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub struct Bookmark(String);
+
+impl Bookmark {
+    /// One that was kept as text, such as in a log.
+    pub fn new(text: impl Into<String>) -> Self {
+        Bookmark(text.into())
+    }
+}
+
+impl std::fmt::Display for Bookmark {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
 }
 
 /// The class's [`Object::SCHEMA`](super::Object::SCHEMA), as one object has it.
@@ -247,6 +285,118 @@ impl State {
             Place::Memory(kept) => kept.alarm()?,
         };
         Ok(at.map(|at| UNIX_EPOCH + Duration::from_millis(at)))
+    }
+
+    /// This moment, for a later [`State::restore`]. Cloudflare keeps every moment
+    /// of [the last 30 days](https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/#pitr-point-in-time-recovery-api).
+    /// Not in local Wrangler, which has no bookmarks.
+    pub async fn bookmark(&self) -> spelter::Result<Bookmark> {
+        match &self.place {
+            Place::Live(_, storage) => marked(storage.current_bookmark()).await,
+            #[cfg(all(feature = "testing", not(spelter_function)))]
+            Place::Memory(kept) => kept.bookmark().map(Bookmark),
+        }
+    }
+
+    /// About the moment `at`, within the last 30 days.
+    pub async fn bookmark_at(&self, at: SystemTime) -> spelter::Result<Bookmark> {
+        let at = milliseconds(at)?;
+        match &self.place {
+            Place::Live(_, storage) => marked(storage.bookmark_for(at)).await,
+            #[cfg(all(feature = "testing", not(spelter_function)))]
+            Place::Memory(_) => Err(spelter::Error::invalid(
+                "an object from Objects::running goes back only to a moment it took with State::bookmark",
+            )),
+        }
+    }
+
+    /// Take everything the object keeps back to the moment `to`: its tables, its
+    /// keys and its alarm, which rings at once when its time is over. **All it
+    /// stored since is gone from it.** Then the object starts again, as with [`State::restart`]: this returns only an error, and every
+    /// caller waiting for the object gets one too.
+    ///
+    /// `keep` gets the way back: the moment before, to which a second `restore`
+    /// returns. **Store it outside this object**, such as in KV, in D1 or in
+    /// another object. The object itself forgets it, so that is refused. When
+    /// `keep` fails, nothing is taken back. The caller's error names the way back
+    /// too, and so does the Worker's log.
+    ///
+    /// No other event runs from before `keep` until the end, so no write is
+    /// missing from the way back. The steps of the class's
+    /// [`SCHEMA`](super::Object::SCHEMA) that the moment `to` did not have run
+    /// again.
+    ///
+    /// ```
+    /// # use spelter_cloudflare::{durable::{Bookmark, State}, kv};
+    /// # spelter::declare! { pub Undo: kv::Namespace = kv::Namespace::new("Undo"); }
+    /// async fn go_back(state: &State, undo: &kv::Store<Undo>, to: Bookmark) -> spelter::Result<()> {
+    ///     let name = state.id();
+    ///     state.restore(&to, async |before| undo.put(&name, before.to_string()).await).await?
+    /// }
+    /// ```
+    pub async fn restore(
+        &self,
+        to: &Bookmark,
+        keep: impl AsyncFnOnce(Bookmark) -> spelter::Result<()>,
+    ) -> spelter::Result<!> {
+        self.exclusively(async {
+            self.synced().await?;
+            let before = self.bookmark().await?;
+            let writes = self.writes()?;
+            keep(before.clone()).await?;
+            if self.writes()? != writes {
+                return Err(spelter::Error::invalid(
+                    "the object would forget its way back, which it keeps in itself: store it outside, such as in KV",
+                ));
+            }
+            let class = self.container.class();
+            let reason = format!(
+                "an object of the class {class} went back to {to}: restore {before} to undo it"
+            );
+            match &self.place {
+                Place::Live(_, storage) => {
+                    let armed = storage.restore_next(&to.0).map_err(refused)?;
+                    JsFuture::from(armed).await.map_err(refused)?;
+                    // The alarm that comes back does not ring by itself. This one
+                    // wakes the object, and Cloudflare then goes by what is stored.
+                    // From here on nothing may keep the object from stopping.
+                    // https://developers.cloudflare.com/durable-objects/api/alarms/
+                    let soon = js_sys::Date::now() + 1000.0;
+                    if let Ok(set) = storage.set_alarm(soon) {
+                        let _ = JsFuture::from(set).await;
+                    }
+                    let _ = self.synced().await;
+                }
+                #[cfg(all(feature = "testing", not(spelter_function)))]
+                Place::Memory(kept) => kept.restore_next(&to.0)?,
+            }
+            self.stop(&reason).await
+        })
+        .await
+    }
+
+    pub(super) async fn synced(&self) -> spelter::Result<()> {
+        match &self.place {
+            Place::Live(_, storage) => {
+                let synced = JsFuture::from(storage.sync().map_err(refused)?);
+                synced.await.map(drop).map_err(refused)
+            }
+            #[cfg(all(feature = "testing", not(spelter_function)))]
+            Place::Memory(_) => Ok(()),
+        }
+    }
+
+    fn writes(&self) -> spelter::Result<f64> {
+        let total = "SELECT total_changes() AS n";
+        match &self.place {
+            Place::Live(_, storage) => {
+                let total = storage.sql().exec(total, Array::new()).map_err(refused)?;
+                let total = Reflect::get(&total.one(), &"n".into()).map_err(refused)?;
+                Ok(total.as_f64().unwrap_or_default())
+            }
+            #[cfg(all(feature = "testing", not(spelter_function)))]
+            Place::Memory(kept) => Ok(kept.writes() as f64),
+        }
     }
 
     /// Delete everything the object keeps, its alarm too. Cloudflare forgets

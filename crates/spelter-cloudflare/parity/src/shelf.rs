@@ -285,6 +285,10 @@ impl durable::Object for Shelf {
                 .len()
         ));
         say(format!("{} {}", kv.delete("other")?, kv.delete("other")?));
+        let changes = || sql.query::<Big>("SELECT total_changes() AS n", &[]);
+        let before = changes()?[0]._n;
+        kv.put("card/ada", &kv.get::<Card>("card/ada")?)?;
+        say(format!("{} changes with a key", changes()?[0]._n - before));
 
         let count = || sql.query::<Book>(all, &[]).map(|books| books.len());
         let undone = state.transaction(|| {

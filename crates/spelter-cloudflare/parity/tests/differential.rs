@@ -7,7 +7,8 @@ use spelter_cloudflare::{
     browser, d1, durable, flags, images, kv, loader, media, private, queues, r2,
 };
 use worker_parity::{
-    Answer, BOOKS, Call, CallsDeps, Delivery, Flawed, FlawedCalls, Letters, Shelf, ShelfCalls, echo,
+    Answer, BOOKS, Call, CallsDeps, Delivery, Flawed, FlawedCalls, Letters, Shelf, ShelfCalls,
+    Turns, echo, take_turns,
 };
 
 fn memory() -> CallsDeps {
@@ -26,6 +27,7 @@ fn memory() -> CallsDeps {
         flawed: durable::Objects::answering(|_, _| async { Ok(Response::ok("")) }),
         rooms: durable::Objects::answering(|_, _| async { Ok(Response::ok("")) }),
         bares: durable::Objects::answering(|_, _| async { Ok(Response::ok("")) }),
+        turns: durable::Objects::answering(|_, _| async { Ok(Response::ok("")) }),
         loader: loader::Load::answering(|_, _| async { Ok(Response::ok("")) }),
         media: media::Convert::answering(|_, _| unreachable!()),
         wiki: private::Client::answering("http://127.0.0.1", |_| async { unreachable!() }),
@@ -160,7 +162,7 @@ fn answer(path: &str, within: Duration) -> (String, Vec<u8>) {
     } else {
         stream.read_to_end(&mut body).unwrap();
     }
-    if !path.starts_with("/panic/") {
+    if !path.contains("/panic") {
         assert!(status.starts_with("http/1.1 200"), "{status}");
     }
     (status, body)
@@ -504,7 +506,7 @@ fn a_flag_is_the_programs_default_until_someone_adds_a_rule_in_local_wrangler() 
     assert_eq!(read(), "true 100 [\"blue=1\"]");
 }
 
-const SHELF: [&str; 35] = [
+const SHELF: &[&str] = &[
     r#"Some("one") 64"#,
     "1",
     "1",
@@ -535,6 +537,7 @@ const SHELF: [&str; 35] = [
     "true Some(4294967295)",
     r#"[("card/bob", Card { name: "bob", lent: Some(2) })] 2"#,
     "true false",
+    "1 changes with a key",
     "changed its mind Conflict 2 true None",
     "true 1",
     "true",
@@ -633,6 +636,78 @@ fn an_objects_storage_does_what_it_says() {
     while read("/shelf/rang") != "Some(1)" {
         assert!(Instant::now() < deadline, "the alarm was not tried again");
         std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+const TURNS: [(&str, &str); 6] = [
+    (
+        "shared",
+        "done: a in, quick, quick, quick, quick, quick, quick, a out None Ok(None)",
+    ),
+    (
+        "exclusive",
+        "done: a in, a out, quick, quick, quick, quick, quick, quick None Ok(None)",
+    ),
+    (
+        "nested",
+        "done: b in, a in, a out, b out, quick, quick, quick, quick, quick, quick None Ok(None)",
+    ),
+    (
+        "fails",
+        "changed its mind: a in, a out, quick, quick, quick, quick, quick, quick None Ok(None)",
+    ),
+    (
+        "restarts",
+        "an object of the class Turns restarted: it was asked to:  Some(true) Err(\"an object of the class Turns restarted: it was asked to\")",
+    ),
+    (
+        "restarts alone",
+        "an object of the class Turns restarted: nobody was in the way:  Some(true) Err(\"an object of the class Turns restarted: nobody was in the way\")",
+    ),
+];
+
+#[test]
+#[ignore = "scripts/check edge runs it inside local Wrangler"]
+fn exclusive_work_lets_no_other_event_in_and_a_restart_ends_them_all() {
+    let turn = |how: &str| {
+        let said = answer(
+            &format!("/turns/{}", how.replace(' ', "-")),
+            Duration::from_secs(30),
+        )
+        .1;
+        String::from_utf8(said).unwrap()
+    };
+    for (how, said) in TURNS {
+        assert_eq!(turn(how), said, "{how}");
+    }
+    assert_eq!(
+        turn("dropped"),
+        "done: dropped, quick, quick, quick, quick, quick, quick, on None Ok(None)"
+    );
+    assert_eq!(
+        turn("beside"),
+        "done: c in, a in, a out, quick, quick, quick, quick, quick, quick, c out None Ok(None)"
+    );
+    assert!(turn("panics").contains("the Worker's code panicked"));
+    assert_eq!(turn("exclusive"), TURNS[1].1);
+    assert_eq!(
+        turn("restores"),
+        "This Durable Object's storage back-end does not implement point-in-time recovery.: quick, quick, quick, quick, quick, quick None Ok(None)"
+    );
+}
+
+#[tokio::test]
+async fn exclusive_work_and_a_restart_in_memory_do_the_same() {
+    let turns = durable::Objects::<Turns>::running_with(|turns| CallsDeps {
+        turns,
+        echo: Service::answering(|_| async {
+            tokio::task::yield_now().await;
+            Ok(Response::ok(""))
+        }),
+        ..memory()
+    });
+    for (how, said) in TURNS {
+        assert_eq!(take_turns(&turns, how).await.unwrap(), said, "{how}");
     }
 }
 

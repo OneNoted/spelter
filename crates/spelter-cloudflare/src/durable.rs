@@ -70,7 +70,7 @@ pub use crate::sql::Statement;
 pub use ::worker::WebSocketIncomingMessage as Message;
 pub use socket::{Close, Socket, State};
 pub use spelter_cloudflare_macros::object;
-pub use storage::{Alarm, Kv, List, Sql};
+pub use storage::{Alarm, Bookmark, Kv, List, Sql};
 
 use wasm_bindgen::JsCast;
 

@@ -366,6 +366,39 @@ impl durable::Object for Theatre {
   `SCHEMA` again and finds the tables there and empty.
 - `wait_until` goes on with work after the answer is sent.
 
+### Alone, again and back
+
+An object runs one piece of code at a time, but another event can come in
+wherever a handler waits for something outside, such as `fetch`.
+
+- `state.exclusively(async { … }).await?` lets no other event in until the work
+  is over, also while it waits. An error it returns comes back, and the object
+  lives on. SQL, keys and `transaction` never wait and need none of this. What
+  the work waits for has to begin in it: a call to the object itself, or a
+  future polled before, waits forever, and after 30 seconds Cloudflare resets
+  the object.
+- `state.restart("why").await?` stops the object. Its storage is on disk first,
+  and what it held in memory is gone. Every event in it ends with an error that
+  has the reason, and none gets an answer. The next event starts it again. A
+  stub that got the error keeps giving it, so take a new one.
+- `state.bookmark()` is this moment, and `bookmark_at` one of the last 30 days.
+  `state.restore(&bookmark, keep).await?` takes all the object's tables, its keys
+  and its alarm back to it. **What the object stored since is gone from it.** An
+  alarm whose time is over by now rings at once. The object then starts again as
+  after `restart`, so whoever called gets an error here too.
+
+`restore` hands `keep` the way back before anything happens: the moment before,
+to which a second `restore` returns. Store it outside the object, for example in
+KV. The object itself forgets it, so storing it there is refused, and when
+`keep` fails nothing is taken back. No other event runs in between. The caller's
+error and the Worker's log name the way back as well. Steps of the `SCHEMA` that
+are newer than the moment run again.
+
+A handler that ends with `restart` or `restore` needs no answer after it,
+whatever it returns: both come back only with an error.
+
+Local Wrangler has no bookmarks. Test `restore` in a native test.
+
 ### Testing objects
 
 `Objects::running` starts each object with the class's own `start` and a
@@ -392,6 +425,9 @@ async fn a_seat_nobody_pays_for_is_free_again() -> Result<()> {
 - Time stands still until `advance`, which rings each alarm that is due by
   then. One that fails is tried again as on Cloudflare, after 2, 4, 8, 16, 32
   and 64 seconds, and is the error when its last try failed.
+- `State::exclusively`, `restart`, `bookmark` and `restore` work as above, and
+  their callers get the same errors. `bookmark_at` needs Cloudflare. Work that
+  another event has begun goes on beside `exclusively`; only new events wait.
 - `Objects::running_with(|own| given)` is for a Worker that binds the class it
   hosts: `own` reaches the same objects.
 - SQL runs in SQLite with Cloudflare's limits, and what Cloudflare refuses,
