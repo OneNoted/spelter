@@ -1,7 +1,9 @@
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
 use spelter::prelude::*;
 use spelter_cloudflare::browser::{self, Page, Screenshot};
-use spelter_cloudflare::durable::{self, Close, Message, Objects, On, Socket, State};
+use spelter_cloudflare::durable::{self, Alarm, Close, Message, Objects, On, Socket, State};
 use spelter_cloudflare::flags;
 use spelter_cloudflare::images::{self, Draw, Format, Image, Output, Resize, Turn};
 use spelter_cloudflare::loader::{self, Code};
@@ -9,6 +11,9 @@ use spelter_cloudflare::media;
 use spelter_cloudflare::private;
 use spelter_cloudflare::worker::{Method, Request, Response, Service, StatusCode, Worker};
 use spelter_cloudflare::{d1, kv, queues, r2, tail};
+
+mod shelf;
+pub use shelf::{Flawed, FlawedCalls, Shelf, ShelfCalls};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Letter {
@@ -27,7 +32,7 @@ spelter::declare! {
     pub Rows: d1::Database = d1::Database::new("Rows");
     pub Letters: queues::Queue<Letter> = queues::Queue::new("Letters");
     pub Echo: Worker<()> = Worker::new("Echo").handler(echo)
-        .hosts::<Fault>()
+        .hosts::<Fault>().hosts::<Shelf>().hosts::<Flawed>()
         .hosts::<Room>()
         .hosts::<Bare>()
         .tailed_by::<Watch>();
@@ -58,7 +63,7 @@ impl durable::Object for Fault {
         Ok(Fault(state))
     }
 
-    async fn alarm(&self, _: &()) -> Result<()> {
+    async fn alarm(&self, _: &(), _: Alarm) -> Result<()> {
         Ok(())
     }
 
@@ -73,8 +78,7 @@ impl durable::Object for Fault {
 
     #[call]
     pub async fn wake(&self, _: &()) -> Result<()> {
-        self.0.storage().set_alarm(10).await?;
-        Ok(())
+        self.0.set_alarm_in(Duration::from_millis(10))
     }
 
     #[call]
@@ -102,8 +106,8 @@ impl Room {
 
     fn starts(&self) -> Result<u32> {
         let starts = "SELECT COUNT(*) AS n FROM starts";
-        let count: Count = self.state.storage().sql().exec(starts, None)?.one()?;
-        Ok(count.n)
+        let count: Option<Count> = self.state.sql().first(starts, &[])?;
+        Ok(count.map_or(0, |count| count.n))
     }
 }
 
@@ -117,12 +121,11 @@ fn last(request: &Request) -> &str {
 
 impl durable::Object for Room {
     const CLASS: &'static str = "Room";
+    const SCHEMA: &'static [&'static str] = &["CREATE TABLE starts (at INTEGER)"];
     type Given = ();
 
     async fn start(state: State, _: &()) -> Result<Self> {
-        let sql = state.storage().sql();
-        sql.exec("CREATE TABLE IF NOT EXISTS starts (at INTEGER)", None)?;
-        sql.exec("INSERT INTO starts VALUES (1)", None)?;
+        state.sql().execute("INSERT INTO starts VALUES (1)", &[])?;
         state.auto_reply("ping", "pong")?;
         let heard = std::cell::Cell::new(0);
         Ok(Room { state, heard })
@@ -240,6 +243,8 @@ pub struct CallsDeps {
     pub letters: queues::Send<Letters>,
     pub echo: Service<Echo>,
     pub faults: Objects<Fault, On<Echo>>,
+    pub shelves: Objects<Shelf, On<Echo>>,
+    pub flawed: Objects<Flawed, On<Echo>>,
     pub rooms: Objects<Room, On<Echo>>,
     pub bares: Objects<Bare, On<Echo>>,
     pub images: images::Edit,
@@ -1005,6 +1010,47 @@ async fn calls(deps: &CallsDeps, request: Request) -> Result<Response> {
             let colours = deps.colours.get(&who).await?;
             return Ok(Response::ok(format!("{checkout} {limit} {colours:?}")));
         }
+        "/shelf/rang" => {
+            let rang = deps.shelves.named("one")?.rang().await?;
+            return Ok(Response::ok(format!("{rang:?}")));
+        }
+        "/shelf/wipe" => {
+            deps.shelves.named("wiped")?.wipe().await?;
+            return Ok(Response::ok("wiped"));
+        }
+        "/shelf/key" => {
+            deps.shelves.named("keys")?.rang().await?;
+            return Ok(Response::ok("asked for a key"));
+        }
+        "/shelf/books" => {
+            let books = deps.shelves.named("wiped")?.books().await?;
+            return Ok(Response::ok(format!("{books:?}")));
+        }
+        "/shelf/resets" => {
+            let shelf = deps.shelves.named("resets")?;
+            shelf.add("Emma".to_owned()).await?;
+            let mut said = vec![format!(
+                "{:?}",
+                shelf.panic().await.map_err(|e| e.to_string())
+            )];
+            let shelf = deps.shelves.named("resets")?;
+            said.push(format!("{:?}", shelf.books().await?));
+            said.push(shelf.undone().await?.to_string());
+            let first = "CREATE TABLE books (id TEXT)".to_owned();
+            shelf.ran(first, false).await?;
+            shelf.panic().await.unwrap_err();
+            let shelf = deps.shelves.named("resets")?;
+            let edited = shelf.books().await.unwrap_err();
+            said.push(edited.to_string());
+            let later = deps.shelves.named("later")?;
+            later.ran(shelf::BOOKS[0].to_owned(), true).await?;
+            later.panic().await.unwrap_err();
+            let later = deps.shelves.named("later")?;
+            said.push(format!("{:?}", later.books().await?));
+            said.push(deps.flawed.named("one")?.check().await?);
+            return Ok(Response::ok(said.join("\n")));
+        }
+        "/shelf" => return Ok(Response::ok(deps.shelves.named("one")?.check().await?)),
         "/wiki" => {
             let answered = match deps.wiki.fetch(Request::get("/page?of=notes")).await {
                 Ok(response) => response.text_body().await?,

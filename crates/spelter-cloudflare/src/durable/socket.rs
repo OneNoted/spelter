@@ -1,53 +1,85 @@
 use std::fmt;
-use std::ops::Deref;
+use std::future::Future;
+use std::rc::Rc;
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use wasm_bindgen::{JsCast, JsValue};
 
+use ::worker::wasm_bindgen_futures::future_to_promise;
 use ::worker::worker_sys::{DurableObjectState, WebSocketRequestResponsePair};
 use ::worker::{WebSocket, WebSocketPair, web_sys};
 
+use super::storage::{JsStorage, Steps};
 use crate::container::{Container, Declared};
 use crate::refusal;
 use crate::worker::{Response, StatusCode};
 
-/// What Cloudflare hands an object when it starts: its
-/// [storage](::worker::durable::State::storage), its ID, its WebSockets and its
-/// [container](State::container).
+/// What Cloudflare hands an object when it starts: its [database](State::sql)
+/// and [keys](State::kv), its alarm, its ID, its WebSockets and its
+/// [container](State::container). A clone is of the same object.
+#[derive(Clone)]
 pub struct State {
-    state: ::worker::durable::State,
-    raw: DurableObjectState,
+    raw: Rc<DurableObjectState>,
+    pub(super) storage: JsStorage,
+    pub(super) steps: Rc<Steps>,
     container: Declared,
 }
 
-impl Deref for State {
-    type Target = ::worker::durable::State;
-
-    fn deref(&self) -> &Self::Target {
-        &self.state
-    }
-}
-
-fn refused(error: JsValue) -> spelter::Error {
+pub(super) fn refused(error: JsValue) -> spelter::Error {
     spelter::Error::invalid(refusal::message(&error))
 }
 
 impl State {
-    pub(crate) fn new(raw: DurableObjectState, container: Declared) -> Self {
-        let state = JsValue::clone(raw.as_ref()).unchecked_into::<DurableObjectState>();
+    pub(crate) fn new(
+        raw: DurableObjectState,
+        container: Declared,
+        schema: &'static [&'static str],
+    ) -> Self {
+        let storage = raw.storage().map(JsValue::from).unwrap_or_default();
         State {
-            state: state.into(),
-            raw,
+            raw: Rc::new(raw),
+            storage: storage.unchecked_into(),
+            steps: Rc::new(Steps::of(schema)),
             container,
         }
     }
 
+    /// The object's ID, as 64 hexadecimal digits.
+    pub fn id(&self) -> String {
+        let id = self.raw.id().and_then(|id| id.to_string());
+        id.unwrap_or_default()
+    }
+
+    /// The name the object was reached by. `None` when it was reached by its
+    /// ID, or its name is [longer than 1,024 bytes](https://developers.cloudflare.com/durable-objects/api/id/#name).
+    pub fn name(&self) -> Option<String> {
+        self.raw.id().ok()?.name()
+    }
+
+    /// Go on with `work` after the event that started it is answered. It keeps
+    /// the object from being stopped [for up to 15 minutes](https://developers.cloudflare.com/durable-objects/api/state/#waituntil).
+    /// An error is in the Worker's log.
+    pub fn wait_until(
+        &self,
+        work: impl Future<Output = spelter::Result<()>> + 'static,
+    ) -> spelter::Result<()> {
+        let work = future_to_promise(async move {
+            if let Err(error) = work.await {
+                crate::log!("what an object went on with failed: {error}");
+            }
+            Ok(JsValue::UNDEFINED)
+        });
+        self.raw.wait_until(&work).map_err(refused)
+    }
+
     /// The container beside this object, as its class declares it in
-    /// [`Object::CONTAINER`](super::Object::CONTAINER). The one behind the
-    /// [`Deref`] follows no declaration.
+    /// [`Object::CONTAINER`](super::Object::CONTAINER).
     pub fn container(&self) -> spelter::Result<Container> {
-        Container::new(self.container, self.state.container())
+        let raw: &JsValue = (*self.raw).as_ref();
+        let state = raw.clone().unchecked_into::<DurableObjectState>();
+        let state = ::worker::durable::State::from(state);
+        Container::new(self.container, state.container())
     }
 
     /// Take part in a WebSocket. The response goes back to the client that

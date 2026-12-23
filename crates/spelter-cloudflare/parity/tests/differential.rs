@@ -20,6 +20,8 @@ fn memory() -> CallsDeps {
         letters: queues::Send::memory(),
         echo: Service::answering(|request| echo(&(), request)),
         faults: durable::Objects::answering(|_, _| async { Ok(Response::ok("")) }),
+        shelves: durable::Objects::answering(|_, _| async { Ok(Response::ok("")) }),
+        flawed: durable::Objects::answering(|_, _| async { Ok(Response::ok("")) }),
         rooms: durable::Objects::answering(|_, _| async { Ok(Response::ok("")) }),
         bares: durable::Objects::answering(|_, _| async { Ok(Response::ok("")) }),
         loader: loader::Load::answering(|_, _| async { Ok(Response::ok("")) }),
@@ -87,6 +89,23 @@ fn documented_limits(call: &Call) -> Option<(Answer, Answer)> {
 
 fn get(path: &str) -> Vec<u8> {
     answer(path, Duration::from_secs(300)).1
+}
+
+fn post(path: &str, body: &str) -> String {
+    let url = std::env::var("SPELTER_URL").unwrap();
+    let address = url.strip_prefix("http://").unwrap().trim_end_matches('/');
+    let mut stream = TcpStream::connect(address).unwrap();
+    write!(
+        stream,
+        "POST {path} HTTP/1.0\r\nHost: {address}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut answered = String::new();
+    stream.read_to_string(&mut answered).unwrap();
+    let (head, body) = answered.split_once("\r\n\r\n").unwrap();
+    assert!(head.contains(" 200 "), "{answered}");
+    body.to_owned()
 }
 
 fn answer(path: &str, within: Duration) -> (String, Vec<u8>) {
@@ -481,6 +500,86 @@ fn a_flag_is_the_programs_default_until_someone_adds_a_rule_in_local_wrangler() 
     stream.read_to_string(&mut answered).unwrap();
     assert!(answered.starts_with("HTTP/1.1 200"), "{answered}");
     assert_eq!(read(), "true 100 [\"blue=1\"]");
+}
+
+#[test]
+#[ignore = "scripts/check edge runs it inside local Wrangler"]
+fn an_objects_storage_does_what_it_says() {
+    // Local Wrangler looks into the object's database without its class.
+    // https://developers.cloudflare.com/workers/local-development/local-explorer/
+    const API: &str = "/cdn-cgi/local/explorer/api/workers/durable_objects/namespaces";
+    let tables = |object: &str| {
+        let all = answer(API, Duration::from_secs(30)).1;
+        let all: serde_json::Value = serde_json::from_slice(&all).unwrap();
+        let mut all = all["result"].as_array().unwrap().iter();
+        let shelf = all.find(|space| space["class"] == "Shelf").unwrap();
+        let path = format!("{API}/{}/query", shelf["id"].as_str().unwrap());
+        let sql = "SELECT name FROM sqlite_master WHERE sql IS NOT NULL ORDER BY name";
+        let body = serde_json::json!({"durable_object_name": object, "queries": [{"sql": sql}]});
+        let said = post(&path, &body.to_string());
+        let said: serde_json::Value = serde_json::from_str(&said).unwrap();
+        let rows = said["result"][0]["rows"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let names = rows.iter().map(|row| row[0].as_str().unwrap().to_owned());
+        let ours = names.filter(|name| !name.starts_with("_"));
+        ours.collect::<Vec<_>>()
+    };
+    let read = |path: &str| {
+        let answered = answer(path, Duration::from_secs(30)).1;
+        String::from_utf8(answered).unwrap()
+    };
+    let said = read("/shelf");
+    let expected = [
+        r#"Some("one") 64"#,
+        "1",
+        "1",
+        r#"[Book { id: 1, title: "Emma", cover: Some([1, 2, 255]), read: 0 }, Book { id: 2, title: "'); DROP TABLE books; --", cover: None, read: 0 }]"#,
+        r#"["real", "real"]"#,
+        "2",
+        "0",
+        "[4, 24] true",
+        "UNIQUE constraint failed: books.title: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_UNIQUE)",
+        "Wrong number of parameter bindings for SQL query.",
+        "Cloudflare would round the integer 9223372036854775807, which is beyond 2^53: pass it as text and write CAST(?1 AS INTEGER)",
+        "true",
+        "true Some(4294967295)",
+        r#"[("card/bob", Card { name: "bob", lent: Some(2) })] 2"#,
+        "true false",
+        "changed its mind Conflict 2 true None",
+        "true 1",
+        "true",
+        "0 None None",
+        "an alarm cannot be set for a time before 1970",
+    ];
+    for (said, expected) in said.lines().zip(expected) {
+        assert_eq!(said, expected);
+    }
+    assert_eq!(said.lines().count(), expected.len());
+    let resets = [
+        r#"Err("the call panic of the Durable Object class Shelf stopped because the Worker's code panicked; it starts again with its next event")"#,
+        r#"["Emma"]"#,
+        "0",
+        r#"step 1 of the schema, "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT UNIQUE, cover, price);", was changed after this object ran it. Put it back as it was, and add another step for the change"#,
+        "[]",
+        r#"Err("step 3 of the schema, \"CREATE TABLE half (a);\" failed: near \"SELEC\": syntax error at offset 0: SQLITE_ERROR") true Some(true)"#,
+    ];
+    assert_eq!(read("/shelf/resets").lines().collect::<Vec<_>>(), resets);
+
+    read("/shelf/key");
+    assert_eq!(tables("keys"), [""; 0]);
+    assert_eq!(read("/shelf/books"), "[]");
+    assert_eq!(tables("wiped"), ["books", "prices", "spelter_steps"]);
+    read("/shelf/wipe");
+    assert_eq!(tables("wiped"), [""; 0]);
+    assert_eq!(read("/shelf/books"), "[]");
+    assert_eq!(tables("wiped"), ["books", "prices", "spelter_steps"]);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while read("/shelf/rang") != "Some(1)" {
+        assert!(Instant::now() < deadline, "the alarm was not tried again");
+        std::thread::sleep(Duration::from_millis(250));
+    }
 }
 
 #[test]

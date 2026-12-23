@@ -28,16 +28,17 @@
 //!
 //! impl durable::Object for Room {
 //!     const CLASS: &'static str = "Room";
+//!     const SCHEMA: &'static [&'static str] = &["CREATE TABLE said (line TEXT NOT NULL)"];
 //!     type Given = ChatDeps;
 //!
 //!     async fn start(state: State, _: &ChatDeps) -> Result<Self> {
-//!         state.storage().sql().exec("CREATE TABLE IF NOT EXISTS said (line TEXT)", None)?;
 //!         Ok(Room { state })
 //!     }
 //!
 //!     async fn fetch(&self, _: &ChatDeps, request: Request) -> Result<Response> {
-//!         let count = self.state.storage().sql().exec("SELECT COUNT(*) AS n FROM said", None)?;
-//!         Ok(Response::ok(format!("{:?}", count.column_names())))
+//!         let line = request.path();
+//!         let said = self.state.sql().execute("INSERT INTO said VALUES (?1)", &[line.into()])?;
+//!         Ok(Response::ok(format!("{said} more")))
 //!     }
 //! }
 //!
@@ -62,10 +63,12 @@ use spelter::futures::future::LocalBoxFuture;
 use spelter::prelude::*;
 use spelter::{Bindings, Grant, Input};
 
-pub use ::worker::durable::Storage;
-pub use ::worker::{SqlStorage, WebSocketIncomingMessage as Message};
+pub use crate::d1::Value;
+pub use crate::sql::Statement;
+pub use ::worker::WebSocketIncomingMessage as Message;
 pub use socket::{Close, Socket, State};
 pub use spelter_cloudflare_macros::object;
+pub use storage::{Alarm, Kv, List, Sql};
 
 use wasm_bindgen::JsCast;
 
@@ -74,6 +77,7 @@ use crate::calls::{Rpc, Wire, reply};
 use crate::worker::{Env, Request, Response, Target, Worker};
 
 mod socket;
+mod storage;
 
 /// A Durable Object class in Rust: what one object keeps and how it answers.
 /// Cloudflare makes an object on first use and runs one call of it at a time.
@@ -84,6 +88,15 @@ pub trait Object: Sized + 'static {
     const CLASS: &'static str;
     /// The container that runs beside each object, if any.
     const CONTAINER: Option<crate::container::Spec> = None;
+    /// SQL that makes the tables of each object, and changes them later. Each
+    /// step runs once in the life of an object, in order, and is kept whole or
+    /// not at all. A step can come from a file, with `include_str!`.
+    ///
+    /// They run before the first statement that [`State::sql`] is given, so an
+    /// object that needs no table has none. **Only add steps.** One that changed
+    /// after an object ran it is an error that names it. Steps an object ran
+    /// and this program does not have, as after a rollback, are left alone.
+    const SCHEMA: &'static [&'static str] = &[];
     /// Its Worker's capabilities.
     type Given: Bindings<Worker>;
 
@@ -98,8 +111,14 @@ pub trait Object: Sized + 'static {
         request: Request,
     ) -> impl Future<Output = spelter::Result<Response>>;
 
-    /// Runs when the alarm set with [`Storage::set_alarm`] goes off.
-    fn alarm(&self, _given: &Self::Given) -> impl Future<Output = spelter::Result<()>> {
+    /// Runs when the alarm set with [`State::set_alarm`] rings. One that fails
+    /// rings again after two seconds, then later each time, and is given up
+    /// after six more. An alarm that must not be lost sets itself again.
+    fn alarm(
+        &self,
+        _given: &Self::Given,
+        _alarm: Alarm,
+    ) -> impl Future<Output = spelter::Result<()>> {
         async { Err(missing::<Self>("alarm")) }
     }
 
@@ -435,7 +454,7 @@ impl<C> Stub<C> {
 #[cfg_attr(not(all(target_arch = "wasm32", spelter_function)), allow(dead_code))]
 pub(crate) trait Running {
     fn fetch(&self, request: Request) -> LocalBoxFuture<'_, spelter::Result<Response>>;
-    fn alarm(&self) -> LocalBoxFuture<'_, spelter::Result<()>>;
+    fn alarm(&self, alarm: Alarm) -> LocalBoxFuture<'_, spelter::Result<()>>;
     fn message(&self, socket: Socket, message: Message) -> LocalBoxFuture<'_, spelter::Result<()>>;
     fn close(&self, socket: Socket, close: Close) -> LocalBoxFuture<'_, spelter::Result<()>>;
     fn call(
@@ -457,8 +476,8 @@ impl<C: Object> Running for Live<C> {
     fn fetch(&self, request: Request) -> LocalBoxFuture<'_, spelter::Result<Response>> {
         Box::pin(self.object.fetch(&self.given, request))
     }
-    fn alarm(&self) -> LocalBoxFuture<'_, spelter::Result<()>> {
-        Box::pin(self.object.alarm(&self.given))
+    fn alarm(&self, alarm: Alarm) -> LocalBoxFuture<'_, spelter::Result<()>> {
+        Box::pin(self.object.alarm(&self.given, alarm))
     }
     fn message(&self, socket: Socket, message: Message) -> LocalBoxFuture<'_, spelter::Result<()>> {
         Box::pin(self.object.websocket_message(&self.given, socket, message))
@@ -498,7 +517,7 @@ pub(crate) fn start<C: Object>() -> Start<C::Given> {
     Arc::new(
         |given: Rc<C::Given>, (raw, online): Handed, build: Option<String>| {
             let container = crate::container::Declared::of::<C>(online.as_deref());
-            let state = State::new(raw, container);
+            let state = State::new(raw, container, C::SCHEMA);
             Box::pin(async move {
                 let object = C::start(state, &given).await?;
                 Ok(Rc::new(Live::<C> {

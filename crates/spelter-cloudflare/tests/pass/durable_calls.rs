@@ -16,7 +16,7 @@ impl durable::Object for Room {
     }
 
     async fn fetch(&self, _: &(), _: Request) -> Result<Response> {
-        Ok(Response::ok(self.state.id().to_string()))
+        Ok(Response::ok(self.state.id()))
     }
 
     /// Say a line in the room. Answers how many lines it has heard.
