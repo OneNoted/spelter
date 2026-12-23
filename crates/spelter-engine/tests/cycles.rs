@@ -1122,6 +1122,28 @@ fn what_is_tied_to_one_that_somebody_deleted_is_written_again_after_it() {
 }
 
 #[test]
+fn a_plan_shows_who_reads_what_is_written_again() {
+    let world = tied();
+    let doc = |size: u64| {
+        let mut all = ring(&["A", "B"], size);
+        all[0]["props"] = json!({"unknown": true});
+        all.push(widget("Reader", json!({"label": reference("A", "arn")})));
+        all.push(widget("Next", json!({"label": reference("Reader", "arn")})));
+        document(json!(all))
+    };
+    let first = world.deploy(&doc(1)).unwrap();
+    let b = first.resources["B"]["name"].as_str().unwrap().to_owned();
+    world.cloud.state().widgets.remove(&b);
+    let plan = world.plan(&doc(2)).unwrap();
+    let change = |id: &str| plan.change(id).unwrap();
+    assert_eq!(change("A").action, Action::Update, "{plan}");
+    assert!(change("Reader").conditional, "{plan}");
+    assert_eq!(change("Next").action, Action::Noop, "{plan}");
+    world.deploy(&doc(2)).unwrap();
+    assert!(world.plan(&doc(2)).unwrap().is_noop());
+}
+
+#[test]
 fn what_others_are_tied_to_is_not_made_again_by_a_plan_that_did_not_know() {
     let world = tied();
     let doc = |name: &str| {

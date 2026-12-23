@@ -444,8 +444,9 @@ pub trait Provider<R: Resource>: Send + Sync + 'static {
 
     /// Put something empty in the place of an object that others name before it is
     /// written: it carries the marks of its owner, does nothing and is reached by
-    /// nobody. Do nothing when an object is there, whoever has it. The plan says that
-    /// the object goes up empty first.
+    /// nobody. Do nothing when the object is there, and refuse one that somebody else
+    /// has: the others would use that one. The plan says that the object goes up empty
+    /// first.
     fn stand_in(
         &self,
         _identity: Identity<'_>,

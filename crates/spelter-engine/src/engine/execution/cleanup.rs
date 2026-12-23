@@ -210,10 +210,13 @@ impl Engine<'_> {
                                 kind: item.row.kind(),
                                 error: same.as_ref().unwrap_or(&message),
                             });
-                            if same.is_none() {
-                                said.insert(message, id.to_owned());
-                                failures.push(error.context(id));
-                            }
+                            failures.push(match same {
+                                Some(same) => Error::msg(same).context(id),
+                                None => {
+                                    said.insert(message, id.to_owned());
+                                    error.context(id)
+                                }
+                            });
                         }
                     }
                 }

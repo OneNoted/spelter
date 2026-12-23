@@ -496,7 +496,7 @@ pub trait Provider: Send + Sync + 'static {
     }
 
     /// Put something empty in the place of an object that others name before it is
-    /// written. Never touch one that is there.
+    /// written. Never touch one that is there, and refuse it when somebody else has it.
     fn stand_in<'a>(
         &'a self,
         _identity: Identity<'a>,
