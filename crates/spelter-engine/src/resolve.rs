@@ -52,7 +52,7 @@ pub(crate) fn unknown() -> Partial {
     Tree::Leaf(Opaque::Unknown)
 }
 
-fn has_unknown(partial: &Partial) -> bool {
+pub(crate) fn has_unknown(partial: &Partial) -> bool {
     let mut found = false;
     partial.leaves(&mut |leaf| found |= *leaf == Opaque::Unknown);
     found

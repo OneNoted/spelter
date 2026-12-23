@@ -354,7 +354,9 @@ fn walk(seed: u64, walk: Walk, coverage: &mut Coverage) {
                 coverage.saved += 1;
                 Some(serde_json::to_value(review).unwrap())
             }
-            Some(Err(e)) if late && e.to_string().contains("has unresolved inputs") => {
+            Some(Err(e))
+                if late && e.to_string().contains("which is known only after a deploy") =>
+            {
                 machine.restore(&base, None);
                 None
             }

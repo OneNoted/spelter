@@ -561,8 +561,14 @@ impl Engine<'_> {
             .zip(&plan.changes)
         {
             let reviewed = self.reviewed(resource, change, decision)?.ok_or_else(|| {
+                let open = work.open.get(&resource.id).into_iter().flatten();
+                let open: Vec<_> = open.map(String::as_str).collect();
+                let open = match open.is_empty() {
+                    true => "a value".to_owned(),
+                    false => open.join(" and "),
+                };
                 Error::invalid(format!(
-                    "{} has unresolved inputs. Deploy prerequisites or forecast those outputs before saving",
+                    "a saved plan holds every value, and {} needs {open}, which is known only after a deploy. Deploy once without saving the plan, or save it without what needs that value",
                     resource.id
                 ))
             })?;

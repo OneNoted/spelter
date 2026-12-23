@@ -112,7 +112,8 @@ while a saved plan pins the value. Review older statements again if they
 omitted names or surrounding text.
 
 If an input needs a new resource's output, the provider must forecast it
-accurately or you must deploy the prerequisite first. Adoption, including a
+accurately or you must deploy the prerequisite first. The refusal names the
+value that is missing. Adoption, including a
 replacement that would take over an existing target, needs a separate
 ownership decision; saved plans refuse it. Ordinary plans can still show
 conditional work.
