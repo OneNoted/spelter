@@ -671,6 +671,7 @@ async fn execute(app: &mut App, cli: Cli, color: bool) -> Result<ExitCode> {
                     .ok_or_else(|| Error::msg("nothing was restored"))?,
                 false => app.drift(&options).await?,
             };
+            let mut asks = !repair && !json && std::io::stdin().is_terminal();
             loop {
                 if json {
                     print_json(&serde_json::to_value(&report)?)?;
@@ -685,10 +686,9 @@ async fn execute(app: &mut App, cli: Cli, color: bool) -> Result<ExitCode> {
                         Ok(())
                     })?;
                 }
-                let asks = !repair && !json && std::io::stdin().is_terminal();
-                if asks
-                    && report.exit_code() == 2
-                    && report.repairs()
+                let stopped = |drift: &crate::Drift| *drift == crate::Drift::Interrupted;
+                asks &= report.repairs() && !report.resources.values().any(stopped);
+                if std::mem::take(&mut asks)
                     && let Some(repaired) = restore().await?
                 {
                     report = repaired;
