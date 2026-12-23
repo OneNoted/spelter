@@ -821,6 +821,7 @@ impl World {
             let next = (one.kept.sockets.borrow().iter())
                 .find_map(|pair| Some((pair.clone(), pair.answer()?)));
             let Some((pair, close)) = next else {
+                (one.kept.sockets.borrow_mut()).retain(|pair| pair.is_open());
                 return all;
             };
             let run = async |running: Rc<dyn Running>| running.close(pair.into(), close).await;

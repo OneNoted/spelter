@@ -737,7 +737,8 @@ async fn everyone_in_the_room_hears_what_is_said() -> Result<()> {
 - `restart` is a deploy or a crash: it also cuts the clients off, and
   `websocket_close` does not run for them. `closed` tells how a WebSocket ended.
 - `close` closes it from the client's side, and `lose` is a client whose network is
-  gone.
+  gone. When the object closes one, its `websocket_close` runs once the event that
+  closed it is over, so that event cannot wait for it.
 - Two messages at once, with `join`, run beside each other as on Cloudflare: where
   one handler awaits something, the other may come in between, unless
   `exclusively` keeps it out.
