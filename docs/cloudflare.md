@@ -729,7 +729,8 @@ impl durable::Object for Echo {
 - `Image::rust("echo-server")` is a binary of the workspace, built for
   `x86_64-unknown-linux-musl` and pushed to Cloudflare's registry by the
   deploy, without Docker. It needs
-  `rustup target add x86_64-unknown-linux-musl`. `Image::registry` names an image by digest that
+  `rustup target add x86_64-unknown-linux-musl`. Add `.package("server")` where
+  several packages have a binary of that name. `Image::registry` names an image by digest that
   Cloudflare pulls [from Docker Hub, Amazon ECR or Google Artifact Registry](https://developers.cloudflare.com/containers/platform-details/image-management/#use-pre-built-container-images).
 - `Image::dockerfile("server")` builds the Dockerfile in that directory, named
   by its path from the package and inside the workspace, with the Docker or

@@ -158,7 +158,7 @@ pub struct Image(#[cfg_attr(spelter_function, allow(dead_code))] Source);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(spelter_function, allow(dead_code))]
 enum Source {
-    Rust(&'static str),
+    Rust(&'static str, Option<&'static str>),
     Registry(&'static str),
     Dockerfile(&'static str),
 }
@@ -167,7 +167,16 @@ impl Image {
     /// A binary of this workspace, built for Linux on x86-64 and alone in its
     /// image, but for the system's root certificates.
     pub const fn rust(binary: &'static str) -> Self {
-        Image(Source::Rust(binary))
+        Image(Source::Rust(binary, None))
+    }
+
+    /// The package of the workspace that has the binary of
+    /// [`Image::rust`], which needs it where several have one of that name.
+    pub const fn package(self, name: &'static str) -> Self {
+        match self.0 {
+            Source::Rust(binary, _) => Image(Source::Rust(binary, Some(name))),
+            _ => panic!("only Image::rust is built from a package"),
+        }
     }
 
     /// Built from the Dockerfile in `directory`, relative to the package, for
@@ -325,7 +334,10 @@ impl Spec {
         use spelter::ResourceExt;
         let id = |class: &str| format!("{worker}{class}Container");
         let (image, files): (spelter::Input<ImageSource>, _) = match self.image.0 {
-            Source::Rust(binary) => (spelter::Output::shared(build::Build(binary)).into(), None),
+            Source::Rust(name, package) => {
+                let build = build::Build { name, package };
+                (spelter::Output::shared(build).into(), None)
+            }
             Source::Registry(name) => (ImageSource::Reference(name.to_owned()).into(), None),
             Source::Dockerfile(path) => {
                 let directory = ImageSource::Directory {
@@ -369,7 +381,26 @@ mod build {
     use super::{EXECUTABLE, ImageSource};
 
     #[derive(PartialEq, Eq)]
-    pub(super) struct Build(pub &'static str);
+    pub(crate) struct Build {
+        pub name: &'static str,
+        pub package: Option<&'static str>,
+    }
+
+    impl Build {
+        pub(crate) fn binary(&self, local: bool) -> Binary<'static> {
+            Binary {
+                name: self.name,
+                package: self.package,
+                architecture: Architecture::Amd64,
+                release: !local,
+                default_features: true,
+                features: &[],
+                linker: None,
+                c_compiler: None,
+                directory: "spelter/containers",
+            }
+        }
+    }
 
     impl spelter::Computation for Build {
         type Output = ImageSource;
@@ -382,19 +413,8 @@ mod build {
             if let Ok(binary) = PREBUILT.try_with(Clone::clone) {
                 return keep(&binary, local);
             }
-            let binary = Binary {
-                name: self.0,
-                package: None,
-                architecture: Architecture::Amd64,
-                release: !local,
-                default_features: true,
-                features: &[],
-                linker: None,
-                c_compiler: None,
-                directory: "spelter/containers",
-            };
             let choose = "CC_x86_64_unknown_linux_musl and CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER in the environment";
-            let path = binary.build(choose).await?;
+            let path = self.binary(local).build(choose).await?;
             tokio::task::spawn_blocking(move || keep(&path, local)).await?
         }
     }
@@ -897,6 +917,35 @@ mod tests {
         assert_eq!(
             port.ready().await.unwrap_err().to_string(),
             "the container of the class Answering ended before it answered on port 8080: it exited with code 0, which Cloudflare also says when its image has no such command"
+        );
+    }
+
+    #[test]
+    fn a_binary_that_two_packages_have_is_built_from_the_one_named() {
+        let package = |name: &str| {
+            let targets = serde_json::json!([{"name": "server", "kind": ["bin"]}]);
+            serde_json::json!({"name": name, "manifest_path": "/Cargo.toml", "targets": targets})
+        };
+        let workspace: spelter::CargoWorkspace = serde_json::from_value(serde_json::json!({
+            "workspace_root": "/workspace", "target_directory": "/workspace/target",
+            "packages": [package("echo"), package("chat")],
+        }))
+        .unwrap();
+        let command = |image: Image| {
+            let Source::Rust(name, package) = image.0 else {
+                panic!("{image:?}");
+            };
+            let build = build::Build { name, package };
+            build.binary(false).command(&workspace)
+        };
+        const SERVER: Image = Image::rust("server");
+        let refused = command(SERVER).map(|_| ()).unwrap_err().to_string();
+        assert!(refused.contains("multiple packages"), "{refused}");
+        let command = command(SERVER.package("chat")).unwrap();
+        let args: Vec<_> = command.as_std().get_args().collect();
+        assert!(
+            args.windows(2).any(|two| two == ["--package", "chat"]),
+            "{args:?}"
         );
     }
 
