@@ -23,12 +23,13 @@ impl Engine<'_> {
         Instant::now()
     }
 
-    fn finished(&self, resource: &Resource, action: Action, since: Instant) {
+    fn finished(&self, resource: &Resource, action: Action, since: Instant, tells: Option<&str>) {
         self.reporter.event(Event::Finished {
             id: &resource.id,
             kind: &resource.kind,
             action,
             elapsed: since.elapsed(),
+            tells,
         });
     }
 
@@ -161,7 +162,7 @@ impl Engine<'_> {
                 },
             )
             .await?;
-            self.finished(resource, Action::Run, since);
+            self.finished(resource, Action::Run, since, None);
             return Ok((Action::Run, Data::from(result)));
         }
         let provider = self.checked_provider(resource)?;
@@ -513,12 +514,13 @@ impl Engine<'_> {
         let encrypted =
             self.runtime
                 .encrypt(identity(instance), &reported, provider.generates_secrets())?;
-        rows.record(
-            &resource.id,
-            confirm(&reported, encrypted, instance, &sealed)?,
-        )
-        .await?;
-        self.finished(resource, action, since);
+        let done = confirm(&reported, encrypted, instance, &sealed)?;
+        let tells = match &done {
+            Transition::Confirm { attrs: now, .. } => provider.tell(attrs, now),
+            _ => None,
+        };
+        rows.record(&resource.id, done).await?;
+        self.finished(resource, action, since, tells.as_deref());
         Ok((action, reported))
     }
 }

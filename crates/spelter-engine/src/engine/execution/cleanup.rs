@@ -285,6 +285,7 @@ impl Engine<'_> {
             kind: row.kind(),
             action: removal,
             elapsed: since.elapsed(),
+            tells: None,
         });
         Ok(Some(removal))
     }

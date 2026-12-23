@@ -22,6 +22,8 @@ an API token. When the sign-in reaches several accounts, set
 `CLOUDFLARE_ACCOUNT_ID` to one of them. Then run `cargo spelter deploy` and
 confirm the plan it shows. The Worker is private, so its `url` is `null`
 until `.public()` is added to it in `src/lib.rs` and it is deployed again.
+For up to half a minute a new address can answer 404 with error code 1042; the
+deploy that makes it says so.
 `cargo spelter destroy` deletes what the deploy made.
 
 ## Handlers and triggers

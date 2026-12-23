@@ -1463,6 +1463,52 @@ mod consumers {
         assert!(error.contains("another name"), "{error}");
     }
 
+    #[derive(Default)]
+    struct Told(std::sync::Mutex<Vec<String>>);
+
+    impl spelter::Reporter for Told {
+        fn event(&self, event: spelter::Event<'_>) {
+            if let spelter::Event::Finished {
+                tells: Some(tells), ..
+            } = event
+            {
+                self.0.lock().unwrap().push(tells.to_owned());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn only_the_deploy_that_makes_an_address_says_that_it_is_new() {
+        let (server, account) = simulator::account().await;
+        account.lock().unwrap().subdomain = Some("team".into());
+        let state = MemoryState::new();
+        let deploy = async |public: bool, cpu: u32| {
+            let app = app(&server, &state, move |cx| {
+                let api = Worker::new("Api").handler(serve).cpu_ms(cpu);
+                match public {
+                    true => cx.add(api.public()),
+                    false => cx.add(api),
+                };
+            });
+            let (told, options) = (Told::default(), Options::stage("prod"));
+            let deploy = app.deploy_with(&options, &told, &spelter::ApproveAll);
+            prebuilt(deploy).await.unwrap();
+            told.0.into_inner().unwrap()
+        };
+        assert_eq!(deploy(false, 10).await, [""; 0]);
+        let told = deploy(true, 10).await;
+        let [new] = &told[..] else { panic!("{told:?}") };
+        assert!(new.starts_with("https://web-api-prod-"), "{new}");
+        assert!(
+            new.ends_with(".team.workers.dev is a new address. For up to half a minute Cloudflare can answer 404 with error code 1042."),
+            "{new}"
+        );
+        assert_eq!(deploy(true, 10).await, [""; 0]);
+        assert_eq!(deploy(true, 20).await, [""; 0]);
+        assert_eq!(deploy(false, 20).await, [""; 0]);
+        assert_eq!(deploy(true, 20).await, told);
+    }
+
     #[tokio::test]
     async fn drift_reports_a_private_worker_exposed_on_workers_dev() {
         let (server, account) = simulator::account().await;

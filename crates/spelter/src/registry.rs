@@ -248,6 +248,11 @@ impl<R: Resource> spelter_core::Provider for Typed<R> {
         self.provider.claim(identity, &props)
     }
 
+    fn tell(&self, before: Option<&Json>, now: &Json) -> Option<String> {
+        let before = before.map(public::<R>).transpose().ok()?;
+        self.provider.tell(before.as_ref(), &public::<R>(now).ok()?)
+    }
+
     fn holds(&self, identity: Identity<'_>, inputs: &Sealed) -> Result<Option<String>> {
         let props = props::<R, _>(&identity, inputs)?;
         Ok(self.provider.holds(&props))
