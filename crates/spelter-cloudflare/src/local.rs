@@ -989,6 +989,7 @@ fn seen_by_build(directory: &str, before: &str) -> Result<String> {
     if let Some(old) = Path::new(before).parent()
         && old.parent() == Some(&containers)
         && (old.file_name()).is_some_and(|name| name.to_string_lossy().starts_with(SEEN))
+        && old.is_dir()
     {
         fs::remove_dir_all(old)?;
     }

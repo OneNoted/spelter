@@ -23,7 +23,9 @@ pub struct Context {
 }
 
 impl Context {
-    /// `ours` is where Spelter keeps its own files, which no build sees.
+    /// `ours` is where Spelter keeps its own files, which no build sees, and
+    /// neither does it see a `.spelter`: a reload in local development keeps
+    /// them in a place of its own beside that one.
     pub fn read(root: &Path, ours: &Path) -> Result<Self> {
         if !root.join(DOCKERFILE).is_file() {
             return Err(Error::invalid(format!(
@@ -57,7 +59,8 @@ impl Context {
                 let ignored = rules.ignore(&path);
                 let kind = entry.file_type()?;
                 if kind.is_dir() {
-                    let ours = ours.is_some() && entry.path().canonicalize().ok() == ours;
+                    let ours = name == ".spelter"
+                        || ours.is_some() && entry.path().canonicalize().ok() == ours;
                     if !ours && (!ignored || rules.exceptions()) {
                         directories.push(path);
                     }
@@ -483,6 +486,7 @@ mod tests {
         write(".env", "KEY=other");
         write("notes/a", "unseen");
         write("src/.ours/state.json", "ours");
+        write("src/.spelter/local/values", "ours");
         fs::create_dir(dir.path().join("src/empty")).unwrap();
         let script = dir.path().join("src/run.sh");
         fs::set_permissions(&script, fs::Permissions::from_mode(0o600)).unwrap();

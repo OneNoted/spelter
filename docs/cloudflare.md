@@ -428,7 +428,8 @@ A Dockerfile that downloads something, such as a `FROM` by tag or an
 `apt-get install`, makes another image each time. Spelter builds it when a
 file the build sees changed, and otherwise keeps the image it deployed last,
 so **a new version of what it downloads comes in only with a change of
-yours**. Pin a base image by its digest and the change shows in the file.
+yours**, or when the registry has lost that image and it is built again. Pin a
+base image by its digest and the change shows in the file.
 
 - The build sees the files of the directory that its `.dockerignore` leaves
   in, and is given a copy of exactly those. An empty directory is not one of

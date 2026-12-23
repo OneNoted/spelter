@@ -1065,6 +1065,9 @@ async fn a_changed_dockerfile_is_a_new_image_for_local_wrangler() {
     let second = deploy().await;
     assert_eq!(std::fs::read_to_string(&second).unwrap(), "FROM scratch");
     assert!(second != first && !first.parent().unwrap().exists());
+    std::fs::remove_dir_all(second.parent().unwrap()).unwrap();
+    write("Dockerfile", "FROM scratch\nCOPY . /");
+    assert!(deploy().await.is_file());
 }
 
 #[tokio::test]
