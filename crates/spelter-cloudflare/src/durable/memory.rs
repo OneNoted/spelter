@@ -2,7 +2,7 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::BTreeMap;
 use std::future::poll_fn;
 use std::pin::pin;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::task::{Context, Poll, Waker};
@@ -16,6 +16,8 @@ use spelter::Error;
 use spelter::futures::future::LocalBoxFuture;
 use spelter::futures::lock::Mutex;
 
+use super::client::{Opened, Pair};
+use super::socket::Socket;
 use super::storage::{Alarm, List};
 use super::{Asked, Running, State};
 use crate::calls::Wire;
@@ -37,6 +39,9 @@ pub(super) struct Kept {
     exclusive: Cell<bool>,
     pub(super) waits: Cell<u32>,
     ended: RefCell<Vec<(String, String, Option<Error>)>>,
+    world: Weak<World>,
+    sockets: RefCell<Vec<Rc<Pair>>>,
+    auto_reply: RefCell<Option<(String, String)>>,
 }
 
 /// What an object goes on with, beside its events.
@@ -480,6 +485,35 @@ impl Kept {
         Ok(())
     }
 
+    pub(super) fn sockets(&self, tag: Option<&str>) -> Vec<Socket> {
+        let all = self.sockets.borrow();
+        let tagged =
+            |pair: &&Rc<Pair>| tag.is_none_or(|tag| pair.tags.iter().any(|one| one == tag));
+        let open = all.iter().filter(|pair| pair.is_open()).filter(tagged);
+        open.map(|pair| Socket::from(pair.clone())).collect()
+    }
+
+    pub(super) fn auto_reply(&self, text: &str) -> Option<(String, String)> {
+        let reply = self.auto_reply.borrow().clone();
+        reply.filter(|(message, _)| message == text)
+    }
+
+    // https://github.com/cloudflare/workerd/blob/main/src/workerd/api/actor-state.c++
+    pub(super) fn reply_to(&self, message: &str, reply: &str) -> spelter::Result<()> {
+        for (what, text) in [("Request", message), ("Response", reply)] {
+            if text.len() > 2048 {
+                return Err(Error::invalid(format!(
+                    "{what} cannot be larger than 2048 bytes. A {} of size {} was provided.",
+                    what.to_lowercase(),
+                    text.len()
+                )));
+            }
+        }
+        let reply = (message.to_owned(), reply.to_owned());
+        self.auto_reply.replace(Some(reply));
+        Ok(())
+    }
+
     pub(super) fn stop(&self, reason: &str) {
         self.life.borrow().end(reason);
     }
@@ -608,6 +642,8 @@ impl One {
         }
         self.kept.life.take();
         self.kept.going.take();
+        self.kept.auto_reply.take();
+        self.kept.sockets.take().iter().for_each(|pair| pair.cut());
         self.running.replace(None);
         if let Some(next) = self.kept.next.take() {
             self.kept.database.replace(Rc::new(next));
@@ -681,7 +717,7 @@ impl World {
         Ok((id, target, calls))
     }
 
-    fn one(&self, id: &str, name: Option<String>) -> spelter::Result<Rc<One>> {
+    fn one(self: &Rc<Self>, id: &str, name: Option<String>) -> spelter::Result<Rc<One>> {
         if let Some(one) = self.objects.borrow().get(id) {
             return Ok(one.clone());
         }
@@ -700,6 +736,9 @@ impl World {
                 exclusive: Cell::default(),
                 waits: Cell::default(),
                 ended: RefCell::default(),
+                world: Rc::downgrade(self),
+                sockets: RefCell::default(),
+                auto_reply: RefCell::default(),
             }),
             starting: Mutex::default(),
             ringing: Mutex::default(),
@@ -720,9 +759,71 @@ impl World {
             return Err(Error::msg(reason.clone()));
         }
         let life = one.kept.life.borrow().clone();
-        self.event(one, run).await.inspect_err(|_| {
+        self.visited(one, run).await.inspect_err(|_| {
             stopped.replace(life.ended.borrow().clone());
         })
+    }
+
+    // https://github.com/cloudflare/workerd/blob/main/src/workerd/api/actor-state.c++
+    pub(super) fn accept(kept: &Rc<Kept>, tags: &[&str]) -> spelter::Result<Opened> {
+        let mut all: Vec<String> = Vec::new();
+        for tag in tags {
+            if all.iter().any(|one| one == tag) {
+                continue;
+            }
+            if all.len() == 10 {
+                return Err(Error::invalid(
+                    "a Hibernatable WebSocket cannot have more than 10 tags",
+                ));
+            }
+            if tag.len() > 256 {
+                return Err(Error::invalid(format!(
+                    "\"{tag}\" is longer than the max tag length (256 characters)."
+                )));
+            }
+            all.push((*tag).to_owned());
+        }
+        let world = kept.world.upgrade();
+        let world = world.ok_or_else(|| Error::msg("the objects of this test are gone"))?;
+        let pair = Rc::new(Pair::tagged(all));
+        kept.sockets.borrow_mut().push(pair.clone());
+        let kept = kept.clone();
+        Ok(Opened { kept, world, pair })
+    }
+
+    /// An event of the object `id` that a client causes.
+    pub(super) async fn visit<T>(
+        &self,
+        id: &str,
+        run: impl AsyncFnOnce(Rc<dyn Running>) -> T,
+    ) -> spelter::Result<T> {
+        let one = self.objects.borrow().get(id).cloned();
+        let one = one.ok_or_else(|| Error::msg("the objects of this test are gone"))?;
+        self.visited(&one, run).await
+    }
+
+    async fn visited<T>(
+        &self,
+        one: &One,
+        run: impl AsyncFnOnce(Rc<dyn Running>) -> T,
+    ) -> spelter::Result<T> {
+        let done = self.event(one, run).await;
+        let answered = self.answered(one).await;
+        let done = done?;
+        answered.map(|()| done)
+    }
+
+    /// The clients answer what the object closed.
+    async fn answered(&self, one: &One) -> spelter::Result<()> {
+        loop {
+            let next = (one.kept.sockets.borrow().iter())
+                .find_map(|pair| Some((pair.clone(), pair.answer()?)));
+            let Some((pair, close)) = next else {
+                return Ok(());
+            };
+            let run = async |running: Rc<dyn Running>| running.close(pair.into(), close).await;
+            self.event(one, run).await??;
+        }
     }
 
     /// One event of the object, from its start if it does not run, up to the end
@@ -778,6 +879,22 @@ impl World {
         }
     }
 
+    /// Drop what the object holds in memory, and keep its WebSockets.
+    pub(super) fn hibernate(&self, id: &str) -> spelter::Result<()> {
+        let Some(one) = self.objects.borrow().get(id).cloned() else {
+            return Ok(());
+        };
+        let life = one.kept.life.borrow().clone();
+        if !life.waiting.borrow().is_empty() || !one.kept.going.borrow().is_empty() {
+            return Err(Error::invalid(format!(
+                "an object of the class {} hibernates only while it has nothing to do, and an event of it is not over",
+                self.class
+            )));
+        }
+        one.running.replace(None);
+        Ok(())
+    }
+
     fn next(&self, end: u64) -> spelter::Result<Option<(Rc<One>, Due)>> {
         let mut next: Option<(Rc<One>, Due)> = None;
         for one in self.objects.borrow().values() {
@@ -809,6 +926,9 @@ impl World {
                 Some(error) => failed.insert(one.kept.id.clone(), error),
                 None => failed.remove(&one.kept.id),
             };
+            if let Err(error) = self.answered(&one).await {
+                failed.insert(one.kept.id.clone(), error);
+            }
             for (job, id, error) in one.kept.ended.take() {
                 let job = (one.kept.id.clone(), job, id);
                 match error {
@@ -988,9 +1108,8 @@ mod tests {
         async fn refused(&self, _: &()) -> spelter::Result<Vec<String>> {
             let begin = self.state.sql().execute("BEGIN", &[]).map(drop);
             let big = self.state.kv().put("big", &u64::MAX);
-            let socket = self.state.accept(&[]).map(drop);
             let container = self.state.container().map(drop);
-            let all = [begin, big, socket, container];
+            let all = [begin, big, container];
             Ok(all.map(|one| one.unwrap_err().to_string()).to_vec())
         }
     }
@@ -1208,7 +1327,6 @@ mod tests {
             [
                 "an object's SQL cannot begin or end a transaction: use State::transaction, which undoes what an error leaves behind",
                 "18446744073709551615 can't be represented as a JavaScript number",
-                "an object from Objects::running takes no WebSocket: test them in local Wrangler",
                 "the class Clock declares no container; say what it runs in its CONTAINER",
             ]
         );

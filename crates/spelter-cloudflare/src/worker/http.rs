@@ -213,6 +213,14 @@ impl Request {
         Self::new(http::Method::GET, uri, Body::empty())
     }
 
+    /// `GET uri` from a client that [asks for a WebSocket](Request::wants_websocket).
+    pub fn websocket(uri: &str) -> Self {
+        let mut request = Self::get(uri);
+        let headers = request.0.headers_mut();
+        headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+        request
+    }
+
     /// `POST uri` with a body.
     pub fn post(uri: &str, body: impl Into<Body>) -> Self {
         Self::new(http::Method::POST, uri, body)
@@ -298,6 +306,21 @@ impl Response {
         let mut response = http::Response::new(body.into());
         *response.status_mut() = status;
         Response(response)
+    }
+
+    /// The client's end of the WebSocket that this response opens, in a native test
+    /// with [`Objects::running`](crate::durable::Objects::running). An error when it
+    /// opens none.
+    #[cfg(all(feature = "testing", not(spelter_function)))]
+    pub fn client(mut self) -> spelter::Result<crate::durable::Client> {
+        type Opened = std::sync::Arc<::worker::send::SendWrapper<crate::durable::Opened>>;
+        match self.0.extensions_mut().remove::<Opened>() {
+            Some(opened) => Ok(crate::durable::Client::new(opened.0.clone())),
+            None => Err(spelter::Error::invalid(format!(
+                "the response {} opens no WebSocket",
+                self.0.status()
+            ))),
+        }
     }
 
     /// `200 OK` with this text.

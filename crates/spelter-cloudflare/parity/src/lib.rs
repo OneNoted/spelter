@@ -140,7 +140,10 @@ impl durable::Object for Room {
     async fn fetch(&self, _: &(), request: Request) -> Result<Response> {
         if !request.wants_websocket() {
             let (here, starts) = (self.state.sockets()?.len(), self.starts()?);
-            return Ok(Response::ok(format!("{here} here, starts {starts}")));
+            let closes: Option<u32> = self.state.kv().get("closes")?;
+            let closes = closes.unwrap_or_default();
+            let said = format!("{here} here, starts {starts}, closes {closes}");
+            return Ok(Response::ok(said));
         }
         let name = last(&request);
         let (socket, response) = self.state.accept(&[name, "all"])?;
@@ -163,6 +166,22 @@ impl durable::Object for Room {
                 let refused = self.state.accept(&tags).err();
                 socket.send(refused.map(|error| error.to_string()).unwrap_or_default())
             }
+            Message::String(text) if text == "a long tag" => {
+                let refused = self.state.accept(&[&"t".repeat(257)]).err();
+                let said = refused.map(|error| error.to_string()).unwrap_or_default();
+                socket.send(said.replace(&"t".repeat(257), "t…"))
+            }
+            Message::String(text) if text == "a large attachment" => {
+                let refused = socket.attach(&"a".repeat(20_000)).err();
+                let said = refused.map(|error| error.to_string()).unwrap_or_default();
+                socket.send(said.split("'attachment' was").next().unwrap_or_default())
+            }
+            Message::String(text) if text == "leave loudly" => {
+                socket.close(&Close::new(4002, "bye")?)?;
+                let refused = socket.send("too late").err();
+                self.tell(&refused.map(|error| error.to_string()).unwrap_or_default())
+            }
+            Message::String(text) if text == "restart" => self.state.restart("asked to").await?,
             Message::String(text) if text == "tags" => {
                 let mut tags = self.state.tags(&socket)?;
                 tags.sort_unstable();
@@ -177,6 +196,8 @@ impl durable::Object for Room {
     }
 
     async fn websocket_close(&self, _: &(), socket: Socket, close: Close) -> Result<()> {
+        let closes: Option<u32> = self.state.kv().get("closes")?;
+        self.state.kv().put("closes", &(closes.unwrap_or(0) + 1))?;
         self.tell(&format!("{} left: {close}", name(&socket)?))
     }
 }
