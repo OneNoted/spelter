@@ -1555,9 +1555,14 @@ mod tests {
             props_json.to_string(),
             r#"{"classes":[],"compatibility_date":"2026-10-01","cpu_ms":50,"crons":["0 * * * *"],"events":["fetch","queue","scheduled"],"logs":true,"module":null,"public":true,"renamed_classes":{},"subrequests":20}"#
         );
-        let metadata =
-            crate::remote::worker::metadata(identity, (&props, None), allow.clone(), &secrets)
-                .unwrap();
+        let metadata = crate::remote::worker::metadata(
+            identity,
+            (&props, None),
+            allow.clone(),
+            &secrets,
+            None,
+        )
+        .unwrap();
         assert_eq!(
             metadata.to_string(),
             r#"{"bindings":[{"name":"AI","type":"ai"},{"name":"MODE","text":"on","type":"plain_text"},{"name":"NOTES","namespace_id":"abc","type":"kv_namespace"},{"name":"SPELTER_FUNCTION","text":"Api","type":"plain_text"},{"name":"SPELTER_QUEUES","text":"{\"jobs\":\"JOBS\"}","type":"plain_text"},{"name":"SPELTER_STAGE","text":"prod","type":"plain_text"},{"name":"TOKEN","type":"secret_text"}],"compatibility_date":"2026-10-01","limits":{"cpu_ms":50,"subrequests":20},"main_module":"index.js","observability":{"enabled":true,"logs":{"enabled":true,"invocation_logs":false,"persist":true}}}"#

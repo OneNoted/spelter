@@ -481,6 +481,8 @@ pub enum Deletion {
 
 #[derive(Default)]
 pub struct Account {
+    /// Refuses this method on a script, or on what is below it.
+    pub refuses: Option<(&'static str, &'static str)>,
     pub scripts: BTreeMap<String, Script>,
     /// Queue ID to the Worker it delivers to. A queue has [one consumer](https://developers.cloudflare.com/queues/reference/how-queues-works/#create-a-consumer-worker).
     pub consumers: BTreeMap<String, Consumer>,
@@ -1362,6 +1364,11 @@ impl Account {
         }
         let segments: Vec<&str> = path.split('/').collect();
         let refused = || fail(400, 10001);
+        if let ["workers", "scripts", _, below @ ..] = segments.as_slice()
+            && self.refuses == Some((method.as_str(), below.first().unwrap_or(&"")))
+        {
+            return fail(400, 10021);
+        }
         match (method.as_str(), segments.as_slice()) {
             (_, ["containers", "applications", rest @ ..]) => {
                 let (id, now) = (self.id(12), self.now());

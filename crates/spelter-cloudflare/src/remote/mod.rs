@@ -534,7 +534,7 @@ impl Service {
     }
 
     async fn read(&self, api: &Api) -> Result<Option<(ScriptAttrs, Evidence, WorkerRecord)>> {
-        let Some(worker) = self.worker(api).await? else {
+        let Some(mut worker) = self.worker(api).await? else {
             return Ok(None);
         };
         let evidence = Evidence {
@@ -580,6 +580,10 @@ impl Service {
                         self.account_id, self.name
                     ))
                     .await?;
+                let mut bindings = info["bindings"].as_array().into_iter().flatten();
+                worker.schemas = bindings
+                    .find(|binding| binding["name"] == crate::binding::SCHEMAS_VAR)
+                    .and_then(|binding| binding["text"].as_str().map(str::to_owned));
                 let digest = info["annotations"]["workers/message"]
                     .as_str()
                     .and_then(|message| message.strip_prefix("spelter:"))
@@ -659,6 +663,9 @@ struct WorkerRecord {
     subdomain: Subdomain,
     #[serde(default, deserialize_with = "nullable")]
     tail_consumers: Vec<TailConsumer>,
+    /// Of its live version.
+    #[serde(skip)]
+    schemas: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

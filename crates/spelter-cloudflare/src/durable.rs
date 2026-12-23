@@ -228,7 +228,11 @@ fn begins(step: &str) -> &str {
 }
 
 fn step(index: usize, begins: &str) -> String {
-    format!("step {} of the schema, {begins:?}", index + 1)
+    let quoted = match begins {
+        "" => String::new(),
+        begins => format!(", {begins:?}"),
+    };
+    format!("step {} of the schema{quoted}", index + 1)
 }
 
 /// A step of a class's [`SCHEMA`](Object::SCHEMA), as the Worker declares it.
@@ -792,28 +796,26 @@ mod deploy {
         steps.iter().map(step).collect()
     }
 
-    /// The steps of each class that the last deploy had too, by the name it has
-    /// now: what they were in `had`, and what they are.
+    /// The steps of each class that `had` knows, by the name it has now: what
+    /// they were, and what they are.
     fn schemas<'a>(
         props: &'a WorkerProps,
-        prior: Option<(&'a WorkerProps, &'a Schemas)>,
+        had: &'a Schemas,
     ) -> impl Iterator<Item = (&'a String, &'a [SchemaStep], &'a [SchemaStep])> {
-        (props.classes.iter()).filter_map(move |class| {
-            let (prior, had) = prior?;
-            let before = match prior.classes.contains(class) {
-                true => class,
-                false => props.renamed_classes.get(class)?,
-            };
+        (props.classes.iter()).filter_map(|class| {
+            let renamed = || had.get(props.renamed_classes.get(class)?);
             let now = props.schemas.get(class).map_or(&[][..], Vec::as_slice);
-            Some((class, had.get(before)?.as_slice(), now))
+            Some((class, had.get(class).or_else(renamed)?.as_slice(), now))
         })
     }
 
-    /// The steps of each class in the deploy that had most, once `props` is
-    /// deployed.
-    pub(crate) fn most(props: &WorkerProps, prior: Option<(&WorkerProps, &Schemas)>) -> Schemas {
+    type Written = BTreeMap<String, Vec<(String, String)>>;
+
+    /// The steps objects can have run once `props` is live, where those before
+    /// ran `had`.
+    pub(crate) fn most(props: &WorkerProps, had: &Schemas) -> Schemas {
         let mut most = props.schemas.clone();
-        for (class, before, now) in schemas(props, prior) {
+        for (class, before, now) in schemas(props, had) {
             if before.len() > now.len() {
                 most.insert(class.clone(), before.to_vec());
             }
@@ -821,14 +823,35 @@ mod deploy {
         most
     }
 
-    /// Why objects that ran the steps of an earlier deploy would refuse these.
-    pub(crate) fn edited(
-        props: &WorkerProps,
-        prior: Option<(&WorkerProps, &Schemas)>,
-    ) -> Option<spelter::Error> {
-        schemas(props, prior).find_map(|(class, before, now)| {
+    pub(crate) fn written(schemas: &Schemas) -> Option<String> {
+        let text = |longest: usize| {
+            let short = |step: &SchemaStep| {
+                let digest = step.digest.chars().take(16).collect();
+                (digest, step.begins.chars().take(longest).collect())
+            };
+            let written: Written = (schemas.iter())
+                .map(|(class, steps)| (class.clone(), steps.iter().map(short).collect()))
+                .collect();
+            json!(written).to_string()
+        };
+        // https://developers.cloudflare.com/workers/platform/limits/#environment-variables
+        let named = Some(text(60)).filter(|text| text.len() <= 5000);
+        (!schemas.is_empty()).then(|| named.unwrap_or_else(|| text(0)))
+    }
+
+    pub(crate) fn read(text: &str) -> Option<Schemas> {
+        let written: Written = serde_json::from_str(text).ok()?;
+        let step = |(digest, begins)| SchemaStep { begins, digest };
+        let steps = |(class, steps): (_, Vec<_>)| (class, steps.into_iter().map(step).collect());
+        Some(written.into_iter().map(steps).collect())
+    }
+
+    /// Why objects that ran the steps of an earlier upload would refuse these.
+    pub(crate) fn edited(props: &WorkerProps, had: &Schemas) -> Option<spelter::Error> {
+        schemas(props, had).find_map(|(class, before, now)| {
             let mut steps = before.iter().zip(now).enumerate();
-            let (index, (ran, _)) = steps.find(|(_, (ran, now))| ran.digest != now.digest)?;
+            let (index, (ran, _)) =
+                steps.find(|(_, (ran, now))| !now.digest.starts_with(&ran.digest))?;
             let step = super::step(index, &ran.begins);
             let step = format!("the Durable Object class {class}: {step},");
             Some(crate::refusal::changed(&step, "its objects", "step"))
@@ -854,8 +877,8 @@ mod deploy {
                 "deletes the Durable Object class {class} and the storage of all its objects"
             ));
         }
-        let last = prior.map(|prior| (prior, &prior.schemas));
-        for (class, before, now) in schemas(props, last) {
+        let last = prior.map(|prior| schemas(props, &prior.schemas));
+        for (class, before, now) in last.into_iter().flatten() {
             for (index, gone) in before.iter().enumerate().skip(now.len()) {
                 notes.push(format!(
                     "the Durable Object class {class} no longer has {}; objects that ran it keep what it did. Put it back before you add another",
@@ -1220,6 +1243,27 @@ mod tests {
         assert!(unread.to_string().starts_with(
             "the Durable Object class Counter cannot read the arguments of the call add ("
         ));
+    }
+
+    #[test]
+    fn an_upload_carries_every_step_and_names_them_while_they_fit() {
+        let of = |class: &str, steps: Vec<&'static str>| {
+            let steps = schema(&steps);
+            crate::worker::Schemas::from([(class.to_owned(), steps)])
+        };
+        let long = "CREATE TABLE a_name_that_goes_on_for_longer_than_anybody_reads (id)";
+        let text = written(&of("Room", vec![long, "SELECT 1"])).unwrap();
+        let read = read(&text).unwrap();
+        assert_eq!(read["Room"][0].begins, long[..60]);
+        assert_eq!(read["Room"][1].begins, "SELECT 1");
+        assert_eq!(written(&read).unwrap(), text);
+        let many = written(&of("Room", vec![long; 200])).unwrap();
+        assert!(many.len() <= 5000, "{}", many.len());
+        let many = super::deploy::read(&many).unwrap();
+        assert_eq!(many["Room"].len(), 200);
+        let step = super::step(1, &many["Room"][1].begins);
+        assert_eq!(step, "step 2 of the schema");
+        assert_eq!(written(&Default::default()), None);
     }
 
     #[test]

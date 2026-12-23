@@ -337,10 +337,12 @@ impl durable::Object for Theatre {
   SQL in the program, or a file with `include_str!`. Each runs once in the life
   of an object, in order, right before the first statement that needs them. An
   object that is never asked for SQL has no table. **Only add steps.** The plan
-  refuses a step that was edited since the last deploy, before anything is
-  uploaded, and names the class and the step. An object checks its own steps
-  too. A class that made its tables in `start` before begins its steps with
-  `CREATE TABLE IF NOT EXISTS`, since its objects have them already.
+  refuses a step that was edited after an upload had it, before anything is
+  uploaded, and names the class and the step. It asks the live version, which
+  carries its steps as `SPELTER_SCHEMAS`, so the steps of a deploy that stopped
+  after its upload count too. An object checks its own steps as well. A class
+  that made its tables in `start` before begins its steps with `CREATE TABLE
+  IF NOT EXISTS`, since its objects have them already.
 - `execute` answers how many rows changed, `query` reads each row into a type
   of yours by column name, `first` reads one, and `each` hands them over one by
   one when they are too many for memory.

@@ -4564,6 +4564,16 @@ mod durable_objects {
             'w' => &["CREATE TABLE seats (id)", "ALTER TABLE seats\r\nADD who"],
             'c' => &["CREATE TABLE seats (id, who)", "ALTER TABLE seats ADD paid"],
             'd' => &["CREATE TABLE seats (id)", "ALTER TABLE seats ADD paid"],
+            'e' => &[
+                "CREATE TABLE seats (id)",
+                "ALTER TABLE seats\nADD who",
+                "SELECT 1",
+            ],
+            'f' => &[
+                "CREATE TABLE seats (id)",
+                "ALTER TABLE seats\nADD who",
+                "SELECT 2",
+            ],
             _ => &[],
         };
         type Given = ();
@@ -4652,6 +4662,53 @@ mod durable_objects {
         .await
         .unwrap();
         deploy(theatre::<'c'>).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_steps_of_an_upload_count_although_its_deploy_stopped() {
+        let options = Options::stage("prod");
+        let second = "Seats: step 2 of the schema, \"ALTER TABLE seats\", was changed after its objects ran it";
+        for first in [false, true] {
+            let (server, account) = simulator::account().await;
+            let state = MemoryState::new();
+            let plan = async |program: Program| {
+                let plan = built(app(&server, &state, program).plan(&options)).await;
+                plan.map(|plan| plan.is_noop())
+                    .map_err(|error| error.to_string())
+            };
+            let deploy = async |program: Program| {
+                built(app(&server, &state, program).deploy(&options))
+                    .await
+                    .unwrap();
+            };
+            let stopped = async |at, program: Program| {
+                account.lock().unwrap().refuses = Some(at);
+                let stopped = built(app(&server, &state, program).deploy(&options)).await;
+                let stopped = format!("{:#}", stopped.unwrap_err());
+                assert!(stopped.contains("code 10021"), "{stopped}");
+                account.lock().unwrap().refuses = None;
+            };
+            let (upload, afterwards) = (("PUT", ""), ("GET", "schedules"));
+            if !first {
+                deploy(theatre::<'a'>).await;
+            }
+            stopped(upload, theatre::<'b'>).await;
+            assert_eq!(plan(theatre::<'d'>).await, Ok(false));
+
+            stopped(afterwards, theatre::<'b'>).await;
+            let refused = plan(theatre::<'d'>).await.unwrap_err();
+            assert!(refused.contains(second), "{refused}");
+            assert_eq!(plan(theatre::<'b'>).await, Ok(false));
+            stopped(upload, theatre::<'e'>).await;
+            assert_eq!(plan(theatre::<'f'>).await, Ok(false));
+            let refused = plan(theatre::<'d'>).await.unwrap_err();
+            assert!(refused.contains(second), "{refused}");
+
+            deploy(theatre::<'b'>).await;
+            assert_eq!(plan(theatre::<'b'>).await, Ok(true));
+            let refused = plan(theatre::<'d'>).await.unwrap_err();
+            assert!(refused.contains(second), "{refused}");
+        }
     }
 
     #[tokio::test]
