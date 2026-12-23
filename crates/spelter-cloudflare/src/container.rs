@@ -290,7 +290,7 @@ spelter::__inventory::submit! {
     spelter::Computed {
         prefix: FILES,
         read: |path| {
-            let seen = spelter_image::Context::read(&directory(path)?)?;
+            let seen = spelter_image::Context::read(&directory(path)?, &crate::local::root())?;
             seen.digest().map(Secret::new)
         },
     }

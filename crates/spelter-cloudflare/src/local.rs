@@ -961,7 +961,8 @@ fn seen_by_build(directory: &str, before: &str) -> Result<String> {
     let into = tempfile::Builder::new()
         .prefix(SEEN)
         .tempdir_in(&containers)?;
-    let context = spelter_image::Context::read(&crate::container::directory(directory)?)?;
+    let from = crate::container::directory(directory)?;
+    let context = spelter_image::Context::read(&from, &root())?;
     context.copy(into.path())?;
     if let Some(old) = Path::new(before).parent()
         && old.parent() == Some(&containers)

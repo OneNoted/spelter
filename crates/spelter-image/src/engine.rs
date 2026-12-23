@@ -81,14 +81,14 @@ impl Engine {
     /// Builds `directory` for Linux on x86-64, if what a build sees of it still
     /// has the digest `seen`, and takes the image out of the engine, which
     /// keeps only its cache. The image's layers are files in a directory in
-    /// `scratch`, and go with it.
-    pub async fn build(&self, directory: &Path, seen: &str, scratch: &Path) -> Result<Image> {
+    /// `ours`, where Spelter keeps its own files, and go with it.
+    pub async fn build(&self, directory: &Path, seen: &str, ours: &Path) -> Result<Image> {
         let (files, hidden) = tokio::task::spawn_blocking({
-            let (program, scratch) = (self.program.clone(), scratch.to_owned());
+            let (program, ours) = (self.program.clone(), ours.to_owned());
             let (directory, seen) = (directory.to_owned(), seen.to_owned());
             move || {
-                let files = Files::new(&program, &scratch)?;
-                let context = Context::read(&directory)?;
+                let files = Files::new(&program, &ours.join(CONTAINERS))?;
+                let context = Context::read(&directory, &ours)?;
                 if context.copy(&files.dir.path().join(CONTEXT))? != seen {
                     return Err(Error::conflict(format!(
                         "the files in {} changed since they were planned. Plan again",
@@ -184,6 +184,7 @@ impl Files {
     }
 }
 
+const CONTAINERS: &str = "containers";
 const BUILD: &str = "build-";
 const CONTEXT: &str = "context";
 
@@ -327,11 +328,12 @@ mod tests {
         let missing = OsString::from(tools.path().join("podman"));
         let programs = [missing.clone(), crate::testing::engine(tools.path())];
         let engine = Engine::find(&programs).await.unwrap();
-        let seen = || Context::read(dir.path()).unwrap().digest().unwrap();
-        let scratch = tools.path().join("scratch");
+        let ours = tools.path().join("ours");
+        let seen = || Context::read(dir.path(), &ours).unwrap().digest().unwrap();
+        let scratch = ours.join("containers");
         let stopped = scratch.join("build-Stopped");
         std::fs::create_dir_all(&stopped).unwrap();
-        let image = engine.build(dir.path(), &seen(), &scratch).await.unwrap();
+        let image = engine.build(dir.path(), &seen(), &ours).await.unwrap();
         assert!(!stopped.exists());
 
         let [config, layer, again] = image.blobs.as_slice() else {
@@ -375,7 +377,7 @@ mod tests {
             (before, "changed since they were planned. Plan again"),
             (seen(), "Docker could not build the Dockerfile"),
         ] {
-            let failed = engine.build(dir.path(), &seen, &scratch).await;
+            let failed = engine.build(dir.path(), &seen, &ours).await;
             let failed = failed.err().unwrap().to_string();
             assert!(failed.contains(said), "{failed}");
         }

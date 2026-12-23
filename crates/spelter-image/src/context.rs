@@ -10,7 +10,8 @@ const DOCKERFILE: &str = "Dockerfile";
 
 /// What an engine may see of a directory with a Dockerfile: every file and
 /// link its [ignore file](https://docs.docker.com/build/concepts/context/#dockerignore-files) leaves in, and those two files themselves. An empty
-/// directory is not part of it.
+/// directory is not part of it. As in Git, a file can be run or it cannot, and
+/// no other permission counts: the rest differs between two clones.
 pub struct Context {
     root: PathBuf,
     /// Those two files, which an engine reads even through a link.
@@ -22,7 +23,8 @@ pub struct Context {
 }
 
 impl Context {
-    pub fn read(root: &Path) -> Result<Self> {
+    /// `ours` is where Spelter keeps its own files, which no build sees.
+    pub fn read(root: &Path, ours: &Path) -> Result<Self> {
         if !root.join(DOCKERFILE).is_file() {
             return Err(Error::invalid(format!(
                 "there is no Dockerfile in {}",
@@ -37,6 +39,7 @@ impl Context {
             None => Rules::default(),
         };
         let own: Vec<_> = [DOCKERFILE].into_iter().chain(ignore).collect();
+        let ours = ours.canonicalize().ok();
         let mut paths = Vec::new();
         let mut hidden = Vec::new();
         let mut directories = vec![String::new()];
@@ -54,7 +57,8 @@ impl Context {
                 let ignored = rules.ignore(&path);
                 let kind = entry.file_type()?;
                 if kind.is_dir() {
-                    if !ignored || rules.exceptions() {
+                    let ours = ours.is_some() && entry.path().canonicalize().ok() == ours;
+                    if !ours && (!ignored || rules.exceptions()) {
                         directories.push(path);
                     }
                 } else if !ignored || own.contains(&&*path) {
@@ -97,8 +101,13 @@ impl Context {
         for path in &self.paths {
             let from = self.root.join(path);
             let to = into.map(|into| into.join(path));
-            if let Some(directory) = to.as_ref().and_then(|to| to.parent()) {
-                fs::create_dir_all(directory)?;
+            if let (Some(into), Some(directory)) = (into, Path::new(path).parent())
+                && !into.join(directory).is_dir()
+            {
+                fs::create_dir_all(into.join(directory))?;
+                for made in directory.ancestors() {
+                    fs::set_permissions(into.join(made), fs::Permissions::from_mode(0o755))?;
+                }
             }
             let link = fs::read_link(&from)
                 .ok()
@@ -119,11 +128,12 @@ impl Context {
                 };
                 let mut hashed = Hashed::new(written);
                 std::io::copy(&mut file, &mut hashed)?;
+                let runs = meta.permissions().mode() & 0o111 != 0;
                 if let Some(to) = &to {
                     fs::File::open(to)?.set_modified(meta.modified()?)?;
-                    fs::set_permissions(to, meta.permissions())?;
+                    let mode = if runs { 0o755 } else { 0o644 };
+                    fs::set_permissions(to, fs::Permissions::from_mode(mode))?;
                 }
-                let runs = meta.permissions().mode() & 0o111 != 0;
                 (if runs { b"x" } else { b"f" }, hashed.digest())
             };
             all.write_all(kind)?;
@@ -456,8 +466,10 @@ mod tests {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, text).unwrap();
         };
-        let digest = || Context::read(dir.path()).unwrap().digest().unwrap();
-        let missing = Context::read(dir.path()).err().unwrap().to_string();
+        let ours = dir.path().join("src/.ours");
+        let read = || Context::read(dir.path(), &ours);
+        let digest = || read().unwrap().digest().unwrap();
+        let missing = read().err().unwrap().to_string();
         assert!(
             missing.starts_with("there is no Dockerfile in "),
             "{missing}"
@@ -470,20 +482,30 @@ mod tests {
         let first = digest();
         write(".env", "KEY=other");
         write("notes/a", "unseen");
+        write("src/.ours/state.json", "ours");
         fs::create_dir(dir.path().join("src/empty")).unwrap();
+        let script = dir.path().join("src/run.sh");
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(digest(), first);
 
         let into = tempfile::tempdir().unwrap();
-        let copied = Context::read(dir.path()).unwrap().copy(into.path());
+        let copied = read().unwrap().copy(into.path());
         assert_eq!(copied.unwrap(), first);
-        let seen = Context::read(into.path()).unwrap();
+        let mode = |path: &str| {
+            fs::metadata(into.path().join(path))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777
+        };
+        assert_eq!((mode("src/run.sh"), mode("src")), (0o644, 0o755));
+        let seen = Context::read(into.path(), &ours).unwrap();
         assert_eq!(
             seen.paths,
             [".dockerignore", "Dockerfile", "src/link", "src/run.sh"]
         );
         assert!(!into.path().join(".env").exists() && !into.path().join("notes").exists());
 
-        let script = dir.path().join("src/run.sh");
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
         let runs = digest();
         write("Dockerfile", "FROM scratch");
@@ -505,7 +527,7 @@ mod tests {
         ] {
             std::os::unix::fs::symlink(to, dir.join(link)).unwrap();
         }
-        let context = Context::read(&dir).unwrap();
+        let context = Context::read(&dir, parent.path()).unwrap();
         assert_eq!(context.hidden, ["Dockerfile"]);
         let before = context.digest().unwrap();
         assert_eq!(context.copy(&into).unwrap(), before);

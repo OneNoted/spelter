@@ -432,8 +432,13 @@ yours**. Pin a base image by its digest and the change shows in the file.
 
 - The build sees the files of the directory that its `.dockerignore` leaves
   in, and is given a copy of exactly those. An empty directory is not one of
-  them. A deploy refuses files that changed since the plan, and so does the
-  `apply` of a saved plan, on a machine that has the directory too.
+  them, nor are Spelter's own files in `.spelter`. A deploy refuses files that
+  changed since the plan, and so does the `apply` of a saved plan, on a
+  machine that has the directory too. When the directory is the package
+  itself, name `target` in `.dockerignore`: a deploy writes to it.
+- As in Git, a file can be run or it cannot. Other permissions differ between
+  two clones, so a build sees 755 or 644, whatever yours are. Use
+  `COPY --chmod` for others.
 - The plan says that a build is due and does not run it, so it cannot say
   whether the image will differ. The digest of the files is a secret,
   `files of server`, since one of them can hold one: no plan shows it, and

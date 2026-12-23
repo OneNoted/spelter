@@ -309,9 +309,9 @@ async fn built(
     }
     let engine = engine().await?;
     eprintln!("Building {directory} for {name} with {}", engine.name());
-    let scratch = std::path::absolute(crate::local::root())?.join("containers");
+    let ours = std::path::absolute(crate::local::root())?;
     let from = crate::container::directory(directory)?;
-    let image = Arc::new(engine.build(&from, planned.expose(), &scratch).await?);
+    let image = Arc::new(engine.build(&from, planned.expose(), &ours).await?);
     built.insert(planned.expose().clone(), image.clone());
     Ok(image)
 }

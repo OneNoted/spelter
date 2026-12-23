@@ -966,7 +966,7 @@ async fn a_dockerfile_is_built_once_when_what_the_build_sees_changed() {
     assert_eq!((builds(), live.kept().len()), (2, 2));
     assert_ne!(live.runs()["configuration"]["image"], first);
 
-    let seen = spelter_image::Context::read(dir.path()).unwrap();
+    let seen = spelter_image::Context::read(dir.path(), tools.path()).unwrap();
     let seen = seen.digest().unwrap();
     assert!(!text.contains(&seen));
     let mut kept = vec![tools.path().join("state")];
@@ -1151,7 +1151,7 @@ async fn a_saved_plan_builds_the_files_it_was_made_of_and_no_other() {
         plan.to_string().contains(&format!("files of {directory}")),
         "{plan}"
     );
-    let seen = spelter_image::Context::read(dir.path()).unwrap();
+    let seen = spelter_image::Context::read(dir.path(), tools.path()).unwrap();
     let written = serde_json::to_string(&saved).unwrap();
     assert!(!written.contains(&seen.digest().unwrap()));
     let apply = || async {
