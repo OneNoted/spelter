@@ -900,7 +900,14 @@ mod deploy {
         })
     }
 
-    type Written = BTreeMap<String, Vec<(String, String)>>;
+    #[derive(serde::Deserialize, serde::Serialize)]
+    #[serde(untagged)]
+    enum Steps {
+        Named(Vec<(String, String)>),
+        Digests(String),
+    }
+
+    const SHORTEST: usize = 8;
 
     /// The steps objects can have run once `props` is live, where those before
     /// ran `had`.
@@ -915,26 +922,41 @@ mod deploy {
     }
 
     pub(crate) fn written(schemas: &Schemas) -> Option<String> {
-        let text = |longest: usize| {
-            let short = |step: &SchemaStep| {
-                let digest = step.digest.chars().take(16).collect();
-                (digest, step.begins.chars().take(longest).collect())
-            };
-            let written: Written = (schemas.iter())
-                .map(|(class, steps)| (class.clone(), steps.iter().map(short).collect()))
+        let text = |write: fn(&[SchemaStep]) -> Steps| {
+            let written: BTreeMap<_, _> = (schemas.iter())
+                .map(|(class, steps)| (class, write(steps)))
                 .collect();
             json!(written).to_string()
         };
+        let named = text(|steps| {
+            let short = |text: &str, longest| text.chars().take(longest).collect();
+            let named = |step: &SchemaStep| (short(&step.digest, 16), short(&step.begins, 60));
+            Steps::Named(steps.iter().map(named).collect())
+        });
         // https://developers.cloudflare.com/workers/platform/limits/#environment-variables
-        let named = Some(text(60)).filter(|text| text.len() <= 5000);
-        (!schemas.is_empty()).then(|| named.unwrap_or_else(|| text(0)))
+        let fits = named.len() <= 5000;
+        (!schemas.is_empty()).then(|| match fits {
+            true => named,
+            false => text(|steps| {
+                Steps::Digests(steps.iter().map(|step| &step.digest[..SHORTEST]).collect())
+            }),
+        })
     }
 
     pub(crate) fn read(text: &str) -> Option<Schemas> {
-        let written: Written = serde_json::from_str(text).ok()?;
+        let written: BTreeMap<String, Steps> = serde_json::from_str(text).ok()?;
         let step = |(digest, begins)| SchemaStep { begins, digest };
-        let steps = |(class, steps): (_, Vec<_>)| (class, steps.into_iter().map(step).collect());
-        Some(written.into_iter().map(steps).collect())
+        let steps = |steps| match steps {
+            Steps::Named(steps) => steps.into_iter().map(step).collect(),
+            Steps::Digests(all) => (all.as_bytes().chunks(SHORTEST))
+                .map(|digest| step((String::from_utf8_lossy(digest).into_owned(), String::new())))
+                .collect(),
+        };
+        Some(
+            (written.into_iter())
+                .map(|(class, all)| (class, steps(all)))
+                .collect(),
+        )
     }
 
     /// Why objects that ran the steps of an earlier upload would refuse these.
@@ -1348,11 +1370,17 @@ mod tests {
         assert_eq!(read["Room"][0].begins, long[..60]);
         assert_eq!(read["Room"][1].begins, "SELECT 1");
         assert_eq!(written(&read).unwrap(), text);
-        let many = written(&of("Room", vec![long; 200])).unwrap();
+        let many = written(&of("Room", vec![long; 600])).unwrap();
         assert!(many.len() <= 5000, "{}", many.len());
-        let many = super::deploy::read(&many).unwrap();
-        assert_eq!(many["Room"].len(), 200);
-        let step = super::step(1, &many["Room"][1].begins);
+        let read = super::deploy::read(&many).unwrap();
+        assert_eq!(read["Room"].len(), 600);
+        assert!(
+            schema(&[long])[0]
+                .digest
+                .starts_with(&read["Room"][599].digest)
+        );
+        assert_eq!(written(&read).unwrap(), many);
+        let step = super::step(1, &read["Room"][1].begins);
         assert_eq!(step, "step 2 of the schema");
         assert_eq!(written(&Default::default()), None);
     }
