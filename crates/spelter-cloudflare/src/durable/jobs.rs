@@ -27,6 +27,11 @@ const TABLE: &str = "CREATE TABLE IF NOT EXISTS spelter_jobs (
 /// The object's own alarm, among its jobs.
 const ALARM: &str = "";
 
+/// Is kept while more than one job runs, and always due. A ring that finds it
+/// knows that the one before stopped halfway.
+const MARK: &str = "INSERT INTO spelter_jobs (n, job, id, arguments, first, due)
+    VALUES (0, '', 'ring', '', ?1, ?1)";
+
 /// [As often as Cloudflare](https://developers.cloudflare.com/durable-objects/api/alarms/).
 const MOST_RETRIES: u32 = 6;
 
@@ -108,6 +113,15 @@ impl Stored {
     pub fn cancel(&self) -> Result<bool> {
         self.state.forget("n = ?1", &[(self.n as i64).into()])
     }
+}
+
+/// How a ring makes sure that a job which stops the object is counted: by waiting
+/// until that is on disk before each job, unless many run and none did so yet.
+#[derive(Clone, Copy, PartialEq)]
+enum Ring {
+    One,
+    Many,
+    AfterOneThatStopped,
 }
 
 #[derive(Deserialize)]
@@ -474,7 +488,7 @@ impl State {
     }
 
     pub(super) fn own_alarm(&self) -> Result<Option<u64>> {
-        let own = "SELECT * FROM spelter_jobs WHERE job = ''";
+        let own = "SELECT * FROM spelter_jobs WHERE job = '' AND id = ''";
         let own = self.rows::<Row>(own, &[])?.into_iter().next();
         let rings = self.steps.rings.get();
         Ok(own.filter(|own| Some(own.n) != rings).map(|own| own.due))
@@ -483,7 +497,7 @@ impl State {
     pub(super) fn set_own_alarm(&self, due: Option<u64>) -> Result<()> {
         match due {
             Some(due) => self.keep(ALARM, ALARM, "", due),
-            None => self.forget("job = ''", &[]).map(drop),
+            None => self.forget("job = '' AND id = ''", &[]).map(drop),
         }
     }
 
@@ -498,19 +512,36 @@ impl State {
         let until = self.now().max(rang.unwrap_or_default().as_millis() as u64);
         self.steps.real.set(None);
         let due = "SELECT n FROM spelter_jobs WHERE due <= ?1 ORDER BY due, n";
-        let mut due = self
-            .rows::<Number>(due, &[(until as i64).into()])?
-            .into_iter();
-        while let Some(Number { n: Some(n) }) = due.next() {
+        let due = self.rows::<Number>(due, &[(until as i64).into()])?;
+        let mut due: Vec<u64> = due.into_iter().filter_map(|due| due.n).collect();
+        let stopped = due.contains(&0);
+        due.retain(|n| *n != 0);
+        let ring = match due.len() {
+            _ if stopped => Ring::AfterOneThatStopped,
+            0 | 1 => Ring::One,
+            _ => Ring::Many,
+        };
+        if ring == Ring::Many {
+            self.rows::<Row>(MARK, &[(until as i64).into()])?;
+        }
+        if ring != Ring::One {
+            self.arm(Some(until))?;
+        }
+        if ring == Ring::Many {
+            self.synced().await?;
+        }
+        for n in due {
             if !self.keeps_jobs()? {
                 break;
             }
             let row = "SELECT * FROM spelter_jobs WHERE n = ?1 AND due <= ?2";
             let row = self.rows::<Row>(row, &[(n as i64).into(), (until as i64).into()])?;
             if let Some(row) = row.into_iter().next() {
-                let more = due.len() > 0;
-                self.run_job(object, given, row, (until, more)).await?;
+                self.run_job(object, given, row, (until, ring)).await?;
             }
+        }
+        if ring != Ring::One && self.keeps_jobs()? {
+            self.rows::<Row>("DELETE FROM spelter_jobs WHERE n = 0", &[])?;
         }
         self.rearm()
     }
@@ -520,7 +551,7 @@ impl State {
         object: &C,
         given: &C::Given,
         row: Row,
-        (until, more): (u64, bool),
+        (until, ring): (u64, Ring),
     ) -> Result<()> {
         let own = row.job == ALARM;
         let given_up = own && row.failed > MOST_RETRIES;
@@ -540,12 +571,12 @@ impl State {
         let times = [failed.into(), (since as i64).into(), (retry as i64).into()];
         if !given_up {
             self.rows::<Row>(begun, &[&[n.into()], &times[..]].concat())?;
-            match (more, self.steps.real.get()) {
-                (true, Some(Some(real))) if real <= until => {}
-                (true, _) => self.arm(Some(until))?,
-                (false, _) => self.rearm()?,
+            if ring == Ring::One {
+                self.rearm()?;
             }
-            self.synced().await?;
+            if ring != Ring::Many {
+                self.synced().await?;
+            }
         }
         self.steps.rings.set(own.then_some(row.n));
         let done = match own {
@@ -764,6 +795,30 @@ mod tests {
         async fn repeat_begin_anew(&self, _: &()) -> Result<()> {
             let job = self.0.jobs::<Self>().begin_anew("one");
             job.every(SECOND, false, false)
+        }
+
+        /// Stops the object as often as it is told.
+        #[job]
+        async fn deadly(&self, _: &(), times: u32) -> Result<()> {
+            self.note("deadly")?;
+            self.0.delete_alarm()?;
+            let died = self.0.kv().get("died")?.unwrap_or(0);
+            self.0.kv().put("died", &(died + 1))?;
+            match died < times {
+                true => self.0.restart("the job is deadly").await?,
+                false => Ok(()),
+            }
+        }
+
+        #[call]
+        async fn plan_deadly(&self, _: &(), times: u32) -> Result<()> {
+            self.0.jobs::<Self>().deadly("one").after(SECOND, times)
+        }
+
+        /// How often it waited for the disk until now.
+        #[call]
+        async fn waits(&self, _: &()) -> Result<u32> {
+            Ok(self.0.waits())
         }
 
         #[call]
@@ -1147,6 +1202,67 @@ mod tests {
         assert_eq!(one().noted().await.unwrap().len(), 7);
         errands.advance(SECOND * 10_000).await.unwrap();
         assert_eq!(one().noted().await.unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_ring_waits_for_the_disk_once_however_many_jobs_it_has() {
+        let errands = errands();
+        let one = || errands.named("one").unwrap();
+        let mut before = 0;
+        let mut waits = async || {
+            let all = one().waits().await.unwrap();
+            let since = all - before;
+            before = all;
+            since
+        };
+        for (jobs, waited) in [(1, 1), (2, 1), (5, 1)] {
+            for id in 0..jobs {
+                one().plan(format!("{id}"), "a".into(), 1).await.unwrap();
+            }
+            errands.advance(SECOND).await.unwrap();
+            assert_eq!(one().noted().await.unwrap().len(), jobs);
+            assert_eq!(waits().await, waited, "{jobs}");
+        }
+        one().alarms(0).await.unwrap();
+        one().plan("a".into(), "a".into(), 1).await.unwrap();
+        errands.advance(SECOND).await.unwrap();
+        assert_eq!(one().noted().await.unwrap(), ["alarm 0 true", "a"]);
+    }
+
+    #[tokio::test]
+    async fn a_job_that_stops_the_object_holds_up_the_others_once() {
+        for times in [1, 99] {
+            let errands = errands();
+            let one = || errands.named("one").unwrap();
+            for id in ["a", "b"] {
+                one().plan(id.into(), id.into(), 1).await.unwrap();
+            }
+            one().plan_deadly(times).await.unwrap();
+            for id in ["c", "d"] {
+                one().plan(id.into(), id.into(), 1).await.unwrap();
+            }
+            errands.advance(SECOND).await.unwrap();
+            let ran = one().noted().await.unwrap();
+            assert_eq!(ran, ["a", "b", "deadly", "c", "d"]);
+            // The first ring waited once, the next one before each job it had left, and
+            // `restart` waits as well.
+            // https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/#sync
+            assert_eq!(one().waits().await.unwrap(), 1 + 1 + 2);
+            for (failed, pause) in [(1, 2), (2, 4), (3, 8), (4, 16)] {
+                let left = one().list().await.unwrap();
+                let why = Some("the object stopped before it was done".to_owned());
+                let deadly = ("deadly".to_owned(), "one".to_owned(), failed, why);
+                assert_eq!(left, [deadly]);
+                errands.advance(SECOND * (pause - 1)).await.unwrap();
+                assert_eq!(one().noted().await.unwrap(), [""; 0]);
+                assert_eq!(errands.advance(SECOND).await.is_err(), times > failed);
+                assert_eq!(one().noted().await.unwrap(), ["deadly"]);
+                if times == 1 {
+                    assert_eq!(one().list().await.unwrap(), []);
+                    break;
+                }
+            }
+        }
     }
 
     #[tokio::test]

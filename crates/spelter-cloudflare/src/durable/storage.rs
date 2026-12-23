@@ -433,7 +433,18 @@ impl State {
                 synced.await.map(drop).map_err(refused)
             }
             #[cfg(all(feature = "testing", not(spelter_function)))]
-            Place::Memory(_) => Ok(()),
+            Place::Memory(kept) => {
+                kept.waits.set(kept.waits.get() + 1);
+                Ok(())
+            }
+        }
+    }
+
+    #[cfg(all(test, feature = "testing", not(spelter_function)))]
+    pub(super) fn waits(&self) -> u32 {
+        match &self.place {
+            Place::Memory(kept) => kept.waits.get(),
+            Place::Live(..) => 0,
         }
     }
 
