@@ -3,14 +3,14 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
-use spelter::{App, Dev, DevTarget, Error, LocalState, Result};
+use spelter::{App, Dev, DevTarget, Error, LocalState, Options, Result};
 use tokio::process::{Child, Command};
 
 use crate::Cloudflare;
 use crate::d1::Migrations;
 use crate::d1::migrations::{DIGESTS, Migration, NAMES, Ran};
 use crate::local::root as local_dir;
-use crate::worker::Worker;
+use crate::worker::{TYPE, Worker};
 
 mod relay;
 mod watch;
@@ -30,20 +30,13 @@ spelter::contribute!(spelter::ProviderBuild {
 });
 
 async fn build(app: &App, stage: &str, out: Option<&Path>) -> Result<bool> {
-    let scratch = tempfile::tempdir()?;
-    let store = LocalState::new(scratch.path().join("state"));
-    let live = crate::local::ROOT
-        .scope(
-            scratch.path().to_path_buf(),
-            crate::build::LOCAL.scope(false, app.deploy_dev(stage, Cloudflare::local(), &store)),
-        )
-        .await?;
-    let workers = live.resources_of::<Worker<()>>()?;
-    if workers.is_empty() {
+    let declared = app.document(&Options::stage(stage)).await?;
+    let workers = declared.resources.iter().filter(|r| r.kind == TYPE);
+    let names: Vec<&str> = workers.map(|worker| worker.id.as_str()).collect();
+    if names.is_empty() {
         return Ok(false);
     }
     let module = tokio::task::spawn_blocking(|| crate::build::build_program(false)).await??;
-    let names: Vec<&str> = workers.keys().copied().collect();
     match out {
         Some(out) => {
             if out.try_exists()? {
