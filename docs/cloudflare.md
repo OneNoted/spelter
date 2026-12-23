@@ -428,7 +428,8 @@ impl durable::Object for Hall {
 - `set_alarm` and `alarm` work beside jobs as they do without them.
 - A deploy can lack a job, or change its arguments, while some are stored. Those
   fail with an error that names the form they were stored with, and are kept, so
-  they run once the method is back.
+  they run once the method is back. The plan says which jobs are gone or changed.
+  It cannot see whether any is stored.
 
 ### Alone, again and back
 

@@ -1032,7 +1032,29 @@ mod deploy {
                 ));
             }
         }
+        notes.extend(prior.into_iter().flat_map(|prior| lost_jobs(props, prior)));
         notes
+    }
+
+    /// The jobs an object can still keep, and this program runs no longer.
+    fn lost_jobs(props: &WorkerProps, prior: &WorkerProps) -> Vec<String> {
+        let mut lost = Vec::new();
+        for class in &props.classes {
+            let renamed = || prior.jobs.get(props.renamed_classes.get(class)?);
+            let had = prior.jobs.get(class).or_else(renamed);
+            let now = |job: &String| props.jobs.get(class)?.get(job);
+            for (job, form) in had.into_iter().flatten() {
+                let (what, back) = match now(job) {
+                    Some(now) if now == form => continue,
+                    Some(now) => (format!("is now `{now}` and was `{form}`"), "as it was"),
+                    None => (format!("is gone, `{form}`"), "back"),
+                };
+                lost.push(format!(
+                    "the job {job} of the Durable Object class {class} {what}: those stored fail and are kept until it is {back}, or they are cancelled"
+                ));
+            }
+        }
+        lost
     }
 
     impl Updates {

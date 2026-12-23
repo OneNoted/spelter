@@ -4563,6 +4563,111 @@ mod durable_objects {
         assert!(built(program().plan(&options)).await.unwrap().is_noop());
     }
 
+    mod with_a_job {
+        use super::*;
+
+        pub struct Errands(State);
+
+        #[object]
+        impl Object for Errands {
+            const CLASS: &'static str = "Errands";
+            type Given = ();
+
+            async fn start(state: State, _: &()) -> spelter::Result<Self> {
+                Ok(Errands(state))
+            }
+
+            #[call]
+            pub async fn look(&self, _: &()) -> spelter::Result<u64> {
+                Ok(self.0.sql().size())
+            }
+
+            #[job]
+            async fn give_up(&self, _: &(), seat: u32) -> spelter::Result<()> {
+                self.0.kv().put("seat", &seat)
+            }
+        }
+    }
+
+    mod with_another_form {
+        use super::*;
+
+        pub struct Errands(State);
+
+        #[object]
+        impl Object for Errands {
+            const CLASS: &'static str = "Errands";
+            type Given = ();
+
+            async fn start(state: State, _: &()) -> spelter::Result<Self> {
+                Ok(Errands(state))
+            }
+
+            #[call]
+            pub async fn look(&self, _: &()) -> spelter::Result<u64> {
+                Ok(self.0.sql().size())
+            }
+
+            #[job]
+            async fn give_up(&self, _: &(), seat: u32, why: String) -> spelter::Result<()> {
+                self.0.kv().put("seat", &(seat, why))
+            }
+        }
+    }
+
+    mod without_jobs {
+        use super::*;
+
+        pub struct Errands(State);
+
+        #[object]
+        impl Object for Errands {
+            const CLASS: &'static str = "Errands";
+            type Given = ();
+
+            async fn start(state: State, _: &()) -> spelter::Result<Self> {
+                Ok(Errands(state))
+            }
+
+            #[call]
+            pub async fn look(&self, _: &()) -> spelter::Result<u64> {
+                Ok(self.0.sql().size())
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_plan_names_the_jobs_a_program_has_no_longer() {
+        let options = Options::stage("prod");
+        let (server, _account) = simulator::account().await;
+        let state = MemoryState::new();
+        fn errands<C: Object<Given = ()>>(cx: Scope) {
+            let errands = Worker::new("Errands").handler(super::serve);
+            cx.add(errands.hosts::<C>().destroy());
+        }
+        let plan = async |program: Program| {
+            let app = app(&server, &state, program);
+            built(app.plan(&options)).await.unwrap().to_string()
+        };
+        let deploy = async |program: Program| {
+            let app = app(&server, &state, program);
+            built(app.deploy(&options)).await.unwrap();
+        };
+        let lost = "the job give_up of the Durable Object class Errands ";
+        deploy(errands::<with_a_job::Errands>).await;
+        let same = plan(errands::<with_a_job::Errands>).await;
+        assert!(!same.contains(lost), "{same}");
+        let gone = plan(errands::<without_jobs::Errands>).await;
+        let says = "is gone, `give_up(seat: u32)`: those stored fail and are kept until it is back, or they are cancelled";
+        assert!(gone.contains(&format!("{lost}{says}")), "{gone}");
+        let other = plan(errands::<with_another_form::Errands>).await;
+        let says = "is now `give_up(seat: u32, why: String)` and was `give_up(seat: u32)`: those stored fail and are kept until it is as it was, or they are cancelled";
+        assert!(other.contains(&format!("{lost}{says}")), "{other}");
+        deploy(errands::<without_jobs::Errands>).await;
+        let back = plan(errands::<with_a_job::Errands>).await;
+        assert!(!back.contains(lost), "{back}");
+    }
+
     /// One class, or that class renamed, with the schema of a version.
     pub struct Seats<const SCHEMA: char, const RENAMED: bool>;
 

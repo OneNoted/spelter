@@ -1557,6 +1557,7 @@ mod tests {
             asset_handling: None,
             placement: None,
             schemas: Default::default(),
+            jobs: Default::default(),
         };
         let binding = |name: &str, binding| {
             Allow::Binding(Allowed {
