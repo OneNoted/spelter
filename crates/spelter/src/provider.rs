@@ -429,10 +429,22 @@ pub trait Provider<R: Resource>: Send + Sync + 'static {
     }
 
     /// Whether the cloud refuses a resource of the type `by` that uses the name of
-    /// one of these before it is there. A plan then refuses two that name each
-    /// other while one is still to be made.
+    /// one of these before it is there. For two that name each other,
+    /// [`stand_in`](Provider::stand_in) then runs first.
     fn named_only_there(&self, _by: &str) -> bool {
         false
+    }
+
+    /// Put something empty in the place of an object that others name before it is
+    /// written: it carries the marks of its owner, does nothing and is reached by
+    /// nobody. Do nothing when an object is there, whoever has it. The plan says that
+    /// the object goes up empty first.
+    fn stand_in(
+        &self,
+        _identity: Identity<'_>,
+        _props: &R::Props,
+    ) -> impl Future<Output = Result<()>> + Send {
+        async { Ok(()) }
     }
 
     /// What no two resources of a program may both hold, even with adoption.

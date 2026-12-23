@@ -245,14 +245,30 @@ pub(crate) fn metadata(
         let classes = (props.containers.iter()).map(|class| json!({"class_name": class}));
         metadata["containers"] = classes.collect();
     }
+    exported(&mut metadata, props, prior);
+    Ok(metadata)
+}
+
+fn exported(metadata: &mut Value, props: &WorkerProps, prior: Option<&WorkerProps>) {
     if let Some(exports) = crate::durable::exports(props, prior) {
         metadata["exports"] = exports;
     }
     if crate::durable::exports_classes(props) {
         metadata["main_module"] = json!(crate::durable::MAIN);
     }
-    Ok(metadata)
 }
+
+/// What stands in for the program's own module. An object that started from it would
+/// keep it for as long as somebody calls it, so none starts.
+const EMPTY: &str = r#"import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
+const said = "this Worker is being deployed";
+export default { fetch: () => new Response(said, { status: 503 }) };
+export const durable = () => class extends DurableObject {
+  constructor(ctx, env) { super(ctx, env); throw new Error(said); }
+};
+export const entrypoint = () => class extends WorkerEntrypoint {};
+export const workflow = (_, Workflow) => class extends Workflow {};
+"#;
 
 fn modules(module: &Artifact, props: &WorkerProps) -> Result<Form> {
     let mut form = Form::new();
@@ -275,6 +291,10 @@ fn modules(module: &Artifact, props: &WorkerProps) -> Result<Form> {
             Part::bytes(bytes).file_name(name).mime_str(mime)?,
         );
     }
+    with_classes(form, props)
+}
+
+fn with_classes(mut form: Form, props: &WorkerProps) -> Result<Form> {
     if crate::durable::exports_classes(props) {
         let main = crate::durable::main_module("./index.js", props);
         let part = Part::text(main).file_name(crate::durable::MAIN);
@@ -521,6 +541,43 @@ impl Cloudflare {
             tailed_by: crate::tail::recorded(consumers),
             fixtures: None,
         })
+    }
+
+    /// Cloudflare refuses a binding to a Worker that has no code, or does not export
+    /// the class. So one that others bind before it is written goes up empty.
+    pub(crate) async fn worker_stand_in(
+        &self,
+        identity: Identity<'_>,
+        props: &WorkerProps,
+    ) -> Result<()> {
+        self.require_general_deploy()?;
+        let (account, api) = (self.account_id()?, self.api().await?);
+        let service = service(identity, &account);
+        let marks = tags(identity)?;
+        match service.read(api).await? {
+            None => drop(service.create(api, &marks).await?),
+            Some((script, _, worker)) => {
+                let ours = carries(&service.owner, &owner_mark(&worker.tags));
+                if !ours || script.version.is_some() {
+                    return Ok(());
+                }
+            }
+        }
+        let mut metadata = json!({
+            "main_module": "index.js",
+            "compatibility_date": props.compatibility_date,
+            "bindings": [],
+            "tags": marks,
+        });
+        exported(&mut metadata, props, None);
+        let index = Part::text(EMPTY).file_name("index.js");
+        let form = Form::new().part("index.js", index.mime_str("application/javascript+module")?);
+        let metadata = Part::text(metadata.to_string()).mime_str("application/json")?;
+        let form = with_classes(form, props)?.part("metadata", metadata);
+        let _: Value = api
+            .send(api.request(Method::PUT, &service.path()).multipart(form))
+            .await?;
+        Ok(())
     }
 
     /// Cloudflare refuses to delete a script that still consumes a queue

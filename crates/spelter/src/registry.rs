@@ -247,6 +247,17 @@ impl<R: Resource> spelter_core::Provider for Typed<R> {
         self.provider.named_only_there(by)
     }
 
+    fn stand_in<'a>(
+        &'a self,
+        identity: Identity<'a>,
+        inputs: &'a Sealed,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let props = props::<R, _>(&identity, inputs)?;
+            self.provider.stand_in(identity, &props).await
+        })
+    }
+
     fn claim(&self, identity: Identity<'_>, inputs: &Sealed) -> Result<String> {
         let props = props::<R, _>(&identity, inputs)?;
         self.provider.claim(identity, &props)

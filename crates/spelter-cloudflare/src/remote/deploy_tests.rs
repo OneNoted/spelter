@@ -546,10 +546,14 @@ mod circle {
     use crate::durable::{self, Objects, On, State};
     use crate::worker::Service;
 
+    thread_local! {
+        static LIMITS: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((10, 10)) };
+    }
+
     spelter::declare! {
         pub Bills: crate::queues::Queue<String> = crate::queues::Queue::new("Bills");
-        pub Api: Worker<ApiDeps> = Worker::new("Api").handler(api);
-        pub Billing: Worker<BillingDeps> = Worker::new("Billing").handler(bill).handler(pay).hosts::<Account>().destroy();
+        pub Api: Worker<ApiDeps> = Worker::new("Api").handler(api).cpu_ms(LIMITS.get().0);
+        pub Billing: Worker<BillingDeps> = Worker::new("Billing").handler(bill).cpu_ms(LIMITS.get().1).handler(pay).hosts::<Account>().destroy();
     }
 
     type ApiDeps = Objects<Account, On<Billing>>;
@@ -628,27 +632,87 @@ mod circle {
     }
 
     #[tokio::test]
-    async fn two_workers_that_need_each_other_are_made_apart_and_go_together() {
-        let (server, account) = simulator::account().await;
-        let state = MemoryState::new();
-        let options = Options::stage("prod");
-        let refused = prebuilt(app(&server, &state, together).deploy(&options)).await;
-        let refused = refused.unwrap_err().to_string();
-        assert!(
-            refused.contains("Api and Billing need each other, and Api can use the name of Billing only once Billing is there. Deploy Api without it first, then with it"),
-            "{refused}"
-        );
-        assert!(account.lock().unwrap().writes.is_empty());
-
-        for program in [apart, together] {
-            let app = app(&server, &state, program);
+    async fn two_workers_that_need_each_other_are_made_and_go_together() {
+        for apart_first in [false, true] {
+            let (server, account) = simulator::account().await;
+            let state = MemoryState::new();
+            let options = Options::stage("prod");
+            if apart_first {
+                prebuilt(app(&server, &state, apart).deploy(&options))
+                    .await
+                    .unwrap();
+            }
+            let app = app(&server, &state, together);
+            let plan = prebuilt(app.plan(&options)).await.unwrap().to_string();
+            let says = "goes up empty first, since Billing uses its name before it is there";
+            assert_eq!(plan.contains(says), !apart_first, "{plan}");
+            assert!(plan.matches("goes up empty").count() <= 1, "{plan}");
             prebuilt(app.deploy(&options)).await.unwrap();
+            assert_eq!(account.lock().unwrap().empty, usize::from(!apart_first));
+            assert!(prebuilt(app.plan(&options)).await.unwrap().is_noop());
+            prebuilt(app.destroy(&options)).await.unwrap();
+            let account = account.lock().unwrap();
+            assert!(account.scripts.is_empty() && account.namespaces.is_empty());
         }
-        let app = app(&server, &state, together);
+    }
+
+    #[tokio::test]
+    async fn a_deploy_that_stops_with_an_empty_worker_goes_on_and_never_empties_one_with_code() {
+        for uploads in 0..3 {
+            let (server, account) = simulator::account().await;
+            let state = MemoryState::new();
+            let options = Options::stage("prod");
+            let app = app(&server, &state, together);
+            account.lock().unwrap().uploads_left = Some(uploads);
+            prebuilt(app.deploy(&options)).await.unwrap_err();
+            let names: Vec<String> = account.lock().unwrap().scripts.keys().cloned().collect();
+            assert!(!names.is_empty(), "{uploads}");
+            account.lock().unwrap().uploads_left = None;
+            prebuilt(app.deploy(&options)).await.unwrap();
+            {
+                let account = account.lock().unwrap();
+                assert!(names.iter().all(|name| account.scripts.contains_key(name)));
+                assert_eq!((account.scripts.len(), account.empty), (2, 1), "{uploads}");
+                let bound = |name: &str| {
+                    let mut scripts = account.scripts.iter().filter(|(all, _)| all.contains(name));
+                    let bindings = &scripts.next().unwrap().1.metadata["bindings"];
+                    bindings
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|b| b["type"] != "plain_text")
+                };
+                assert!(bound("-api-") && bound("-billing-"), "{uploads}");
+            }
+            assert!(prebuilt(app.plan(&options)).await.unwrap().is_noop());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_saved_plan_covers_the_empty_worker_too() {
+        let (server, account) = simulator::account().await;
+        let app = app(&server, &MemoryState::new(), together);
+        let options = Options::stage("prod");
+        let (_, saved) = prebuilt(app.save_plan(&options)).await.unwrap();
+        account.lock().unwrap().uploads_left = Some(2);
+        let applied = prebuilt(app.apply_saved(&saved, saved.digest(), false)).await;
+        applied.unwrap_err();
+        account.lock().unwrap().uploads_left = None;
+        let applied = prebuilt(app.apply_saved(&saved, saved.digest(), false)).await;
+        applied.unwrap();
+        assert_eq!(account.lock().unwrap().empty, 1);
         assert!(prebuilt(app.plan(&options)).await.unwrap().is_noop());
-        prebuilt(app.destroy(&options)).await.unwrap();
-        let account = account.lock().unwrap();
-        assert!(account.scripts.is_empty() && account.namespaces.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_name_that_somebody_has_is_never_taken_for_an_empty_worker() {
+        let (server, account) = simulator::account().await;
+        let app = app(&server, &MemoryState::new(), together);
+        account.lock().unwrap().taken = true;
+        let refused = prebuilt(app.deploy(&Options::stage("prod"))).await;
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains("putting up Api empty: "), "{refused}");
+        assert_eq!(account.lock().unwrap().empty, 0);
     }
 
     #[tokio::test]
@@ -723,7 +787,10 @@ mod circle {
         }
         let app = app(&server, &state, together);
         prebuilt(app.destroy(&options)).await.unwrap_err();
+        let plan = prebuilt(app.plan(&options)).await.unwrap().to_string();
+        assert!(!plan.contains("goes up empty"), "{plan}");
         prebuilt(app.deploy(&options)).await.unwrap();
+        assert_eq!(account.lock().unwrap().empty, 0);
         let rows = app.resources(&options).await.unwrap();
         assert!(
             rows.iter()
@@ -731,6 +798,59 @@ mod circle {
         );
         assert!(prebuilt(app.plan(&options)).await.unwrap().is_noop());
         assert_eq!(account.lock().unwrap().scripts.len(), 3);
+    }
+
+    /// By a deploy with these limits, or by a repair, and how many stand in.
+    #[tokio::test]
+    async fn what_somebody_deleted_of_a_circle_comes_back_at_once() {
+        type Case = (&'static [&'static str], Option<(u32, u32)>, usize);
+        let cases: [Case; 7] = [
+            (&["-api-"], None, 0),
+            (&["-billing-"], None, 0),
+            (&["-api-", "-billing-"], None, 1),
+            (&["-api-"], Some((20, 10)), 0),
+            (&["-billing-"], Some((10, 20)), 0),
+            (&["-api-"], Some((20, 20)), 0),
+            (&["-api-", "-billing-"], Some((20, 20)), 1),
+        ];
+        for (gone, limits, empty) in cases {
+            LIMITS.set((10, 10));
+            let (server, account) = simulator::account().await;
+            let app = app(&server, &MemoryState::new(), together);
+            let options = Options::stage("prod");
+            prebuilt(app.deploy(&options)).await.unwrap();
+            let kept: Vec<String> = {
+                let mut account = account.lock().unwrap();
+                account.empty = 0;
+                let is_gone = |name: &str| gone.iter().any(|gone| name.contains(gone));
+                account.scripts.retain(|name, _| !is_gone(name));
+                account.namespaces.retain(|_, one| !is_gone(&one.script));
+                account.consumers.retain(|_, one| !is_gone(&one.script));
+                account.writes.clear();
+                account.scripts.keys().cloned().collect()
+            };
+            LIMITS.set(limits.unwrap_or((10, 10)));
+            match limits {
+                Some(_) => {
+                    let plan = prebuilt(app.plan(&options)).await.unwrap().to_string();
+                    assert_eq!(plan.matches("goes up empty first").count(), empty, "{plan}");
+                    prebuilt(app.deploy(&options)).await.unwrap();
+                }
+                None => drop(prebuilt(app.repair(&options)).await.unwrap()),
+            }
+            {
+                let account = account.lock().unwrap();
+                let case = format!("{gone:?} {limits:?}: {:?}", account.writes);
+                assert_eq!((account.scripts.len(), account.empty), (2, empty), "{case}");
+                let uploaded = |name: &String| {
+                    let upload = format!("PUT workers/scripts/{name}");
+                    account.writes.contains(&upload)
+                };
+                let changed = limits == Some((20, 20));
+                assert!(kept.iter().all(|name| uploaded(name) == changed), "{case}");
+            }
+            assert!(prebuilt(app.plan(&options)).await.unwrap().is_noop());
+        }
     }
 
     /// Somebody takes one of the Workers once the first delete has begun.

@@ -485,9 +485,19 @@ pub trait Provider: Send + Sync + 'static {
     }
 
     /// Whether the cloud refuses a `by` that uses the name of one of these before
-    /// it is there.
+    /// it is there. [`Provider::stand_in`] then puts something there.
     fn named_only_there(&self, _by: &str) -> bool {
         false
+    }
+
+    /// Put something empty in the place of an object that others name before it is
+    /// written. Never touch one that is there.
+    fn stand_in<'a>(
+        &'a self,
+        _identity: Identity<'a>,
+        _props: &'a Sealed,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
     }
 
     /// What no two resources of a program may both hold. Override it where an

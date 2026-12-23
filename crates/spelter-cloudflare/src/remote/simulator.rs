@@ -507,6 +507,12 @@ pub struct Account {
     pub buckets: BTreeMap<String, Bucket>,
     pub databases: BTreeMap<String, Database>,
     pub refuse_uploads: bool,
+    /// How many more uploads it takes.
+    pub uploads_left: Option<usize>,
+    /// How many Workers got the empty code.
+    pub empty: usize,
+    /// Somebody else always has the name first.
+    pub taken: bool,
     /// It goes right after it kept another Worker from being deleted.
     pub leaves: Option<String>,
     sql: BTreeMap<String, Arc<Mutex<rusqlite::Connection>>>,
@@ -1915,6 +1921,10 @@ impl Account {
             },
             ("PUT", ["workers", "scripts", _]) if self.refuse_uploads => fail(500, 10013),
             ("PUT", ["workers", "scripts", name]) => {
+                if self.uploads_left == Some(0) {
+                    return fail(400, 10013);
+                }
+                self.uploads_left = self.uploads_left.map(|left| left - 1);
                 let text = String::from_utf8_lossy(&req.body).into_owned();
                 let mut metadata = text
                     .lines()
@@ -1998,11 +2008,15 @@ impl Account {
                 }
                 script.metadata = metadata;
                 script.modules = modules;
+                if text.contains("this Worker is being deployed") {
+                    assert_eq!(script.metadata["bindings"], json!([]));
+                    self.empty += 1;
+                }
                 ok(json!({}))
             }
             ("POST", ["workers", "workers"]) => {
                 let name = body["name"].as_str().unwrap().to_owned();
-                if self.scripts.contains_key(&name) {
+                if self.taken || self.scripts.contains_key(&name) {
                     return fail_saying(409, 10040, "already exists");
                 }
                 let id = self.id(32);

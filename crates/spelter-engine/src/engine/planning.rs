@@ -343,7 +343,7 @@ impl Engine<'_> {
                             } else {
                                 Default::default()
                             },
-                            there: true,
+                            there: adopting || result.action != Action::Create,
                         },
                         change: Change {
                             adopting,
@@ -699,7 +699,20 @@ impl Engine<'_> {
             changes.push(entry.0);
             decided.push(entry.1);
         }
-        problems.extend(self.not_there_yet(document, &reserved.borrow(), (&changes, &decided))?);
+        if problems.is_empty() {
+            let opening = self.opening(document, &graph, &reserved.borrow(), &changes)?;
+            for (i, users) in opening
+                .empty
+                .into_iter()
+                .filter(|(i, _)| !decided[*i].there)
+            {
+                let uses = if users.len() == 1 { "uses" } else { "use" };
+                changes[i].lines.push(Line::Note(format!(
+                    "goes up empty first, since {} {uses} its name before it is there",
+                    users.join(" and ")
+                )));
+            }
+        }
         for (id, row) in rows {
             if self.options.selection.is_some() && !declared.contains(id.as_str()) {
                 continue;
@@ -885,35 +898,60 @@ impl Engine<'_> {
         })
     }
 
-    /// A name in a circle that the cloud refuses until its object is there.
-    fn not_there_yet(
+    /// Which members of a circle go up empty before the first is written, by index and
+    /// with those that need them there, and which others are written before whom.
+    pub(super) fn opening<'a>(
         &self,
-        document: &Document,
+        document: &'a Document,
+        graph: &Graph,
         reserved: &Reservations,
-        (changes, decided): (&[Change], &[Decided]),
-    ) -> Result<Option<Error>> {
-        let named = |id: &str| document.resources.iter().find(|r| r.id == id);
-        let made = |id: &str| {
-            let mut made = changes.iter().zip(decided);
-            made.any(|(change, decided)| {
-                let makes = matches!(change.action, Action::Create | Action::Replace);
-                change.id == id && makes && !decided.there
-            })
-        };
-        for (id, reservation) in reserved {
-            for peer in reservation.early.iter().filter(|peer| made(peer)) {
-                let (Some(user), Some(used)) = (named(id), named(peer)) else {
-                    continue;
-                };
-                let provider = self.provider(&used.kind, &used.provider)?;
-                if provider.named_only_there(&user.kind) {
-                    return Ok(Some(Error::invalid(format!(
-                        "{id} and {peer} need each other, and {id} can use the name of {peer} only once {peer} is there. Deploy {id} without it first, then with it"
-                    ))));
-                }
+        changes: &[Change],
+    ) -> Result<Opening<'a>> {
+        let all = &document.resources;
+        let mut left: BTreeSet<usize> = (0..all.len())
+            .filter(|&i| reserved.contains_key(&all[i].id))
+            .collect();
+        let mut needs = Vec::new();
+        for &used in &left {
+            if !matches!(changes[used].action, Action::Create | Action::Replace) {
+                continue;
             }
+            let provider = self.provider(&all[used].kind, &all[used].provider)?;
+            needs.extend(left.iter().copied().filter_map(|user| {
+                let written = changes[user].action != Action::Noop || changes[user].conditional;
+                let names = reserved[&all[user].id].early.contains(&all[used].id);
+                (written && names && provider.named_only_there(&all[user].kind))
+                    .then_some((user, used))
+            }));
         }
-        Ok(None)
+        let mut empty = BTreeMap::new();
+        while !left.is_empty() {
+            let missing = |&&(user, used): &&(usize, usize)| {
+                left.contains(&user) && left.contains(&used) && !empty.contains_key(&used)
+            };
+            let first = left.iter().copied().find(|i| {
+                !graph.upstream[*i].iter().any(|j| left.contains(j))
+                    && !needs.iter().filter(missing).any(|(user, _)| user == i)
+            });
+            if let Some(first) = first {
+                left.remove(&first);
+                continue;
+            }
+            let Some(&(_, next)) = needs.iter().find(missing) else {
+                return Err(Error::msg("spelter bug: a circle without a first member"));
+            };
+            let users = needs
+                .iter()
+                .filter(missing)
+                .filter(|(_, used)| *used == next);
+            let users = users.map(|&(user, _)| all[user].id.as_str()).collect();
+            empty.insert(next, users);
+        }
+        needs.retain(|(_, used)| !empty.contains_key(used));
+        Ok(Opening {
+            empty,
+            after: needs,
+        })
     }
 
     async fn leaves(
@@ -928,6 +966,12 @@ impl Engine<'_> {
         }
         crate::seal::recorded(document, &Tree::Map(values), self.runtime).ok()?
     }
+}
+
+pub(super) struct Opening<'a> {
+    pub empty: BTreeMap<usize, Vec<&'a str>>,
+    /// Each with one that is written before it.
+    pub after: Vec<(usize, usize)>,
 }
 
 fn summarize(problems: Vec<Error>) -> String {

@@ -678,6 +678,17 @@ impl<B: Bindings<Worker>> Provider<Worker<B>> for Cloudflare {
         !self.is_local() && by == <Worker<()> as spelter::Resource>::TYPE
     }
 
+    async fn stand_in(
+        &self,
+        identity: spelter::Identity<'_>,
+        props: &crate::worker::WorkerProps,
+    ) -> Result<()> {
+        match self.is_local() {
+            true => Ok(()),
+            false => self.worker_stand_in(identity, props).await,
+        }
+    }
+
     fn stable_identity(&self, identity: spelter::Identity<'_>) -> Option<Forecast<Worker<B>>> {
         let forecast = Forecast::<Worker<B>>::update()
             .know(|w| &w.name, &local::name(identity))
