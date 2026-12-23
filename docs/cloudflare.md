@@ -328,8 +328,10 @@ impl durable::Object for Theatre {
 - `SCHEMA` holds the steps that make an object's tables and change them later:
   SQL in the program, or a file with `include_str!`. Each runs once in the life
   of an object, in order, right before the first statement that needs them. An
-  object that is never asked for SQL has no table. **Only add steps.** One that
-  was edited after an object ran it is an error that names it.
+  object that is never asked for SQL has no table. **Only add steps.** The plan
+  refuses a step that was edited since the last deploy, before anything is
+  uploaded, and names the class and the step. An object checks its own steps
+  too.
 - `execute` answers how many rows changed, `query` reads each row into a type
   of yours by column name, `first` reads one, and `each` hands them over one by
   one when they are too many for memory.

@@ -166,6 +166,22 @@ pub trait Object: Sized + 'static {
     }
 }
 
+fn begins(step: &str) -> &str {
+    step.trim_start().lines().next().unwrap_or_default()
+}
+
+fn step(index: usize, begins: &str) -> String {
+    format!("step {} of the schema, {begins:?}", index + 1)
+}
+
+/// A step of a class's [`SCHEMA`](Object::SCHEMA), as the Worker declares it.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SchemaStep {
+    /// Its first line.
+    pub begins: String,
+    pub digest: String,
+}
+
 fn missing<C: Object>(handler: &str) -> spelter::Error {
     spelter::Error::msg(format!("the class {} has no {handler} handler", C::CLASS))
 }
@@ -540,7 +556,8 @@ mod deploy {
     use serde_json::{Map, Value, json};
     use spelter::Unseen;
 
-    use crate::worker::WorkerProps;
+    use super::SchemaStep;
+    use crate::worker::{Schemas, WorkerProps};
 
     /// The module a Worker that hosts classes is uploaded with: the built
     /// module, and each class as a [named export](https://developers.cloudflare.com/durable-objects/reference/durable-objects-migrations/#omitting-a-class-from-exports).
@@ -707,6 +724,60 @@ mod deploy {
         (!exports.is_empty()).then_some(Value::Object(exports))
     }
 
+    pub(crate) fn schema(steps: &[&'static str]) -> Vec<SchemaStep> {
+        let step = |step: &&str| {
+            let text = step.replace("\r\n", "\n");
+            SchemaStep {
+                begins: super::begins(&text).to_owned(),
+                digest: spelter::Artifact::content_digest(text),
+            }
+        };
+        steps.iter().map(step).collect()
+    }
+
+    /// The steps of each class that the last deploy had too, by the name it has
+    /// now: what they were in `had`, and what they are.
+    fn schemas<'a>(
+        props: &'a WorkerProps,
+        prior: Option<(&'a WorkerProps, &'a Schemas)>,
+    ) -> impl Iterator<Item = (&'a String, &'a [SchemaStep], &'a [SchemaStep])> {
+        (props.classes.iter()).filter_map(move |class| {
+            let (prior, had) = prior?;
+            let before = match prior.classes.contains(class) {
+                true => class,
+                false => props.renamed_classes.get(class)?,
+            };
+            let now = props.schemas.get(class).map_or(&[][..], Vec::as_slice);
+            Some((class, had.get(before)?.as_slice(), now))
+        })
+    }
+
+    /// The steps of each class in the deploy that had most, once `props` is
+    /// deployed.
+    pub(crate) fn most(props: &WorkerProps, prior: Option<(&WorkerProps, &Schemas)>) -> Schemas {
+        let mut most = props.schemas.clone();
+        for (class, before, now) in schemas(props, prior) {
+            if before.len() > now.len() {
+                most.insert(class.clone(), before.to_vec());
+            }
+        }
+        most
+    }
+
+    /// Why objects that ran the steps of an earlier deploy would refuse these.
+    pub(crate) fn edited(
+        props: &WorkerProps,
+        prior: Option<(&WorkerProps, &Schemas)>,
+    ) -> Option<spelter::Error> {
+        schemas(props, prior).find_map(|(class, before, now)| {
+            let mut steps = before.iter().zip(now).enumerate();
+            let (index, (ran, _)) = steps.find(|(_, (ran, now))| ran.digest != now.digest)?;
+            let step = super::step(index, &ran.begins);
+            let step = format!("the Durable Object class {class}: {step},");
+            Some(crate::refusal::changed(&step, "its objects", "step"))
+        })
+    }
+
     pub(crate) fn notes(props: &WorkerProps, prior: Option<&WorkerProps>) -> Vec<String> {
         let had: &[String] = prior.map_or(&[], |prior| &prior.classes);
         let renamed: BTreeMap<&String, &String> = (props.renamed_classes.iter())
@@ -725,6 +796,15 @@ mod deploy {
             notes.push(format!(
                 "deletes the Durable Object class {class} and the storage of all its objects"
             ));
+        }
+        let last = prior.map(|prior| (prior, &prior.schemas));
+        for (class, before, now) in schemas(props, last) {
+            for (index, gone) in before.iter().enumerate().skip(now.len()) {
+                notes.push(format!(
+                    "the Durable Object class {class} no longer has {}; objects that ran it keep what it did. Put it back before you add another",
+                    super::step(index, &gone.begins)
+                ));
+            }
         }
         notes
     }

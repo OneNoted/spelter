@@ -149,6 +149,8 @@ pub struct Worker<B = NoHandler> {
     assets: Option<crate::assets::Handling>,
     #[cfg_attr(spelter_function, allow(dead_code))]
     placement: Option<Placement>,
+    #[cfg(not(spelter_function))]
+    schemas: Schemas,
     #[cfg_attr(not(all(target_arch = "wasm32", spelter_function)), allow(dead_code))]
     wiring: Arc<std::sync::OnceLock<spelter::Result<spelter::Wired>>>,
 }
@@ -232,6 +234,8 @@ impl Worker {
                 compatibility_flags: Vec::new(),
                 assets: None,
                 placement: None,
+                #[cfg(not(spelter_function))]
+                schemas: Schemas::new(),
                 wiring: Arc::default(),
             },
             slots: PhantomData,
@@ -515,6 +519,12 @@ impl<B: 'static, F, Q, S, T> Draft<B, F, Q, S, T> {
         self.worker
             .declaration
             .set::<Vec<String>>("classes", classes);
+        #[cfg(not(spelter_function))]
+        if !C::SCHEMA.is_empty() {
+            let schemas = &mut self.worker.schemas;
+            schemas.insert(C::CLASS.to_owned(), crate::durable::schema(C::SCHEMA));
+            (self.worker.declaration).set::<Schemas>("schemas", schemas.clone());
+        }
         if let Some(spec) = C::CONTAINER {
             let containers = &mut self.worker.containers;
             containers.push((C::CLASS, spec));
@@ -889,7 +899,13 @@ pub struct WorkerAttrs {
     /// In local development, the digest of the recorded AI calls it answers
     /// from, so editing them reloads it.
     pub fixtures: Option<String>,
+    /// Every step its Durable Objects can have run, by class: those of the
+    /// deploy that had most.
+    #[serde(default, skip_serializing_if = "Schemas::is_empty")]
+    pub schemas: Schemas,
 }
+
+pub(crate) type Schemas = std::collections::BTreeMap<String, Vec<crate::durable::SchemaStep>>;
 
 /// The props of a [`Worker`] as its provider reads them.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -917,6 +933,9 @@ pub struct WorkerProps {
     /// Each hosted class's earlier name, by current name.
     #[serde(default)]
     pub renamed_classes: std::collections::BTreeMap<String, String>,
+    /// The steps of each hosted class's [`SCHEMA`](crate::durable::Object::SCHEMA).
+    #[serde(default, skip_serializing_if = "Schemas::is_empty")]
+    pub schemas: Schemas,
     /// The hosted classes with a container beside each object.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub containers: Vec<String>,
@@ -1133,6 +1152,8 @@ impl<B> Clone for Worker<B> {
             compatibility_date: self.compatibility_date.clone(),
             compatibility_flags: self.compatibility_flags.clone(),
             placement: self.placement.clone(),
+            #[cfg(not(spelter_function))]
+            schemas: self.schemas.clone(),
             assets: self.assets.clone(),
             wiring: self.wiring.clone(),
         }

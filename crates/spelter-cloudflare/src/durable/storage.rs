@@ -251,17 +251,12 @@ impl Sql {
         let ran: Vec<Ran> = self.query("SELECT text FROM spelter_steps ORDER BY step", &[])?;
         for (index, step) in steps.iter().enumerate() {
             let text = step.replace("\r\n", "\n");
-            let named = || {
-                let first = text.trim_start().lines().next().unwrap_or_default();
-                format!("step {} of the schema, {first:?}", index + 1)
-            };
+            let named = || super::step(index, super::begins(&text));
             match ran.get(index) {
                 Some(ran) if ran.text == text => continue,
                 Some(_) => {
-                    return Err(spelter::Error::conflict(format!(
-                        "{}, was changed after this object ran it. Put it back as it was, and add another step for the change",
-                        named()
-                    )));
+                    let step = format!("{},", named());
+                    return Err(crate::refusal::changed(&step, "this object", "step"));
                 }
                 None => {}
             }
