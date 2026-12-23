@@ -55,9 +55,10 @@ pub struct WatchDeps {
 
 async fn watch(deps: &WatchDeps, runs: Batch<Runs>) -> Result<()> {
     runs.process(|run| async move {
-        let refund = deps.refunds.get(&run.body.instance).await?;
-        if let Status::Errored(why) = refund.status().await? {
-            log!("the refund {} failed: {why}", run.body.instance);
+        let id = &run.body.instance;
+        match deps.refunds.get(id).await?.status().await? {
+            Status::Errored(why) => log!("the refund {id} failed: {why}"),
+            _ => log!("the refund {id} is {:?}", run.body.change),
         }
         Ok(())
     })
