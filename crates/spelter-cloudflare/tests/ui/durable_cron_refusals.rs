@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use spelter::Result;
-use spelter_cloudflare::durable::{self, State, cron};
+use spelter_cloudflare::{cron, durable::{self, State}};
 
 pub struct Shop(State);
 
@@ -16,6 +16,7 @@ impl durable::Object for Shop {
         jobs.sweep("a").cron(cron!("61 9 * * *"))?;
         jobs.sweep("b").cron(cron!("0 9 * * 1"))?;
         jobs.sweep("c").cron(cron!("0 0 30 2 *", "Europe/Stockholm"))?;
+        jobs.sweep("d").cron(cron!("0 0 * * SAT-MON"))?;
         Ok(Shop(state))
     }
 

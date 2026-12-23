@@ -1,7 +1,10 @@
 use std::time::Duration;
 
 use spelter::prelude::*;
-use spelter_cloudflare::durable::{self, State, cron};
+use spelter_cloudflare::{
+    cron,
+    durable::{self, State},
+};
 
 pub struct Shop(State);
 

@@ -1,0 +1,45 @@
+error[E0277]: a Worker's cron trigger takes `cron!("0 3 * * *")`, and runs in UTC
+ --> tests/ui/worker_cron_refusals.rs:8:69
+  |
+8 |     pub Plain: Worker<()> = Worker::new("Plain").handler(tick).cron("0 3 * * *");
+  |                                                                ---- ^^^^^^^^^^^ this is not a `Cron`
+  |                                                                |
+  |                                                                required by a bound introduced by this call
+  |
+  = help: the trait `InUtc` is not implemented for `&str`
+  = note: a job of a Durable Object can follow a time zone
+help: the trait `InUtc` is implemented for `spelter_cloudflare::cron::Cron`
+ --> src/cron/expression.rs
+  |
+  | impl InUtc for Cron {
+  | ^^^^^^^^^^^^^^^^^^^
+note: required by a bound in `Draft::<B, F, Q, Taken, T>::cron`
+ --> src/worker.rs
+  |
+  | impl<B: 'static, F, Q, T> Draft<B, F, Q, slot::Taken, T> {
+...
+  |     pub fn cron(mut self, schedule: impl InUtc) -> Self {
+  |                                          ^^^^^ required by this bound in `Draft::<B, F, Q, Taken, T>::cron`
+
+error[E0277]: a Worker's cron trigger takes `cron!("0 3 * * *")`, and runs in UTC
+  --> tests/ui/worker_cron_refusals.rs:11:21
+   |
+11 |         .cron(cron!("0 3 * * *", "Europe/Stockholm"));
+   |          ----       ^^^^^^^^^^^ this is not a `Cron`
+   |          |
+   |          required by a bound introduced by this call
+   |
+   = help: the trait `InUtc` is not implemented for `ZonedCron`
+   = note: a job of a Durable Object can follow a time zone
+help: the trait `InUtc` is implemented for `spelter_cloudflare::cron::Cron`
+  --> src/cron/expression.rs
+   |
+   | impl InUtc for Cron {
+   | ^^^^^^^^^^^^^^^^^^^
+note: required by a bound in `Draft::<B, F, Q, Taken, T>::cron`
+  --> src/worker.rs
+   |
+   | impl<B: 'static, F, Q, T> Draft<B, F, Q, slot::Taken, T> {
+...
+   |     pub fn cron(mut self, schedule: impl InUtc) -> Self {
+   |                                          ^^^^^ required by this bound in `Draft::<B, F, Q, Taken, T>::cron`

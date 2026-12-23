@@ -64,6 +64,7 @@ pub mod browser;
 mod calls;
 pub mod container;
 pub mod cron;
+pub use spelter_cloudflare_macros::cron;
 pub mod d1;
 pub mod durable;
 pub mod flags;

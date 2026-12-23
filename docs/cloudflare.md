@@ -22,6 +22,8 @@ an API token. When the sign-in reaches several accounts, set
 `CLOUDFLARE_ACCOUNT_ID` to one of them. Then run `cargo spelter deploy` and
 confirm the plan it shows. The Worker is private, so its `url` is `null`
 until `.public()` is added to it in `src/lib.rs` and it is deployed again.
+For up to half a minute a new address can answer 404 with error code 1042; the
+deploy that makes it says so.
 `cargo spelter destroy` deletes what the deploy made.
 
 ## Handlers and triggers
@@ -34,6 +36,48 @@ Use one handler per event, including one per consumed queue. See the
 - A failed queue handler has every message it did not acknowledge
   delivered again.
 - A failed HTTP handler answers 500.
+
+### Schedules
+
+A Worker runs on a schedule with a handler that takes a `cron::Tick`:
+
+```rust
+async fn tidy(_deps: &(), tick: cron::Tick) -> Result<()> {
+    log!("{} fired", tick.cron);
+    Ok(())
+}
+
+declare! {
+    pub Tidy: Worker<()> = Worker::new("Tidy")
+        .handler(tidy)
+        .cron(cron!("0 3 * * *"))
+        .cron(cron!("0 18 * * FRIL"));
+}
+```
+
+`cron!` takes five fields: minute, hour, day of the month, month and weekday.
+
+| field | values | alone |
+|---|---|---|
+| minute | `0` to `59` | |
+| hour | `0` to `23` | |
+| day of the month | `1` to `31` | `L` the last, `L-3` three before it, `15W` the weekday nearest to the 15th, `LW` the last weekday |
+| month | `1` to `12`, `JAN` to `DEC` | |
+| weekday | `SUN` to `SAT` | `FRIL` the last Friday, `FRI#2` the second |
+
+- Each field is `*`, a value, a range `1-5`, a list `1,15`, or any of them with
+  a step, `*/10`. A range over the end is two: `22-23,0-2`. `22-2` is
+  refused, since Cloudflare takes it and runs it too early, as seen on 23
+  December 2026.
+- **The compiler refuses a wrong expression, and one that never comes such as
+  `0 0 30 2 *`.** For text known only while the program runs, write
+  `Cron::parse(text)?`.
+- A weekday is written by its name, since `1` is Sunday in a Worker's
+  [cron trigger](https://developers.cloudflare.com/workers/configuration/cron-triggers/#supported-cron-expressions)
+  and Monday almost everywhere else. A day of the month and a weekday cannot
+  stand together: Cloudflare does not say whether it means both or either.
+- A Worker's schedules are in UTC. [A job](#jobs) of a Durable Object can follow
+  a time zone.
 
 ### Queue consumers
 
@@ -471,16 +515,11 @@ impl durable::Object for Shop {
   it succeeds it is back on its schedule: one for 9:00 that succeeds at 9:07 runs
   next at 9:00 the day after.
 - Regular times that passed while the object could not run become one run.
-- A cron expression has the five fields of a Worker's
-  [cron trigger](https://developers.cloudflare.com/workers/configuration/cron-triggers/#supported-cron-expressions),
-  in UTC or in a time zone. A weekday is written by its name, since `1` is Sunday
-  in a Worker's trigger and Monday almost everywhere else. `L`, `W` and `#` are
-  not known here.
-- **The compiler refuses a wrong expression, one that never comes such as
-  `0 0 30 2 *`, and a time zone that does not exist.** For what is known only
-  while the program runs, write `Cron::parse(&text)?.zone(&name)`. `parse` then
-  answers with the error, and scheduling does for the zone, by its name. Nothing
-  is stored.
+- `cron!` takes [what it takes for a Worker](#schedules), and a time zone when
+  the job follows one. **The compiler refuses a time zone that does not exist.**
+  For what is known only while the program runs, write
+  `Cron::parse(&text)?.zone(&name)`. `parse` then answers with the error, and
+  scheduling does for the zone, by its name. Nothing is stored.
 - **When the clocks go forward**, a time they skip runs an hour later:
   `30 2 * * *` in Stockholm runs at 3:30 that day. No day is left out.
 - **When the clocks go back**, a time that is there twice runs once, the first

@@ -1,7 +1,7 @@
 error[E0277]: this Worker already has a handler for `Schedule`
   --> tests/ui/two_handlers_for_one_schedule.rs:12:67
    |
-12 |     pub Nightly: Worker<()> = Worker::new("Nightly").handler(one).handler(two).cron("0 3 * * *");
+12 |     pub Nightly: Worker<()> = Worker::new("Nightly").handler(one).handler(two).cron(spelter_cloudflare::cron!("0 3 * * *"));
    |                                                                   ^^^^^^^ a second handler for the same kind of event
    |
    = help: the trait `Fill<Schedule>` is not implemented for `Draft<(), Free, (), Taken>`

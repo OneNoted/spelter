@@ -122,7 +122,7 @@ spelter::declare! {
         .logs(true)
         .handler(serve)
         .handler(tick)
-        .cron("0 * * * *")
+        .cron(crate::cron!("0 * * * *"))
         .handler(jobs)
         .batch_size(10)
         .batch_window(2)

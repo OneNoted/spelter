@@ -6,6 +6,7 @@ use crate::{Receipt, SavedPlan};
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
 use std::process::ExitCode;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use clap::{CommandFactory, Parser};
@@ -28,6 +29,7 @@ fn select(options: &mut Options, selection: SelectionArgs) {
 
 struct Console {
     paint: Paint,
+    told: Mutex<Vec<String>>,
 }
 
 impl Reporter for Console {
@@ -39,6 +41,11 @@ impl Reporter for Console {
 }
 
 impl Console {
+    fn tell(&self) -> Result<()> {
+        let told = std::mem::take(&mut *self.told.lock().unwrap());
+        write_report(|out| told.iter().try_for_each(|line| writeln!(out, "{line}")))
+    }
+
     fn render(&self, out: &mut dyn Write, event: Event<'_>) -> io::Result<()> {
         let paint = &self.paint;
         let label = |id: &str, kind: &str| {
@@ -51,9 +58,13 @@ impl Console {
                 kind,
                 action,
                 elapsed,
+                tells,
             } => {
                 if action == Action::Noop {
                     return Ok(());
+                }
+                if let Some(tells) = tells {
+                    self.told.lock().unwrap().push(tells.to_owned());
                 }
                 let mark = paint.green("✓");
                 writeln!(
@@ -354,6 +365,7 @@ async fn execute(app: &mut App, cli: Cli, color: bool) -> Result<ExitCode> {
     }
     let console = Console {
         paint: Paint { color },
+        told: Mutex::default(),
     };
     let mut options = Options {
         stage: cli.stage,
@@ -618,6 +630,9 @@ async fn execute(app: &mut App, cli: Cli, color: bool) -> Result<ExitCode> {
             });
             let result = app.deploy_with(&options, reporter, &terminal).await;
             interrupt.abort();
+            if result.is_err() {
+                console.tell()?;
+            }
             let Some(deployment) = cancelled(&terminal, result)? else {
                 return Ok(ExitCode::FAILURE);
             };
@@ -632,6 +647,7 @@ async fn execute(app: &mut App, cli: Cli, color: bool) -> Result<ExitCode> {
             {
                 print_json(&outputs)?;
             }
+            console.tell()?;
         }
         Command::Drift { repair, json } => {
             let mut report = if repair {

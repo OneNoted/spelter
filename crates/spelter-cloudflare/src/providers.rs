@@ -787,6 +787,19 @@ impl<B: Bindings<Worker>> Provider<Worker<B>> for Cloudflare {
         <Self as Provider<Consumer>>::exists(self, destination, addresses).await
     }
 
+    fn tell(&self, before: Option<&WorkerAttrs>, now: &WorkerAttrs) -> Option<String> {
+        let url = now
+            .url
+            .as_deref()
+            .filter(|url| url.ends_with(".workers.dev"))?;
+        let new = before.is_none_or(|before| before.url.as_deref() != Some(url));
+        new.then(|| {
+            format!(
+                "{url} is a new address. For up to half a minute Cloudflare can answer 404 with error code 1042."
+            )
+        })
+    }
+
     async fn contents(&self, request: Delete<'_, Worker<B>>) -> Result<spelter::Contents> {
         if self.is_local() {
             return Ok(Default::default());

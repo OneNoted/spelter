@@ -30,7 +30,7 @@ spelter::declare! {
         .handler(consume)
         .max_retries(5)
         .handler(nightly)
-        .cron("0 3 * * *")
+        .cron(cron!("0 3 * * *"))
         .hosts::<Visits>()
         .runs::<Publish>()
         .answers::<Notebook>()

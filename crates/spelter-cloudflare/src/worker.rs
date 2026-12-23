@@ -70,7 +70,7 @@ pub use service::{SERVICE_ORIGIN, Service};
 pub(crate) use service::{Target, uncached, unredirected};
 
 use crate::binding::Allow;
-use crate::cron::Tick;
+use crate::cron::{InUtc, Tick};
 use crate::queues::{Consumption, Delivered};
 
 impl Host for Worker {
@@ -803,10 +803,10 @@ pub struct Domain {
 
 impl<B: 'static, F, Q, T> Draft<B, F, Q, slot::Taken, T> {
     /// Run the scheduled handler on this cron schedule, [in UTC](https://developers.cloudflare.com/workers/configuration/cron-triggers/#background), such as
-    /// `*/5 * * * *`. Call again for more than one schedule; the handler's
-    /// [`Tick`] says which one fired.
-    pub fn cron(mut self, schedule: &str) -> Self {
-        self.worker.crons_push(schedule);
+    /// `cron!("*/5 * * * *")`, which the [compiler reads](crate::cron::Cron). Call
+    /// again for more than one schedule; the handler's [`Tick`] says which one fired.
+    pub fn cron(mut self, schedule: impl InUtc) -> Self {
+        self.worker.crons_push(schedule.text());
         self
     }
 }
@@ -830,8 +830,8 @@ pub(crate) fn exports<R: spelter::Resource, S>(
 }
 
 impl<B> Worker<B> {
-    fn crons_push(&mut self, schedule: &str) {
-        self.crons.push(schedule.to_owned());
+    fn crons_push(&mut self, schedule: String) {
+        self.crons.push(schedule);
         self.declaration
             .set::<Vec<String>>("crons", self.crons.clone());
     }

@@ -542,6 +542,12 @@ pub trait Provider: Send + Sync + 'static {
     /// attributes.
     fn apply<'a>(&'a self, request: Apply<'a>) -> BoxFuture<'a, Result<Data>>;
 
+    /// One line for whoever deployed, once the object is written: `before` are the
+    /// attributes it had, if it was there, and `now` those it has.
+    fn tell(&self, _before: Option<&Value>, _now: &Value) -> Option<String> {
+        None
+    }
+
     /// An object already gone is a success, as is failing with
     /// [`ErrorKind::NotFound`](crate::ErrorKind::NotFound).
     fn delete<'a>(&'a self, request: Delete<'a>) -> BoxFuture<'a, Result<()>>;

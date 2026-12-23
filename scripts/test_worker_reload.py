@@ -27,7 +27,7 @@ secret! {
 spelter::declare! {
     pub Pages: kv::Namespace = kv::Namespace::new("Pages");
     pub Orders: d1::Database = d1::Database::new("Orders").migrations("migrations");
-    pub Site: Worker<SiteDeps> = Worker::new("Site").handler(fetch).public().handler(tick).cron("0 5 * * *");
+    pub Site: Worker<SiteDeps> = Worker::new("Site").handler(fetch).public().handler(tick).cron(cron!("0 5 * * *"));
 }
 
 #[derive(Bindings)]

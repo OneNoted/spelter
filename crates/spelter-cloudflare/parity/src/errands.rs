@@ -1,7 +1,8 @@
 use std::time::Duration;
 
 use spelter::prelude::*;
-use spelter_cloudflare::durable::{self, Alarm, Cron, State};
+use spelter_cloudflare::cron::Cron;
+use spelter_cloudflare::durable::{self, Alarm, State};
 
 /// In a time zone, from a moment on, in seconds.
 pub const CRONS: [(&str, &str, u64); 8] = [

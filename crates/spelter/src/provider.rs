@@ -503,6 +503,14 @@ pub trait Provider<R: Resource>: Send + Sync + 'static {
     /// service has them. Always recheck ownership and change only what differs.
     fn apply(&self, request: Apply<'_, R>) -> impl Future<Output = Result<R::Attrs>> + Send;
 
+    /// One line for whoever deployed, once the object is written, such as what
+    /// a new address needs a moment for. `before` are the attributes it had, if it
+    /// was there, and `now` those it has. A deploy shows the line at its end, below
+    /// the outputs.
+    fn tell(&self, _before: Option<&PublicAttrs<R>>, _now: &PublicAttrs<R>) -> Option<String> {
+        None
+    }
+
     /// An object already gone is a success.
     fn delete(&self, request: Delete<'_, R>) -> impl Future<Output = Result<()>> + Send;
 

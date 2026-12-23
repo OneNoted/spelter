@@ -5,7 +5,7 @@ async fn fetch(_: &(), _: Request) -> spelter::Result<Response> {
 }
 
 spelter::declare! {
-    pub Api: Worker<()> = Worker::new("Api").handler(fetch).cron("0 * * * *");
+    pub Api: Worker<()> = Worker::new("Api").handler(fetch).cron(spelter_cloudflare::cron!("0 * * * *"));
 }
 
 fn main() {}

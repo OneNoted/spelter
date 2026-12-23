@@ -503,7 +503,7 @@ impl Cloudflare {
             if let Err(errors) = api.send_or_errors(request, wrong).await? {
                 let said = errors[0]["message"].as_str().unwrap_or("no reason given");
                 return Err(Error::invalid(format!(
-                    "Cloudflare refused the schedules of this Worker: {said}. Its code is live, and its schedules stay as they were. Correct .cron(), such as \"0 5 * * *\" for 05:00 UTC each day, and deploy again"
+                    "Cloudflare refused the schedules of this Worker: {said}. Its code is live, and its schedules stay as they were. Correct .cron(), such as cron!(\"0 5 * * *\") for 05:00 UTC each day, and deploy again"
                 )));
             }
         }

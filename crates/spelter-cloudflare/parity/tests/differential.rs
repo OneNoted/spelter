@@ -759,7 +759,7 @@ const COMES: [&str; 8] = [
     "[308900, 913700, 1518500]",
     "[37395200, 37397900, 37438400]",
     "there is no time zone \"Europe/Nowhere\": write one such as Europe/Stockholm",
-    "the cron expression \"0 9 * * 7\": a weekday is a name, SUN to SAT, since 1 is Sunday in a Worker's cron trigger and Monday elsewhere",
+    "the cron expression \"0 9 * * 7\": a weekday is a name, SUN to SAT, or alone FRIL or FRI#1 to FRI#5: 1 is Sunday in a Worker's cron trigger and Monday elsewhere",
 ];
 
 #[tokio::test]

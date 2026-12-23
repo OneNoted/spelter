@@ -43,6 +43,8 @@ pub enum Event<'a> {
         kind: &'a str,
         action: Action,
         elapsed: Duration,
+        /// What its provider tells whoever deployed.
+        tells: Option<&'a str>,
     },
     /// The provider is not ready. The engine waits and tries again.
     Waiting { id: &'a str, reason: &'a str },
