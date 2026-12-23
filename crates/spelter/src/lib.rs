@@ -137,6 +137,9 @@ pub use registry::Registration;
 #[cfg(not(spelter_function))]
 pub use registry::{Listed, Manages, Registry, listed};
 #[cfg(not(spelter_function))]
+#[doc(hidden)]
+pub use secret::Computed;
+#[cfg(not(spelter_function))]
 pub use spelter_engine::{
     AccessChange, AccessReport, Action, Advice, Amendment, ApproveAll, ApprovePlanned, Approver,
     AuthorizedEffect, Change, Disposition, Drift, DriftReport, Event, Explanation, Gone,

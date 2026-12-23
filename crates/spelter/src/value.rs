@@ -66,6 +66,7 @@ pub(crate) enum Later {
     Call(Arc<Function>, Vec<Pending>),
     Shared(Arc<dyn Shared>),
     Named(SecretReader),
+    Computed(String),
     Held(Arc<Hidden>),
     Failed(String),
 }
@@ -76,7 +77,7 @@ pub(crate) fn holds_secret(pending: &Pending) -> bool {
     match pending {
         Tree::Map(map) => map.values().any(holds_secret),
         Tree::List(values) => values.iter().any(holds_secret),
-        Tree::Leaf(Later::Named(_) | Later::Held(_)) => true,
+        Tree::Leaf(Later::Named(_) | Later::Computed(_) | Later::Held(_)) => true,
         Tree::Leaf(Later::Concat(parts)) => parts.iter().any(holds_secret),
         Tree::Leaf(Later::Call(_, arguments)) => arguments.iter().any(holds_secret),
         _ => false,
@@ -419,6 +420,14 @@ impl Input<Secret<String>> {
     /// Read at deploy time, never at declaration.
     pub fn named<S: crate::SecretSource>() -> Self {
         Input::from_pending(Tree::Leaf(Later::Named(SecretReader::of::<S>())))
+    }
+}
+
+impl Input<Secret<String>> {
+    /// A secret under a prefix that a provider [computes](crate::secret::Computed).
+    #[doc(hidden)]
+    pub fn computed(name: impl Into<String>) -> Self {
+        Input::from_pending(Tree::Leaf(Later::Computed(name.into())))
     }
 }
 
