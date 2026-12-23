@@ -247,6 +247,8 @@ def run(args, temp):
     wasm = (out / "index_bg.wasm").read_bytes()
     if not (out / "index.js").is_file() or b"spelter.bindings.v1" not in wasm:
         raise SystemExit("The release build did not produce the module with its bindings record.")
+    if b"NOT EXISTS history" in wasm:
+        raise SystemExit("The module carries the SQL of the database's migrations.")
     print("Verified a release build of the module without credentials.")
 
 

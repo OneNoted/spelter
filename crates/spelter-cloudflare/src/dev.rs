@@ -138,10 +138,9 @@ async fn seed_flags(root: &Path, configs: &[String]) -> Result<()> {
         return Ok(());
     }
     let record = dir.join(".wrangler").join("spelter-flags.json");
-    let mut given: BTreeMap<String, serde_json::Value> = (std::fs::read(&record)
-        .ok())
-    .and_then(|kept| serde_json::from_slice(&kept).ok())
-    .unwrap_or_default();
+    let mut given: BTreeMap<String, serde_json::Value> = (std::fs::read(&record).ok())
+        .and_then(|kept| serde_json::from_slice(&kept).ok())
+        .unwrap_or_default();
     let home = tempfile::tempdir()?;
     for app in apps {
         for flag in crate::local::kept_flags(root, &app)? {

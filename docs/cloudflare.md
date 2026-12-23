@@ -870,6 +870,42 @@ each with its content type. The
 - Only Cloudflare converts media. In local development each method fails and
   says so, and `Convert::answering` answers in a native test.
 
+## Tables in D1
+
+`.migrations("migrations")` gives a D1 database its tables, from the SQL files
+in that directory of the package:
+
+```rust,ignore
+pub Orders: d1::Database = d1::Database::new("Orders").migrations("migrations");
+```
+
+Name each file by its number, such as `migrations/0001_orders.sql`. A deploy
+runs the files the database has not run, in the order of their numbers, before
+it uploads a Worker that has the database. The plan names them:
+`Runs the migrations 0002_note.sql, 0003_lines.sql.`
+
+- D1 runs a file whole or not at all, so `BEGIN`, `COMMIT` and `SAVEPOINT` have
+  no place in one and are refused in the plan.
+- A file that fails stops the deploy before the Worker, with D1's reason. The
+  files before it stay, and the error has the command that takes the database
+  back to before them. A database made by the same deploy is removed again.
+- A file that ran must stay as it is. The plan refuses one that was changed:
+  put it back, and add another file for the change. An older program, which
+  lacks the last files, still deploys. The plan says that what they did stays.
+- A database whose tables a handler made already has them: write `CREATE TABLE
+  IF NOT EXISTS` in the first file, and take the statement out of the handler.
+- While a deploy runs, the Worker from before it still answers. Add a column in
+  one deploy and drop the old one in a later deploy.
+- The database keeps the names in the table `d1_migrations`, as
+  [Wrangler](https://developers.cloudflare.com/d1/reference/migrations/) does.
+  A file Wrangler ran does not run again. What each file was when it ran is in
+  the table `spelter_migrations`. Two branches that each add a file
+  both get theirs run, whichever is merged first.
+- `cargo spelter dev` runs them on the local database before the Worker
+  answers, and a new file while the session runs.
+- In a native test, `d1::Sql::migrated()` is a database in memory on which they
+  ran, so a wrong statement fails `cargo test`.
+
 ## Databases through Hyperdrive
 
 A `hyperdrive::Config` names a Postgres database by its origin and a

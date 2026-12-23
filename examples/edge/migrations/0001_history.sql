@@ -1,0 +1,4 @@
+CREATE TABLE IF NOT EXISTS history (
+    kind TEXT NOT NULL,
+    key TEXT NOT NULL
+);
