@@ -354,6 +354,9 @@ impl durable::Object for Theatre {
 - `transaction` keeps all that its closure did, or nothing when it returns an
   error: rows, keys and the alarm. Without one, Cloudflare already keeps all
   writes up to the next `await` or none of them.
+- A deferred foreign key that is still wrong when its event ends resets the
+  object. Cloudflare undoes all that the event wrote and tells the caller so. In
+  a native test the `transaction` fails at once.
 - An integer beyond 2^53 − 1 is an error as a parameter and in a field of an
   integer type, since Cloudflare keeps one exactly only up to there. A field of
   any other type, such as `f64` or `serde_json::Value`, gets it rounded without
