@@ -2,14 +2,16 @@ use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use spelter_cloudflare::worker::{Request, Response, header};
 
 use super::{Answered, InvokeError, refusal};
-use crate::worker::{Client, hashed, refused};
+use crate::worker::{Client, Service, hashed, refused};
 
 pub(super) async fn call(
     client: &Client,
     arn: &str,
     event: Vec<u8>,
 ) -> Result<Answered, InvokeError> {
-    let response = client.fetch(calling(&client.region, arn, event)).await;
+    let response = client
+        .fetch(Service::Lambda, calling(&client.region, arn, event))
+        .await;
     answered(response.map_err(InvokeError::Other)?).await
 }
 

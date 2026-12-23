@@ -1,11 +1,11 @@
 use spelter::{Error, Result};
 use spelter_cloudflare::worker::{Request, Response, header};
 
-use crate::worker::{Client, hashed, refused};
+use crate::worker::{Client, Service, hashed, refused};
 
 pub(super) async fn send(client: &Client, url: &str, body: &str) -> Result<String> {
     let request = sending(&client.region, url, body)?;
-    sent(client.fetch(request).await?).await
+    sent(client.fetch(Service::Sqs, request).await?).await
 }
 
 // https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-making-api-requests-json.html

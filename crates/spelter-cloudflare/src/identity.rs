@@ -94,6 +94,17 @@ impl Signer {
             .await
             .map_err(unsigned)
     }
+
+    /// Wait for `duration` before trying again.
+    pub async fn pause(&self, duration: std::time::Duration) {
+        ::worker::send::SendFuture::new(::worker::Delay::from(duration)).await;
+    }
+
+    /// A random number from 0 to 1, so that Workers do not all try again at
+    /// the same moment.
+    pub fn chance(&self) -> f64 {
+        ::worker::js_sys::Math::random()
+    }
 }
 
 // https://developers.cloudflare.com/workers/configuration/federated-credentials/oidc-identity/#handle-errors
@@ -101,7 +112,9 @@ fn unsigned(error: spelter::Error) -> spelter::Error {
     let said = error.to_string();
     let said = said.strip_prefix("Error: ").unwrap_or(&said);
     let code = said.split(':').next().unwrap_or_default();
-    if code.ends_with("_unavailable") || code.starts_with("Internal error") {
+    // https://developers.cloudflare.com/workers/observability/errors/
+    let lost = code.starts_with("Internal error") || code.starts_with("Network connection lost");
+    if lost || code.ends_with("_unavailable") {
         return spelter::Error::not_ready(said.to_owned());
     }
     if code.ends_with("_assume_role_denied") {
@@ -238,6 +251,7 @@ mod tests {
             "aws_unavailable: 503",
             "Error: aws_unavailable: 503",
             "Internal error (reference: a1)",
+            "Network connection lost.",
         ] {
             assert_eq!(kind(busy).kind(), ErrorKind::NotReady, "{busy}");
         }

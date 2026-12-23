@@ -1,6 +1,7 @@
 import assert from "node:assert";
 
 const held = new Map();
+let busy = 0;
 let log = [];
 
 const refused = (code, status) =>
@@ -25,6 +26,11 @@ export const aws = {
     if (hash !== null) assert.strictEqual(hash, digest.toHex());
     const cache = request.headers.get("cache-control");
     log.push(`${request.method} ${request.url} ${cache} ${hash !== null} ${request.redirect}`);
+    if (busy > 0) {
+      busy -= 1;
+      if (url.host.startsWith("photos.")) return refused("SlowDown", 503);
+      return Response.json({ __type: "x#ThrottlingException", message: "no" }, { status: 400 });
+    }
     const json = () => JSON.parse(new TextDecoder().decode(body));
     if (url.host.startsWith("sqs.")) return Response.json({ MessageId: JSON.parse(json().MessageBody).key });
     if (url.host.startsWith("lambda.")) {
@@ -75,6 +81,15 @@ export default {
     await ask("POST", "bad", 502, failed);
     await ask("GET", "denied", 502, "getting s3://photos/denied: AccessDenied: no & no");
     await ask("GET", "moved", 502, "getting s3://photos/moved: S3 answered 307 Temporary Redirect");
+    for (const [method, answer] of [["GET", "1"], ["POST", "42"]]) {
+      busy = 2;
+      const [first, second, third, ...more] = await ask(method, "kept", 200, answer);
+      assert.deepStrictEqual([second, third, more], [first, first, []]);
+    }
+    busy = 3;
+    const slow = "getting s3://photos/kept: SlowDown: no & no";
+    assert.strictEqual((await ask("GET", "kept", 502, slow)).length, 3);
+    assert.strictEqual(busy, 0);
     const unsigned = "getting s3://photos/unsigned: the other cloud did not let this Worker take its role: aws_assume_role_denied: AccessDenied";
     await ask("GET", "unsigned", 502, unsigned);
   },

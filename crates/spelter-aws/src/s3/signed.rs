@@ -4,7 +4,7 @@ use spelter_cloudflare::worker::{Body, Request, Response, header};
 
 use super::{Read, Write, listed_key};
 use crate::refusal::kind_of;
-use crate::worker::Client;
+use crate::worker::{Client, Service, elements};
 
 #[cfg(test)]
 mod tests;
@@ -16,17 +16,21 @@ pub(super) async fn read(
     read: Read,
 ) -> Result<Option<Vec<u8>>> {
     let request = reading(&client.region, bucket, key, read)?;
-    was_read(client.fetch(request).await?).await
+    was_read(client.fetch(Service::S3, request).await?).await
 }
 
 pub(super) async fn put(client: &Client, bucket: &str, key: &str, write: Write) -> Result<()> {
     let request = writing(&client.region, bucket, key, write)?;
-    done(client.fetch(request).await?).await.map(drop)
+    done(client.fetch(Service::S3, request).await?)
+        .await
+        .map(drop)
 }
 
 pub(super) async fn delete(client: &Client, bucket: &str, key: &str) -> Result<()> {
     let request = Request::delete(&object(&client.region, bucket, key)?);
-    done(client.fetch(request).await?).await.map(drop)
+    done(client.fetch(Service::S3, request).await?)
+        .await
+        .map(drop)
 }
 
 pub(super) async fn keys(client: &Client, bucket: &str, prefix: &str) -> Result<Vec<String>> {
@@ -34,7 +38,7 @@ pub(super) async fn keys(client: &Client, bucket: &str, prefix: &str) -> Result<
     let mut next = None;
     loop {
         let request = listing(&client.region, bucket, prefix, next.as_deref());
-        let page = done(client.fetch(request).await?).await?;
+        let page = done(client.fetch(Service::S3, request).await?).await?;
         next = listed(&page.text().await?, &mut keys)?;
         if next.is_none() {
             return Ok(keys);
@@ -170,21 +174,4 @@ async fn done(response: Response) -> Result<Body> {
             _ => format!("S3 answered {status}"),
         },
     ))
-}
-
-fn elements(xml: &str, name: &str) -> impl Iterator<Item = String> {
-    let (open, close) = (format!("<{name}>"), format!("</{name}>"));
-    let parts = xml.split(open.as_str()).skip(1);
-    let texts = parts.filter_map(|part| part.split_once(close.as_str()));
-    let texts: Vec<String> = texts.map(|(text, _)| plain(text)).collect();
-    texts.into_iter()
-}
-
-// https://www.w3.org/TR/xml/#sec-predefined-ent
-fn plain(text: &str) -> String {
-    text.replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&amp;", "&")
 }

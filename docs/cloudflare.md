@@ -1296,8 +1296,6 @@ theorem only_the_api_writes_photos :
   as `s3::PutObject::memory`.
 - A key with a part that is only `.` or `..` between slashes is refused. A URL
   drops such a part, and the request would reach another object.
-- A request is sent once. On Lambda, Amazon's SDK tries again when AWS is
-  busy; here that is an error of the kind `NotReady`.
 - Cloudflare unpacks an object that is stored with a `Content-Encoding` it
   knows, such as `gzip`. On Lambda the bytes arrive as they are stored.
 - Cloudflare does not sign for AWS in China or for GovCloud.

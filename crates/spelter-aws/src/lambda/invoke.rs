@@ -199,7 +199,7 @@ pub enum InvokeError {
     /// The function ran past its timeout (`Sandbox.Timedout`).
     TimedOut { message: String },
     /// Concurrency or the request rate is at its limit
-    /// (`TooManyRequestsException`). On Lambda, the SDK has already retried.
+    /// (`TooManyRequestsException`). It was tried three times.
     Throttled { message: String },
     /// The event is over Lambda's 6 MB synchronous limit
     /// (`RequestTooLargeException`).
