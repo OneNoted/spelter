@@ -238,12 +238,17 @@ impl Engine<'_> {
                     "this ID is still managed by the stack. Retain it and remove the declaration before using a lookup",
                 ));
             }
+            let mut change = fresh(Action::Read);
             let attrs = match settled(&veiled.props) {
-                Some(props) => plain(&self.lookup(provider, identity("lookup"), &props).await?),
+                Some(props) => {
+                    let found = self.lookup(provider, identity("lookup"), &props).await?;
+                    change.lines = notes(Action::Read, found.notes);
+                    plain(&found.attrs)
+                }
                 None => Tree::Leaf(Opaque::Unknown),
             };
             return Ok(Planned {
-                change: fresh(Action::Read),
+                change,
                 decided: Decided {
                     adoption: None,
                     instance: "lookup".into(),

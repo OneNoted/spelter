@@ -324,6 +324,7 @@ impl Provider for Sim {
                     _ => AsRecorded::Unknown,
                 };
                 Observed {
+                    notes: Vec::new(),
                     attrs: {
                         let mut result = attrs(&key, object.size);
                         if self.shape.naming == Naming::Service {
@@ -608,6 +609,7 @@ impl Provider for Child {
                 .cloud
                 .get(request.identity.id)
                 .map(|object| Observed {
+                    notes: Vec::new(),
                     attrs: json!({ "name": request.identity.id, "uid": object.uid }),
                     evidence: child_evidence(durable, object, request.attrs),
                 }))

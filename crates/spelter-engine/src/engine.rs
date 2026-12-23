@@ -451,7 +451,10 @@ impl crate::Providers {
         request: Observe<'_>,
         generations: &Generations,
     ) -> Result<Option<Found>> {
-        let Some(Observed { attrs, evidence }) = observed else {
+        let Some(Observed {
+            attrs, evidence, ..
+        }) = observed
+        else {
             return Ok(None);
         };
         let parent = evidence.parent.as_ref();
@@ -1350,7 +1353,7 @@ impl<'e> Engine<'e> {
         provider: &dyn Provider,
         identity: Identity<'_>,
         props: &Sealed,
-    ) -> Result<Value> {
+    ) -> Result<Observed> {
         let found = self
             .patiently(identity.id, || {
                 provider.observe(Observe {
@@ -1360,9 +1363,7 @@ impl<'e> Engine<'e> {
                 })
             })
             .await?;
-        found
-            .map(|observed| observed.attrs)
-            .ok_or_else(|| Error::not_found("the external object does not exist"))
+        found.ok_or_else(|| Error::not_found("the external object does not exist"))
     }
 
     pub async fn deploy(&self, document: &Document, approver: &dyn Approver) -> Result<Deployment> {

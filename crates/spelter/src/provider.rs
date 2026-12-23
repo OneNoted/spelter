@@ -78,11 +78,23 @@ pub struct Observe<'a, R: Resource> {
 pub struct Found<A> {
     pub attrs: A,
     pub evidence: spelter_core::Evidence,
+    pub(crate) notes: Vec<String>,
 }
 
 impl<A> Found<A> {
     pub fn new(attrs: A, evidence: spelter_core::Evidence) -> Self {
-        Found { attrs, evidence }
+        Found {
+            attrs,
+            evidence,
+            notes: Vec::new(),
+        }
+    }
+
+    /// Tell the reviewer, in one short sentence, what they must know about an
+    /// object the stack only looks up. The plan prints it under the lookup.
+    pub fn note(mut self, note: impl Into<String>) -> Self {
+        self.notes.push(note.into());
+        self
     }
 }
 

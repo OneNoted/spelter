@@ -265,6 +265,7 @@ impl spelter_core::Provider for Counter {
         };
         Box::pin(async move {
             Ok(Some(Observed {
+                notes: Vec::new(),
                 attrs: json!({ "n": n }),
                 evidence: Default::default(),
             }))
