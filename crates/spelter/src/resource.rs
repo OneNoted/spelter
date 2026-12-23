@@ -178,7 +178,9 @@ pub trait Resource: Sized + 'static {
     ///
     /// - It takes the parent's removal policy, protection, adoption and local
     ///   mode, and its provider configuration when the same kind of provider
-    ///   manages both. Setting any of these to something else is an error.
+    ///   manages both. Setting any of these to something else is an error,
+    ///   except that a companion may be [retained](ResourceExt::retain) where
+    ///   its parent is destroyed, when others share it.
     /// - Its ID starts with the parent's ID, as `ConsumeSubscription` for
     ///   `Consume`. Each former ID of the parent gives it a matching former ID,
     ///   so renaming the parent renames it. It may add former IDs of its own.

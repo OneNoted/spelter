@@ -1276,6 +1276,19 @@ impl Event for Stubborn {
     }
 }
 
+struct Lasting;
+
+impl Event for Lasting {
+    fn companions<B: Bindings<Func>>(cx: &Scope, function: &Handle<Func<B, Self>>) {
+        let id = function.id().rsplit('/').next().unwrap_or_default();
+        cx.add(Widget::new(format!("{id}Timer")).retain());
+    }
+
+    fn deliver() -> Self {
+        Lasting
+    }
+}
+
 struct Stray;
 
 impl Event for Stray {
@@ -1398,6 +1411,29 @@ async fn renaming_a_resource_renames_its_companions() {
     watch.deploy(&options()).await.unwrap();
     assert!(watch.plan(&options()).await.unwrap().is_noop());
     assert_eq!(cloud.names(), timer, "the same timer");
+}
+
+#[tokio::test]
+async fn a_companion_may_stay_when_the_resource_it_goes_with_is_destroyed() {
+    async fn lasting(_: &(), _: Lasting) -> String {
+        "tock".into()
+    }
+    let app = Stack::new("test").program(|cx| async move {
+        cx.add(Func::new("Clock").handler(lasting));
+        cx.add(Func::new("Gone").handler(lasting).destroy());
+        cx.add(Func::new("Kept").handler(lasting).retain());
+        cx.add(Func::new("Guarded").handler(lasting).protect());
+        Ok(())
+    });
+    let document = app.document(&options()).await.unwrap();
+    let find = |id: &str| document.resources.iter().find(|r| r.id == id).unwrap();
+    for id in ["Clock", "Gone", "Kept"] {
+        let timer = find(&format!("{id}Timer"));
+        assert_eq!(timer.on_removal, spelter::OnRemoval::Retain, "{id}");
+        assert!(!timer.protect, "{id}");
+    }
+    assert_eq!(find("Gone").on_removal, spelter::OnRemoval::Destroy);
+    assert!(find("GuardedTimer").protect);
 }
 
 #[tokio::test]
