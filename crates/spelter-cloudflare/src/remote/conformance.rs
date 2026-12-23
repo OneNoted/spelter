@@ -522,7 +522,7 @@ async fn looked_up_resources_are_only_read() -> Result<()> {
     let (server, account) = simulator::account().await;
     {
         let mut account = account.lock().unwrap();
-        account.search_instances.push("help-center".into());
+        account.keep_search("help-center");
         account.keep_secret(&"b".repeat(32), "stripe-key");
     }
     let app = |instance: &'static str| {
@@ -531,7 +531,7 @@ async fn looked_up_resources_are_only_read() -> Result<()> {
             .provide(cloud)
             .state(MemoryState::new())
             .program(move |cx| {
-                let help = cx.lookup(crate::ai::SearchInstance::new("Help", instance));
+                let help = cx.lookup(crate::ai::SearchInstance::new("Help").name(instance));
                 let key = cx.lookup(crate::secrets_store::Secret::new(
                     "Key",
                     "b".repeat(32),

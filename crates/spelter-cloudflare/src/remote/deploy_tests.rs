@@ -221,7 +221,7 @@ mod every_binding {
         pub Files: r2::Bucket = r2::Bucket::new("Files");
         pub Orders: d1::Database = d1::Database::new("Orders");
         pub Docs: vectorize::Index = vectorize::Index::new("Docs", 2u32, vectorize::Metric::Cosine);
-        pub Help: ai::SearchInstance = ai::SearchInstance::new("Help", "help-center");
+        pub Help: ai::SearchInstance = ai::SearchInstance::new("Help").name("help-center");
         pub Key: secrets_store::Secret = secrets_store::Secret::new("Key", "b".repeat(32), "stripe-key");
         pub Origin: mtls::Certificate = mtls::Certificate::new("Origin", "PEM");
         pub Flags: flags::App = flags::App::new("Flags");
@@ -279,7 +279,7 @@ mod every_binding {
         {
             let mut account = account.lock().unwrap();
             account.subdomain = Some("team".into());
-            account.search_instances.push("help-center".into());
+            account.keep_search("help-center");
             account.keep_secret(&"b".repeat(32), "stripe-key");
         }
         let dir = module();

@@ -19,9 +19,33 @@ function reply(call, service) {
   return structuredClone(call.output);
 }
 
+class LocalFiles {
+  held = new Map();
+
+  async upload(key, content) {
+    await new Response(content).arrayBuffer();
+    const file = { id: crypto.randomUUID(), key, status: "completed" };
+    this.held.set(key, file);
+    return { id: file.id, key };
+  }
+
+  async list({ page = 1, per_page = 20, search = "" }) {
+    const found = [...this.held.values()].filter((file) => file.key.includes(search));
+    const result = found.slice((page - 1) * per_page, page * per_page);
+    return { result, result_info: { count: result.length, total_count: found.length, page, per_page } };
+  }
+
+  async delete(id) {
+    const file = [...this.held.values()].find((file) => file.id === id);
+    if (!file) throw new Error("Unknown AI Search item");
+    this.held.delete(file.key);
+  }
+}
+
 class LocalSearch {
   constructor(name) {
     this.calls = Object.hasOwn(fixtures.searches, name) ? fixtures.searches[name] : [];
+    this.items = new LocalFiles();
   }
 
   async call(method, input = null) {

@@ -39,7 +39,7 @@ pub use build::{BrowserWasm, WorkerBuild};
 pub use d1::D1State;
 pub use domain::*;
 
-pub(crate) use resources::{Accounted, Remote, find_search_instance, find_secret};
+pub(crate) use resources::{Accounted, Remote, find_secret};
 use website::Permit;
 pub use website::{Release, Website};
 pub(crate) use worker::{owner_tag, script_name, service_name, tags};
@@ -912,6 +912,8 @@ pub(crate) mod plain_tests;
 mod proof_tests;
 #[cfg(test)]
 mod refused;
+#[cfg(test)]
+mod search_tests;
 #[cfg(any(test, feature = "testing"))]
 pub mod simulator;
 #[cfg(test)]

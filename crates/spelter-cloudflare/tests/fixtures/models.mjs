@@ -1,4 +1,4 @@
-import { WorkerEntrypoint } from "cloudflare:workers";
+import { RpcTarget, WorkerEntrypoint } from "cloudflare:workers";
 import Inbox from "./index.js";
 
 const messages = [{ role: "system", content: "Answer briefly." }, { role: "user", content: "Hi" }];
@@ -6,6 +6,7 @@ const chat = { messages, stream: false };
 const stream = { messages, stream: true };
 const search = query => ({ query, ai_search_options: { retrieval: { max_num_results: 2 } } });
 const chunk = { id: "entry", type: "text", score: 0.9, text: "You have 30 days.", item: { key: "returns.md" } };
+const seats = { id: "1", key: "seats.md", status: "completed", chunks_count: 1 };
 const index = vectorCount => ({ dimensions: 2, vectorCount });
 const nearest = { topK: 1, returnMetadata: "none" };
 const billing = { id: "billing", score: 0.98 };
@@ -38,6 +39,14 @@ const calls = [
   ["search", search("invalid score"), { search_query: "bad", chunks: [{ ...chunk, score: 2 }] }],
   ["chatCompletions", chat, { chunks: [chunk], choices: [{ message: { role: "assistant", content: "30 days." } }] }],
   ["chatCompletions", stream, "data: 30 days.\n\n"],
+
+  ["list", { page: 1, per_page: 50 }, { result: [] }],
+  ["upload", { key: "seats.md", text: "A seat.", options: { metadata: { team: "desk" } } }, { id: "1", key: "seats.md" }],
+  ["upload", { key: "seats.md", text: "Another.", options: { metadata: {} } }, { id: "1", key: "seats.md" }],
+  ["list", { page: 1, per_page: 50 }, { result: [seats] }],
+  ["list", { page: 1, per_page: 50, search: "seats.md" }, { result: [{ ...seats, id: "2", key: "old-seats.md" }, seats] }],
+  ["delete", "1", null],
+  ["list", { page: 1, per_page: 50, search: "seats.md" }, { result: [] }],
 
   run("chat", chat, { response: "hello" }),
   run("chat", stream, "data: hello\n\ndata: [DONE]\n\n", "demo"),
@@ -84,7 +93,16 @@ function expect(method, actual) {
   return reply;
 }
 
+class Items extends RpcTarget {
+  async upload(key, content, options) {
+    return expect("upload", { key, text: await new Response(content).text(), options });
+  }
+  list(asked) { return expect("list", asked); }
+  delete(id) { return expect("delete", id); }
+}
+
 export class Backend extends WorkerEntrypoint {
+  get items() { return new Items(); }
   info() { return expect("info", null); }
   stats() { return expect("stats", null); }
   search(args) {

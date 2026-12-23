@@ -220,6 +220,8 @@ struct Service {
     orphaned: (u16, u64),
 }
 
+const SEARCHES: &str = "ai-search/namespaces/default/instances";
+
 const SERVICES: &[Service] = &[
     Service {
         path: "flagship/apps",
@@ -505,7 +507,7 @@ pub struct Account {
     /// Metadata index changes Vectorize accepted and has not applied: index,
     /// property, and new type or `None` to remove it.
     pub pending_metadata: Vec<(String, String, Option<String>)>,
-    pub search_instances: Vec<String>,
+    searches_deleting: Vec<String>,
     /// As `METHOD path`.
     pub writes: Vec<String>,
     /// By path.
@@ -1085,6 +1087,87 @@ impl Account {
         })
     }
 
+    /// An AI Search instance that somebody made.
+    pub fn keep_search(&mut self, name: &str) {
+        let made = json!({
+            "id": name, "created_at": self.now(), "created_by": "someone@example.com",
+            "chunk_size": 1024, "chunk_overlap": 10, "custom_metadata": [], "reranking": false,
+            "index_method": {"vector": true, "keyword": true}, "sync_interval": 86400,
+            "embedding_model": "@cf/qwen/qwen3-embedding-0.6b", "type": null, "source": null, "source_params": null,
+        });
+        self.plain
+            .entry(SEARCHES.to_owned())
+            .or_default()
+            .push(made);
+    }
+
+    fn searches(
+        &mut self,
+        method: &str,
+        parts: &[&str],
+        req: &Request,
+        body: &Value,
+    ) -> ResponseTemplate {
+        let lose = method == "POST" && std::mem::take(&mut self.lose_next_create);
+        let all = self.plain.entry(SEARCHES.to_owned()).or_default();
+        let at = |id: &str| all.iter().position(|one| one["id"] == id);
+        match (method, parts) {
+            ("GET", []) => page(req, all.clone(), 20, (1, 100)).unwrap(),
+            ("POST", []) => {
+                let id = body["id"].as_str().unwrap().to_owned();
+                if body["source"] == "https://example.com" {
+                    return fail_saying(400, 7103, "sitemap_requires_owned_zone");
+                }
+                if at(&id).is_some() {
+                    return fail_saying(400, 7022, "ai_search_with_this_name_already_exist");
+                }
+                if let Some(at) = self.searches_deleting.iter().position(|one| *one == id) {
+                    self.searches_deleting.remove(at);
+                    return fail_saying(409, 7124, "ai_search_instance_deletion_in_progress");
+                }
+                self.keep_search(&id);
+                let made = self.plain.get_mut(SEARCHES).unwrap().last_mut().unwrap();
+                for (field, value) in body.as_object().unwrap() {
+                    made[field] = value.clone();
+                }
+                match lose {
+                    true => fail(500, 10000),
+                    false => ResponseTemplate::new(201).set_body_json(
+                        json!({"success": true, "errors": [], "messages": [], "result": made}),
+                    ),
+                }
+            }
+            (_, [id]) => match (method, at(id)) {
+                (_, None) => fail_saying(404, 7002, "ai_search_not_found"),
+                ("GET", Some(at)) => ok(all[at].clone()),
+                ("PUT", Some(at)) => {
+                    for (field, value) in body.as_object().unwrap() {
+                        assert!(all[at].get(field).is_some(), "AI Search has no {field}");
+                        assert!(
+                            !["id", "type"].contains(&field.as_str()),
+                            "{field} is not in the update"
+                        );
+                        if field == "embedding_model" && all[at][field] != *value {
+                            return fail_saying(
+                                400,
+                                7001,
+                                "embedding_model cannot be changed on an existing instance; create a new instance to use a different embedding model",
+                            );
+                        }
+                        all[at][field] = value.clone();
+                    }
+                    ok(all[at].clone())
+                }
+                ("DELETE", Some(at)) => {
+                    self.searches_deleting.push((*id).to_owned());
+                    ok(all.remove(at))
+                }
+                _ => panic!("AI Search has no {method} for an instance"),
+            },
+            _ => panic!("the simulator has no {method} for {parts:?} of AI Search"),
+        }
+    }
+
     /// What the flags of an app answer, and where an app differs from other
     /// kinds.
     fn flags(
@@ -1362,6 +1445,10 @@ impl Account {
             self.reads.push(path.clone());
         }
         let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+        if let Some(rest) = path.strip_prefix(SEARCHES) {
+            let parts: Vec<&str> = rest.split('/').skip(1).collect();
+            return self.searches(&method, &parts, req, &body);
+        }
         if let Some(answer) = self.plain(&method, &path, req, &body) {
             return answer;
         }
@@ -2021,10 +2108,6 @@ impl Account {
                     Some(_) => ok(json!(format!("tunnel-token-{tunnel}"))),
                     None => fail(404, 1003),
                 }
-            }
-            ("GET", ["ai-search", "namespaces", "default", "instances"]) => {
-                let items = self.search_instances.iter().map(|id| json!({"id": id})).collect();
-                page(req, items, 20, (1, 100)).unwrap_or_else(refused)
             }
             _ => panic!("unexpected Cloudflare call {method} {path}"),
         }

@@ -13,7 +13,6 @@ use super::Cloudflare;
 use super::api::Api;
 use super::tags_of;
 use super::worker::Whose;
-use crate::ai::{SearchInstance, SearchInstanceAttrs};
 use crate::d1::{Database, DatabaseAttrs};
 use crate::identity::{Identity as WorkerIdentity, IdentityAttrs};
 use crate::kv::{Namespace, NamespaceAttrs};
@@ -1468,30 +1467,6 @@ impl Remote for Domain {
             None => forecast,
         }
     }
-}
-
-pub(crate) async fn find_search_instance(
-    cloud: &Cloudflare,
-    request: Observe<'_, SearchInstance>,
-) -> Result<Option<Found<SearchInstanceAttrs>>> {
-    let account = cloud.account_id()?;
-    let api = cloud.api().await?;
-    let name = &request.props.name;
-    #[derive(Deserialize)]
-    struct Instance {
-        id: String,
-    }
-    let path = format!("/accounts/{account}/ai-search/namespaces/default/instances");
-    let all: Vec<Instance> = pages(api, &path, &[]).await?;
-    Ok(all
-        .into_iter()
-        .find(|instance| &instance.id == name)
-        .map(|instance| {
-            Found::new(
-                SearchInstanceAttrs { name: instance.id },
-                Evidence::default(),
-            )
-        }))
 }
 
 pub(crate) async fn find_secret(

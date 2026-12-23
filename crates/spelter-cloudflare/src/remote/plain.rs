@@ -10,6 +10,7 @@ use super::api::Api;
 pub(crate) enum Update {
     Never,
     Put,
+    PutSome,
     Patch,
 }
 
@@ -66,6 +67,10 @@ pub(crate) trait Plain: Resource<Props: Serialize> {
     const USED_BY: &'static [User] = &[];
     /// Users nothing lists, and why.
     const UNSEEN_USERS: Option<(&'static str, &'static str)> = None;
+
+    fn note_on(_: &dyn Fn(&str) -> bool) -> Option<&'static str> {
+        None
+    }
 
     /// Why Cloudflare would not do what these say, though it takes them.
     fn check(_: &Self::Props) -> Option<String> {
@@ -239,8 +244,9 @@ pub(crate) fn generated<R: Plain>(props: &R::Props) -> bool {
 }
 
 pub(crate) fn same<R: Plain>(found: &PublicAttrs<R>, recorded: &PublicAttrs<R>) -> bool {
-    let id = json(recorded)[R::ID].clone();
-    !id.is_null() && json(found)[R::ID] == id
+    let (found, recorded) = (json(found), json(recorded));
+    let same = |field: &str| found[field] == recorded[field];
+    !recorded[R::ID].is_null() && same(R::ID) && same("created_at")
 }
 
 pub(crate) fn id<R: Plain>(found: &PublicAttrs<R>) -> String {
@@ -934,6 +940,10 @@ pub(crate) fn forecast<R: Plain>(
             *known = value;
         }
     }
+    let forecast = match R::note_on(&|prop| changes.prop(prop)) {
+        Some(note) => forecast.note(note),
+        None => forecast,
+    };
     match read(attrs, account) {
         Ok(attrs) => forecast.attrs(&attrs),
         Err(_) => forecast,

@@ -6,7 +6,7 @@ use spelter_cloudflare::worker::{Request, Response, Worker};
 spelter::declare! {
     pub Docs: vectorize::Index =
         vectorize::Index::new("Docs", 2u32, vectorize::Metric::Cosine).name("support");
-    pub Help: ai::SearchInstance = ai::SearchInstance::new("Help", "help-center");
+    pub Help: ai::SearchInstance = ai::SearchInstance::new("Help").name("help-center");
 }
 
 #[derive(Bindings)]
@@ -14,6 +14,7 @@ pub struct InboxDeps {
     pub ai: ai::Run,
     pub docs: vectorize::Vectors<Docs>,
     pub help: ai::Search<Help>,
+    pub files: ai::Files<Help>,
 }
 
 pub async fn route(deps: &InboxDeps, request: Request) -> Result<Response> {
@@ -55,6 +56,16 @@ pub async fn route(deps: &InboxDeps, request: Request) -> Result<Response> {
     assert_eq!(answer.chunks[0].id, "entry");
     let events = deps.help.stream(messages).await?.bytes().await?;
     assert_eq!(&events[..], b"data: 30 days.\n\n");
+    assert!(deps.files.list().await?.is_empty());
+    let team = &[("team", "desk")];
+    deps.files.upload_with("seats.md", "A seat.", team).await?;
+    deps.files.upload("seats.md", "Another.").await?;
+    let files = deps.files.list().await?;
+    assert_eq!((files.len(), files[0].key.as_str()), (1, "seats.md"));
+    assert_eq!(files[0].status, "completed");
+    assert!(deps.files.delete("seats.md").await?);
+    assert!(!deps.files.delete("seats.md").await?);
+    assert!(deps.files.upload(&"a".repeat(129), "").await.is_err());
     let chat = deps.ai.model("chat");
     assert_eq!(chat.chat(messages).await?, "hello");
     let events = chat.gateway("demo").stream(messages).await?.bytes().await?;

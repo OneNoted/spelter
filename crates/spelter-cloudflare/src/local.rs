@@ -1625,7 +1625,7 @@ mod tests {
         let entry = std::str::from_utf8(local.main.source().unwrap()).unwrap();
         assert_eq!(
             Artifact::content_digest(entry.replace(&module, "MODULE")),
-            "d4b3eb2645c2d7207b51ff727e0d26b14190ad9fc50a13e7560a0f8380f99162"
+            "30bfb7885d724fc03f5d664815ef7ec7a45bf4c190622805a8e6fc1fcbbc18f6"
         );
         let props = serde_json::to_value(&props).unwrap();
         let inspection = spelter::Inspection {
