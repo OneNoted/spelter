@@ -792,6 +792,7 @@ mod circle {
                 "somebody-else still uses {member} ({used}), so Api and Billing both stay. Remove its binding and run this again"
             );
             assert_eq!(refused.matches(&says).count(), 1, "{refused}");
+            assert!(refused.contains(": for the same reason as "), "{refused}");
             assert_eq!(account.lock().unwrap().scripts.len(), 3);
             account.lock().unwrap().scripts.remove("somebody-else");
             prebuilt(app.destroy(&options)).await.unwrap();
