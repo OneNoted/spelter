@@ -85,6 +85,8 @@ pub mod logs;
 mod ownership;
 #[cfg(any(feature = "cloudflare", not(target_arch = "wasm32")))]
 mod refusal;
+#[cfg(not(spelter_function))]
+mod role;
 pub mod s3;
 #[cfg(feature = "sqs")]
 pub mod sqs;

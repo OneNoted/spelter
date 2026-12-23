@@ -1292,6 +1292,11 @@ theorem only_the_api_writes_photos :
     stack.holders .putObject (.objects "Photos") = ["Api"] := by decide
 ```
 
+- The deployer needs the [IAM permissions](aws.md#what-gets-deployed) that a
+  function's role takes, without `PassRole`, and
+  `GetOpenIDConnectProvider` and `CreateOpenIDConnectProvider`.
+- A policy that somebody [adds to the role by hand](aws.md#what-somebody-added-to-a-role-by-hand)
+  is named in every plan and never removed.
 - The first deploy of a Worker with such a field cannot be a saved plan,
   because the role waits for the Worker's ID. Deploy once without `--out`.
 - Local development refuses the field, because Cloudflare signs only for a

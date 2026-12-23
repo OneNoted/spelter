@@ -2765,3 +2765,112 @@ async fn capped_wait_noted() -> Result<()> {
         .await?;
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "scripts/aws-local --test"]
+async fn what_somebody_did_to_a_functions_role_by_hand_is_named_and_left_alone() -> Result<()> {
+    with_local_bootstrap(role_changed_by_hand()).await?
+}
+
+async fn role_changed_by_hand() -> Result<()> {
+    let config = spelter_aws::emulator::config().await?;
+    let iam = aws_sdk_iam::Client::new(&config);
+    let lambda = aws_sdk_lambda::Client::new(&config);
+    let stack = unique("notes-by-hand");
+    let state = MemoryState::new();
+    let options = Options::stage("test");
+    let app = keyed(stack.as_str())
+        .state(state.clone())
+        .program(|cx| async move {
+            let api = cx.add(notes::api());
+            Ok(outputs! { name: api.name })
+        });
+    let role: String = app.deploy(&options).await?.output("name")?;
+    assert!(app.plan(&options).await?.by_hand.is_empty());
+    assert_eq!(app.drift(&options).await?.exit_code(), 0);
+    let was = iam.get_role().role_name(&role).send().await.unwrap();
+    let was = was.role.unwrap().assume_role_policy_document.unwrap();
+    let was = kill::percent_decode(&was);
+
+    let anything = json!({"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": "s3:*", "Resource": "*"}]}).to_string();
+    iam.put_role_policy()
+        .role_name(&role)
+        .policy_name("mine")
+        .policy_document(&anything)
+        .send()
+        .await
+        .unwrap();
+    let audit = iam
+        .create_policy()
+        .policy_name(unique("audit"))
+        .policy_document(&anything)
+        .send()
+        .await
+        .unwrap();
+    let audit = audit.policy.unwrap().arn.unwrap();
+    iam.attach_role_policy()
+        .role_name(&role)
+        .policy_arn(&audit)
+        .send()
+        .await
+        .unwrap();
+    let trust = |document: String| {
+        iam.update_assume_role_policy()
+            .role_name(&role)
+            .policy_document(document)
+            .send()
+    };
+    trust(was.replace("lambda.amazonaws.com", "ec2.amazonaws.com"))
+        .await
+        .unwrap();
+
+    let plan = app.plan(&options).await?;
+    assert!(plan.is_noop(), "{plan}");
+    let said = plan.to_string();
+    for wanted in [
+        format!(
+            "! Api: The inline policy mine is on role {role}, and Spelter did not write it. Spelter leaves it as it is. To undo it: `aws iam delete-role-policy --role-name {role} --policy-name mine`"
+        ),
+        format!(
+            "! Api: The managed policy {audit} is attached to role {role}, and Spelter did not attach it. Spelter leaves it as it is. To undo it: `aws iam detach-role-policy --role-name {role} --policy-arn {audit}`"
+        ),
+        format!(
+            "! Api: Somebody changed whom role {role} trusts. Spelter leaves it as it is. To undo it: `aws iam update-assume-role-policy --role-name {role} --policy-document '{{"
+        ),
+    ] {
+        assert!(said.contains(&wanted), "{said}");
+    }
+    let report = app.drift(&options).await?;
+    assert_eq!((report.exit_code(), report.repairs()), (2, false));
+    assert_eq!(report.by_hand["Api"], plan.by_hand["Api"]);
+
+    let destroyed = app.destroy(&options).await.map(drop).unwrap_err();
+    let destroyed = destroyed.to_string();
+    assert!(
+        destroyed.contains("aws iam detach-role-policy"),
+        "{destroyed}"
+    );
+    assert!(!destroyed.contains("trusts"), "{destroyed}");
+    let there = lambda.get_function().function_name(&role).send().await;
+    assert!(there.is_ok(), "destroy deleted the function first");
+    assert!(!granted(&iam, &role).await.is_empty());
+
+    iam.delete_role_policy()
+        .role_name(&role)
+        .policy_name("mine")
+        .send()
+        .await
+        .unwrap();
+    iam.detach_role_policy()
+        .role_name(&role)
+        .policy_arn(&audit)
+        .send()
+        .await
+        .unwrap();
+    trust(was).await.unwrap();
+    assert!(app.plan(&options).await?.by_hand.is_empty());
+    app.destroy(&options).await?;
+    assert!(iam.get_role().role_name(&role).send().await.is_err());
+    iam.delete_policy().policy_arn(&audit).send().await.unwrap();
+    Ok(())
+}

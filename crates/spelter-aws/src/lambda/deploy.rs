@@ -5,6 +5,7 @@ mod release;
 use release::ALIAS;
 
 use crate::ownership::INSTANCE;
+use crate::role;
 use components::Components;
 use release::{Draining, LONGEST_TIMEOUT};
 use std::collections::{BTreeMap, HashMap};
@@ -67,6 +68,10 @@ const URL_ACTION: &str = "lambda:InvokeFunctionUrl";
 const URL_INVOKE_ACTION: &str = "lambda:InvokeFunction";
 const URL_STATEMENT: &str = "FunctionURLAllowPublicAccess";
 const URL_INVOKE_STATEMENT: &str = "FunctionURLInvokeAllowPublicAccess";
+
+fn written(policy: &str) -> bool {
+    policy == INLINE_POLICY
+}
 
 fn split_allowed(allowed: Vec<Allow>) -> Result<(Vec<Statement>, BTreeMap<String, String>)> {
     let mut statements = Vec::new();
@@ -834,6 +839,29 @@ where
         Ok(Some(Found::new(attrs, evidence)))
     }
 
+    async fn by_hand(
+        &self,
+        request: Observe<'_, Function<B, E, R>>,
+        _: &std::collections::BTreeSet<String>,
+    ) -> Result<Vec<spelter::ByHand>> {
+        let iam = aws_sdk_iam::Client::new(self.config().await);
+        let name = function_name(&request.identity);
+        let found = role::read(&iam, &name);
+        let (found, mut by_hand) = tokio::try_join!(found, role::attached(&iam, &name, written))?;
+        let Some(found) = found else {
+            return Ok(Vec::new());
+        };
+        let instance = found.tags().iter().find(|tag| tag.key() == INSTANCE);
+        if instance.is_none_or(|tag| tag.value() != request.identity.instance) {
+            return Ok(Vec::new());
+        }
+        by_hand.extend(role::retrusted(
+            &found,
+            &serde_json::from_str(TRUST_POLICY)?,
+        ));
+        Ok(by_hand)
+    }
+
     async fn plan(
         &self,
         request: Planning<'_, Function<B, E, R>>,
@@ -951,6 +979,9 @@ where
 
         let parts = Components::read(self, request.identity).await?;
         parts.check(|found| request.may_write(found))?;
+        if parts.role.is_some() {
+            role::unblocked(&iam, role, written).await?;
+        }
         if parts.function.is_some() {
             remove_url(&lambda, name).await?;
             match lambda.delete_function().function_name(name).send().await {
