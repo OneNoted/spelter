@@ -32,13 +32,19 @@ def engine(scratch):
     if not shutil.which("podman") or not shutil.which("docker"):
         yield None
         return
-    env["DOCKER_HOST"] = f"unix://{scratch}/podman.sock"
+    env.update(DOCKER_HOST=f"unix://{scratch}/podman.sock", DOCKER_CONFIG=f"{scratch}/docker",
+               BUILDX_CONFIG=f"{scratch}/buildx")
     storage = Path(scratch) / "podman"
     podman = ["podman", "--root", str(storage / "root"), "--runroot", str(storage / "run")]
     # crun refuses the memory swappiness workerd asks for, which cgroup v2 does not have.
     # https://github.com/containers/crun/blob/main/src/libcrun/cgroup-resources.c
     podman += ["--runtime", "runc"] if shutil.which("runc") else []
-    service = subprocess.Popen([*podman, "system", "service", "--time=0", env["DOCKER_HOST"]])
+    # Otherwise Podman cleans up after a container five minutes later, and makes the storage anew.
+    # https://github.com/containers/common/blob/main/docs/containers.conf.5.md#engine-table
+    settings = Path(scratch) / "containers.conf"
+    settings.write_text("[engine]\nexit_command_delay = 0\n")
+    service = subprocess.Popen([*podman, "system", "service", "--time=0", env["DOCKER_HOST"]],
+                               env=dict(os.environ, CONTAINERS_CONF_OVERRIDE=str(settings)))
     try:
         deadline = time.monotonic() + 20
         while not (ready := answers(env)) and service.poll() is None and time.monotonic() < deadline:
