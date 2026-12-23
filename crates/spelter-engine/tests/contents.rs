@@ -733,6 +733,24 @@ fn a_later_destroy_is_foretold_in_its_own_words() {
 }
 
 #[test]
+fn a_later_destroy_is_foretold_beside_something_new() {
+    let world = World::new();
+    let boxed = |word: &str| with(container("Box", "box"), word);
+    world.deploy(&document(json!([boxed("retain")]))).unwrap();
+    stray(&world, "box/loose", None);
+    let both = document(json!([
+        boxed("destroy"),
+        with(container("New", "new"), "destroy")
+    ]));
+    assert_eq!(
+        foretold(&world, &both, "Box"),
+        ["removing it then also deletes box/loose, not declared by this stack"]
+    );
+    assert!(foretold(&world, &both, "New").is_empty());
+    world.deploy(&both).unwrap();
+}
+
+#[test]
 fn a_later_destroy_needs_the_word_for_what_could_not_be_looked_into() {
     let world = World::new();
     let boxed = |word: &str| {

@@ -544,7 +544,9 @@ impl Engine<'_> {
             }
         }
         let answers = join_all(deleted.iter().map(|(_, at)| async move {
-            let row = &rows[&at.kept.id];
+            let Some(row) = rows.get(&at.kept.id) else {
+                return Ok(Default::default());
+            };
             let request = Delete {
                 reason: DeleteReason::Removed,
                 identity: Identity {
