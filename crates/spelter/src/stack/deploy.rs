@@ -483,11 +483,22 @@ impl App {
         expected: &str,
         proof: bool,
     ) -> Result<(Deployment, crate::Receipt)> {
+        self.apply_saved_with(saved, expected, proof, &Silent).await
+    }
+
+    /// [`App::apply_saved`], reporting progress.
+    pub async fn apply_saved_with(
+        &self,
+        saved: &crate::SavedPlan,
+        expected: &str,
+        proof: bool,
+        reporter: &dyn Reporter,
+    ) -> Result<(Deployment, crate::Receipt)> {
         saved.expect(expected)?;
         let document = saved.document()?;
         let options = Options::stage(&document.stage);
         let collected = self.closed(document, &options).await?;
-        let engine = self.engine(&collected, &options, &Silent);
+        let engine = self.engine(&collected, &options, reporter);
         let (deployment, receipt) = engine.apply_saved(saved, expected, proof).await?;
         Ok((deployment.into(), receipt))
     }
