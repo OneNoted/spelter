@@ -600,18 +600,19 @@ impl Cloudflare {
         }
         let request = api.request(Method::DELETE, &service.worker_path());
         let bound = |errors: &Value| STILL_BOUND.iter().any(|code| errors[0]["code"] == *code);
-        let Err(errors) = api.send_or_errors(request, bound).await? else {
+        let Err(_bound) = api.send_or_errors(request, bound).await? else {
             return Ok(());
         };
-        self.circle_may_go(&service.name, circle).await?;
+        if !circle.is_empty() {
+            self.may_go(identity, circle).await?;
+        }
         let users = service.users(api).await?;
         if users.is_empty() {
             return service.delete(api).await;
         }
         let going: BTreeSet<String> = circle.iter().map(|gone| script_name(*gone)).collect();
         if !users.is_subset(&going) {
-            let said = errors[0]["message"].as_str().unwrap_or("no reason given");
-            return Err(kept(&service.name, &users, said));
+            return Err(kept(identity, &[identity], &users));
         }
         let forced = format!("{}?force=true", service.worker_path());
         let _: Value = api.send(api.request(Method::DELETE, &forced)).await?;
@@ -619,8 +620,20 @@ impl Cloudflare {
     }
 
     /// Of Workers that refer to each other none goes when one has to stay, for a
-    /// Worker outside or for a queue.
-    pub(crate) async fn circle_may_go(&self, name: &str, circle: &[Identity<'_>]) -> Result<()> {
+    /// Worker outside or for a queue. One alone is asked for as well when it has
+    /// workflows, which are deleted before it.
+    pub(crate) async fn may_go(
+        &self,
+        identity: Identity<'_>,
+        circle: &[Identity<'_>],
+    ) -> Result<()> {
+        let name = script_name(identity);
+        let alone = [identity];
+        let circle = match circle {
+            [] if self.workflows_of(&name, &[]).await?.is_empty() => return Ok(()),
+            [] => &alone,
+            all => all,
+        };
         let (account, api) = (self.account_id()?, self.api().await?);
         let going: BTreeSet<String> = circle.iter().map(|gone| script_name(*gone)).collect();
         for gone in circle {
@@ -630,34 +643,52 @@ impl Cloudflare {
             };
             if !carries(&member.owner, &owner_mark(&worker.tags)) {
                 return Err(Error::conflict(format!(
-                    "the Worker {} of {} has another owner by now, so {name} stays with it",
-                    member.name, gone.id
+                    "{} ({}) has another owner by now, so {}",
+                    gone.id,
+                    member.name,
+                    staying(circle)
                 )));
             }
             let mut users = member.users(api).await?;
             users.retain(|user| !going.contains(user));
-            if !self
-                .worker_contents(Some(&member.name))
-                .await?
-                .waits
-                .is_empty()
-            {
-                users.insert("a queue it consumes".to_owned());
-            }
             if !users.is_empty() {
-                let whole = format!("{name} and the others that need it stay with it");
-                return Err(kept(&member.name, &users, &whole));
+                return Err(kept(*gone, circle, &users));
+            }
+            if !(self.worker_contents(Some(&member.name)).await?.waits).is_empty() {
+                return Err(Error::conflict(format!(
+                    "{} ({}) still consumes a queue, so {}. Take the queue from it and run this again",
+                    gone.id,
+                    member.name,
+                    staying(circle)
+                )));
             }
         }
         Ok(())
     }
 }
 
-fn kept(name: &str, users: &BTreeSet<String>, why: &str) -> Error {
-    let users: Vec<&str> = users.iter().map(String::as_str).collect();
-    let users = users.join(" and ");
+fn staying(circle: &[Identity<'_>]) -> String {
+    let ids: BTreeSet<&str> = circle.iter().map(|gone| gone.id).collect();
+    let ids: Vec<&str> = ids.into_iter().collect();
+    match ids[..] {
+        [_] => "it stays".to_owned(),
+        [one, other] => format!("{one} and {other} both stay"),
+        _ => format!("{} all stay", ids.join(", ")),
+    }
+}
+
+fn kept(used: Identity<'_>, circle: &[Identity<'_>], users: &BTreeSet<String>) -> Error {
+    let all: Vec<&str> = users.iter().map(String::as_str).collect();
+    let (use_it, binding) = match all.len() {
+        1 => ("uses", "its binding"),
+        _ => ("use", "their bindings"),
+    };
     Error::conflict(format!(
-        "Cloudflare keeps the Worker {name}, used by {users}: {why}"
+        "{} still {use_it} {} ({}), so {}. Remove {binding} and run this again",
+        all.join(" and "),
+        used.id,
+        script_name(used),
+        staying(circle)
     ))
 }
 

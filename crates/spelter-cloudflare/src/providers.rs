@@ -881,7 +881,7 @@ impl<B: Bindings<Worker>> Provider<Worker<B>> for Cloudflare {
     async fn delete(&self, request: Delete<'_, Worker<B>>) -> Result<()> {
         if !self.is_local() {
             let script = crate::remote::script_name(request.identity);
-            self.circle_may_go(&script, request.circle).await?;
+            self.may_go(request.identity, request.circle).await?;
             self.delete_undeclared(&script, &[]).await?;
             let may_write = |evidence: &spelter::Evidence| request.may_write(evidence);
             return self

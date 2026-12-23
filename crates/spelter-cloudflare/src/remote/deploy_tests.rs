@@ -754,12 +754,11 @@ mod circle {
                 .await
                 .unwrap_err()
                 .to_string();
-            assert!(
-                refused.contains(&format!(
-                    "Cloudflare keeps the Worker {used}, used by somebody-else: "
-                )),
-                "{refused}"
+            let member = if id == "-api-" { "Api" } else { "Billing" };
+            let says = format!(
+                "somebody-else still uses {member} ({used}), so Api and Billing both stay. Remove its binding and run this again"
             );
+            assert_eq!(refused.matches(&says).count(), 1, "{refused}");
             assert_eq!(account.lock().unwrap().scripts.len(), 3);
             account.lock().unwrap().scripts.remove("somebody-else");
             prebuilt(app.destroy(&options)).await.unwrap();
@@ -914,6 +913,38 @@ mod circle {
     }
 
     #[tokio::test]
+    async fn a_worker_that_somebody_uses_keeps_its_workflows() {
+        let (server, account) = simulator::account().await;
+        let app = app(&server, &MemoryState::new(), |cx| {
+            let api = Worker::new("Api").handler(serve);
+            cx.add(api.runs::<every_binding::Refund>().destroy());
+        });
+        let options = Options::stage("prod");
+        prebuilt(app.deploy(&options)).await.unwrap();
+        let workflows = account.lock().unwrap().workflows.clone();
+        assert_eq!(workflows.len(), 1);
+        {
+            let mut account = account.lock().unwrap();
+            let api = account.scripts.keys().next().unwrap().clone();
+            let mut other = simulator::Script::default();
+            other.metadata["bindings"] =
+                serde_json::json!([{"type": "service", "name": "O", "service": api}]);
+            account.scripts.insert("somebody-else".into(), other);
+        }
+        let refused = prebuilt(app.destroy(&options)).await.unwrap_err();
+        let refused = refused.to_string();
+        assert!(
+            refused.contains("somebody-else still uses Api ("),
+            "{refused}"
+        );
+        assert_eq!(account.lock().unwrap().workflows, workflows);
+        account.lock().unwrap().scripts.remove("somebody-else");
+        prebuilt(app.destroy(&options)).await.unwrap();
+        let account = account.lock().unwrap();
+        assert!(account.scripts.is_empty() && account.workflows.is_empty());
+    }
+
+    #[tokio::test]
     async fn a_worker_of_a_circle_stays_while_another_of_the_stack_is_kept() {
         let (server, account) = simulator::account().await;
         let state = MemoryState::new();
@@ -928,7 +959,14 @@ mod circle {
         }
         let refused = prebuilt(app(&server, &state, kept).destroy(&options)).await;
         let refused = refused.unwrap_err().to_string();
-        assert!(refused.contains(", used by web-billing-prod-"), "{refused}");
+        assert!(
+            refused.contains(" still uses Api (web-api-prod-"),
+            "{refused}"
+        );
+        assert!(
+            refused.contains("), so it stays. Remove its binding"),
+            "{refused}"
+        );
         assert_eq!(account.lock().unwrap().scripts.len(), 2);
     }
 }
