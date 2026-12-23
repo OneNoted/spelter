@@ -23,6 +23,8 @@ impl StandIn {
     pub const PASSWORD: &str = "canary-registry-password";
     /// The most it takes in one request.
     pub const CHUNK: usize = 50_000;
+    /// The most tags it lists in one answer.
+    pub const PAGE: usize = 50;
 
     pub fn uploads(&self) -> usize {
         self.open.len()
@@ -115,9 +117,18 @@ impl StandIn {
             }
             ("GET", "/tags/") => match self.tags.get(&repository) {
                 Some(tags) => {
-                    let tags: Vec<_> = tags.keys().collect();
-                    ResponseTemplate::new(200)
-                        .set_body_json(serde_json::json!({"name": repository, "tags": tags}))
+                    let after = query.get("last").map_or("", String::as_str);
+                    let mut left = tags.keys().filter(|tag| tag.as_str() > after);
+                    let page: Vec<_> = left.by_ref().take(Self::PAGE).collect();
+                    let answer = ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"name": repository, "tags": page}));
+                    match (page.last(), left.next()) {
+                        (Some(last), Some(_)) => {
+                            let next = format!("</v2/{repository}/tags/list?last={last}>");
+                            answer.insert_header("link", format!("{next}; rel=\"next\""))
+                        }
+                        _ => answer,
+                    }
                 }
                 None => ResponseTemplate::new(404),
             },

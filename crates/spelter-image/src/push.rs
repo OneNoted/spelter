@@ -57,28 +57,38 @@ impl Registry {
         }
     }
 
-    /// The tags of `repository`, none when it does not exist.
+    /// The tags of `repository`, none when it does not exist. A registry can
+    /// give them [in pages](https://github.com/opencontainers/distribution-spec/blob/v1.1.1/spec.md#listing-tags).
     pub async fn tags(&self, repository: &str) -> Result<Vec<String>> {
-        let listed = self.request(Method::GET, self.at(repository, "tags/list")?);
-        let listed = self.answer(listed).await?;
-        if listed.status() == StatusCode::NOT_FOUND {
-            return Ok(Vec::new());
-        }
-        if !listed.status().is_success() {
-            return Err(self.refusal(listed, repository).await);
-        }
         let unreadable = || {
             Error::msg(format!(
                 "the registry {} gave no list of the tags of {repository}",
                 self.host()
             ))
         };
-        let body = listed.bytes().await.map_err(|_| unreadable())?;
-        let body: serde_json::Value = serde_json::from_slice(&body).map_err(|_| unreadable())?;
-        match &body["tags"] {
-            serde_json::Value::Null => Ok(Vec::new()),
-            tags => serde_json::from_value(tags.clone()).map_err(|_| unreadable()),
+        let mut all: Vec<String> = Vec::new();
+        let mut read = std::collections::BTreeSet::new();
+        let mut page = Some(self.at(repository, "tags/list")?);
+        while let Some(at) = page.take() {
+            if !read.insert(at.clone()) {
+                return Err(unreadable());
+            }
+            let listed = self.answer(self.request(Method::GET, at)).await?;
+            if listed.status() == StatusCode::NOT_FOUND {
+                break;
+            }
+            if !listed.status().is_success() {
+                return Err(self.refusal(listed, repository).await);
+            }
+            page = next(&listed)?;
+            let body = listed.bytes().await.map_err(|_| unreadable())?;
+            let body: serde_json::Value =
+                serde_json::from_slice(&body).map_err(|_| unreadable())?;
+            let tags: Option<Vec<String>> =
+                serde_json::from_value(body["tags"].clone()).map_err(|_| unreadable())?;
+            all.extend(tags.unwrap_or_default());
         }
+        Ok(all)
     }
 
     /// Deletes a manifest by its digest, or a tag. One that is gone already is
@@ -213,6 +223,18 @@ impl Registry {
     }
 }
 
+fn next(answer: &Response) -> Result<Option<Url>> {
+    let links = answer.headers().get_all(header::LINK).iter();
+    let mut links = links.filter_map(|link| link.to_str().ok());
+    let next = links.find_map(|link| {
+        let (target, about) = link.trim().strip_prefix('<')?.split_once('>')?;
+        let about = about.replace('"', "").to_ascii_lowercase();
+        let next = about.split(';').any(|part| part.trim() == "rel=next");
+        next.then_some(target)
+    });
+    next.map(|target| join(answer.url(), target)).transpose()
+}
+
 fn join(url: &Url, location: &str) -> Result<Url> {
     url.join(location)
         .map_err(|error| Error::invalid(format!("the registry address {location}: {error}")))
@@ -297,6 +319,20 @@ mod tests {
                 .unwrap()
                 .holds("team/echo", &old.manifest.digest)
         );
+    }
+
+    #[tokio::test]
+    async fn every_page_of_tags_is_read() {
+        let (server, stored) = stand_in().await;
+        let registry = registry(&server.uri(), StandIn::PASSWORD);
+        let names: Vec<String> = (0..2 * StandIn::PAGE + 1)
+            .map(|n| format!("t{n:03}"))
+            .collect();
+        for count in [StandIn::PAGE, names.len()] {
+            let tags = names[..count].iter().map(|n| (n.clone(), String::new()));
+            (stored.lock().unwrap().tags).insert("team/echo".into(), tags.collect());
+            assert_eq!(registry.tags("team/echo").await.unwrap(), names[..count]);
+        }
     }
 
     #[tokio::test]
