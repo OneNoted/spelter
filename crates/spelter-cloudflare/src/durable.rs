@@ -78,6 +78,8 @@ use crate::binding::{Allow, binding_name, binding_name_of};
 use crate::calls::{Rpc, Wire, reply};
 use crate::worker::{Env, Request, Response, Target, Worker};
 
+#[cfg(all(feature = "testing", not(spelter_function)))]
+mod memory;
 mod socket;
 mod storage;
 
@@ -228,7 +230,11 @@ fn begins(step: &str) -> &str {
 }
 
 fn step(index: usize, begins: &str) -> String {
-    format!("step {} of the schema, {begins:?}", index + 1)
+    let quoted = match begins {
+        "" => String::new(),
+        begins => format!(", {begins:?}"),
+    };
+    format!("step {} of the schema{quoted}", index + 1)
 }
 
 /// A step of a class's [`SCHEMA`](Object::SCHEMA), as the Worker declares it.
@@ -256,8 +262,8 @@ pub struct On<W>(PhantomData<fn() -> W>);
 /// both names: `CHAT_ROOM`.
 ///
 /// With the `testing` feature, [`Objects::answering`] hands each request to a
-/// function, and [`Objects::serving`] runs the class's own code, for a native
-/// test.
+/// function, and [`Objects::running`] runs the class's own code, with its
+/// storage in memory, for a native test.
 pub struct Objects<C, H = Here> {
     namespace: Lookup,
     class: PhantomData<fn() -> (C, H)>,
@@ -270,6 +276,15 @@ enum Lookup {
         made: std::cell::Cell<u64>,
         object: Box<dyn Fn(String) -> (Target, Wire)>,
     },
+    #[cfg(all(feature = "testing", not(spelter_function)))]
+    Running(Rc<memory::World>),
+}
+
+#[derive(Clone, Copy)]
+enum Asked<'a> {
+    Named(&'a str),
+    New,
+    WithId(&'a str),
 }
 
 fn subject<C: Object>() -> String {
@@ -366,7 +381,7 @@ impl<C, H> Objects<C, H> {
             let calls = Wire::Answering(Arc::new(|_, _| {
                 Box::pin(async {
                     Err(spelter::Error::invalid(
-                        "objects from Objects::answering answer only requests: make them with Objects::serving to answer calls",
+                        "objects from Objects::answering answer only requests: make them with Objects::running to answer calls",
                     ))
                 })
             }));
@@ -387,27 +402,28 @@ impl<C, H> Objects<C, H> {
 
     /// The same object wherever it is asked for, made on first use.
     pub fn named(&self, name: &str) -> spelter::Result<Stub<C>> {
-        self.stub(Some(name), |namespace| namespace.id_from_name(name))
+        self.stub(Asked::Named(name))
     }
 
     /// A new object with an ID no other has.
     pub fn unique(&self) -> spelter::Result<Stub<C>> {
-        self.stub(None, |namespace| namespace.unique_id())
+        self.stub(Asked::New)
     }
 
     /// The object with an ID from [`Stub::id`].
     pub fn with_id(&self, id: &str) -> spelter::Result<Stub<C>> {
-        self.stub(Some(id), |namespace| namespace.id_from_string(id))
+        self.stub(Asked::WithId(id))
     }
 
-    fn stub<'a>(
-        &'a self,
-        _given: Option<&str>,
-        id: impl FnOnce(&'a ::worker::ObjectNamespace) -> ::worker::Result<::worker::ObjectId<'a>>,
-    ) -> spelter::Result<Stub<C>> {
+    fn stub(&self, asked: Asked<'_>) -> spelter::Result<Stub<C>> {
         match &self.namespace {
             Lookup::Live(namespace, build) => {
-                let id = id(namespace).map_err(crate::refusal::worker)?;
+                let id = match asked {
+                    Asked::Named(name) => namespace.id_from_name(name),
+                    Asked::New => namespace.unique_id(),
+                    Asked::WithId(id) => namespace.id_from_string(id),
+                };
+                let id = id.map_err(crate::refusal::worker)?;
                 let stub = id.get_stub().map_err(crate::refusal::worker)?;
                 let calls = stub.into_rpc::<Rpc>();
                 let fetcher = calls
@@ -421,14 +437,24 @@ impl<C, H> Objects<C, H> {
                 })
             }
             #[cfg(all(feature = "testing", not(spelter_function)))]
+            Lookup::Running(world) => {
+                let (id, target, calls) = world.reach(asked)?;
+                Ok(Stub {
+                    id,
+                    target,
+                    calls,
+                    class: PhantomData,
+                })
+            }
+            #[cfg(all(feature = "testing", not(spelter_function)))]
             Lookup::Testing { made, object } => {
-                let id = _given.map_or_else(
-                    || {
+                let id = match asked {
+                    Asked::Named(id) | Asked::WithId(id) => id.to_owned(),
+                    Asked::New => {
                         made.set(made.get() + 1);
                         format!("{:064x}", made.get())
-                    },
-                    str::to_owned,
-                );
+                    }
+                };
                 let (target, calls) = object(id.clone());
                 Ok(Stub {
                     id,
@@ -442,9 +468,9 @@ impl<C, H> Objects<C, H> {
 }
 
 impl<C: Object, H> Objects<C, H> {
-    /// Objects that run the class's own code in a native test, each made
-    /// with `make` from its ID on first use and kept. A call goes through
-    /// the same encoding as on Cloudflare.
+    /// Objects each made with `make` from its ID on first use and kept, for a
+    /// class with a stand-in for what [`Objects::running`] does not have. A
+    /// call goes through the same encoding as on Cloudflare.
     #[cfg(all(feature = "testing", not(spelter_function)))]
     pub fn serving(given: C::Given, make: impl Fn(&str) -> C + 'static) -> Self {
         let given = Rc::new(given);
@@ -471,6 +497,75 @@ impl<C: Object, H> Objects<C, H> {
             }));
             (target, calls)
         })
+    }
+}
+
+#[cfg(all(feature = "testing", not(spelter_function)))]
+impl<C: Object, H> Objects<C, H> {
+    /// Objects that run the class's own code in a native test, from
+    /// [`Object::start`] on, with a [`State`] that keeps everything in memory:
+    /// [SQL](State::sql) with the class's [`SCHEMA`](Object::SCHEMA),
+    /// [keys](State::kv), transactions and the alarm.
+    ///
+    /// Time stands still, for all of them, until [`Objects::advance`], and only
+    /// that rings an alarm. What [`State::wait_until`] goes on with is over
+    /// before the caller has its answer. WebSockets and containers need local
+    /// Wrangler.
+    pub fn running(given: C::Given) -> Self {
+        Self::running_with(|_| given)
+    }
+
+    /// [`Objects::running`] for a Worker that binds the class it hosts: `given`
+    /// gets that binding, which reaches the same objects.
+    pub fn running_with(given: impl FnOnce(Objects<C>) -> C::Given) -> Self {
+        let container = crate::container::Declared::of::<C>(None);
+        let world = Rc::new(memory::World::new(C::CLASS, container, C::SCHEMA));
+        let given = Rc::new(given(Objects::of(world.clone())));
+        world.begin(Box::new(move |state| {
+            let given = given.clone();
+            Box::pin(async move {
+                let object = C::start(state, &given).await?;
+                let live = Live::<C> {
+                    given,
+                    object,
+                    build: None,
+                };
+                Ok(Rc::new(live) as Rc<dyn Running>)
+            })
+        }));
+        Objects::of(world)
+    }
+
+    fn of(world: Rc<memory::World>) -> Self {
+        Objects {
+            namespace: Lookup::Running(world),
+            class: PhantomData,
+        }
+    }
+
+    fn world(&self) -> spelter::Result<&memory::World> {
+        match &self.namespace {
+            Lookup::Running(world) => Ok(world),
+            _ => Err(spelter::Error::invalid(
+                "only objects from Objects::running can be restarted, and have a clock",
+            )),
+        }
+    }
+
+    /// Stop an object from [`Objects::running`], as a deploy or a crash does.
+    /// Its next event starts it again, with what its storage holds and without
+    /// what it held in memory.
+    pub fn restart(&self, object: &Stub<C>) -> spelter::Result<()> {
+        self.world()?.restart(&object.id);
+        Ok(())
+    }
+
+    /// Let `time` pass for all objects from [`Objects::running`], and ring each
+    /// alarm that is due by then, in order. One that fails rings again after 2,
+    /// 4, 8, 16, 32 and 64 seconds [as on Cloudflare](https://developers.cloudflare.com/durable-objects/api/alarms/),
+    /// if they pass too. One whose last ring failed is the error.
+    pub async fn advance(&self, time: Duration) -> spelter::Result<()> {
+        self.world()?.advance(time).await
     }
 }
 
@@ -792,28 +887,33 @@ mod deploy {
         steps.iter().map(step).collect()
     }
 
-    /// The steps of each class that the last deploy had too, by the name it has
-    /// now: what they were in `had`, and what they are.
+    /// The steps of each class that `had` knows, by the name it has now: what
+    /// they were, and what they are.
     fn schemas<'a>(
         props: &'a WorkerProps,
-        prior: Option<(&'a WorkerProps, &'a Schemas)>,
+        had: &'a Schemas,
     ) -> impl Iterator<Item = (&'a String, &'a [SchemaStep], &'a [SchemaStep])> {
-        (props.classes.iter()).filter_map(move |class| {
-            let (prior, had) = prior?;
-            let before = match prior.classes.contains(class) {
-                true => class,
-                false => props.renamed_classes.get(class)?,
-            };
+        (props.classes.iter()).filter_map(|class| {
+            let renamed = || had.get(props.renamed_classes.get(class)?);
             let now = props.schemas.get(class).map_or(&[][..], Vec::as_slice);
-            Some((class, had.get(before)?.as_slice(), now))
+            Some((class, had.get(class).or_else(renamed)?.as_slice(), now))
         })
     }
 
-    /// The steps of each class in the deploy that had most, once `props` is
-    /// deployed.
-    pub(crate) fn most(props: &WorkerProps, prior: Option<(&WorkerProps, &Schemas)>) -> Schemas {
+    #[derive(serde::Deserialize, serde::Serialize)]
+    #[serde(untagged)]
+    enum Steps {
+        Named(Vec<(String, String)>),
+        Digests(String),
+    }
+
+    const SHORTEST: usize = 8;
+
+    /// The steps objects can have run once `props` is live, where those before
+    /// ran `had`.
+    pub(crate) fn most(props: &WorkerProps, had: &Schemas) -> Schemas {
         let mut most = props.schemas.clone();
-        for (class, before, now) in schemas(props, prior) {
+        for (class, before, now) in schemas(props, had) {
             if before.len() > now.len() {
                 most.insert(class.clone(), before.to_vec());
             }
@@ -821,14 +921,50 @@ mod deploy {
         most
     }
 
-    /// Why objects that ran the steps of an earlier deploy would refuse these.
-    pub(crate) fn edited(
-        props: &WorkerProps,
-        prior: Option<(&WorkerProps, &Schemas)>,
-    ) -> Option<spelter::Error> {
-        schemas(props, prior).find_map(|(class, before, now)| {
+    pub(crate) fn written(schemas: &Schemas) -> Option<String> {
+        let text = |write: fn(&[SchemaStep]) -> Steps| {
+            let written: BTreeMap<_, _> = (schemas.iter())
+                .map(|(class, steps)| (class, write(steps)))
+                .collect();
+            json!(written).to_string()
+        };
+        let named = text(|steps| {
+            let short = |text: &str, longest| text.chars().take(longest).collect();
+            let named = |step: &SchemaStep| (short(&step.digest, 16), short(&step.begins, 60));
+            Steps::Named(steps.iter().map(named).collect())
+        });
+        // https://developers.cloudflare.com/workers/platform/limits/#environment-variables
+        let fits = named.len() <= 5000;
+        (!schemas.is_empty()).then(|| match fits {
+            true => named,
+            false => text(|steps| {
+                Steps::Digests(steps.iter().map(|step| &step.digest[..SHORTEST]).collect())
+            }),
+        })
+    }
+
+    pub(crate) fn read(text: &str) -> Option<Schemas> {
+        let written: BTreeMap<String, Steps> = serde_json::from_str(text).ok()?;
+        let step = |(digest, begins)| SchemaStep { begins, digest };
+        let steps = |steps| match steps {
+            Steps::Named(steps) => steps.into_iter().map(step).collect(),
+            Steps::Digests(all) => (all.as_bytes().chunks(SHORTEST))
+                .map(|digest| step((String::from_utf8_lossy(digest).into_owned(), String::new())))
+                .collect(),
+        };
+        Some(
+            (written.into_iter())
+                .map(|(class, all)| (class, steps(all)))
+                .collect(),
+        )
+    }
+
+    /// Why objects that ran the steps of an earlier upload would refuse these.
+    pub(crate) fn edited(props: &WorkerProps, had: &Schemas) -> Option<spelter::Error> {
+        schemas(props, had).find_map(|(class, before, now)| {
             let mut steps = before.iter().zip(now).enumerate();
-            let (index, (ran, _)) = steps.find(|(_, (ran, now))| ran.digest != now.digest)?;
+            let (index, (ran, _)) =
+                steps.find(|(_, (ran, now))| !now.digest.starts_with(&ran.digest))?;
             let step = super::step(index, &ran.begins);
             let step = format!("the Durable Object class {class}: {step},");
             Some(crate::refusal::changed(&step, "its objects", "step"))
@@ -854,8 +990,8 @@ mod deploy {
                 "deletes the Durable Object class {class} and the storage of all its objects"
             ));
         }
-        let last = prior.map(|prior| (prior, &prior.schemas));
-        for (class, before, now) in schemas(props, last) {
+        let last = prior.map(|prior| schemas(props, &prior.schemas));
+        for (class, before, now) in last.into_iter().flatten() {
             for (index, gone) in before.iter().enumerate().skip(now.len()) {
                 notes.push(format!(
                     "the Durable Object class {class} no longer has {}; objects that ran it keep what it did. Put it back before you add another",
@@ -1220,6 +1356,33 @@ mod tests {
         assert!(unread.to_string().starts_with(
             "the Durable Object class Counter cannot read the arguments of the call add ("
         ));
+    }
+
+    #[test]
+    fn an_upload_carries_every_step_and_names_them_while_they_fit() {
+        let of = |class: &str, steps: Vec<&'static str>| {
+            let steps = schema(&steps);
+            crate::worker::Schemas::from([(class.to_owned(), steps)])
+        };
+        let long = "CREATE TABLE a_name_that_goes_on_for_longer_than_anybody_reads (id)";
+        let text = written(&of("Room", vec![long, "SELECT 1"])).unwrap();
+        let read = read(&text).unwrap();
+        assert_eq!(read["Room"][0].begins, long[..60]);
+        assert_eq!(read["Room"][1].begins, "SELECT 1");
+        assert_eq!(written(&read).unwrap(), text);
+        let many = written(&of("Room", vec![long; 600])).unwrap();
+        assert!(many.len() <= 5000, "{}", many.len());
+        let read = super::deploy::read(&many).unwrap();
+        assert_eq!(read["Room"].len(), 600);
+        assert!(
+            schema(&[long])[0]
+                .digest
+                .starts_with(&read["Room"][599].digest)
+        );
+        assert_eq!(written(&read).unwrap(), many);
+        let step = super::step(1, &read["Room"][1].begins);
+        assert_eq!(step, "step 2 of the schema");
+        assert_eq!(written(&Default::default()), None);
     }
 
     #[test]

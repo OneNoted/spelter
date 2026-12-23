@@ -911,10 +911,6 @@ pub struct WorkerAttrs {
     /// In local development, the digest of the recorded AI calls it answers
     /// from, so editing them reloads it.
     pub fixtures: Option<String>,
-    /// Every step its Durable Objects can have run, by class: those of the
-    /// deploy that had most.
-    #[serde(default, skip_serializing_if = "Schemas::is_empty")]
-    pub schemas: Schemas,
 }
 
 pub(crate) type Schemas = std::collections::BTreeMap<String, Vec<crate::durable::SchemaStep>>;

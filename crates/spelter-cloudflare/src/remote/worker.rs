@@ -9,11 +9,12 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use spelter::{Artifact, Error, Evidence, Found, Identity, Mark, Result};
 
-use super::{Cloudflare, Service};
+use super::{Cloudflare, ScriptAttrs, Service, WorkerRecord, carries, owner_mark};
 use crate::binding::{
-    Allow, BUILD_VAR, Binding, ONLINE_VAR, QUEUES_VAR, Secrets, queue_handlers, tail_consumers,
+    Allow, BUILD_VAR, Binding, ONLINE_VAR, QUEUES_VAR, SCHEMAS_VAR, Secrets, queue_handlers,
+    tail_consumers,
 };
-use crate::worker::{WorkerAttrs, WorkerProps};
+use crate::worker::{Schemas, WorkerAttrs, WorkerProps};
 
 pub(crate) fn script_name(identity: Identity<'_>) -> String {
     crate::local::name(identity)
@@ -96,6 +97,7 @@ impl Whose {
 
 /// The code of Cloudflare's refusal of a Worker's [exports](https://developers.cloudflare.com/durable-objects/reference/durable-objects-migrations/).
 const UNRECONCILED: u64 = 100402;
+const WRONG_SCHEDULE: u64 = 10100;
 
 fn refused_flags(errors: &Value, flags: &[String]) -> Option<Error> {
     let words = |message: &str| -> Vec<String> {
@@ -167,6 +169,7 @@ pub(crate) fn metadata(
     (props, prior): (&WorkerProps, Option<&WorkerProps>),
     allow: Vec<Allow>,
     secrets: &Secrets,
+    schemas: Option<&str>,
 ) -> Result<Value> {
     let (bindings, deliveries) = crate::local::bindings(allow)?;
     let mut all: BTreeMap<String, Value> = BTreeMap::new();
@@ -204,6 +207,7 @@ pub(crate) fn metadata(
         (QUEUES_VAR, queues.as_deref()),
         (BUILD_VAR, objects.then_some(props.module.digest.as_str())),
         (ONLINE_VAR, (!props.online.is_empty()).then_some(&*online)),
+        (SCHEMAS_VAR, schemas),
     ] {
         let Some(text) = text else { continue };
         all.insert(
@@ -313,7 +317,36 @@ fn with_secrets(mut metadata: Value, secrets: &Secrets) -> Value {
     metadata
 }
 
+/// The last finished deploy, and the digest it left.
+type Last<'a> = Option<(&'a WorkerProps, &'a str)>;
+
+/// The steps of the live upload, which a deploy that failed after it may have
+/// made. One from before uploads carried them is the last deploy's or has none.
+fn ran(live: Option<&ScriptAttrs>, worker: &WorkerRecord, last: Last<'_>) -> Schemas {
+    let written = worker.schemas.as_deref().and_then(crate::durable::read);
+    written.unwrap_or_else(|| {
+        let live = live.and_then(|live| live.digest.as_deref());
+        let last = last.filter(|(_, digest)| live == Some(*digest));
+        last.map(|(props, _)| props.schemas.clone())
+            .unwrap_or_default()
+    })
+}
+
 impl Cloudflare {
+    pub(crate) async fn schemas_ran(
+        &self,
+        identity: Identity<'_>,
+        last: Last<'_>,
+    ) -> Result<Schemas> {
+        let service = service(identity, &self.account_id()?);
+        Ok(match service.read(self.api().await?).await? {
+            Some((live, _, worker)) if carries(&service.owner, &owner_mark(&worker.tags)) => {
+                ran(Some(&live), &worker, last)
+            }
+            _ => Schemas::new(),
+        })
+    }
+
     pub(crate) async fn worker_url(&self, name: &str, public: bool) -> Result<Option<String>> {
         if !public {
             return Ok(None);
@@ -347,7 +380,6 @@ impl Cloudflare {
             public: script.workers_dev,
             tailed_by: crate::tail::recorded(worker.tailed_by()),
             fixtures: None,
-            schemas: Default::default(),
             name: service.name,
         };
         Ok(Some(Found::new(attrs, evidence)))
@@ -356,7 +388,7 @@ impl Cloudflare {
     pub(crate) async fn worker_apply(
         &self,
         identity: Identity<'_>,
-        (props, prior): (&WorkerProps, Option<&WorkerProps>),
+        (props, last): (&WorkerProps, Last<'_>),
         allow: Vec<Allow>,
         secrets: &Secrets,
         given_changed: bool,
@@ -366,9 +398,15 @@ impl Cloudflare {
         let account = self.account_id()?;
         let api = self.api().await?;
         let service = service(identity, &account);
-        let mut metadata = metadata(identity, (props, prior), allow, secrets)?;
-        let digest = digest(&metadata, props);
         let (current, carried) = service.current(api, &may_write).await?;
+        let had = ran(current.as_ref(), &carried, last);
+        if let Some(edited) = crate::durable::edited(props, &had) {
+            return Err(edited);
+        }
+        let schemas = crate::durable::written(&crate::durable::most(props, &had));
+        let prior = last.map(|(prior, _)| prior);
+        let mut metadata = metadata(identity, (props, prior), allow, secrets, schemas.as_deref())?;
+        let digest = digest(&metadata, props);
         let consumers: Vec<String> = (metadata["tail_consumers"].as_array().into_iter().flatten())
             .filter_map(|consumer| consumer["service"].as_str().map(str::to_owned))
             .collect();
@@ -460,9 +498,14 @@ impl Cloudflare {
                 .iter()
                 .map(|cron| json!({"cron": cron}))
                 .collect();
-            let _: Value = api
-                .send(api.request(Method::PUT, &schedules).json(&body))
-                .await?;
+            let request = api.request(Method::PUT, &schedules).json(&body);
+            let wrong = |errors: &Value| errors[0]["code"] == WRONG_SCHEDULE;
+            if let Err(errors) = api.send_or_errors(request, wrong).await? {
+                let said = errors[0]["message"].as_str().unwrap_or("no reason given");
+                return Err(Error::invalid(format!(
+                    "Cloudflare refused the schedules of this Worker: {said}. Its code is live, and its schedules stay as they were. Correct .cron(), such as \"0 5 * * *\" for 05:00 UTC each day, and deploy again"
+                )));
+            }
         }
         Ok(WorkerAttrs {
             url: self.worker_url(&service.name, props.public).await?,
@@ -476,7 +519,6 @@ impl Cloudflare {
             public: props.public,
             tailed_by: crate::tail::recorded(consumers),
             fixtures: None,
-            schemas: Default::default(),
         })
     }
 

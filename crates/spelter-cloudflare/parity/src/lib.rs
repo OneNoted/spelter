@@ -13,7 +13,7 @@ use spelter_cloudflare::worker::{Method, Request, Response, Service, StatusCode,
 use spelter_cloudflare::{d1, kv, queues, r2, tail};
 
 mod shelf;
-pub use shelf::{Flawed, FlawedCalls, Shelf, ShelfCalls};
+pub use shelf::{BOOKS, Flawed, FlawedCalls, Shelf, ShelfCalls};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Letter {
@@ -616,6 +616,8 @@ pub fn the_calls() -> Vec<Call> {
         sql("INSERT INTO u VALUES (6); INSERT INTO u VALUES (7); INSERT INTO u VALUES (0)", vec![]),
         query("SELECT * FROM u", vec![], Read::Json),
         sql("INSERT INTO u VALUES (8); SELEC 9; INSERT INTO u VALUES (10)", vec![]),
+        sql("INSERT INTO u VALUES (?1); INSERT INTO u VALUES (11)", vec![Param::Integer(0)]),
+        sql("INSERT INTO u VALUES (?1); INSERT INTO nope VALUES (1)", vec![Param::Integer(12)]),
         query("SELECT * FROM u", vec![], Read::Json),
         query("SELECT 1 AS z, 2 AS '05'", vec![], Read::Columns),
         query("SELECT 1 AS z, 2 AS '4294967295', 3 AS '4294967294'", vec![], Read::Columns),
@@ -712,10 +714,12 @@ async fn perform(deps: &CallsDeps, call: &Call) -> Answer {
             done,
         ),
         D1Execute(sql, params) => {
+            let sql = d1::Statement::unchecked(sql);
             let params: Vec<d1::Value> = params.iter().map(Into::into).collect();
             Answer::of(deps.rows.execute(sql, &params).await, Answer::Count)
         }
         D1Query(sql, params, read) => {
+            let sql = d1::Statement::unchecked(sql);
             let params: Vec<d1::Value> = params.iter().map(Into::into).collect();
             let rows = &deps.rows;
             match read {
@@ -740,6 +744,7 @@ async fn perform(deps: &CallsDeps, call: &Call) -> Answer {
             }
         }
         D1First(sql, params, read) => {
+            let sql = d1::Statement::unchecked(sql);
             let params: Vec<d1::Value> = params.iter().map(Into::into).collect();
             match read {
                 Read::Integer => {
@@ -794,7 +799,7 @@ struct One<T> {
 
 async fn column<T: serde::de::DeserializeOwned + Serialize>(
     rows: &d1::Sql<Rows>,
-    sql: &str,
+    sql: d1::Statement,
     params: &[d1::Value],
 ) -> Answer {
     Answer::of(rows.query::<One<T>>(sql, params).await, |rows| {
@@ -1043,7 +1048,7 @@ async fn calls(deps: &CallsDeps, request: Request) -> Result<Response> {
             let edited = shelf.books().await.unwrap_err();
             said.push(edited.to_string());
             let later = deps.shelves.named("later")?;
-            later.ran(shelf::BOOKS[0].to_owned(), true).await?;
+            later.ran(BOOKS[0].to_owned(), true).await?;
             later.panic().await.unwrap_err();
             let later = deps.shelves.named("later")?;
             said.push(format!("{:?}", later.books().await?));

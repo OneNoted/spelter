@@ -703,9 +703,12 @@ impl<B: Bindings<Worker>> Provider<Worker<B>> for Cloudflare {
                 if let Some(occupied) = crate::durable::occupied(props, prior) {
                     return Err(Error::invalid(occupied));
                 }
-                let ran = request.prior.map(|p| (p.props, &p.attrs.schemas));
-                if let Some(edited) = crate::durable::edited(props, ran) {
-                    return Err(edited);
+                if !props.schemas.is_empty() {
+                    let last = request.prior.map(|p| (p.props, &*p.attrs.digest));
+                    let had = self.schemas_ran(request.identity, last).await?;
+                    if let Some(edited) = crate::durable::edited(props, &had) {
+                        return Err(edited);
+                    }
                 }
                 if let Some(long) = crate::workflows::too_long(&name, props) {
                     return Err(Error::invalid(long));
@@ -728,7 +731,6 @@ impl<B: Bindings<Worker>> Provider<Worker<B>> for Cloudflare {
                 }
                 forecast = forecast
                     .know(|w| &w.public, &props.public)
-                    .know(|w| &w.schemas, &crate::durable::most(props, ran))
                     .know(|w| &w.service, &crate::remote::service_name(&name, props))
                     .know(|w| &w.url, &self.worker_url(&name, props.public).await?);
             }
@@ -745,7 +747,6 @@ impl<B: Bindings<Worker>> Provider<Worker<B>> for Cloudflare {
             .know(|w| &w.account_id, &None)
             .know(|w| &w.config, &Some(config.to_string_lossy().into_owned()))
             .know(|w| &w.tailed_by, &None)
-            .know(|w| &w.schemas, &Default::default())
             .unknown(|w| &w.digest)
             .unknown(|w| &w.fixtures);
         if let Some(props) = request.props {
@@ -774,11 +775,7 @@ impl<B: Bindings<Worker>> Provider<Worker<B>> for Cloudflare {
 
     async fn observe(&self, request: Observe<'_, Worker<B>>) -> Result<Option<Found<WorkerAttrs>>> {
         if !self.is_local() {
-            let mut found = self.worker_observe(request.identity, request.props).await?;
-            if let (Some(found), Some(known)) = (&mut found, request.attrs) {
-                found.attrs.schemas = known.schemas.clone();
-            }
-            return Ok(found);
+            return self.worker_observe(request.identity, request.props).await;
         }
         let name = local::name(request.identity);
         let Some(on_disk) = LocalWorker::on_disk(&name)? else {
@@ -801,7 +798,6 @@ impl<B: Bindings<Worker>> Provider<Worker<B>> for Cloudflare {
             public: request.props.public,
             tailed_by: None,
             fixtures: on_disk.fixtures,
-            schemas: Default::default(),
         };
         Ok(Some(Found::new(attrs, evidence)))
     }
@@ -809,25 +805,24 @@ impl<B: Bindings<Worker>> Provider<Worker<B>> for Cloudflare {
     async fn apply(&self, request: Apply<'_, Worker<B>>) -> Result<WorkerAttrs> {
         let (allow, secrets) = crate::binding::split(request.given)?;
         if !self.is_local() {
-            let ran = request.prior.map(|p| (p.props, &p.attrs.schemas));
-            let schemas = crate::durable::most(request.props, ran);
-            let attrs = self
+            return self
                 .worker_apply(
                     request.identity,
-                    (request.props, request.prior.map(|prior| prior.props)),
+                    (
+                        request.props,
+                        request.prior.map(|p| (p.props, &*p.attrs.digest)),
+                    ),
                     allow,
                     &secrets,
                     request.changes.given(),
                     |evidence| request.may_write(evidence),
                 )
-                .await?;
-            return Ok(WorkerAttrs { schemas, ..attrs });
+                .await;
         }
         let worker = LocalWorker::new(request.identity, request.props, allow, &secrets)?;
         worker.write()?;
         Ok(WorkerAttrs {
             fixtures: worker.fixtures()?,
-            schemas: Default::default(),
             digest: worker.digest(),
             config: Some(worker.config.to_string_lossy().into_owned()),
             service: crate::remote::service_name(&worker.name, request.props),

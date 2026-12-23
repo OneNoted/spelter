@@ -126,6 +126,11 @@ pub(crate) const BUILD_VAR: &str = "SPELTER_BUILD";
 #[cfg_attr(all(spelter_function, not(target_arch = "wasm32")), allow(dead_code))]
 pub(crate) const ONLINE_VAR: &str = "SPELTER_ONLINE";
 
+/// The steps each hosted class's objects can have run, for the next deploy to
+/// read from the live version.
+#[cfg(not(spelter_function))]
+pub(crate) const SCHEMAS_VAR: &str = "SPELTER_SCHEMAS";
+
 #[cfg(not(spelter_function))]
 pub(crate) fn queue_handlers(deliveries: &[Delivery]) -> Option<String> {
     let map: std::collections::BTreeMap<&str, &str> = deliveries
@@ -180,12 +185,13 @@ impl Allow {
 }
 
 #[cfg(not(spelter_function))]
-pub(crate) const PROVIDER_NAMES: [&str; 5] = [
+pub(crate) const PROVIDER_NAMES: [&str; 6] = [
     "SPELTER_FUNCTION",
     "SPELTER_STAGE",
     QUEUES_VAR,
     BUILD_VAR,
     ONLINE_VAR,
+    SCHEMAS_VAR,
 ];
 
 #[cfg(not(spelter_function))]

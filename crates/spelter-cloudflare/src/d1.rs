@@ -33,6 +33,8 @@ use std::marker::PhantomData;
 use spelter::prelude::*;
 use spelter::{Bindings, Grant, Input};
 
+pub use crate::sql::Statement;
+
 use crate::binding::{Allow, binding_name_of};
 use crate::worker::{Env, Worker};
 use serde::de::DeserializeOwned;
@@ -102,6 +104,7 @@ impl Database {
 /// The capability to run SQL against the database `D`: reads, writes and
 /// schema changes alike, as a [D1 binding](https://developers.cloudflare.com/d1/worker-api/d1-database/#exec) allows.
 ///
+/// A statement is text of the program, or [`Statement::unchecked`].
 /// Parameters are [numbered](https://developers.cloudflare.com/d1/worker-api/prepared-statements/#bind), `?1`, `?2`, and given as [`Value`]s. Rows
 /// come back as any type that deserializes from columns by name.
 ///
@@ -200,7 +203,7 @@ impl Value {
     }
 }
 
-fn statement(
+fn prepared(
     database: &::worker::D1Database,
     sql: &str,
     params: &[Value],
@@ -265,10 +268,16 @@ impl<D> Sql<D> {
 
     /// Run a statement that returns no rows, such as `INSERT` or `CREATE
     /// TABLE`, and return how many rows it changed.
-    pub async fn execute(&self, sql: &str, params: &[Value]) -> spelter::Result<u64> {
+    pub async fn execute(
+        &self,
+        statement: impl Into<Statement>,
+        params: &[Value],
+    ) -> spelter::Result<u64> {
+        let statement = statement.into();
+        let sql = statement.text();
         match &self.backend {
             Backend::Live(database) => {
-                let result = statement(database, sql, params)?
+                let result = prepared(database, sql, params)?
                     .run()
                     .await
                     .map_err(crate::refusal::worker)?;
@@ -288,11 +297,13 @@ impl<D> Sql<D> {
     /// Every row, each read as a `T` by column name.
     pub async fn query<T: DeserializeOwned>(
         &self,
-        sql: &str,
+        statement: impl Into<Statement>,
         params: &[Value],
     ) -> spelter::Result<Vec<T>> {
+        let statement = statement.into();
+        let sql = statement.text();
         match &self.backend {
-            Backend::Live(database) => statement(database, sql, params)?
+            Backend::Live(database) => prepared(database, sql, params)?
                 .all()
                 .await
                 .map_err(crate::refusal::worker)?
@@ -306,10 +317,10 @@ impl<D> Sql<D> {
     /// The first row read as a `T`, or `None`.
     pub async fn first<T: DeserializeOwned>(
         &self,
-        sql: &str,
+        statement: impl Into<Statement>,
         params: &[Value],
     ) -> spelter::Result<Option<T>> {
-        Ok(self.query(sql, params).await?.into_iter().next())
+        Ok(self.query(statement, params).await?.into_iter().next())
     }
 
     /// [workers-rs's binding](https://docs.rs/worker/0.9.0/worker/d1/struct.D1Database.html#method.batch), for what these methods leave out, such as

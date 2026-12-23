@@ -40,6 +40,18 @@ pub(crate) enum Wire {
 }
 
 impl Wire {
+    #[cfg(all(feature = "testing", not(spelter_function)))]
+    pub(crate) fn answering(
+        answer: impl Fn(
+            &'static str,
+            String,
+        )
+            -> spelter::futures::future::LocalBoxFuture<'static, spelter::Result<String>>
+        + 'static,
+    ) -> Self {
+        Wire::Answering(std::sync::Arc::new(answer))
+    }
+
     fn build(&self) -> Option<&str> {
         match self {
             Wire::Live(_, build) => build.as_deref(),

@@ -1,4 +1,6 @@
 use std::cell::Cell;
+#[cfg(all(feature = "testing", not(spelter_function)))]
+use std::rc::Rc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
@@ -11,8 +13,12 @@ use ::worker::wasm_bindgen_futures::{JsFuture, spawn_local};
 use ::worker::worker_sys::SqlStorage;
 
 use super::State;
-use super::socket::refused;
+#[cfg(all(feature = "testing", not(spelter_function)))]
+use super::memory::Kept;
+use super::socket::{Place, refused};
 use crate::d1::Value;
+#[cfg(all(feature = "testing", not(spelter_function)))]
+use crate::d1::memory::Js;
 use crate::sql::Statement;
 
 #[wasm_bindgen]
@@ -126,15 +132,24 @@ impl Alarm {
 impl State {
     /// The object's own SQLite database.
     pub fn sql(&self) -> Sql {
+        let engine = match &self.place {
+            Place::Live(_, storage) => Engine::Live(storage.sql()),
+            #[cfg(all(feature = "testing", not(spelter_function)))]
+            Place::Memory(kept) => Engine::Memory(kept.clone()),
+        };
         Sql {
-            sql: self.storage.sql(),
+            engine,
             state: self.clone(),
         }
     }
 
     /// Single values by key, in the same database.
     pub fn kv(&self) -> Kv {
-        Kv(self.storage.kv())
+        Kv(match &self.place {
+            Place::Live(_, storage) => Keys::Live(storage.kv()),
+            #[cfg(all(feature = "testing", not(spelter_function)))]
+            Place::Memory(kept) => Keys::Memory(kept.clone()),
+        })
     }
 
     /// Run `writes` and keep all it did to the object's storage, or nothing
@@ -148,9 +163,17 @@ impl State {
         &self,
         writes: impl FnOnce() -> spelter::Result<T>,
     ) -> spelter::Result<T> {
-        let (mut writes, mut done) = (Some(writes), None);
         let due = self.steps.due.get();
-        let ended = self.storage.transaction(&mut || {
+        let storage = match &self.place {
+            Place::Live(_, storage) => storage,
+            #[cfg(all(feature = "testing", not(spelter_function)))]
+            Place::Memory(kept) => {
+                let done = kept.transaction(writes);
+                return done.inspect_err(|_| self.steps.due.set(due));
+            }
+        };
+        let (mut writes, mut done) = (Some(writes), None);
+        let ended = storage.transaction(&mut || {
             let ran = writes.take().map(|writes| writes());
             let undo = matches!(ran, Some(Err(_)));
             done = ran;
@@ -179,26 +202,51 @@ impl State {
     /// Ring [`Object::alarm`](super::Object::alarm) after `delay`, in place of
     /// an alarm set before.
     pub fn set_alarm_in(&self, delay: Duration) -> spelter::Result<()> {
-        self.ring_at(js_sys::Date::now() + delay.as_millis() as f64)
+        let now = match &self.place {
+            Place::Live(..) => js_sys::Date::now(),
+            #[cfg(all(feature = "testing", not(spelter_function)))]
+            Place::Memory(kept) => kept.now() as f64,
+        };
+        self.ring_at(now + delay.as_millis() as f64)
     }
 
     fn ring_at(&self, at: f64) -> spelter::Result<()> {
-        let set = self.storage.set_alarm(at).map_err(refused)?;
-        noted(set, "the alarm was not set");
-        Ok(())
+        match &self.place {
+            Place::Live(_, storage) => {
+                noted(
+                    storage.set_alarm(at).map_err(refused)?,
+                    "the alarm was not set",
+                );
+                Ok(())
+            }
+            #[cfg(all(feature = "testing", not(spelter_function)))]
+            Place::Memory(kept) => kept.set_alarm(Some(at as u64)),
+        }
     }
 
     pub fn delete_alarm(&self) -> spelter::Result<()> {
-        let deleted = self.storage.delete_alarm().map_err(refused)?;
-        noted(deleted, "the alarm was not deleted");
-        Ok(())
+        match &self.place {
+            Place::Live(_, storage) => {
+                let deleted = storage.delete_alarm().map_err(refused)?;
+                noted(deleted, "the alarm was not deleted");
+                Ok(())
+            }
+            #[cfg(all(feature = "testing", not(spelter_function)))]
+            Place::Memory(kept) => kept.set_alarm(None),
+        }
     }
 
     /// When the alarm rings. `None` without one, and while it is ringing.
     pub async fn alarm_time(&self) -> spelter::Result<Option<SystemTime>> {
-        let at = JsFuture::from(self.storage.get_alarm().map_err(refused)?);
-        let at = at.await.map_err(refused)?.as_f64();
-        Ok(at.map(|at| UNIX_EPOCH + Duration::from_millis(at as u64)))
+        let at = match &self.place {
+            Place::Live(_, storage) => {
+                let at = JsFuture::from(storage.get_alarm().map_err(refused)?);
+                at.await.map_err(refused)?.as_f64().map(|at| at as u64)
+            }
+            #[cfg(all(feature = "testing", not(spelter_function)))]
+            Place::Memory(kept) => kept.alarm()?,
+        };
+        Ok(at.map(|at| UNIX_EPOCH + Duration::from_millis(at)))
     }
 
     /// Delete everything the object keeps, its alarm too. Cloudflare forgets
@@ -209,8 +257,17 @@ impl State {
     /// [`SCHEMA`](super::Object::SCHEMA) again before it, and finds them there
     /// and empty.
     pub async fn delete_all(&self) -> spelter::Result<()> {
-        let alarm = self.storage.delete_alarm().map_err(refused)?;
-        let all = self.storage.delete_all().map_err(refused)?;
+        let storage = match &self.place {
+            Place::Live(_, storage) => storage,
+            #[cfg(all(feature = "testing", not(spelter_function)))]
+            Place::Memory(kept) => {
+                kept.delete_all()?;
+                self.steps.due.set(!self.steps.all.is_empty());
+                return Ok(());
+            }
+        };
+        let alarm = storage.delete_alarm().map_err(refused)?;
+        let all = storage.delete_all().map_err(refused)?;
         self.steps.due.set(!self.steps.all.is_empty());
         for deleted in [alarm, all] {
             JsFuture::from(deleted).await.map_err(refused)?;
@@ -231,12 +288,22 @@ fn noted(promise: Promise, what: &'static str) {
 /// from [`State::sql`].
 ///
 /// A statement is text of the program, or [`Statement::unchecked`]. Its
-/// parameters are numbered, `?1`, `?2`. SQLite keeps an integer exactly, and
-/// Cloudflare hands it over as a JavaScript number, so one beyond 2^53 - 1 is
-/// an error both ways: write and read it as text, with `CAST`.
+/// parameters are numbered, `?1`, `?2`.
+///
+/// SQLite keeps an integer exactly, and Cloudflare hands it over as a JavaScript
+/// number, which is exact up to 2^53 - 1. A larger one is an error as a
+/// parameter and in a field of an integer type. **Any other type gets it
+/// rounded**, such as `f64` or `serde_json::Value`, since it cannot be told from
+/// a `REAL`. Write and read it as text, with `CAST`.
 pub struct Sql {
-    sql: SqlStorage,
+    engine: Engine,
     state: State,
+}
+
+enum Engine {
+    Live(SqlStorage),
+    #[cfg(all(feature = "testing", not(spelter_function)))]
+    Memory(Rc<Kept>),
 }
 
 impl Sql {
@@ -262,22 +329,22 @@ impl Sql {
         let ran: Vec<Ran> = self.query("SELECT text FROM spelter_steps ORDER BY step", &[])?;
         for (index, step) in steps.iter().enumerate() {
             let text = step.replace("\r\n", "\n");
-            let named = || super::step(index, super::begins(&text));
+            let named = |step| super::step(index, super::begins(step));
             match ran.get(index) {
                 Some(ran) if ran.text == text => continue,
-                Some(_) => {
-                    let step = format!("{},", named());
+                Some(ran) => {
+                    let step = format!("{},", named(&ran.text));
                     return Err(crate::refusal::changed(&step, "this object", "step"));
                 }
                 None => {}
             }
             let step_and_record = || {
-                self.rows(&Statement::from(*step), &[])?;
+                self.run(&Statement::from(*step), &[])?.end()?;
                 let record = "INSERT INTO spelter_steps (text) VALUES (?1)";
                 self.execute(record, &[Value::from(&text)])
             };
             (self.state.transaction(step_and_record))
-                .map_err(|error| error.context(format!("{} failed", named())))?;
+                .map_err(|error| error.context(format!("{} failed", named(&text))))?;
         }
         Ok(())
     }
@@ -290,14 +357,17 @@ impl Sql {
         params: &[Value],
     ) -> spelter::Result<u64> {
         let before = self.changes()?;
-        self.rows(&statement.into(), params)?;
+        self.run(&statement.into(), params)?.end()?;
         Ok((self.changes()? - before) as u64)
     }
 
     fn changes(&self) -> spelter::Result<f64> {
-        let total = self.rows(&"SELECT total_changes() AS n".into(), &[])?;
-        let total = Reflect::get(&total.get(0), &"n".into()).map_err(refused)?;
-        Ok(total.as_f64().unwrap_or_default())
+        #[derive(serde::Deserialize)]
+        struct Total {
+            n: f64,
+        }
+        let total: Option<Total> = self.first("SELECT total_changes() AS n", &[])?;
+        Ok(total.map_or(0.0, |total| total.n))
     }
 
     /// Every row, each read as a `T` by column name.
@@ -306,8 +376,7 @@ impl Sql {
         statement: impl Into<Statement>,
         params: &[Value],
     ) -> spelter::Result<Vec<T>> {
-        let rows = self.rows(&statement.into(), params)?;
-        rows.iter().map(row).collect()
+        self.run(&statement.into(), params)?.all()
     }
 
     /// The first row read as a `T`, or `None`.
@@ -316,8 +385,7 @@ impl Sql {
         statement: impl Into<Statement>,
         params: &[Value],
     ) -> spelter::Result<Option<T>> {
-        let rows = self.run(&statement.into(), params)?;
-        rows.next()?.map(row).transpose()
+        self.run(&statement.into(), params)?.next()
     }
 
     /// Hand each row to `read` without holding them all in memory. What `read`
@@ -328,63 +396,105 @@ impl Sql {
         params: &[Value],
         mut read: impl FnMut(T) -> spelter::Result<()>,
     ) -> spelter::Result<()> {
-        let rows = self.run(&statement.into(), params)?;
+        let mut rows = self.run(&statement.into(), params)?;
         while let Some(next) = rows.next()? {
-            read(row(next)?)?;
+            read(next)?;
         }
         Ok(())
     }
 
     /// The size of the database, in bytes.
     pub fn size(&self) -> u64 {
-        self.sql.database_size() as u64
+        match &self.engine {
+            Engine::Live(sql) => sql.database_size() as u64,
+            #[cfg(all(feature = "testing", not(spelter_function)))]
+            Engine::Memory(kept) => kept.size().unwrap_or_default(),
+        }
     }
 
     fn run(&self, statement: &Statement, params: &[Value]) -> spelter::Result<Rows> {
         self.prepare()?;
-        let params: spelter::Result<Array> = params.iter().map(bound).collect();
-        let cursor = self.sql.exec(statement.text(), params?);
-        Ok(Rows(cursor.map_err(refused)?.unchecked_into()))
+        params.iter().try_for_each(exact)?;
+        match &self.engine {
+            Engine::Live(sql) => {
+                let params: Array = params.iter().map(Value::to_js).collect();
+                let cursor = sql.exec(statement.text(), params).map_err(refused)?;
+                Ok(Rows::Live(cursor.unchecked_into()))
+            }
+            #[cfg(all(feature = "testing", not(spelter_function)))]
+            Engine::Memory(kept) => {
+                let rows = kept.rows(statement.text(), params)?;
+                Ok(Rows::Memory(rows.into_iter()))
+            }
+        }
+    }
+}
+
+enum Rows {
+    Live(JsCursor),
+    #[cfg(all(feature = "testing", not(spelter_function)))]
+    Memory(std::vec::IntoIter<Js>),
+}
+
+impl Rows {
+    fn next<T: DeserializeOwned>(&mut self) -> spelter::Result<Option<T>> {
+        match self {
+            Rows::Live(cursor) => {
+                let next = cursor.next().map_err(refused)?;
+                let field = |name: &str| Reflect::get(&next, &name.into()).map_err(refused);
+                match field("done")?.is_truthy() {
+                    true => Ok(None),
+                    false => row(field("value")?).map(Some),
+                }
+            }
+            #[cfg(all(feature = "testing", not(spelter_function)))]
+            Rows::Memory(rows) => rows.next().map(Js::read).transpose(),
+        }
     }
 
     // Cloudflare gives no promise about a cursor that is read later.
     // https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/#exec
-    fn rows(&self, statement: &Statement, params: &[Value]) -> spelter::Result<Array> {
-        self.run(statement, params)?.0.rest().map_err(refused)
+    fn all<T: DeserializeOwned>(&mut self) -> spelter::Result<Vec<T>> {
+        match self {
+            Rows::Live(cursor) => cursor.rest().map_err(refused)?.iter().map(row).collect(),
+            #[cfg(all(feature = "testing", not(spelter_function)))]
+            Rows::Memory(rows) => rows.map(Js::read).collect(),
+        }
     }
-}
 
-struct Rows(JsCursor);
-
-impl Rows {
-    fn next(&self) -> spelter::Result<Option<JsValue>> {
-        let next = self.0.next().map_err(refused)?;
-        let field = |name: &str| Reflect::get(&next, &name.into()).map_err(refused);
-        match field("done")?.is_truthy() {
-            true => Ok(None),
-            false => field("value").map(Some),
+    fn end(&mut self) -> spelter::Result<()> {
+        match self {
+            Rows::Live(cursor) => cursor.rest().map(drop).map_err(refused),
+            #[cfg(all(feature = "testing", not(spelter_function)))]
+            Rows::Memory(_) => Ok(()),
         }
     }
 }
 
 impl Drop for Rows {
     fn drop(&mut self) {
-        // A statement left open locks its tables, and one that writes keeps the
-        // object from storing anything. Before November 2026 there was no close.
-        // https://github.com/cloudflare/workerd/commit/6bf27f03
-        if self.0.close().is_err() {
-            let _ = self.0.rest();
+        match self {
+            // A statement left open locks its tables, and one that writes keeps the
+            // object from storing anything. Before November 2026 there was no close.
+            // https://github.com/cloudflare/workerd/commit/6bf27f03
+            Rows::Live(cursor) => {
+                if cursor.close().is_err() {
+                    let _ = cursor.rest();
+                }
+            }
+            #[cfg(all(feature = "testing", not(spelter_function)))]
+            Rows::Memory(_) => {}
         }
     }
 }
 
-fn bound(value: &Value) -> spelter::Result<JsValue> {
+fn exact(value: &Value) -> spelter::Result<()> {
     const EXACT: u64 = (1 << f64::MANTISSA_DIGITS) - 1;
     match value {
         Value::Integer(n) if n.unsigned_abs() > EXACT => Err(spelter::Error::invalid(format!(
             "the integer {n} is beyond 2^53 - 1, up to where Cloudflare keeps one exactly: pass it as text and write CAST(?1 AS INTEGER)"
         ))),
-        value => Ok(value.to_js()),
+        _ => Ok(()),
     }
 }
 
@@ -403,39 +513,67 @@ fn row<T: DeserializeOwned>(row: JsValue) -> spelter::Result<T> {
 
 /// Single values an object keeps by key, from [`State::kv`]. A key and its value
 /// hold [at most 8 MB](https://developers.cloudflare.com/durable-objects/platform/limits/).
-pub struct Kv(JsKv);
+pub struct Kv(Keys);
+
+enum Keys {
+    Live(JsKv),
+    #[cfg(all(feature = "testing", not(spelter_function)))]
+    Memory(Rc<Kept>),
+}
 
 impl Kv {
     pub fn get<T: DeserializeOwned>(&self, key: &str) -> spelter::Result<Option<T>> {
-        let value = self.0.get(key).map_err(refused)?;
-        match value.is_undefined() {
-            true => Ok(None),
-            false => serde_wasm_bindgen::from_value(value)
-                .map(Some)
-                .map_err(unreadable),
+        match &self.0 {
+            Keys::Live(keys) => {
+                let value = keys.get(key).map_err(refused)?;
+                match value.is_undefined() {
+                    true => Ok(None),
+                    false => serde_wasm_bindgen::from_value(value)
+                        .map(Some)
+                        .map_err(unreadable),
+                }
+            }
+            #[cfg(all(feature = "testing", not(spelter_function)))]
+            Keys::Memory(kept) => kept.get(key),
         }
     }
 
     pub fn put(&self, key: &str, value: &(impl Serialize + ?Sized)) -> spelter::Result<()> {
-        let value = serde_wasm_bindgen::to_value(value).map_err(unreadable)?;
-        self.0.put(key, &value).map_err(refused)
+        match &self.0 {
+            Keys::Live(keys) => {
+                let value = serde_wasm_bindgen::to_value(value).map_err(unreadable)?;
+                keys.put(key, &value).map_err(refused)
+            }
+            #[cfg(all(feature = "testing", not(spelter_function)))]
+            Keys::Memory(kept) => kept.put(key, value),
+        }
     }
 
     /// Whether there was one.
     pub fn delete(&self, key: &str) -> spelter::Result<bool> {
-        self.0.delete(key).map_err(refused)
+        match &self.0 {
+            Keys::Live(keys) => keys.delete(key).map_err(refused),
+            #[cfg(all(feature = "testing", not(spelter_function)))]
+            Keys::Memory(kept) => kept.delete(key),
+        }
     }
 
     /// The keys and values `list` picks, in the order of the keys.
     pub fn list<T: DeserializeOwned>(&self, list: List) -> spelter::Result<Vec<(String, T)>> {
-        let options = serde_wasm_bindgen::to_value(&list).map_err(unreadable)?;
-        let entries = self.0.list(&options).map_err(refused)?;
-        let entries = js_sys::try_iter(&entries).map_err(refused)?;
-        (entries.into_iter().flatten())
-            .map(|entry| {
-                serde_wasm_bindgen::from_value(entry.map_err(refused)?).map_err(unreadable)
-            })
-            .collect()
+        match &self.0 {
+            Keys::Live(keys) => {
+                let options = serde_wasm_bindgen::to_value(&list).map_err(unreadable)?;
+                let entries = keys.list(&options).map_err(refused)?;
+                let entries = js_sys::try_iter(&entries).map_err(refused)?;
+                (entries.into_iter().flatten())
+                    .map(|entry| {
+                        serde_wasm_bindgen::from_value(entry.map_err(refused)?).map_err(unreadable)
+                    })
+                    .collect()
+            }
+            #[cfg(all(feature = "testing", not(spelter_function)))]
+            Keys::Memory(kept) => kept.list(&list),
+        }
     }
 }
 
@@ -444,14 +582,14 @@ impl Kv {
 #[serde(rename_all = "camelCase")]
 pub struct List {
     #[serde(skip_serializing_if = "Option::is_none")]
-    prefix: Option<String>,
+    pub(super) prefix: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    start: Option<String>,
+    pub(super) start: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    end: Option<String>,
+    pub(super) end: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    limit: Option<u32>,
-    reverse: bool,
+    pub(super) limit: Option<u32>,
+    pub(super) reverse: bool,
 }
 
 impl List {

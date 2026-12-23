@@ -158,6 +158,10 @@ bucket, D1 database, service or Vectorize index. A client's method list
 does not restrict the binding. Review indirect access through services.
 See [AI scope and cost](workers-ai.md).
 
+SQL for D1 is text of the program with its values as parameters, so that what
+a user sent never becomes part of it. A statement put together while the
+program runs is a `d1::Statement::unchecked`.
+
 `binding()` on KV, R2 and D1 gives workers-rs's own binding for what these
 methods leave out, such as expiry or ranges; it is `None` in memory.
 
@@ -263,12 +267,10 @@ deleted.
 Local Wrangler gets the live classes and no renames or deletions, so a
 class renamed in local development starts empty.
 
-In a native test, `Objects::answering` gives objects that hand each request
-to a function with the object's ID; a named object's ID is its name.
-`Objects::serving(given, |id| make(id))` runs the class's own code instead,
-one object per ID, with calls going through the same JSON as on Cloudflare.
-A class that holds its `State` cannot be made outside Cloudflare yet, so
-test it in local Wrangler.
+In a native test, `Objects::running(given)` runs the class's own code with its
+storage in memory: see [Testing objects](#testing-objects).
+`Objects::answering` gives objects that hand each request to a function with
+the object's ID instead; there a named object's ID is its name.
 
 ### Storage
 
@@ -337,10 +339,12 @@ impl durable::Object for Theatre {
   SQL in the program, or a file with `include_str!`. Each runs once in the life
   of an object, in order, right before the first statement that needs them. An
   object that is never asked for SQL has no table. **Only add steps.** The plan
-  refuses a step that was edited since the last deploy, before anything is
-  uploaded, and names the class and the step. An object checks its own steps
-  too. A class that made its tables in `start` before begins its steps with
-  `CREATE TABLE IF NOT EXISTS`, since its objects have them already.
+  refuses a step that was edited after an upload had it, before anything is
+  uploaded, and names the class and the step. It asks the live version, which
+  carries its steps as `SPELTER_SCHEMAS`, so the steps of a deploy that stopped
+  after its upload count too. An object checks its own steps as well. A class
+  that made its tables in `start` before begins its steps with `CREATE TABLE
+  IF NOT EXISTS`, since its objects have them already.
 - `execute` answers how many rows changed, `query` reads each row into a type
   of yours by column name, `first` reads one, and `each` hands them over one by
   one when they are too many for memory.
@@ -350,8 +354,10 @@ impl durable::Object for Theatre {
 - `transaction` keeps all that its closure did, or nothing when it returns an
   error: rows, keys and the alarm. Without one, Cloudflare already keeps all
   writes up to the next `await` or none of them.
-- An integer beyond 2^53 − 1 is an error in both directions, since Cloudflare
-  keeps one exactly only up to there. Keep it as text.
+- An integer beyond 2^53 − 1 is an error as a parameter and in a field of an
+  integer type, since Cloudflare keeps one exactly only up to there. A field of
+  any other type, such as `f64` or `serde_json::Value`, gets it rounded without
+  an error. Keep it as text.
 - An object has one alarm. One that fails rings again up to six times, and
   `Alarm` says how often it did.
 - `delete_all` deletes everything, the alarm too. Cloudflare forgets an object
@@ -359,6 +365,42 @@ impl durable::Object for Theatre {
   after itself, for example when its alarm rings. The next statement runs the
   `SCHEMA` again and finds the tables there and empty.
 - `wait_until` goes on with work after the answer is sent.
+
+### Testing objects
+
+`Objects::running` starts each object with the class's own `start` and a
+`State` in memory, so the theatre above, whose `seats.sql` makes three seats, is
+tested like any other code, with its real SQL:
+
+```rust
+async fn a_seat_nobody_pays_for_is_free_again() -> Result<()> {
+    let theatres = Objects::<Theatre>::running(());
+    let royal = theatres.named("royal")?;
+    royal.hold(1, "ada".to_owned()).await?;
+    assert_eq!(royal.free().await?.len(), 2);
+
+    theatres.restart(&royal)?;
+    theatres.advance(Duration::from_secs(900)).await?;
+    assert_eq!(royal.free().await?.len(), 3);
+    Ok(())
+}
+```
+
+- A step of the `SCHEMA` that is wrong fails the first statement of the test.
+- `restart` stops an object, as a deploy or a crash does. Its storage stays,
+  and what it held in memory is gone.
+- Time stands still until `advance`, which rings each alarm that is due by
+  then. One that fails is tried again as on Cloudflare, after 2, 4, 8, 16, 32
+  and 64 seconds, and is the error when its last try failed.
+- `Objects::running_with(|own| given)` is for a Worker that binds the class it
+  hosts: `own` reaches the same objects.
+- SQL runs in SQLite with Cloudflare's limits, and what Cloudflare refuses,
+  such as `BEGIN` or most `PRAGMA`s, is refused with the same words or clearer
+  ones. The [differential suite](../crates/spelter-cloudflare/parity/tests/differential.rs)
+  runs one set of checks here and in local Wrangler.
+- What `wait_until` goes on with is over before the caller has its answer.
+  SQLite's mathematical functions, such as `sqrt`, may be missing. WebSockets
+  and containers need local Wrangler.
 
 ### WebSockets
 

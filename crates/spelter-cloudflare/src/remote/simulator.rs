@@ -481,6 +481,8 @@ pub enum Deletion {
 
 #[derive(Default)]
 pub struct Account {
+    /// Refuses this method on a script, or on what is below it.
+    pub refuses: Option<(&'static str, &'static str)>,
     pub scripts: BTreeMap<String, Script>,
     /// Queue ID to the Worker it delivers to. A queue has [one consumer](https://developers.cloudflare.com/queues/reference/how-queues-works/#create-a-consumer-worker).
     pub consumers: BTreeMap<String, Consumer>,
@@ -1362,6 +1364,11 @@ impl Account {
         }
         let segments: Vec<&str> = path.split('/').collect();
         let refused = || fail(400, 10001);
+        if let ["workers", "scripts", _, below @ ..] = segments.as_slice()
+            && self.refuses == Some((method.as_str(), below.first().unwrap_or(&"")))
+        {
+            return fail(400, 10021);
+        }
         match (method.as_str(), segments.as_slice()) {
             (_, ["containers", "applications", rest @ ..]) => {
                 let (id, now) = (self.id(12), self.now());
@@ -1926,12 +1933,13 @@ impl Account {
                 let Some(script) = self.scripts.get_mut(*name) else {
                     return fail(404, 10007);
                 };
-                script.schedules = body
-                    .as_array()
-                    .unwrap()
-                    .iter()
+                let crons: Vec<String> = (body.as_array().unwrap().iter())
                     .map(|s| s["cron"].as_str().unwrap().to_owned())
                     .collect();
+                if let Some(wrong) = crons.iter().find(|c| c.split(' ').count() != 5) {
+                    return fail_saying(400, 10100, &format!("invalid cron string: {wrong}"));
+                }
+                script.schedules = crons;
                 ok(json!({"schedules": body}))
             }
             ("DELETE", ["workers", "workers", name]) => {

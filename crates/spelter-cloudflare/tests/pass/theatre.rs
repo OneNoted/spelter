@@ -53,4 +53,21 @@ impl durable::Object for Theatre {
     }
 }
 
-fn main() {}
+use spelter_cloudflare::durable::Objects;
+
+async fn a_seat_nobody_pays_for_is_free_again() -> Result<()> {
+    let theatres = Objects::<Theatre>::running(());
+    let royal = theatres.named("royal")?;
+    royal.hold(1, "ada".to_owned()).await?;
+    assert_eq!(royal.free().await?.len(), 2);
+
+    theatres.restart(&royal)?;
+    theatres.advance(Duration::from_secs(900)).await?;
+    assert_eq!(royal.free().await?.len(), 3);
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() {
+    a_seat_nobody_pays_for_is_free_again().await.unwrap();
+}
