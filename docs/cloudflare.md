@@ -158,6 +158,10 @@ bucket, D1 database, service or Vectorize index. A client's method list
 does not restrict the binding. Review indirect access through services.
 See [AI scope and cost](workers-ai.md).
 
+SQL for D1 is text of the program with its values as parameters, so that what
+a user sent never becomes part of it. A statement put together while the
+program runs is a `d1::Statement::unchecked`.
+
 `binding()` on KV, R2 and D1 gives workers-rs's own binding for what these
 methods leave out, such as expiry or ranges; it is `None` in memory.
 

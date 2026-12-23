@@ -1,0 +1,14 @@
+error[E0716]: temporary value dropped while borrowed
+ --> tests/ui/d1_statement_pasted_together.rs:9:22
+  |
+9 |     orders.execute(&*format!("DELETE FROM orders WHERE id = '{id}'"), &[]).await
+  |     -----------------^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^------     - temporary value is freed at the end of this statement
+  |     |                |
+  |     |                creates a temporary value which is freed while still in use
+  |     argument requires that borrow lasts for `'static`
+  |
+note: requirement that the value outlives `'static` introduced here
+ --> src/d1.rs
+  |
+  |         statement: impl Into<Statement>,
+  |                         ^^^^^^^^^^^^^^^

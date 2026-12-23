@@ -714,10 +714,12 @@ async fn perform(deps: &CallsDeps, call: &Call) -> Answer {
             done,
         ),
         D1Execute(sql, params) => {
+            let sql = d1::Statement::unchecked(sql);
             let params: Vec<d1::Value> = params.iter().map(Into::into).collect();
             Answer::of(deps.rows.execute(sql, &params).await, Answer::Count)
         }
         D1Query(sql, params, read) => {
+            let sql = d1::Statement::unchecked(sql);
             let params: Vec<d1::Value> = params.iter().map(Into::into).collect();
             let rows = &deps.rows;
             match read {
@@ -742,6 +744,7 @@ async fn perform(deps: &CallsDeps, call: &Call) -> Answer {
             }
         }
         D1First(sql, params, read) => {
+            let sql = d1::Statement::unchecked(sql);
             let params: Vec<d1::Value> = params.iter().map(Into::into).collect();
             match read {
                 Read::Integer => {
@@ -796,7 +799,7 @@ struct One<T> {
 
 async fn column<T: serde::de::DeserializeOwned + Serialize>(
     rows: &d1::Sql<Rows>,
-    sql: &str,
+    sql: d1::Statement,
     params: &[d1::Value],
 ) -> Answer {
     Answer::of(rows.query::<One<T>>(sql, params).await, |rows| {
