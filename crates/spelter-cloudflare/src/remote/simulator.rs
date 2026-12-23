@@ -1936,7 +1936,7 @@ impl Account {
                 let crons: Vec<String> = (body.as_array().unwrap().iter())
                     .map(|s| s["cron"].as_str().unwrap().to_owned())
                     .collect();
-                if let Some(wrong) = crons.iter().find(|c| c.split(' ').count() != 5) {
+                if let Some(wrong) = crons.iter().find(|c| c.split_whitespace().count() != 5) {
                     return fail_saying(400, 10100, &format!("invalid cron string: {wrong}"));
                 }
                 script.schedules = crons;

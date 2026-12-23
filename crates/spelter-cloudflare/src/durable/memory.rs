@@ -432,7 +432,8 @@ impl World {
         let (id, name) = match asked {
             Asked::Named(name) => {
                 let id = spelter::Artifact::content_digest(format!("{}/{name}", self.class));
-                (id, Some(name.to_owned()))
+                // https://developers.cloudflare.com/durable-objects/api/id/#name
+                (id, (name.len() <= 1024).then(|| name.to_owned()))
             }
             Asked::New => {
                 self.made.set(self.made.get() + 1);
@@ -490,6 +491,15 @@ impl World {
     }
 
     async fn started(&self, one: &One) -> spelter::Result<Rc<dyn Running>> {
+        if let Some(running) = one.running.borrow().clone() {
+            return Ok(running);
+        }
+        let started = self.start(one).await;
+        one.kept.settled().await;
+        started
+    }
+
+    async fn start(&self, one: &One) -> spelter::Result<Rc<dyn Running>> {
         let _only = one.starting.lock().await;
         if let Some(running) = one.running.borrow().clone() {
             return Ok(running);
@@ -540,7 +550,7 @@ impl World {
                 None => failed.remove(&one.kept.id),
             };
         }
-        self.clock.set(end);
+        self.clock.set(self.clock.get().max(end));
         failed.into_values().next().map_or(Ok(()), Err)
     }
 
@@ -614,6 +624,7 @@ mod tests {
         }
 
         async fn alarm(&self, _: &(), alarm: Alarm) -> spelter::Result<()> {
+            tokio::task::yield_now().await;
             let kv = self.state.kv();
             let every: Option<u64> = kv.get("every")?;
             if every == Some(0) {
@@ -783,6 +794,59 @@ mod tests {
         assert_eq!(one.rings().await.unwrap().len(), 1);
         clocks.advance(SECOND).await.unwrap();
         assert_eq!(one.rings().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn two_that_let_time_pass_at_once_never_turn_it_back() {
+        let clocks = Objects::<Clock>::running(());
+        let one = clocks.named("one").unwrap();
+        one.set(0, None).await.unwrap();
+        let (short, long) = (clocks.advance(SECOND), clocks.advance(SECOND * 10));
+        let (short, long) = spelter::futures::future::join(short, long).await;
+        short.and(long).unwrap();
+        one.set(0, None).await.unwrap();
+        clocks.advance(SECOND).await.unwrap();
+        let rings = one.rings().await.unwrap();
+        assert_eq!(rings[1].1 - rings[0].1, 11_000);
+    }
+
+    /// Starts only once what an earlier start left running is over.
+    struct Late(State);
+
+    #[object]
+    impl Object for Late {
+        const CLASS: &'static str = "Late";
+        type Given = ();
+
+        async fn start(state: State, _: &()) -> spelter::Result<Self> {
+            let later = state.clone();
+            state.wait_until(async move {
+                tokio::task::yield_now().await;
+                later.kv().put("ready", &true)
+            })?;
+            match state.kv().get("ready")? {
+                Some(true) => Ok(Late(state)),
+                _ => Err(spelter::Error::msg("not ready")),
+            }
+        }
+
+        #[call]
+        async fn name(&self, _: &()) -> spelter::Result<Option<String>> {
+            Ok(self.0.name())
+        }
+    }
+
+    #[tokio::test]
+    async fn what_a_failed_start_goes_on_with_is_over_before_the_caller_knows() {
+        let late = Objects::<Late>::running(());
+        let one = late.named("one").unwrap();
+        assert_eq!(one.name().await.unwrap_err().to_string(), "not ready");
+        assert_eq!(one.name().await.unwrap().as_deref(), Some("one"));
+        for (length, named) in [(1024, true), (1025, false)] {
+            let long = late.named(&"n".repeat(length)).unwrap();
+            long.name().await.unwrap_err();
+            assert_eq!(long.name().await.unwrap().is_some(), named, "{length}");
+        }
     }
 
     struct Wrong(State);
