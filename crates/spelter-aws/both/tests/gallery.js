@@ -17,16 +17,28 @@ function list(query) {
   return new Response(`<ListBucketResult>${keys.join("")}${next}</ListBucketResult>`);
 }
 
+const sum = (bytes) => {
+  let crc = ~0;
+  for (const byte of bytes) {
+    crc ^= byte;
+    for (let bit = 0; bit < 8; bit++) crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
+  }
+  return ~crc >>> 0;
+};
+
 const frame = (event, json) => {
   const text = (value) => [value.length >> 8, value.length & 255, ...new TextEncoder().encode(value)];
   const header = (name, value) => [...text(name).slice(1), 7, ...text(value)];
   const headers = [...header(":event-type", event), ...header(":message-type", "event")];
   const body = new TextEncoder().encode(JSON.stringify(json));
   const frame = new Uint8Array(headers.length + body.length + 16);
-  new DataView(frame.buffer).setUint32(0, frame.length);
-  new DataView(frame.buffer).setUint32(4, headers.length);
+  const view = new DataView(frame.buffer);
+  view.setUint32(0, frame.length);
+  view.setUint32(4, headers.length);
+  view.setUint32(8, sum(frame.subarray(0, 8)));
   frame.set(headers, 12);
   frame.set(body, 12 + headers.length);
+  view.setUint32(frame.length - 4, sum(frame.subarray(0, -4)));
   return frame;
 };
 
@@ -128,6 +140,7 @@ export default {
     const bedrock = "https://bedrock-runtime.eu-north-1.amazonaws.com/model/eu.amazon.nova-micro-v1%3A0";
     assert.deepStrictEqual(await ask("POST", "ask/why", 200, "Hello"), [`POST ${bedrock}/converse null true manual`]);
     const streamed = await env.GALLERY.fetch("https://gallery.example/ask/why");
+    assert.strictEqual(streamed.headers.get("content-type"), "text/plain; charset=utf-8");
     const pieces = streamed.body.pipeThrough(new TextDecoderStream()).getReader();
     assert.strictEqual((await pieces.read()).value, "Hel");
     goOn();

@@ -119,7 +119,8 @@ def core():
         run("cargo", "build", "--locked", "--workspace", "--all-features", "--bins", "--tests")
         run("python3", "scripts/test_auth.py")
     runtime = dict(os.environ, RUSTFLAGS="--cfg spelter_function -Dwarnings")
-    run("cargo", "check", "--locked", "-p", "spelter", "--target", "wasm32-unknown-unknown", env=runtime)
+    run("cargo", "check", "--locked", "-p", "spelter", "-p", "spelter-aws", "--features", "spelter-aws/invoke,spelter-aws/sqs",
+        "--target", "wasm32-unknown-unknown", env=runtime)
     run("cargo", "test", "--locked", "-p", "both-clouds", "--test", "both", "--", "--ignored")
     run("cargo", "check", "--locked", "-p", "both-clouds", "--bin", "both-clouds", env=runtime)
     for package in ("notes", "jobs", "links"):

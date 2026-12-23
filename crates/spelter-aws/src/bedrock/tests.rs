@@ -139,20 +139,46 @@ async fn an_error_in_a_stream_ends_it() {
 
 #[tokio::test]
 async fn what_is_no_event_stream_is_refused_before_it_is_held() {
-    let mut long_name = event("a", "{}");
-    long_name[12] = 200;
-    let mut odd_kind = event("a", "{}");
-    odd_kind[12 + 1 + ":event-type".len()] = 11;
+    let summed = |mut bytes: Vec<u8>, upto: usize| {
+        let sum = wire::sum(&bytes[..upto]).to_be_bytes();
+        bytes[upto..upto + 4].copy_from_slice(&sum);
+        bytes
+    };
+    let written = event("a", "{}");
+    let changed = |at: usize, to: u8| {
+        let mut bytes = written.clone();
+        bytes[at] = to;
+        let end = bytes.len() - 4;
+        summed(bytes, end)
+    };
+    let prelude = |length: u32, headers: u32| {
+        let lengths = [length.to_be_bytes(), headers.to_be_bytes(), [0; 4]].concat();
+        summed(lengths, 8)
+    };
     for bytes in [
         b"<html>an error page</html>".to_vec(),
         vec![0; 12],
-        [&16_u32.to_be_bytes()[..], &1_u32.to_be_bytes(), &[0; 8]].concat(),
-        [&u32::MAX.to_be_bytes()[..], &[0; 8]].concat(),
-        long_name,
-        odd_kind,
+        prelude(16, 1),
+        prelude(u32::MAX, 0),
+        changed(12, 200),
+        changed(12 + 1 + ":event-type".len(), 11),
     ] {
         let error = read(vec![bytes]).await.pop().unwrap().unwrap_err();
-        assert!(error.to_string().contains("not an event stream"), "{error}");
+        assert!(error.to_string().contains("not a sound"), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn an_answer_with_any_bit_changed_is_not_read_to_its_end() {
+    let whole = read(vec![RECORDED.to_vec()]).await;
+    let whole: Vec<Piece> = whole.into_iter().map(Result::unwrap).collect();
+    for at in 0..RECORDED.len() {
+        let mut bytes = RECORDED.to_vec();
+        bytes[at] ^= 1 << (at % 8);
+        let mut read = read(vec![bytes]).await;
+        assert!(read.pop().unwrap().is_err(), "{at}");
+        let before = read.into_iter().map(Result::unwrap);
+        assert!(before.zip(&whole).all(|(read, sent)| read == *sent), "{at}");
     }
 }
 

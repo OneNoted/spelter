@@ -269,8 +269,8 @@ impl Piece {
     }
 }
 
-/// An answer that is being written. An answer that breaks off ends with an
-/// error.
+/// An answer that is being written. It is complete once the model has said why
+/// it stopped, and one that breaks off before ends with an error.
 pub struct Pieces(BoxStream<'static, Result<Piece>>);
 
 impl Pieces {
@@ -278,8 +278,7 @@ impl Pieces {
         self.0.next().await
     }
 
-    /// Only the text, for example as the body of a Worker's response:
-    /// `Body::from_stream(pieces.text())`.
+    /// Only the text, such as for a Worker's `Response::streaming`.
     pub fn text(self) -> impl Stream<Item = Result<String>> + Send + 'static {
         self.0.filter_map(|piece| {
             let text = piece.map(|piece| piece.text().map(str::to_owned));
@@ -311,9 +310,9 @@ impl<M> Converse<M> {
 
 impl Target {
     async fn answer(&self, input: Value) -> Result<Answer> {
-        let json = match self {
+        let json = match *self {
             #[cfg(all(feature = "testing", not(spelter_function)))]
-            Target::Answering(answer) => answer(&input)?.whole()?,
+            Target::Answering(ref answer) => answer(&input)?.whole()?,
             #[cfg(any(feature = "cloudflare", not(target_arch = "wasm32")))]
             _ => {
                 let unread = self.asked("converse", &input).await?;
@@ -328,9 +327,9 @@ impl Target {
     }
 
     async fn pieces(&self, input: Value) -> Result<Pieces> {
-        Ok(Pieces(match self {
+        Ok(Pieces(match *self {
             #[cfg(all(feature = "testing", not(spelter_function)))]
-            Target::Answering(answer) => answer(&input)?.told(),
+            Target::Answering(ref answer) => answer(&input)?.told(),
             #[cfg(any(feature = "cloudflare", not(target_arch = "wasm32")))]
             _ => wire::pieces(self.asked("converse-stream", &input).await?),
         }))
@@ -338,14 +337,20 @@ impl Target {
 
     #[cfg(any(feature = "cloudflare", not(target_arch = "wasm32")))]
     async fn asked(&self, operation: &str, input: &Value) -> Result<crate::again::Unread> {
-        match self {
+        match *self {
             #[cfg(not(target_arch = "wasm32"))]
-            Target::Direct { client, model } => {
+            Target::Direct {
+                ref client,
+                ref model,
+            } => {
                 let request = wire::request(&client.region, model, operation, input)?;
                 wire::opened(&**client, request).await
             }
             #[cfg(feature = "cloudflare")]
-            Target::Signed { client, model } => {
+            Target::Signed {
+                ref client,
+                ref model,
+            } => {
                 let request = wire::request(&client.region, model, operation, input)?;
                 client.open(request).await
             }

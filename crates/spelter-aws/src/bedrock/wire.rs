@@ -57,22 +57,33 @@ pub(super) fn pieces(unread: Unread) -> BoxStream<'static, Result<Piece>> {
     .boxed()
 }
 
+// https://www.w3.org/TR/png-3/#D-CRCAppendix
+pub(super) fn sum(bytes: &[u8]) -> u32 {
+    let shifted = |crc: u32, _| (crc >> 1) ^ (0xedb8_8320 & (crc & 1).wrapping_neg());
+    let summed = |crc: u32, byte: &u8| (0..8).fold(crc ^ u32::from(*byte), shifted);
+    !bytes.iter().fold(!0, summed)
+}
+
 // https://smithy.io/2.0/aws/amazon-eventstream.html
 fn framed(held: &[u8]) -> Result<Option<(usize, Result<Piece>)>> {
-    let odd = || Error::msg("Bedrock sent a stream that is not an event stream");
+    let odd = || Error::msg("Bedrock sent a stream that is not a sound event stream");
     let number = |at: usize| {
         let bytes = held.get(at..at + 4)?.try_into().ok()?;
         Some(u32::from_be_bytes(bytes) as usize)
     };
-    let (Some(length), Some(headers)) = (number(0), number(4)) else {
+    let sound = |upto: usize| number(upto) == Some(sum(&held[..upto]) as usize);
+    let (Some(length), Some(headers), Some(_)) = (number(0), number(4), number(8)) else {
         return Ok(None);
     };
-    if length > 24 << 20 || length < headers.saturating_add(16) {
+    if !sound(8) || length > 24 << 20 || length < headers.saturating_add(16) {
         return Err(odd());
     }
     let Some(frame) = held.get(..length) else {
         return Ok(None);
     };
+    if !sound(length - 4) {
+        return Err(odd());
+    }
     let (headers, body) = frame[12..length - 4].split_at(headers);
     let headers = named(headers).ok_or_else(odd)?;
     Ok(Some((length, told(&headers, body))))
