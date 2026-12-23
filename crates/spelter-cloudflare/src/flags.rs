@@ -518,6 +518,9 @@ where
             key: flag.key,
             default: flag.default,
         };
+        cx.require_from(&declared, "app_id", &app, |flag, app| {
+            format!("a Worker reads the flag {flag} through the app {app}, which is not the app of that flag. Bind the flag's app in this scope too, or declare the flag beside {app}")
+        });
         let id = [("app_id", Input::from(&app.id).erase())];
         Ok(Grant::new("Cloudflare.Flagship.Read", wired)
             .may(READS, &declared)

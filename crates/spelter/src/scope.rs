@@ -174,14 +174,8 @@ struct Alone {
 }
 
 #[cfg(not(spelter_function))]
-type Check = Box<dyn Fn(&str, Option<&serde_json::Value>) -> Option<String> + Send>;
-
-#[cfg(not(spelter_function))]
-struct Requirement {
-    target: String,
-    prop: &'static str,
-    check: Check,
-}
+type Requirement =
+    Box<dyn Fn(&Scope, &std::collections::HashMap<String, String>) -> Option<String> + Send>;
 
 fn stronger(scope: Option<RemovalPolicy>, default: RemovalPolicy) -> Option<RemovalPolicy> {
     use RemovalPolicy::{Destroy, Protect, Retain};
@@ -884,23 +878,57 @@ impl Scope {
         check: impl Fn(&str, Option<&serde_json::Value>) -> Option<String> + Send + 'static,
     ) {
         #[cfg(not(spelter_function))]
-        locked(&self.shared.required).push(Requirement {
-            target: target.key().to_owned(),
-            prop,
-            check: Box::new(check),
-        });
+        {
+            let target = target.key().to_owned();
+            self.require_settled(move |scope, settled| {
+                let target = settled.get(&target).unwrap_or(&target);
+                let prop = locked(&scope.shared.declared).prop(target, prop);
+                check(target, prop.as_ref())
+            });
+        }
+    }
+
+    /// When the program finishes, refuse it unless the prop `prop` of `target`
+    /// is an output of `source`. `refuse` is handed the IDs both settled on.
+    ///
+    /// Use it where a capability names two resources that have to belong
+    /// together, and a scope could pick each from another place.
+    #[cfg_attr(spelter_function, allow(unused_variables))]
+    pub fn require_from<R: Resource, S, T: Resource, U>(
+        &self,
+        target: &Handle<R, S>,
+        prop: &'static str,
+        source: &Handle<T, U>,
+        refuse: impl Fn(&str, &str) -> String + Send + 'static,
+    ) {
+        #[cfg(not(spelter_function))]
+        {
+            let (target, source) = (target.key().to_owned(), source.key().to_owned());
+            self.require_settled(move |scope, settled| {
+                let at = |key: &String| settled.get(key).unwrap_or(key).clone();
+                let (target, source) = (at(&target), at(&source));
+                let from = locked(&scope.shared.declared).source(&target, prop);
+                (from.as_ref().map(at) != Some(source.clone())).then(|| refuse(&target, &source))
+            });
+        }
+    }
+
+    #[cfg(not(spelter_function))]
+    fn require_settled(
+        &self,
+        check: impl Fn(&Scope, &std::collections::HashMap<String, String>) -> Option<String>
+        + Send
+        + 'static,
+    ) {
+        locked(&self.shared.required).push(Box::new(check));
     }
 
     #[cfg(not(spelter_function))]
     fn check_required(&self, settled: &std::collections::HashMap<String, String>) {
         let required = std::mem::take(&mut *locked(&self.shared.required));
         let mut refused = std::collections::BTreeSet::new();
-        for requirement in required {
-            let target = settled
-                .get(&requirement.target)
-                .unwrap_or(&requirement.target);
-            let prop = locked(&self.shared.declared).prop(target, requirement.prop);
-            if let Some(refusal) = (requirement.check)(target, prop.as_ref())
+        for check in required {
+            if let Some(refusal) = check(self, settled)
                 && refused.insert(refusal.clone())
             {
                 self.refuse(refusal);
