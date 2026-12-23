@@ -260,6 +260,11 @@ mod tests {
                 "tags" => return socket.send(self.state.tags(&socket)?.join(" ")),
                 "long ping" => return self.state.auto_reply(&"p".repeat(2049), ""),
                 "throw me out" => return socket.close(&Close::new(4000, "badly")?),
+                "all out" => {
+                    let all = self.state.sockets()?;
+                    let badly = Close::new(4000, "badly")?;
+                    return all.iter().try_for_each(|one| one.close(&badly));
+                }
                 "fail" => return Err(spelter::Error::msg("the party is over")),
                 "later" => return self.state.set_alarm_in(Duration::from_secs(60)),
                 "wait" => {
@@ -381,6 +386,17 @@ mod tests {
         let refused = one.fetch(Request::get("/")).await.unwrap().client().err();
         let says = "the response 426 Upgrade Required opens no WebSocket";
         assert_eq!(refused.unwrap().to_string(), says);
+    }
+
+    #[tokio::test]
+    async fn a_close_that_fails_keeps_no_other_back() {
+        let parties = Objects::<Party>::running(());
+        let (ada, bob) = (come(&parties).await, come(&parties).await);
+        let failed = ada.send("all out").await.unwrap_err().to_string();
+        assert_eq!(failed, "nobody says goodbye like this");
+        assert!(ada.closed().is_some() && bob.closed().is_some());
+        let one = parties.named("one").unwrap();
+        assert_eq!(one.starts().await.unwrap(), (1, 2));
     }
 
     #[tokio::test]

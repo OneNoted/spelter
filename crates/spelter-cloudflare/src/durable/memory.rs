@@ -813,16 +813,18 @@ impl World {
         answered.map(|()| done)
     }
 
-    /// The clients answer what the object closed.
+    /// The clients answer what the object closed. Each answer is an event of its own, so
+    /// the error of one keeps none of the others back.
     async fn answered(&self, one: &One) -> spelter::Result<()> {
+        let mut all = Ok(());
         loop {
             let next = (one.kept.sockets.borrow().iter())
                 .find_map(|pair| Some((pair.clone(), pair.answer()?)));
             let Some((pair, close)) = next else {
-                return Ok(());
+                return all;
             };
             let run = async |running: Rc<dyn Running>| running.close(pair.into(), close).await;
-            self.event(one, run).await??;
+            all = all.and(self.event(one, run).await.and_then(|done| done));
         }
     }
 
