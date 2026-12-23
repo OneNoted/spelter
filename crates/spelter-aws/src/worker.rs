@@ -10,8 +10,11 @@ use spelter_cloudflare::{
     identity::{self, beside},
 };
 
+#[cfg(not(spelter_function))]
 use crate::Aws;
-use crate::iam::{Needs, Reaches, Statement};
+#[cfg(not(spelter_function))]
+use crate::iam::Statement;
+use crate::iam::{Needs, Reaches};
 
 mod again;
 #[cfg(not(spelter_function))]
@@ -22,17 +25,20 @@ pub(crate) use again::Service;
 const BINDING: &str = "AWS";
 const REGION: &str = "AWS_REGION";
 
+#[cfg(not(spelter_function))]
 #[spelter::attrs]
 pub struct IssuerAttrs {
     pub arn: String,
 }
 
+#[cfg(not(spelter_function))]
 #[spelter::resource("AWS.Worker.Issuer", attrs = IssuerAttrs, provider = Aws)]
 pub struct Issuer {
     #[prop(required, immutable)]
     pub issuer: String,
 }
 
+#[cfg(not(spelter_function))]
 #[spelter::attrs]
 pub struct RoleAttrs {
     pub name: String,
@@ -41,6 +47,7 @@ pub struct RoleAttrs {
     pub trusts_only_the_worker: bool,
 }
 
+#[cfg(not(spelter_function))]
 #[spelter::resource("AWS.Worker.Role", attrs = RoleAttrs, provider = Aws)]
 pub struct Role {
     #[prop(required, immutable)]
@@ -49,6 +56,7 @@ pub struct Role {
     pub subject: String,
 }
 
+#[cfg(not(spelter_function))]
 #[spelter::attrs]
 pub struct PolicyAttrs {
     pub name: String,
@@ -56,6 +64,7 @@ pub struct PolicyAttrs {
     pub as_written: bool,
 }
 
+#[cfg(not(spelter_function))]
 #[spelter::resource("AWS.Worker.Policy", attrs = PolicyAttrs, provider = Aws)]
 pub struct Policy {
     #[prop(required, immutable)]
