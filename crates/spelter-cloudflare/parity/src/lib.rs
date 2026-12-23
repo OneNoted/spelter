@@ -15,7 +15,7 @@ use spelter_cloudflare::{d1, kv, queues, r2, tail};
 mod errands;
 mod shelf;
 mod turns;
-pub use errands::{Errands, ErrandsCalls};
+pub use errands::{CRONS, Errands, ErrandsCalls};
 pub use shelf::{BOOKS, Flawed, FlawedCalls, Shelf, ShelfCalls};
 pub use turns::{Turns, TurnsCalls, take_turns};
 
@@ -1026,6 +1026,18 @@ async fn calls(deps: &CallsDeps, request: Request) -> Result<Response> {
         "/errands/go" => {
             deps.errands.named("one")?.go().await?;
             return Ok(Response::ok("going"));
+        }
+        "/errands/crons" => {
+            let one = deps.errands.named("crons")?;
+            let mut all = Vec::new();
+            for (cron, zone, from) in CRONS {
+                all.push(one.comes(cron.to_owned(), zone.to_owned(), from).await?);
+            }
+            return Ok(Response::ok(all.join("\n")));
+        }
+        "/errands/tick" => {
+            deps.errands.named("ticking")?.tick_on().await?;
+            return Ok(Response::ok("ticking"));
         }
         "/errands/die" => {
             deps.errands.named("dying")?.die_once().await?;

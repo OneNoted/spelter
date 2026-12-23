@@ -7,8 +7,8 @@ use spelter_cloudflare::{
     browser, d1, durable, flags, images, kv, loader, media, private, queues, r2,
 };
 use worker_parity::{
-    Answer, BOOKS, Call, CallsDeps, Delivery, Errands, ErrandsCalls, Flawed, FlawedCalls, Letters,
-    Shelf, ShelfCalls, Turns, echo, take_turns,
+    Answer, BOOKS, CRONS, Call, CallsDeps, Delivery, Errands, ErrandsCalls, Flawed, FlawedCalls,
+    Letters, Shelf, ShelfCalls, Turns, echo, take_turns,
 };
 
 fn memory() -> CallsDeps {
@@ -739,17 +739,40 @@ fn jobs_share_the_one_alarm_and_outlive_a_crash() {
             std::thread::sleep(Duration::from_millis(200));
         }
     };
+    let crons = String::from_utf8(read("/errands/crons")).unwrap();
+    assert_eq!(crons.lines().collect::<Vec<_>>(), COMES);
     read("/errands/go");
     read("/errands/die");
     read("/errands/wipe");
+    read("/errands/tick");
     assert_eq!(until("one", NOTED.len()), NOTED);
     assert_eq!(until("dying", 1), ["died Some(2)"]);
     assert_eq!(until("wiped", 1), ["new"]);
+    assert_eq!(until("ticking", 3), ["tick"; 3]);
 }
+
+const COMES: [&str; 8] = [
+    "[28800, 111600, 198000]",
+    "[5400, 91800, 174600]",
+    "[1800, 88200, 178200]",
+    "[3600, 7200, 10800]",
+    "[308900, 913700, 1518500]",
+    "[37395200, 37397900, 37438400]",
+    "there is no time zone \"Europe/Nowhere\": write one such as Europe/Stockholm",
+    "the cron expression \"0 9 * * 7\": a weekday is a name, SUN to SAT, since 1 is Sunday in a Worker's cron trigger and Monday elsewhere",
+];
 
 #[tokio::test]
 async fn jobs_in_memory_run_in_the_same_order() {
     let errands = durable::Objects::<Errands>::running(());
+    let crons = errands.named("crons").unwrap();
+    let mut comes = Vec::new();
+    for (cron, zone, from) in CRONS {
+        comes.push(crons.comes(cron.into(), zone.into(), from).await.unwrap());
+    }
+    assert_eq!(comes, COMES);
+    let ticking = errands.named("ticking").unwrap();
+    ticking.tick_on().await.unwrap();
     let one = errands.named("one").unwrap();
     one.go().await.unwrap();
     errands.advance(Duration::from_secs(10)).await.unwrap();
