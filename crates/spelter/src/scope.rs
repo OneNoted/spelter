@@ -148,7 +148,7 @@ impl Parent {
                 declaration.removal = self.removal;
             }
             declaration.destroys = self.destroys && !kept;
-            declaration.retains = self.retains || kept;
+            declaration.retains = self.retains || stays;
             if declaration.adopt.is_some() && declaration.adopt != self.adopt {
                 chosen.push("adoption");
             }

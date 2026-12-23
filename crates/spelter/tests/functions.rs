@@ -1434,6 +1434,10 @@ async fn a_companion_may_stay_when_the_resource_it_goes_with_is_destroyed() {
     }
     assert_eq!(find("Gone").on_removal, spelter::OnRemoval::Destroy);
     assert!(find("GuardedTimer").protect);
+    let dev = app.dev_document("dev").await.unwrap();
+    let timers = dev.resources.iter().filter(|r| r.id.ends_with("Timer"));
+    let kept = timers.filter(|r| r.on_removal == spelter::OnRemoval::Retain);
+    assert_eq!(kept.count(), 4);
 }
 
 #[tokio::test]

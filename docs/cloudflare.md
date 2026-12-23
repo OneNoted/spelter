@@ -1241,7 +1241,8 @@ any other database.
 
 A Worker can hold the same S3, SQS and Lambda fields as a
 [Lambda function](aws.md), without a key. Enable the feature `cloudflare` on
-`spelter-aws`:
+`spelter-aws`. S3 needs no other, SQS needs `sqs` too, and `lambda::Invoke`
+needs `invoke`. This one takes `features = ["cloudflare", "sqs"]`:
 
 ```rust
 use spelter::prelude::*;
