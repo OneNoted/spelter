@@ -415,6 +415,9 @@ async fn a_model_is_reached_by_the_narrowest_way() {
     let global = nova().through("global");
     let found = looked_up(global, here, ways(), "AVAILABLE").await;
     assert_eq!(found.unwrap(), ["any commercial AWS region may answer"]);
+    let elsewhere = vec![profile(&[EU[0], EU[2]])];
+    let found = looked_up(nova(), profiled, elsewhere, "AVAILABLE").await;
+    assert_eq!(found.unwrap(), ["answered in eu-west-1"]);
 }
 
 #[tokio::test]

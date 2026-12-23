@@ -80,13 +80,13 @@ fn narrowest(props: &ModelProps, region: &str, ways: Vec<Way>) -> Result<ModelAt
     }
 }
 
-fn answered_in(arns: &[String]) -> Option<String> {
+fn answered_in(arns: &[String], here: &str) -> Option<String> {
     let models = arns
         .iter()
         .filter(|arn| arn.contains("::foundation-model/"));
     let regions: Vec<&str> = models.filter_map(|arn| arn.split(':').nth(3)).collect();
     match regions[..] {
-        [_] => None,
+        [only] if only == here => None,
         _ if regions.contains(&"") => Some("any commercial AWS region may answer".to_owned()),
         _ => Some(format!("answered in {}", regions.join(", "))),
     }
@@ -161,7 +161,7 @@ impl Provider<Model> for Aws {
             },
             false => narrowest(request.props, region, ways?)?,
         };
-        let notes = answered_in(&attrs.arns).into_iter();
+        let notes = answered_in(&attrs.arns, region).into_iter();
         let notes = notes.chain(terms(model, availability));
         let found = Found::new(attrs, Default::default());
         Ok(Some(notes.fold(found, Found::note)))
