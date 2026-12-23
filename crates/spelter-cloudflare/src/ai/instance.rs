@@ -175,6 +175,9 @@ mod deploy {
         const UPDATE: Update = Update::PutSome;
         const MISSING: Option<(u16, u64)> = Some((404, 7002));
         const KEYED: bool = true;
+        const READ_LATE: bool = true;
+        const IN_USE: Option<(u64, &'static str)> =
+            Some((7104, "Cloudflare is still changing it. Try again"));
         const SHARED: bool = true;
         const FIXED: &'static [&'static str] = &["id", "type", "source"];
         const KEPT: &'static [&'static str] = &["chunk_size", "chunk_overlap"];
@@ -291,7 +294,7 @@ mod deploy {
         }
 
         fn passes(code: u64, _: &str) -> bool {
-            code == 7124
+            matches!(code, 7022 | 7124)
         }
     }
 }

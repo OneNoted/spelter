@@ -199,6 +199,7 @@ async fn another_embedding_model_replaces_and_a_fixed_name_stays() {
         assert_eq!(project.plan(after).await.unwrap().0, Action::Noop);
 
         let options = Options::stage("prod");
+        project.account().search_changing = true;
         project.app(after).destroy(&options).await.unwrap();
         project.deploy(after).await.unwrap();
         project.app(after).destroy(&options).await.unwrap();

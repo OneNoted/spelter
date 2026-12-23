@@ -71,7 +71,7 @@ impl crate::remote::plain::Plain for Certificate {
     const MISSING: Option<(u16, u64)> = Some((400, 1472));
     const IN_USE: Option<(u64, &'static str)> = Some((
         1476,
-        "a Worker, in this stack or another, still presents it",
+        "a Worker, in this stack or another, still presents it. Remove that binding, then deploy again",
     ));
     const LOOSE: &'static [&'static str] = &["certificates"];
 

@@ -57,6 +57,9 @@ pub(crate) trait Plain: Resource<Props: Serialize> {
     const PAGING: Paging = Paging::Numbered;
     /// The ID is the name, which no two objects share.
     const KEYED: bool = false;
+    /// A read of one object answers for a while what was there before. The list
+    /// does not.
+    const READ_LATE: bool = false;
     /// Others own fields of the object, which a write has to give back:
     /// [`Plain::joined`].
     const SHARED: bool = false;
@@ -386,7 +389,11 @@ fn shown(value: &Value) -> String {
 
 async fn read_one<R: Plain>(api: &Api, at: &Place, id: &str) -> Result<Option<Value>> {
     let missing: Vec<(u16, u64)> = R::MISSING.into_iter().chain(R::PARENT_GONE).collect();
-    let read = api.found(&spot::<R>(at, id), &missing).await;
+    let read = match R::READ_LATE {
+        true => (listed(api, &at.path, R::ID, &missing, &[("search", id)]).await)
+            .map(|all| all.into_iter().find(|record| record[R::ID] == id)),
+        false => api.found(&spot::<R>(at, id), &missing).await,
+    };
     let gone = |record: &Value| R::GONE_WHEN.is_some_and(|field| !record[field].is_null());
     let placed = |record| at.placed(record);
     read.map(|found| (found.filter(|record| !gone(record)).and_then(flattened::<R>)).map(placed))
@@ -842,7 +849,7 @@ pub(crate) async fn delete<R: Plain>(
                 let code = told(&errors[0]).0;
                 let (_, what) = R::IN_USE.unwrap_or_default();
                 return Err(Error::conflict(format!(
-                    "{} {id} is still in use after half a minute of deletes (code {code}): {what}. Remove that binding, then deploy again",
+                    "{} {id} is still in use after half a minute of deletes (code {code}): {what}",
                     R::TYPE
                 )));
             }

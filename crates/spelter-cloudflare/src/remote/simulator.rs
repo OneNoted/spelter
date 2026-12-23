@@ -507,7 +507,9 @@ pub struct Account {
     /// Metadata index changes Vectorize accepted and has not applied: index,
     /// property, and new type or `None` to remove it.
     pub pending_metadata: Vec<(String, String, Option<String>)>,
-    searches_deleting: Vec<String>,
+    searches_deleting: Vec<(String, u64)>,
+    searches_read: BTreeMap<String, Value>,
+    pub search_changing: bool,
     /// As `METHOD path`.
     pub writes: Vec<String>,
     /// By path.
@@ -1112,7 +1114,12 @@ impl Account {
         let all = self.plain.entry(SEARCHES.to_owned()).or_default();
         let at = |id: &str| all.iter().position(|one| one["id"] == id);
         match (method, parts) {
-            ("GET", []) => page(req, all.clone(), 20, (1, 100)).unwrap(),
+            ("GET", []) => {
+                let asked = query(req, "search").unwrap_or_default();
+                let mut found = all.clone();
+                found.retain(|one| one["id"].as_str().unwrap().contains(&asked));
+                page(req, found, 20, (1, 100)).unwrap()
+            }
             ("POST", []) => {
                 let id = body["id"].as_str().unwrap().to_owned();
                 if body["source"] == "https://example.com" {
@@ -1121,9 +1128,12 @@ impl Account {
                 if at(&id).is_some() {
                     return fail_saying(400, 7022, "ai_search_with_this_name_already_exist");
                 }
-                if let Some(at) = self.searches_deleting.iter().position(|one| *one == id) {
-                    self.searches_deleting.remove(at);
-                    return fail_saying(409, 7124, "ai_search_instance_deletion_in_progress");
+                let mut deleting = self.searches_deleting.iter();
+                if let Some(at) = deleting.position(|(name, _)| *name == id) {
+                    return match self.searches_deleting.remove(at).1 {
+                        7022 => fail_saying(400, 7022, "ai_search_with_this_name_already_exist"),
+                        code => fail_saying(409, code, "ai_search_instance_deletion_in_progress"),
+                    };
                 }
                 self.keep_search(&id);
                 let made = self.plain.get_mut(SEARCHES).unwrap().last_mut().unwrap();
@@ -1137,9 +1147,18 @@ impl Account {
                     ),
                 }
             }
+            ("GET", [id]) => {
+                let now = at(id).map(|at| all[at].clone());
+                match self.searches_read.get(*id).cloned().or(now) {
+                    Some(read) => {
+                        self.searches_read.insert((*id).to_owned(), read.clone());
+                        ok(read)
+                    }
+                    None => fail_saying(404, 7002, "ai_search_not_found"),
+                }
+            }
             (_, [id]) => match (method, at(id)) {
                 (_, None) => fail_saying(404, 7002, "ai_search_not_found"),
-                ("GET", Some(at)) => ok(all[at].clone()),
                 ("PUT", Some(at)) => {
                     for (field, value) in body.as_object().unwrap() {
                         assert!(all[at].get(field).is_some(), "AI Search has no {field}");
@@ -1159,7 +1178,12 @@ impl Account {
                     ok(all[at].clone())
                 }
                 ("DELETE", Some(at)) => {
-                    self.searches_deleting.push((*id).to_owned());
+                    if std::mem::take(&mut self.search_changing) {
+                        let said = "instance_status_modified_concurrently_please_retry";
+                        return fail_saying(409, 7104, said);
+                    }
+                    let again = [7022, 7124].map(|code| ((*id).to_owned(), code));
+                    self.searches_deleting.extend(again);
                     ok(all.remove(at))
                 }
                 _ => panic!("AI Search has no {method} for an instance"),
