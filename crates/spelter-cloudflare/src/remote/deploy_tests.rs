@@ -511,7 +511,10 @@ mod compatibility_flags {
             .state(state.clone())
             .program(move |cx| {
                 let api = Worker::new("Api").handler(serve);
-                cx.add(api.compatibility_flags(flags.iter().copied()));
+                let api = flags.iter().fold(api, |api, flag| {
+                    api.compatibility_flags([*flag, "nodejs_compat"])
+                });
+                cx.add(api);
                 async { Ok(()) }
             })
     }
@@ -536,7 +539,7 @@ mod compatibility_flags {
             .unwrap();
         assert_eq!(uploaded(), serde_json::json!(["nodejs_compat"]));
         let refused =
-            prebuilt(app(&server, &state, &["nodejs_compat", "no_such_flag"]).deploy(&options))
+            prebuilt(app(&server, &state, &["no_such_flag"]).deploy(&options))
                 .await
                 .unwrap_err()
                 .to_string();

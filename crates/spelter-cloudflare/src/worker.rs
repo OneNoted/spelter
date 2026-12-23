@@ -459,14 +459,19 @@ impl<B: 'static, F, Q, S, T> Draft<B, F, Q, S, T> {
 
     /// Turn on Cloudflare's [compatibility flags](https://developers.cloudflare.com/workers/configuration/compatibility-flags/)
     /// beyond what the date gives, such as `nodejs_compat`, in local Wrangler
-    /// as on Cloudflare. A flag Cloudflare refuses fails the deploy by name.
+    /// as on Cloudflare. A flag Cloudflare refuses fails the deploy by name. Call
+    /// again for more.
     pub fn compatibility_flags<I: Into<String>>(
         mut self,
         flags: impl IntoIterator<Item = I>,
     ) -> Self {
-        let flags: Vec<String> = flags.into_iter().map(Into::into).collect();
-        (self.worker.declaration).set::<Vec<String>>("compatibility_flags", flags.clone());
-        self.worker.compatibility_flags = flags;
+        let all = &mut self.worker.compatibility_flags;
+        for flag in flags.into_iter().map(Into::into) {
+            if !all.contains(&flag) {
+                all.push(flag);
+            }
+        }
+        (self.worker.declaration).set::<Vec<String>>("compatibility_flags", all.clone());
         self
     }
 
