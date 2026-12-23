@@ -994,6 +994,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "both-clouds"
+version = "0.1.0"
+dependencies = [
+ "aws-config",
+ "aws-credential-types",
+ "serde",
+ "serde_json",
+ "spelter",
+ "spelter-aws",
+ "spelter-cloudflare",
+ "tokio",
+ "wiremock",
+]
+
+[[package]]
 name = "bstr"
 version = "1.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4024,8 +4039,10 @@ dependencies = [
  "aws-smithy-http-client",
  "aws-smithy-runtime-api",
  "aws-smithy-types",
+ "aws_lambda_events",
  "axum",
  "base64 0.22.1",
+ "http",
  "jiff",
  "lambda_http",
  "lambda_runtime",

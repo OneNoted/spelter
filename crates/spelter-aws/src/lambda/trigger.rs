@@ -1,15 +1,14 @@
 use std::future::Future;
 use std::sync::Arc;
 
-use lambda_http::{Body, Request, RequestExt, Response};
-use lambda_runtime::{Context, Diagnostic, LambdaEvent};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use spelter::futures::future::{BoxFuture, LocalBoxFuture};
 use spelter::prelude::*;
 use spelter::{Bindings, Given};
 
-use super::function::{Function, NoHandler, NoReply, serve_failed};
+use super::function::{Function, NoHandler, NoReply};
+use super::runtime::{Body, Context, Diagnostic, Request, Response, lambda_http};
 
 /// How the runtime reaches a handler: borrow what the function is given, hand
 /// it one event, and get what Lambda sends to the caller. [`Trigger::serve`]
@@ -154,10 +153,6 @@ pub trait Answer<E: Trigger<R>, R = NoReply>: Send + Sized {
     fn answer(self) -> impl Future<Output = std::result::Result<E::Out, Diagnostic>> + Send;
 }
 
-tokio::task_local! {
-    static CONTEXT: Context;
-}
-
 /// The invocation the current handler is answering: its request ID, its
 /// deadline, the function's ARN and the trace header. `None` outside a
 /// handler.
@@ -170,14 +165,7 @@ tokio::task_local! {
 /// }
 /// ```
 pub fn context() -> Option<Context> {
-    CONTEXT.try_with(Clone::clone).ok()
-}
-
-async fn within<T>(context: Option<Context>, work: impl Future<Output = T>) -> T {
-    match context {
-        Some(context) => CONTEXT.scope(context, work).await,
-        None => work.await,
-    }
+    super::runtime::context()
 }
 
 #[doc(hidden)]
@@ -201,15 +189,7 @@ impl Trigger for Request {
         given: B,
         respond: Respond<B, Self, Self::Out>,
     ) -> LocalBoxFuture<'static, Result<()>> {
-        Box::pin(async move {
-            let given = Arc::new(given);
-            let service = lambda_http::service_fn(move |request: Request| {
-                let (given, respond) = (given.clone(), respond.clone());
-                let context = request.lambda_context_ref().cloned();
-                async move { within(context, respond(&given, request)).await }
-            });
-            lambda_http::run(service).await.map_err(serve_failed)
-        })
+        super::runtime::http(given, respond)
     }
 }
 
@@ -303,18 +283,7 @@ where
     E: Send + 'static,
     O: Serialize + Send + 'static,
 {
-    Box::pin(async move {
-        let given = Arc::new(given);
-        let service = lambda_runtime::service_fn(move |event: LambdaEvent<A>| {
-            let (given, respond) = (given.clone(), respond.clone());
-            async move {
-                let LambdaEvent { payload, context } = event;
-                within(Some(context), respond(&given, decode(payload))).await
-            }
-        });
-        let runtime: LocalBoxFuture<'_, _> = Box::pin(lambda_runtime::run(service));
-        runtime.await.map_err(serve_failed)
-    })
+    super::runtime::events(given, decode, respond)
 }
 
 #[cfg(test)]

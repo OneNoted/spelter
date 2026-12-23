@@ -1,11 +1,15 @@
 use std::marker::PhantomData;
 
-use aws_sdk_lambda::{Client, primitives::Blob};
+#[cfg(not(target_arch = "wasm32"))]
+use aws_sdk_lambda::Client;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use spelter::{Error, Grant, prelude::*};
 
 use super::{Env, Function, Trigger};
 use crate::iam::Statement;
+
+#[cfg(not(target_arch = "wasm32"))]
+mod live;
 
 /// `lambda:InvokeFunction` on `F`, typed by its declaration: for
 /// `lambda::Function<PublishDeps, Job, String>`, [`invoke`](Invoke::invoke)
@@ -28,11 +32,11 @@ type Answer = std::sync::Arc<
         + Sync,
 >;
 
+type Answered = (Option<String>, Option<Vec<u8>>);
+
 enum Target {
-    Live {
-        client: Client,
-        arn: String,
-    },
+    #[cfg(not(target_arch = "wasm32"))]
+    Live { client: Client, arn: String },
     #[cfg(all(feature = "testing", not(spelter_function)))]
     Answering(Answer),
 }
@@ -54,6 +58,12 @@ where
             .allow(Statement::allow(["lambda:InvokeFunction"], [&target.arn])))
     }
 
+    #[cfg(target_arch = "wasm32")]
+    async fn connect(_: String, _: &Env) -> Result<Self> {
+        Err(super::elsewhere())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     async fn connect(arn: String, env: &Env) -> Result<Self> {
         Ok(Self {
             target: Target::Live {
@@ -224,27 +234,6 @@ fn cannot_start(code: &str) -> bool {
     .any(|prefix| code.starts_with(prefix))
 }
 
-fn refused<E>(
-    error: &aws_sdk_lambda::error::SdkError<E, aws_sdk_lambda::config::http::HttpResponse>,
-) -> InvokeError
-where
-    E: aws_sdk_lambda::error::ProvideErrorMetadata + std::error::Error + 'static,
-{
-    let described = crate::aws::describe(error);
-    let message = described.message().to_owned();
-    match crate::aws::code(error) {
-        Some("TooManyRequestsException") => InvokeError::Throttled { message },
-        Some("RequestTooLargeException" | "SerializedRequestEntityTooLargeException") => {
-            InvokeError::RequestTooLarge { message }
-        }
-        Some(code) if cannot_start(code) => InvokeError::CouldNotRun {
-            kind: code.to_owned(),
-            message,
-        },
-        _ => InvokeError::Other(described),
-    }
-}
-
 impl<F, B, E, R> Invoke<F>
 where
     F: Declare<Resource = Function<B, E, R>>,
@@ -252,10 +241,17 @@ where
     R: DeserializeOwned,
 {
     pub async fn invoke(&self, event: &E) -> Result<R, InvokeError> {
-        let (client, arn) = match &self.target {
-            Target::Live { client, arn } => (client, arn),
+        let (failure, reply): Answered = match self.target {
+            #[cfg(not(target_arch = "wasm32"))]
+            Target::Live {
+                ref client,
+                ref arn,
+            } => {
+                let event = serde_json::to_vec(event).map_err(|e| InvokeError::Other(e.into()))?;
+                live::call(client, arn, event).await?
+            }
             #[cfg(all(feature = "testing", not(spelter_function)))]
-            Target::Answering(answer) => {
+            Target::Answering(ref answer) => {
                 use super::testing::url::{REQUEST_LIMIT, RESPONSE_LIMIT};
                 let event = serde_json::to_vec(event).map_err(|e| InvokeError::Other(e.into()))?;
                 if event.len() > REQUEST_LIMIT {
@@ -296,25 +292,14 @@ where
                 };
             }
         };
-        let payload =
-            Blob::new(serde_json::to_vec(event).map_err(|e| InvokeError::Other(e.into()))?);
-        let response = client
-            .invoke()
-            .function_name(arn)
-            .payload(payload)
-            .send()
-            .await
-            .map_err(|error| refused(&error))?;
-        let body = response.payload().map(Blob::as_ref).unwrap_or_default();
-        if let Some(kind) = response.function_error() {
-            return Err(failed(super::declared_name::<F>(), kind, body));
+        if let Some(kind) = failure {
+            let body = reply.unwrap_or_default();
+            return Err(failed(super::declared_name::<F>(), &kind, &body));
         }
-        if response.payload().is_none() {
-            return Err(InvokeError::Other(Error::msg(
-                "Lambda omitted the invocation response",
-            )));
-        }
-        serde_json::from_slice(body)
+        let reply = reply.ok_or_else(|| {
+            InvokeError::Other(Error::msg("Lambda omitted the invocation response"))
+        })?;
+        serde_json::from_slice(&reply)
             .context("reading the Lambda response")
             .map_err(InvokeError::Other)
     }

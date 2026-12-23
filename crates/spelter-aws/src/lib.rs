@@ -61,6 +61,15 @@
 //! Credentials and region come from the standard AWS configuration:
 //! `AWS_PROFILE`, `AWS_REGION`, SSO, and so on.
 
+#![cfg_attr(
+    target_arch = "wasm32",
+    allow(dead_code, unreachable_code, unused_variables)
+)]
+
+#[cfg(not(target_arch = "wasm32"))]
+mod aws;
+#[cfg(target_arch = "wasm32")]
+#[path = "aws/wasm.rs"]
 mod aws;
 #[cfg(not(spelter_function))]
 pub mod emulator;

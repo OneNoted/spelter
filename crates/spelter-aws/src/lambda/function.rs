@@ -1,10 +1,8 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
-use aws_config::{BehaviorVersion, SdkConfig};
-use lambda_http::Request;
 use serde::{Deserialize, Serialize};
 use spelter::futures::future::LocalBoxFuture;
 use spelter::prelude::*;
@@ -14,7 +12,8 @@ use spelter::{
 };
 
 use super::build::{Build, CodeArtifact};
-use super::trigger::{Answer, Respond, Trigger};
+use super::runtime::{Env, Request};
+use super::trigger::{Answer, Trigger};
 use crate::aws::Aws;
 use crate::iam::Statement;
 
@@ -58,33 +57,6 @@ pub struct FunctionAttrs {
     pub log_group: Option<String>,
 }
 
-pub(crate) const WIRING_ENV: &str = "SPELTER_WIRING";
-pub(crate) const SECRETS_ENV: &str = "SPELTER_SECRETS";
-pub(crate) const SECRETS_VERSION_ENV: &str = "SPELTER_SECRETS_VERSION";
-
-/// What Lambda hands a running function: its role's credentials and its
-/// environment.
-pub struct Env {
-    config: SdkConfig,
-    variables: HashMap<String, String>,
-}
-
-impl Env {
-    pub(crate) fn new(config: SdkConfig, variables: HashMap<String, String>) -> Self {
-        Self { config, variables }
-    }
-
-    /// The running function's role credentials and region. Build service
-    /// clients from it.
-    pub fn config(&self) -> &SdkConfig {
-        &self.config
-    }
-
-    pub fn var(&self, name: &str) -> Option<&str> {
-        self.variables.get(name).map(String::as_str)
-    }
-}
-
 /// A statement in the function's role, or an environment variable it starts
 /// with.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -96,43 +68,6 @@ pub enum Allow {
         value: String,
     },
     Statement(Statement),
-}
-
-pub(crate) async fn wiring(
-    config: &SdkConfig,
-    variable: impl Fn(&str) -> Option<String>,
-) -> Result<BTreeMap<String, Data>> {
-    let wired = variable(WIRING_ENV).ok_or_else(|| {
-        Error::msg(format!(
-            "the environment variable {WIRING_ENV} is not set; was this function deployed by the program that is running?"
-        ))
-    })?;
-    let plain: BTreeMap<String, serde_json::Value> =
-        serde_json::from_str(&wired).with_context(|| format!("reading {WIRING_ENV}"))?;
-    let mut wiring: BTreeMap<String, Data> = plain
-        .into_iter()
-        .map(|(field, value)| (field, Data::from(value)))
-        .collect();
-    if let Some(parameter) = variable(SECRETS_ENV) {
-        let version = variable(SECRETS_VERSION_ENV)
-            .and_then(|v| v.parse::<i64>().ok())
-            .filter(|v| *v > 0)
-            .ok_or_else(|| {
-                Error::invalid("the deployment did not pin the secret parameter version")
-            })?;
-        let value = super::ssm::get_parameter(config, &parameter, version).await?;
-        let secrets: BTreeMap<String, serde_json::Value> =
-            serde_json::from_str(&value).map_err(|_| Error::invalid("invalid secret wiring"))?;
-        for (field, value) in secrets {
-            if wiring.contains_key(&field) {
-                return Err(Error::invalid(
-                    "a binding has both secret and public wiring",
-                ));
-            }
-            wiring.insert(field, Data::Leaf(spelter::Hidden::new(value)));
-        }
-    }
-    Ok(wiring)
 }
 
 /// The props of a [`Function`] as its provider reads them.
@@ -178,7 +113,7 @@ where
     type Reply = Fut::Output;
 }
 
-type ServeFn<B> = Arc<dyn Fn(B) -> LocalBoxFuture<'static, Result<()>> + Send + Sync>;
+pub(super) type ServeFn<B> = Arc<dyn Fn(B) -> LocalBoxFuture<'static, Result<()>> + Send + Sync>;
 
 /// The bindings and event of a function with no handler yet. A function cannot
 /// be given either, so such a function cannot be declared.
@@ -272,10 +207,6 @@ where
     event: PhantomData<fn(E) -> R>,
 }
 
-pub(super) fn serve_failed(error: lambda_runtime::Error) -> Error {
-    Error::msg(format!("the Lambda runtime stopped: {error}"))
-}
-
 impl Function {
     /// Give it code with [`handler`](Function::handler).
     pub fn new(id: impl Into<String>) -> Self {
@@ -304,16 +235,22 @@ impl Function {
         F: for<'a> Handler<'a, B, E, Reply = O> + Send + Sync + 'static,
         O: Answer<E, R>,
     {
-        let handler = Arc::new(handler);
-        let respond: Respond<B, E, E::Out> = Arc::new(move |given: &B, event: E| {
-            let handler = handler.clone();
-            Box::pin(async move { (*handler)(given, event).await.answer().await })
-        });
+        #[cfg(target_arch = "wasm32")]
+        let serve = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        let serve: Option<ServeFn<B>> = {
+            let handler = Arc::new(handler);
+            let respond: super::Respond<B, E, E::Out> = Arc::new(move |given: &B, event: E| {
+                let handler = handler.clone();
+                Box::pin(async move { (*handler)(given, event).await.answer().await })
+            });
+            Some(Arc::new(move |given: B| E::serve(given, respond.clone())))
+        };
         Function {
             declaration: self.declaration,
             build: self.build,
             architecture: self.architecture,
-            serve: Some(Arc::new(move |given: B| E::serve(given, respond.clone()))),
+            serve,
             options: E::Options::default(),
             log_retention: self.log_retention,
             env_names: self.env_names,
@@ -492,6 +429,9 @@ where
     }
 
     fn given(&self, cx: &Scope) -> Result<Given> {
+        if cfg!(target_arch = "wasm32") {
+            return Ok(Given::default());
+        }
         let handler = Given::of::<Function, B>(cx)?;
         let handler = if handler.is_single() {
             handler.nest(HANDLER_FIELD)?
@@ -508,6 +448,9 @@ where
     }
 
     fn companions(&self, cx: &Scope, this: &Handle<Self>) {
+        if cfg!(target_arch = "wasm32") {
+            return;
+        }
         E::companions(cx, this, &self.options);
         let id = this.id().rsplit('/').next().unwrap_or_default();
         let mut group = crate::logs::Group::new(format!("{id}Logs"));
@@ -517,20 +460,14 @@ where
         cx.add(group);
     }
 
+    #[cfg(target_arch = "wasm32")]
     fn run(self) -> Option<Run> {
-        let serve = self.serve?;
-        Some(Box::new(move || {
-            Box::pin(async move {
-                let env = Env::new(
-                    aws_config::load_defaults(BehaviorVersion::latest()).await,
-                    std::env::vars().collect(),
-                );
-                let wiring =
-                    handler_wiring(wiring(&env.config, |name| std::env::var(name).ok()).await?);
-                let given: B = spelter::connect::<Function, B>(wiring, &env).await?;
-                serve(given).await
-            })
-        }))
+        None
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn run(self) -> Option<Run> {
+        self.serve.map(super::runtime::run)
     }
 }
 

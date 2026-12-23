@@ -4,6 +4,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use spelter::{Error, Result};
 
+use super::Read;
+
 /// A bucket held in memory, for a native test of a handler. Every S3
 /// capability made from one with `memory(&bucket)` reads and writes the
 /// same objects, so a test can give a handler a reader and a writer of one
@@ -54,14 +56,6 @@ struct Version {
 struct Objects {
     versioned: bool,
     keys: BTreeMap<String, Vec<Version>>,
-}
-
-#[derive(Default)]
-pub(super) struct Read {
-    pub(super) version: Option<String>,
-    pub(super) range: Option<String>,
-    pub(super) if_match: Option<String>,
-    pub(super) if_none_match: Option<String>,
 }
 
 /// The longest key S3 stores, in bytes of UTF-8:

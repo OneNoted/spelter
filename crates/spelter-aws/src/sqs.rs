@@ -34,7 +34,6 @@ use std::future::Future;
 use std::marker::PhantomData;
 use std::sync::{Arc, Mutex};
 
-use lambda_runtime::Diagnostic;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use spelter::futures::future::LocalBoxFuture;
@@ -42,10 +41,12 @@ use spelter::{Data, Declaration, Given, Grant, prelude::*};
 
 use crate::Aws;
 use crate::iam::Statement;
-use crate::lambda::{self, Answer, Function, Respond, Trigger};
+use crate::lambda::{self, Answer, Diagnostic, Function, Respond, Trigger};
 
 #[cfg(not(spelter_function))]
 mod deploy;
+#[cfg(not(target_arch = "wasm32"))]
+mod live;
 
 #[spelter::attrs]
 pub struct QueueAttrs {
@@ -159,6 +160,7 @@ pub struct Send<Q> {
 }
 
 enum Sink {
+    #[cfg(not(target_arch = "wasm32"))]
     Live {
         client: aws_sdk_sqs::Client,
         url: String,
@@ -181,6 +183,12 @@ where
             .allow(Statement::allow(["sqs:SendMessage"], [&queue.arn])))
     }
 
+    #[cfg(target_arch = "wasm32")]
+    async fn connect(_: String, _: &lambda::Env) -> Result<Self> {
+        Err(lambda::elsewhere())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     async fn connect(url: String, env: &lambda::Env) -> Result<Self> {
         Ok(Self {
             sink: Sink::Live {
@@ -222,21 +230,14 @@ where
     /// refuses: over 1 MiB as JSON, or a character SQS does not carry, such as
     /// U+FFFE.
     pub async fn send(&self, message: &T) -> Result<String> {
-        match &self.sink {
-            Sink::Live { client, url } => {
-                let sent = client
-                    .send_message()
-                    .queue_url(url)
-                    .message_body(serde_json::to_string(message)?)
-                    .send()
-                    .await
-                    .map_err(|error| crate::aws::describe(&error))?;
-                sent.message_id()
-                    .map(str::to_owned)
-                    .ok_or_else(|| spelter::Error::msg("SQS omitted the message id"))
-            }
+        match self.sink {
+            #[cfg(not(target_arch = "wasm32"))]
+            Sink::Live {
+                ref client,
+                ref url,
+            } => live::send(client, url, &serde_json::to_string(message)?).await,
             #[cfg(all(feature = "testing", not(spelter_function)))]
-            Sink::Memory(sent) => {
+            Sink::Memory(ref sent) => {
                 accepted(&serde_json::to_string(message)?)?;
                 let mut sent = sent.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 sent.push(serde_json::to_value(message)?);
