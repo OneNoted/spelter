@@ -11,6 +11,7 @@ use crate::binding::{
     Allow, Allowed, BUILD_VAR, Binding, Delivery, ONLINE_VAR, QUEUES_VAR, Secrets, queue_handlers,
     tail_consumers,
 };
+use crate::container::ImageSource;
 use crate::worker::WorkerProps;
 
 tokio::task_local! {
@@ -950,7 +951,30 @@ pub(crate) fn forget_container(script: &str, class: &str) -> Result<()> {
     remove(&container_path(script, class)?)
 }
 
-pub(crate) fn contain(props: &crate::container::ApplicationProps) -> Result<()> {
+const SEEN: &str = "seen-";
+
+/// Copies what a build sees of the directory to a new place, since Wrangler
+/// builds again only when the path of the Dockerfile changes.
+fn seen_by_build(directory: &str, before: &str) -> Result<String> {
+    let containers = std::path::absolute(root())?.join("containers");
+    fs::create_dir_all(&containers)?;
+    let into = tempfile::Builder::new()
+        .prefix(SEEN)
+        .tempdir_in(&containers)?;
+    let context = spelter_image::Context::read(&crate::container::directory(directory)?)?;
+    context.copy(into.path())?;
+    if let Some(old) = Path::new(before).parent()
+        && old.parent() == Some(&containers)
+        && (old.file_name()).is_some_and(|name| name.to_string_lossy().starts_with(SEEN))
+    {
+        fs::remove_dir_all(old)?;
+    }
+    let dockerfile = into.keep().join("Dockerfile");
+    Ok(dockerfile.to_string_lossy().into_owned())
+}
+
+/// `edited` when the files of a Dockerfile's directory changed.
+pub(crate) fn contain(props: &crate::container::ApplicationProps, edited: bool) -> Result<()> {
     let (script, class) = (&props.script, &props.class);
     let config = worker_config(&std::path::absolute(root())?, script);
     let mut document: Value = match read_if_present(&config)? {
@@ -964,15 +988,23 @@ pub(crate) fn contain(props: &crate::container::ApplicationProps) -> Result<()> 
             "the Worker {script} hosts no class {class} with a container in local development. Plan again"
         )));
     };
-    let image = match &props.executable {
-        Some(executable) => {
+    let kept = container_path(script, class)?;
+    let image = match &props.image {
+        ImageSource::Executable { executable, .. } => {
             let dockerfile = executable.path.with_file_name("Dockerfile");
             dockerfile.to_string_lossy().into_owned()
         }
-        None => props.image.clone(),
+        ImageSource::Reference(image) => image.clone(),
+        ImageSource::Directory { path } => {
+            let before = read_if_present(&kept)?.unwrap_or_default();
+            let before = String::from_utf8_lossy(&before).into_owned();
+            match !edited && Path::new(&before).is_file() {
+                true => before,
+                false => seen_by_build(path, &before)?,
+            }
+        }
     };
     entry["image"] = json!(image);
-    let kept = container_path(script, class)?;
     write_atomic(&kept, image.as_bytes())?;
     write_atomic(&config, &serde_json::to_vec_pretty(&document)?)
 }

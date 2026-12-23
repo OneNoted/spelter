@@ -69,6 +69,9 @@ def probe():
         raise SystemExit(f"A container that cannot start did not say why: {broken}")
     if not get("/again").startswith("GET /again "):
         raise SystemExit("The container did not start again.")
+    page = get("/index.html")
+    if page != "a page from a Dockerfile\n":
+        raise SystemExit(f"The container of a Dockerfile did not answer: {page}")
     print("A container answered with its secret, said why it ended and started again.")
 
 
@@ -84,8 +87,12 @@ def main():
             print(f"{said}. Skipping the container check.")
             return
         env.update(SPELTER_DIR=str(Path(scratch) / "state"), SPELTER_STAGE="local", CONTAINER_API_KEY=KEY,
-                   STATE_PASSPHRASE=secrets.token_urlsafe(32), CARGO_BUILD_WARNINGS="deny")
+                   STATE_PASSPHRASE=secrets.token_urlsafe(32))
         env.pop("SPELTER_FUNCTION", None)
+        run_suite(["cargo", "test", "--locked", "-p", "spelter-cloudflare", "--lib",
+                   "remote::container_tests::an_image_of_a_real_engine_reaches_the_registry_whole",
+                   "--", "--ignored", "--exact"], cwd=ROOT, env=env)
+        env["CARGO_BUILD_WARNINGS"] = "deny"
         run_suite(["cargo", "run", "--quiet", "--locked", "-p", "worker-container", "--bin", "worker-container",
                    "--", "dev", "--", sys.executable, __file__, "--probe"], cwd=ROOT, env=env)
 

@@ -9,7 +9,9 @@ use spelter_image::{Architecture, Image};
 
 use super::Cloudflare;
 use super::simulator::{self, ACCOUNT, Account, ObjectNamespace};
-use crate::container::{Application, EXECUTABLE, Image as Runs, InstanceType, PREBUILT, Spec};
+use crate::container::{
+    Application, EXECUTABLE, Image as Runs, ImageSource, InstanceType, PREBUILT, Spec,
+};
 use crate::durable::{Object, State};
 use crate::worker::{Request, Response, Worker};
 
@@ -83,8 +85,15 @@ impl Live {
     fn made(&self, says: &str, (script, class): (&str, &str), image: String) -> Application {
         let path = self.dir.path().join(says);
         std::fs::write(&path, executable(says)).unwrap();
-        Application::new("Echo", script, class, image)
-            .executable(Artifact::from_path(&path).unwrap())
+        Application::new(
+            "Echo",
+            script,
+            class,
+            ImageSource::Executable {
+                digest: image,
+                executable: Artifact::from_path(&path).unwrap(),
+            },
+        )
     }
 
     fn app(&self, declare: impl Fn() -> Application + Send + Sync + 'static) -> spelter::App {
@@ -807,7 +816,8 @@ async fn an_image_of_another_registry_is_run_and_not_pushed() {
     const _: Runs = Runs::registry(NGINX);
     let (_server, live) = Live::new().await;
     live.deploy("one").await.unwrap();
-    let app = live.app(|| Application::new("Echo", "web", "Echo", NGINX));
+    let app =
+        live.app(|| Application::new("Echo", "web", "Echo", ImageSource::Reference(NGINX.into())));
     let options = Options::stage("prod");
     let text = app.plan(&options).await.unwrap().to_string();
     assert!(text.contains(NGINX), "{text}");
@@ -824,4 +834,390 @@ async fn an_image_of_another_registry_is_run_and_not_pushed() {
         let refused = std::panic::catch_unwind(|| Runs::registry(loose.to_owned().leak()));
         assert!(refused.is_err(), "{loose}");
     }
+}
+
+/// A directory in this workspace, and its path from the package.
+fn inside() -> (tempfile::TempDir, &'static str) {
+    let tests = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/spelter-tests");
+    std::fs::create_dir_all(&tests).unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("dockerfile-")
+        .tempdir_in(tests)
+        .unwrap();
+    let name = dir.path().file_name().unwrap().to_str().unwrap();
+    let path = format!("../../target/spelter-tests/{name}").leak();
+    (dir, path)
+}
+
+fn contained(live: &Live, spec: Spec, script: &'static str) -> spelter::App {
+    let app = Stack::new("shop")
+        .provide(live.cloud())
+        .state(live.state.clone());
+    app.state_key(spelter::Secret::new([7; 32]))
+        .program(move |cx| {
+            let of = |text: &str| spelter::Output::literal(text.to_owned());
+            cx.add(spec.application("Web", (&of(script), &of("owner")), "Echo", None));
+            async { Ok(()) }
+        })
+}
+
+async fn with_engine<F: Future>(tools: &std::path::Path, run: F) -> F::Output {
+    let engines = vec![spelter_image::testing::engine(tools)];
+    let run = super::container::ENGINES.scope(engines, run);
+    crate::local::ROOT.scope(tools.join("local"), run).await
+}
+
+struct Edits(std::path::PathBuf);
+
+impl spelter::Approver for Edits {
+    fn plan<'a>(&'a self, _: &'a spelter::Plan) -> spelter::futures::future::BoxFuture<'a, bool> {
+        std::fs::write(self.0.join("page"), "edited meanwhile").unwrap();
+        Box::pin(async { true })
+    }
+
+    fn amendment<'a>(
+        &'a self,
+        _: spelter::Amendment<'a>,
+    ) -> spelter::futures::future::BoxFuture<'a, bool> {
+        Box::pin(async { true })
+    }
+}
+
+#[tokio::test]
+async fn a_dockerfile_is_built_once_when_what_the_build_sees_changed() {
+    let (_server, live) = Live::new().await;
+    let ((dir, directory), tools) = (inside(), tempfile::tempdir().unwrap());
+    let write = |path: &str, text: &str| std::fs::write(dir.path().join(path), text).unwrap();
+    write("Dockerfile", "FROM scratch\nCOPY . /");
+    write(".dockerignore", ".env");
+    write(".env", "KEY=canary");
+    write("page", "one");
+    let docker = spelter_image::testing::engine(tools.path());
+    let builds = || {
+        let calls = std::fs::read_to_string(tools.path().join("calls")).unwrap_or_default();
+        let builds = calls.lines().filter(|call| call.starts_with("build "));
+        builds.count()
+    };
+    let state = spelter::LocalState::new(tools.path().join("state"));
+    let app = |instance: InstanceType| {
+        let spec = Spec::new(Runs::dockerfile(directory)).instance(instance);
+        let app = Stack::new("shop")
+            .provide(live.cloud())
+            .state(state.clone());
+        let app = app.state_key(spelter::Secret::new([7; 32]));
+        app.program(move |cx| {
+            let of = |text: &str| spelter::Output::literal(text.to_owned());
+            cx.add(spec.application("Web", (&of("web"), &of("owner")), "Echo", None));
+            async { Ok(()) }
+        })
+    };
+    let options = Options::stage("prod");
+    let run = |app: spelter::App, engines: Vec<std::ffi::OsString>| {
+        let options = &options;
+        let deployed = async move { app.deploy(options).await.map(drop) };
+        let deployed = super::container::ENGINES.scope(engines, deployed);
+        crate::local::ROOT.scope(tools.path().join("local"), deployed)
+    };
+    let plan = |engines: Vec<std::ffi::OsString>, instance: InstanceType| {
+        let (app, options) = (app(instance), &options);
+        let plan = async move { app.plan(options).await.map(|plan| plan.to_string()) };
+        super::container::ENGINES.scope(engines, plan)
+    };
+    let engines = || vec![docker.clone()];
+
+    let none = vec![tools.path().join("none").into_os_string()];
+    let error = plan(none.clone(), InstanceType::Lite).await.unwrap_err();
+    assert!(
+        error.to_string().contains("this machine has neither ready"),
+        "{error}"
+    );
+    let text = plan(engines(), InstanceType::Lite).await.unwrap();
+    assert!(
+        text.contains(&format!("the deploy builds {directory} with Docker")),
+        "{text}"
+    );
+    assert_eq!(builds(), 0);
+    live.lock().containers.reads = Some(3);
+    run(app(InstanceType::Lite), engines()).await.unwrap();
+    assert_eq!((builds(), live.kept().len()), (1, 1));
+    let first = live.runs()["configuration"]["image"].clone();
+    assert!(first.as_str().unwrap().ends_with(&live.kept()[0]));
+
+    write(".env", "KEY=other");
+    let text = plan(none.clone(), InstanceType::Lite).await.unwrap();
+    assert!(text.starts_with("Plan: no changes"), "{text}");
+    run(app(InstanceType::Basic), none.clone()).await.unwrap();
+    assert_eq!(live.runs()["configuration"]["memory_mib"], 1024);
+    assert_eq!(
+        (builds(), &live.runs()["configuration"]["image"]),
+        (1, &first)
+    );
+
+    write("page", "two");
+    let text = plan(engines(), InstanceType::Basic).await.unwrap();
+    for said in [
+        "the deploy builds",
+        "unless the build gives the same image",
+        "files",
+    ] {
+        assert!(text.contains(said), "{said}: {text}");
+    }
+    run(app(InstanceType::Basic), engines()).await.unwrap();
+    assert_eq!((builds(), live.kept().len()), (2, 2));
+    assert_ne!(live.runs()["configuration"]["image"], first);
+
+    let seen = spelter_image::Context::read(dir.path()).unwrap();
+    let seen = seen.digest().unwrap();
+    assert!(!text.contains(&seen));
+    let mut kept = vec![tools.path().join("state")];
+    while let Some(path) = kept.pop() {
+        if path.is_dir() {
+            kept.extend(
+                std::fs::read_dir(path)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path()),
+            );
+        } else {
+            let text = String::from_utf8_lossy(&std::fs::read(path).unwrap()).into_owned();
+            assert!(!text.contains(&seen) && !text.contains("canary"));
+        }
+    }
+
+    let registry = |account: &mut Account| std::mem::take(&mut account.containers.registry);
+    drop(registry(&mut live.lock()));
+    let gone = plan(engines(), InstanceType::Lite).await.unwrap();
+    assert!(gone.contains("the deploy builds"), "{gone}");
+    run(app(InstanceType::Lite), engines()).await.unwrap();
+    assert_eq!((builds(), live.kept().len()), (3, 1));
+    let mut force = Options::stage("prod");
+    force.force = true;
+    for with_image in [true, false] {
+        live.lock().containers.applications.clear();
+        if with_image {
+            drop(registry(&mut live.lock()));
+        }
+        let again = app(InstanceType::Lite);
+        let again = async { again.deploy(&force).await.map(drop) };
+        with_engine(tools.path(), again).await.unwrap();
+        let runs = live.runs();
+        let image = runs["configuration"]["image"].as_str().unwrap();
+        let name = runs["name"].as_str().unwrap();
+        assert!(
+            image.contains(&format!("/{name}@")),
+            "{image} is not of {name}"
+        );
+    }
+    let moved = contained(&live, Spec::new(Runs::dockerfile(directory)), "other");
+    let moved = async { moved.plan(&options).await.unwrap().to_string() };
+    let moved = super::container::ENGINES.scope(engines(), moved).await;
+    assert!(moved.contains("the deploy builds"), "{moved}");
+
+    write("page", "three");
+    let edited = app(InstanceType::Basic);
+    let edits = Edits(dir.path().to_owned());
+    let edited = async { edited.deploy_with(&options, &spelter::Silent, &edits).await };
+    let edited = super::container::ENGINES.scope(engines(), edited);
+    let edited = crate::local::ROOT.scope(tools.path().join("local"), edited);
+    let error = edited.await.unwrap_err().to_string();
+    assert!(
+        error.contains("has changed since review. Plan again"),
+        "{error}"
+    );
+    assert_eq!(builds(), 5);
+    let left = std::fs::read_dir(tools.path().join("local/containers")).unwrap();
+    let left: Vec<_> = left.map(|entry| entry.unwrap().file_name()).collect();
+    assert_eq!(left, ["builds.lock"]);
+}
+
+#[tokio::test]
+async fn a_changed_dockerfile_is_a_new_image_for_local_wrangler() {
+    let (dir, (files, directory)) = (tempfile::tempdir().unwrap(), inside());
+    let write = |path: &str, text: &str| std::fs::write(files.path().join(path), text).unwrap();
+    write("Dockerfile", "FROM scratch\nCOPY . /");
+    write(".dockerignore", ".env");
+    write(".env", "KEY=canary");
+    let store = spelter::LocalState::new(dir.path().join("state"));
+    let config = dir.path().join("local/workers/web/wrangler.json");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    std::fs::write(
+        &config,
+        r#"{"containers": [{"class_name": "Echo", "image": ""}]}"#,
+    )
+    .unwrap();
+    let deploy = || async {
+        let spec = Spec::new(Runs::dockerfile(directory));
+        let app = Stack::new("shop").state_key(spelter::Secret::new([7; 32]));
+        let app = app.program(move |cx| {
+            let of = |text: &str| spelter::Output::literal(text.to_owned());
+            cx.add(spec.application("Web", (&of("web"), &of("owner")), "Echo", None));
+            async { Ok(()) }
+        });
+        let deployed = app.deploy_dev("dev", Cloudflare::local(), &store);
+        built(dir.path(), deployed).await.unwrap();
+        let config: Value = serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+        std::path::PathBuf::from(config["containers"][0]["image"].as_str().unwrap())
+    };
+    let first = deploy().await;
+    assert!(first.is_file() && !first.with_file_name(".env").exists());
+    write(".env", "KEY=other");
+    assert_eq!(deploy().await, first);
+    write("Dockerfile", "FROM scratch");
+    let second = deploy().await;
+    assert_eq!(std::fs::read_to_string(&second).unwrap(), "FROM scratch");
+    assert!(second != first && !first.parent().unwrap().exists());
+}
+
+#[tokio::test]
+#[ignore = "builds with Docker or Podman. Use scripts/check edge"]
+async fn an_image_of_a_real_engine_reaches_the_registry_whole() {
+    use std::io::Read;
+    let (_server, live) = Live::new().await;
+    let ((dir, directory), root) = (inside(), tempfile::tempdir().unwrap());
+    let write = |path: &str, text: &str| std::fs::write(dir.path().join(path), text).unwrap();
+    write("Dockerfile", "FROM scratch\nCOPY . /\nCMD [\"/page\"]");
+    write(".dockerignore", ".env");
+    write(".env", "KEY=canary");
+    write("page", "hello from a file");
+    let spec = Spec::new(Runs::dockerfile(directory));
+    let app = Stack::new("shop")
+        .provide(live.cloud())
+        .state(live.state.clone());
+    let app = app
+        .state_key(spelter::Secret::new([7; 32]))
+        .program(move |cx| {
+            let of = |text: &str| spelter::Output::literal(text.to_owned());
+            cx.add(spec.application("Web", (&of("web"), &of("owner")), "Echo", None));
+            async { Ok(()) }
+        });
+    let options = Options::stage("prod");
+    let deployed = app.deploy(&options);
+    let deployed = crate::local::ROOT.scope(root.path().to_owned(), deployed);
+    deployed.await.unwrap();
+    let account = live.lock();
+    let mut files = String::new();
+    let mut runs = Value::Null;
+    for blob in account.containers.registry.blobs.values() {
+        if let Ok(config) = serde_json::from_slice(blob) {
+            runs = config;
+            continue;
+        }
+        let mut layer = flate2::read::GzDecoder::new(&**blob);
+        let mut bytes = Vec::new();
+        layer.read_to_end(&mut bytes).unwrap();
+        files += &String::from_utf8_lossy(&bytes);
+    }
+    assert_eq!(
+        (&runs["os"], &runs["architecture"]),
+        (&json!("linux"), &json!("amd64"))
+    );
+    assert_eq!(runs["config"]["Cmd"], json!(["/page"]));
+    assert!(files.contains("hello from a file") && !files.contains("canary"));
+}
+
+#[tokio::test]
+async fn a_saved_plan_applies_the_executable_it_pins_and_no_other() {
+    let (_server, live) = Live::new().await;
+    let options = Options::stage("prod");
+    let app = || live.running("one");
+    let (_, saved) = app().save_plan(&options).await.unwrap();
+    std::fs::write(live.dir.path().join("one"), executable("another")).unwrap();
+    app()
+        .apply_saved(&saved, saved.digest(), false)
+        .await
+        .unwrap_err();
+    assert!(live.lock().containers.applications.is_empty());
+    std::fs::write(live.dir.path().join("one"), executable("one")).unwrap();
+    let (_, saved) = app().save_plan(&options).await.unwrap();
+    app()
+        .apply_saved(&saved, saved.digest(), false)
+        .await
+        .unwrap();
+    assert_eq!(live.kept(), [digest("one")]);
+}
+
+#[tokio::test]
+async fn a_saved_plan_builds_the_files_it_was_made_of_and_no_other() {
+    let (_server, live) = Live::new().await;
+    let ((dir, directory), tools) = (inside(), tempfile::tempdir().unwrap());
+    let write = |path: &str, text: &str| std::fs::write(dir.path().join(path), text).unwrap();
+    write("Dockerfile", "FROM scratch\nCOPY . /");
+    write("page", "one");
+    let options = Options::stage("prod");
+    let app = || contained(&live, Spec::new(Runs::dockerfile(directory)), "web");
+    let (plan, saved) = with_engine(tools.path(), app().save_plan(&options))
+        .await
+        .unwrap();
+    assert!(
+        plan.to_string().contains(&format!("files of {directory}")),
+        "{plan}"
+    );
+    let seen = spelter_image::Context::read(dir.path()).unwrap();
+    let written = serde_json::to_string(&saved).unwrap();
+    assert!(!written.contains(&seen.digest().unwrap()));
+    let apply = || async {
+        let app = app();
+        let applied = app.apply_saved(&saved, saved.digest(), false);
+        with_engine(tools.path(), applied).await.map(drop)
+    };
+    write("page", "two");
+    let error = apply().await.unwrap_err().to_string();
+    assert!(error.contains("differ from the approved inputs"), "{error}");
+    assert!(live.lock().containers.applications.is_empty());
+    write("page", "one");
+    apply().await.unwrap();
+    assert_eq!(live.kept().len(), 1);
+}
+
+#[tokio::test]
+async fn no_name_reaches_a_directory_outside_the_workspace() {
+    let (_server, live) = Live::new().await;
+    let ((dir, directory), outside) = (inside(), tempfile::tempdir().unwrap());
+    std::fs::write(dir.path().join("Dockerfile"), "FROM scratch").unwrap();
+    std::fs::create_dir(outside.path().join("server")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), dir.path().join("link")).unwrap();
+    let options = Options::stage("prod");
+    let app = |path: &'static str| contained(&live, Spec::new(Runs::dockerfile(path)), "web");
+    let document = app(directory).closed_document(&options).await.unwrap();
+    let document = document.write().to_string();
+    let absolute = outside.path().join("server").to_str().unwrap().to_owned();
+    for path in [
+        absolute,
+        "../../../../..".to_owned(),
+        format!("{directory}/link/server"),
+    ] {
+        let theirs = serde_json::from_str(&document.replace(directory, &path)).unwrap();
+        let theirs = spelter::Document::read(&theirs).unwrap();
+        let reviewed = app(directory).review_document(theirs, &options).await;
+        let planned = app(path.clone().leak()).plan(&options).await;
+        for error in [reviewed.err().unwrap(), planned.err().unwrap()] {
+            let error = error.to_string();
+            assert!(
+                error.contains("is no directory in this workspace"),
+                "{path}: {error}"
+            );
+        }
+    }
+}
+
+spelter::secret! {
+    Taken = "files of page";
+}
+
+#[tokio::test]
+async fn a_program_cannot_take_the_name_of_what_a_provider_computes() {
+    let (_server, live) = Live::new().await;
+    let app = live.app(|| {
+        let image = ImageSource::Reference("docker.io/library/nginx".into());
+        Application::new("Echo", "web", "Echo", image).files(Taken)
+    });
+    let error = app
+        .plan(&Options::stage("prod"))
+        .await
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(
+        error.contains("a name that a provider computes. Use another"),
+        "{error}"
+    );
 }

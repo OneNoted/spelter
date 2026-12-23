@@ -280,6 +280,8 @@ pub(crate) struct Api {
     wrote: Mutex<BTreeMap<String, String>>,
     /// The rollouts this deploy waits for, by application.
     watched: Mutex<BTreeMap<String, super::container::Watched>>,
+    /// The images this deploy built, by what the build saw.
+    pub(super) built: tokio::sync::Mutex<BTreeMap<String, Arc<spelter_image::Image>>>,
 }
 
 pub(crate) fn written_key(kind: &str, address: &str, instance: &str) -> String {
@@ -310,6 +312,7 @@ impl Api {
             cache: Mutex::default(),
             wrote: Mutex::default(),
             watched: Mutex::default(),
+            built: tokio::sync::Mutex::default(),
         })
     }
 

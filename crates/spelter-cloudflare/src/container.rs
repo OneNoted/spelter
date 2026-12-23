@@ -50,7 +50,7 @@ use std::cell::{OnceCell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
-use spelter::{Artifact, Error, SecretSource, SecretValue};
+use spelter::{Artifact, Error, Secret, SecretSource, SecretValue};
 use wasm_bindgen::{JsCast, prelude::*};
 
 use ::worker::js_sys::{Promise, futures::JsFuture};
@@ -118,12 +118,12 @@ pub struct Application {
     /// The Worker's [owner tag](crate::worker::WorkerAttrs::owner), which is
     /// new when the Worker was made again.
     pub owner: Option<String>,
-    /// The digest of the image made of `executable`, or a reference to one in
-    /// a registry.
     #[prop(required)]
-    pub image: String,
-    /// A static executable for Linux on x86-64.
-    pub executable: Option<Artifact>,
+    pub image: ImageSource,
+    /// The digest of what a build sees of a [`Directory`](ImageSource::Directory).
+    /// A file in it can hold a secret, so neither the plan nor the state shows
+    /// it.
+    pub files: Option<Secret<String>>,
     /// `Lite` if omitted.
     pub instance: Option<InstanceType>,
     /// The most containers that run at once, 20 if omitted. Starting one more
@@ -131,6 +131,24 @@ pub struct Application {
     pub max_instances: Option<u32>,
     /// Whether its containers may reach the internet.
     pub internet: bool,
+}
+
+/// What the image of an [`Application`] is made of.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageSource {
+    /// A static executable for Linux on x86-64, and the digest of the image
+    /// made of it.
+    Executable {
+        digest: String,
+        executable: Artifact,
+    },
+    /// An image in a registry, by its full name and digest.
+    Reference(String),
+    /// A directory with a Dockerfile, relative to the package. It goes with the
+    /// digest of its files, so only [`Image::dockerfile`] makes one.
+    #[non_exhaustive]
+    Directory { path: String },
 }
 
 /// Where a container's image comes from.
@@ -142,6 +160,7 @@ pub struct Image(#[cfg_attr(spelter_function, allow(dead_code))] Source);
 enum Source {
     Rust(&'static str),
     Registry(&'static str),
+    Dockerfile(&'static str),
 }
 
 impl Image {
@@ -149,6 +168,17 @@ impl Image {
     /// image, but for the system's root certificates.
     pub const fn rust(binary: &'static str) -> Self {
         Image(Source::Rust(binary))
+    }
+
+    /// Built from the Dockerfile in `directory`, relative to the package, for
+    /// Linux on x86-64, by the Docker or Podman of the machine that deploys.
+    /// The build sees what a `.dockerignore` there leaves in.
+    ///
+    /// The deploy builds it when one of those files changed, and keeps the
+    /// image it has when none did, whatever a `FROM` or `RUN` would download
+    /// by then.
+    pub const fn dockerfile(directory: &'static str) -> Self {
+        Image(Source::Dockerfile(directory))
     }
 
     /// An image in [a registry Cloudflare pulls from](https://developers.cloudflare.com/containers/platform-details/image-management/#use-pre-built-container-images), by its full name and
@@ -250,6 +280,39 @@ impl Spec {
     }
 }
 
+/// Before the path of the directory, in the name of the secret that is the
+/// digest of what a build sees of it.
+#[cfg(not(spelter_function))]
+const FILES: &str = "files of ";
+
+#[cfg(not(spelter_function))]
+spelter::__inventory::submit! {
+    spelter::Computed {
+        prefix: FILES,
+        read: |path| {
+            let seen = spelter_image::Context::read(&directory(path)?)?;
+            seen.digest().map(Secret::new)
+        },
+    }
+}
+
+/// Where the directory of a Dockerfile is, which has to be in the workspace of
+/// the package: the path can come from a document of someone else's.
+#[cfg(not(spelter_function))]
+pub(crate) fn directory(path: &str) -> spelter::Result<std::path::PathBuf> {
+    let package = crate::local::package().canonicalize()?;
+    let mut above = package.ancestors();
+    let workspace = above.find(|above| above.join("Cargo.lock").is_file());
+    let inside = |found: &std::path::PathBuf| found.starts_with(workspace.unwrap_or(&package));
+    let relative = !std::path::Path::new(path).is_absolute();
+    let found = package.join(path).canonicalize().ok();
+    found.filter(|found| relative && inside(found)).ok_or_else(|| {
+        Error::invalid(format!(
+            "{path:?} is no directory in this workspace. Name the directory of a Dockerfile by its path from the package"
+        ))
+    })
+}
+
 #[cfg(not(spelter_function))]
 impl Spec {
     pub(crate) fn application(
@@ -261,14 +324,21 @@ impl Spec {
     ) -> Application {
         use spelter::ResourceExt;
         let id = |class: &str| format!("{worker}{class}Container");
-        let application = match self.image.0 {
-            Source::Rust(binary) => {
-                let built = spelter::Output::shared(build::Build(binary));
-                let image = built.map(|built| built.image);
-                Application::new(id(class), script, class, image)
-                    .executable(built.map(|built| built.executable))
+        let (image, files): (spelter::Input<ImageSource>, _) = match self.image.0 {
+            Source::Rust(binary) => (spelter::Output::shared(build::Build(binary)).into(), None),
+            Source::Registry(name) => (ImageSource::Reference(name.to_owned()).into(), None),
+            Source::Dockerfile(path) => {
+                let directory = ImageSource::Directory {
+                    path: path.to_owned(),
+                };
+                let files = spelter::Input::computed(format!("{FILES}{path}"));
+                (directory.into(), Some(files))
             }
-            Source::Registry(reference) => Application::new(id(class), script, class, reference),
+        };
+        let application = Application::new(id(class), script, class, image);
+        let application = match files {
+            Some(files) => application.files(files),
+            None => application,
         };
         let application = application
             .owner(owner)
@@ -296,21 +366,15 @@ mod build {
     use spelter::{Artifact, Error, Result};
     use spelter_image::{Architecture, Binary, Image};
 
-    use super::EXECUTABLE;
+    use super::{EXECUTABLE, ImageSource};
 
     #[derive(PartialEq, Eq)]
     pub(super) struct Build(pub &'static str);
 
-    #[derive(serde::Serialize, serde::Deserialize)]
-    pub(super) struct Built {
-        pub image: String,
-        pub executable: Artifact,
-    }
-
     impl spelter::Computation for Build {
-        type Output = Built;
+        type Output = ImageSource;
 
-        async fn run(&self) -> Result<Built> {
+        async fn run(&self) -> Result<ImageSource> {
             let local = crate::build::LOCAL
                 .try_with(|local| *local)
                 .unwrap_or(false);
@@ -342,7 +406,7 @@ mod build {
 
     /// Keeps the executable apart from what Cargo builds next and, for local
     /// Wrangler, a Dockerfile beside it that makes the same image.
-    fn keep(binary: &Path, local: bool) -> Result<Built> {
+    fn keep(binary: &Path, local: bool) -> Result<ImageSource> {
         let bytes = std::fs::read(binary)?;
         spelter_image::inspect(&bytes, Architecture::Amd64)?;
         let image = Image::pack(&bytes, EXECUTABLE, None, Architecture::Amd64, !local)?;
@@ -361,8 +425,8 @@ mod build {
             file.persist(kept.join(name))
                 .map_err(|error| Error::from(error.error))?;
         }
-        Ok(Built {
-            image: image.manifest.digest,
+        Ok(ImageSource::Executable {
+            digest: image.manifest.digest,
             executable: Artifact::from_path(kept.join("app"))?,
         })
     }

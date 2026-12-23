@@ -847,7 +847,7 @@ mod without_a_resource {
 
 mod contained {
     use super::*;
-    use crate::container::{Application, Image, Spec};
+    use crate::container::{Application, Image, ImageSource, Spec};
     use crate::durable::{Object, State};
     use crate::r2::Bucket;
 
@@ -906,7 +906,10 @@ mod contained {
             cx.add(Worker::new("Api").handler(api).hosts::<Shut>());
             let decoy = cx.add(Bucket::new("Decoy").name("api"));
             let nginx = format!("docker.io/library/nginx@sha256:{}", "0".repeat(64));
-            cx.add(Application::new("Box", &decoy.name, "Shut", nginx).internet(true));
+            cx.add(
+                Application::new("Box", &decoy.name, "Shut", ImageSource::Reference(nginx))
+                    .internet(true),
+            );
             Ok(())
         });
         let permissions = report(app, "prod").await;

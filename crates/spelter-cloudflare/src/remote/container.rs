@@ -1,14 +1,17 @@
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use reqwest::Method;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use spelter::{Apply, Changes, Error, ErrorKind, Forecast, Identity, Planning, Result};
-use spelter_image::{Architecture, Image, Registry};
+use spelter::{Apply, Artifact, Changes, Error, ErrorKind, Forecast, Identity, Planning, Result};
+use spelter_image::{Architecture, Engine, Image, Registry};
 
 use super::api::Api;
 use super::resources::{Remote, generated, pages};
-use crate::container::{Application, ApplicationAttrs, ApplicationProps, EXECUTABLE, InstanceType};
+use crate::container::{
+    Application, ApplicationAttrs, ApplicationProps, EXECUTABLE, ImageSource, InstanceType,
+};
 
 const REGISTRY: &str = "registry.cloudflare.com";
 const ALREADY_HAS_ONE: u64 = 1608;
@@ -156,24 +159,13 @@ struct Wanted {
 }
 
 impl Wanted {
-    fn new(account: &str, name: &str, props: &ApplicationProps) -> Self {
-        Wanted {
-            image: match props.executable {
-                Some(_) => format!("{REGISTRY}/{account}/{name}@{}", props.image),
-                None => props.image.clone(),
-            },
+    fn new(name: &str, image: String, props: &ApplicationProps) -> Result<Self> {
+        Ok(Wanted {
+            image,
             instance: props.instance.unwrap_or_default(),
-            // https://developers.cloudflare.com/workers/wrangler/configuration/#containers
-            max_instances: props.max_instances.unwrap_or(20),
+            max_instances: most(name, props)?,
             internet: props.internet,
-        }
-    }
-
-    fn is(&self, runs: &Runs) -> bool {
-        let (vcpu, memory) = self.instance.size();
-        runs.image == self.image
-            && runs.vcpu.is_none_or(|held| held == vcpu)
-            && runs.memory_mib.is_none_or(|held| held == memory)
+        })
     }
 
     fn configuration(&self) -> Value {
@@ -181,10 +173,28 @@ impl Wanted {
     }
 }
 
+fn most(name: &str, props: &ApplicationProps) -> Result<u32> {
+    // https://developers.cloudflare.com/workers/wrangler/configuration/#containers
+    match props.max_instances.unwrap_or(20) {
+        0 => Err(Error::invalid(format!(
+            "the container application {name} runs at most 0 containers; give it at least 1"
+        ))),
+        most => Ok(most),
+    }
+}
+
+/// Whether containers run `image` in the size the props want.
+fn runs_it(runs: &Runs, image: &str, props: &ApplicationProps) -> bool {
+    let (vcpu, memory) = props.instance.unwrap_or_default().size();
+    runs.image == image
+        && runs.vcpu.is_none_or(|held| held == vcpu)
+        && runs.memory_mib.is_none_or(|held| held == memory)
+}
+
 /// The [steps](https://developers.cloudflare.com/containers/platform-details/rollouts/) of a rollout, in percent. Cloudflare raises the first to one
 /// container.
-fn paces(wanted: &Wanted, record: &Record) -> &'static [u32] {
-    if wanted.max_instances == 1 || record.idle() {
+fn paces(max_instances: u32, record: &Record) -> &'static [u32] {
+    if max_instances == 1 || record.idle() {
         &[100]
     } else {
         &[10, 100]
@@ -192,39 +202,131 @@ fn paces(wanted: &Wanted, record: &Record) -> &'static [u32] {
 }
 
 /// Whether containers may run that were started with another access to the
-/// internet than `wanted`, going by what the last rollout `found` and `before`
+/// internet than the props want, going by what the last rollout `found` and `before`
 /// this change said of it.
 fn restarts(
-    wanted: &Wanted,
+    props: &ApplicationProps,
     found: Option<bool>,
     before: Option<&ApplicationAttrs>,
     changes: &Changes,
 ) -> bool {
     match found {
-        Some(internet) => internet != wanted.internet,
+        Some(internet) => internet != props.internet,
         None => changes.prop("internet") || before.is_some_and(|before| before.internet.is_some()),
     }
 }
 
-/// The image to push, unless Cloudflare pulls it from elsewhere.
-fn pack(name: &str, props: &ApplicationProps) -> Result<Option<Image>> {
-    if props.max_instances == Some(0) {
-        return Err(Error::invalid(format!(
-            "the container application {name} runs at most 0 containers; give it at least 1"
-        )));
+fn reference(account: &str, name: &str, digest: &str) -> String {
+    format!("{REGISTRY}/{account}/{name}@{digest}")
+}
+
+/// The image to run, `None` when only a build can tell. While the files a
+/// build sees are the ones of the last deploy, it is the image of that deploy.
+fn known(
+    account: &str,
+    name: &str,
+    props: &ApplicationProps,
+    last: Option<(&ApplicationProps, &String)>,
+    changes: &Changes,
+) -> Option<String> {
+    match &props.image {
+        ImageSource::Executable { digest, .. } => Some(reference(account, name, digest)),
+        ImageSource::Reference(image) => Some(image.clone()),
+        ImageSource::Directory { .. } => last
+            .filter(|(last, _)| matches!(last.image, ImageSource::Directory { .. }))
+            .filter(|_| !changes.prop("files") && !changes.prop("script"))
+            .map(|(_, image)| image.clone()),
     }
-    let Some(executable) = &props.executable else {
-        return Ok(None);
+}
+
+/// Whether the registry still has an image of ours.
+async fn held(api: &Api, account: &str, image: &str) -> Result<bool> {
+    let ours = image
+        .strip_prefix(REGISTRY)
+        .and_then(|image| image.split_once('@'));
+    let Some((repository, digest)) = ours else {
+        return Ok(false);
     };
+    let registry = registry(api, account, &["pull"]).await?;
+    registry
+        .holds(repository.trim_start_matches('/'), digest)
+        .await
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static ENGINES: Vec<std::ffi::OsString>;
+}
+
+async fn engine() -> Result<Engine> {
+    #[cfg(test)]
+    if let Ok(engines) = ENGINES.try_with(Clone::clone) {
+        return Engine::find(&engines).await;
+    }
+    Engine::find(&["docker".into(), "podman".into()]).await
+}
+
+/// Puts the image into the registry unless it is there or Cloudflare pulls it
+/// from elsewhere, and says its name.
+async fn ready(
+    api: &Api,
+    account: &str,
+    name: &str,
+    request: &Apply<'_, Application>,
+    known: Option<String>,
+) -> Result<String> {
+    let image = match (&request.props.image, known) {
+        (ImageSource::Reference(image), _) => return Ok(image.clone()),
+        (ImageSource::Executable { digest, executable }, _) => {
+            Arc::new(pack(name, digest, executable)?)
+        }
+        (ImageSource::Directory { .. }, Some(known)) if held(api, account, &known).await? => {
+            return Ok(known);
+        }
+        (ImageSource::Directory { path }, _) => built(api, name, path, request).await?,
+    };
+    let registry = registry(api, account, &["push", "pull"]).await?;
+    let (repository, digest) = (format!("{account}/{name}"), &image.manifest.digest);
+    registry.push(&repository, &tag(digest), &image).await?;
+    Ok(reference(account, name, digest))
+}
+
+/// Builds from exactly the files that were planned, once in a deploy.
+async fn built(
+    api: &Api,
+    name: &str,
+    directory: &str,
+    request: &Apply<'_, Application>,
+) -> Result<Arc<Image>> {
+    let planned = request.secrets.files.as_ref().ok_or_else(|| {
+        Error::invalid(format!(
+            "{name} names {directory} without the files planned"
+        ))
+    })?;
+    let mut built = api.built.lock().await;
+    if let Some(image) = built.get(planned.expose()) {
+        return Ok(image.clone());
+    }
+    let engine = engine().await?;
+    eprintln!("Building {directory} for {name} with {}", engine.name());
+    let scratch = std::path::absolute(crate::local::root())?.join("containers");
+    let from = crate::container::directory(directory)?;
+    let image = Arc::new(engine.build(&from, planned.expose(), &scratch).await?);
+    built.insert(planned.expose().clone(), image.clone());
+    Ok(image)
+}
+
+/// The image of an executable, checked against its digest.
+fn pack(name: &str, digest: &str, executable: &Artifact) -> Result<Image> {
     let executable = executable.read_file()?;
     spelter_image::inspect(&executable, Architecture::Amd64)?;
     let image = Image::pack(&executable, EXECUTABLE, None, Architecture::Amd64, true)?;
-    if image.manifest.digest != props.image {
+    if image.manifest.digest != digest {
         return Err(Error::conflict(format!(
             "the image of {name} is not the one its executable makes. Plan again"
         )));
     }
-    Ok(Some(image))
+    Ok(image)
 }
 
 fn tag(digest: &str) -> String {
@@ -276,15 +378,6 @@ async fn registry(api: &Api, account: &str, permissions: &[&str]) -> Result<Regi
     let given = send(api, request, "give access to the image registry").await?;
     let given: Credentials = serde_json::from_value(given)?;
     api.registry(REGISTRY, given.username, given.password)
-}
-
-async fn push(api: &Api, account: &str, name: &str, image: Option<Image>) -> Result<()> {
-    let Some(image) = image else {
-        return Ok(());
-    };
-    let registry = registry(api, account, &["push", "pull"]).await?;
-    let (repository, tag) = (format!("{account}/{name}"), tag(&image.manifest.digest));
-    registry.push(&repository, &tag, &image).await
 }
 
 async fn record(api: &Api, account: &str, id: &str) -> Result<Option<Record>> {
@@ -477,15 +570,16 @@ impl Remote for Application {
         request: &Apply<'_, Self>,
     ) -> Result<ApplicationAttrs> {
         let props = request.props;
-        let image = pack(name, props)?;
         let namespace = namespace(api, account, props).await?.ok_or_else(|| {
             Error::not_found(format!(
                 "the Worker {} has no Durable Object class {} on Cloudflare. Plan again",
                 props.script, props.class
             ))
         })?;
-        push(api, account, name, image).await?;
-        let wanted = Wanted::new(account, name, props);
+        let last = request.prior.map(|prior| (prior.props, &prior.attrs.image));
+        let known = known(account, name, props, last, request.changes);
+        let image = ready(api, account, name, request, known).await?;
+        let wanted = Wanted::new(name, image, props)?;
         let body = json!({
             "name": name,
             "scheduling_policy": "default",
@@ -528,20 +622,28 @@ impl Remote for Application {
             }
             return Self::create(api, account, name, request).await;
         }
-        let wanted = Wanted::new(account, name, request.props);
         let path = format!("{}/{}", applications(account), found.id);
         let record = record(api, account, &found.id).await?.ok_or_else(|| {
             Error::not_found(format!("{name} no longer exists. Plan again to create it"))
         })?;
+        let rollout = rollouts(api, account, &found.id).await?.into_iter().next();
+        let prior = request.prior.map(|prior| prior.attrs);
+        let restarts = restarts(request.props, found.internet, prior, request.changes);
+        let runs = runs(&record, rollout.as_ref());
+        let same = |image: &str| runs_it(runs, image, request.props) && !restarts;
+        let last = request.prior.map(|prior| (prior.props, &prior.attrs.image));
+        let known = known(account, name, request.props, last, request.changes);
+        let image = match known {
+            Some(known) if same(&known) => known,
+            known => ready(api, account, name, request, known).await?,
+        };
+        let wanted = Wanted::new(name, image, request.props)?;
         if record.max_instances != Some(wanted.max_instances) {
             let most = json!({"max_instances": wanted.max_instances});
             let request = api.request(Method::PATCH, &path).json(&most);
             send(api, request, &format!("change {name}")).await?;
         }
-        let last = rollouts(api, account, &found.id).await?.into_iter().next();
-        let before = request.prior.map(|prior| prior.attrs);
-        let restarts = restarts(&wanted, found.internet, before, request.changes);
-        let same = wanted.is(runs(&record, last.as_ref())) && !restarts;
+        let same = same(&wanted.image);
         let watched = |rollout: String, internet: Option<bool>| Watched {
             wanted: wanted.clone(),
             rollout,
@@ -553,11 +655,11 @@ impl Remote for Application {
         let rollout = if let Some(own) = own.filter(|own| own.wanted == wanted) {
             Some(own)
         } else if same {
-            last.filter(Rollout::under_way)
+            rollout
+                .filter(Rollout::under_way)
                 .map(|rollout| watched(rollout.id, found.internet))
         } else {
-            push(api, account, name, pack(name, request.props)?).await?;
-            let steps: Vec<_> = paces(&wanted, &record)
+            let steps: Vec<_> = paces(wanted.max_instances, &record)
                 .iter()
                 .map(|percentage| json!({"step_size": {"percentage": percentage}, "description": format!("{percentage}%")}))
                 .collect();
@@ -622,47 +724,79 @@ impl Remote for Application {
         let Some(props) = request.props else {
             return Ok(notes);
         };
-        pack(name, props)?;
+        if let ImageSource::Executable { digest, executable } = &props.image {
+            pack(name, digest, executable)?;
+        }
+        let most = most(name, props)?;
+        let last = request.prior.map(|prior| (prior.props, &prior.attrs.image));
+        let known = known(account, name, props, last, request.changes);
         if props.internet && request.prior.is_none_or(|prior| !prior.props.internet) {
             notes.push("its containers may reach the internet".to_owned());
         }
-        let Some(prior) = request.prior else {
+        let record = match request.prior {
+            Some(prior) => record(api, account, &prior.attrs.id).await?,
+            None => None,
+        };
+        let mut again = record.is_none() || request.changes.prop("script");
+        if let (Some(prior), Some(record), false) = (request.prior, &record, again) {
+            let namespace = namespace(api, account, prior.props).await?;
+            again = namespace.is_none_or(|id| record.durable_objects["namespace_id"] != id);
+            if again {
+                notes.push("is made again for its class, which is new or gone".to_owned());
+            }
+        }
+        let rollouts = match &record {
+            Some(record) => rollouts(api, account, &record.id).await?,
+            None => Vec::new(),
+        };
+        let runs = record.as_ref().map(|record| runs(record, rollouts.first()));
+        let found = rollouts.first().and_then(Rollout::internet);
+        let prior = request.prior.map(|prior| prior.attrs);
+        let restarts = restarts(props, found, prior, request.changes);
+        let same =
+            |image: &String| runs.is_some_and(|runs| runs_it(runs, image, props)) && !restarts;
+        let used = known.as_ref().filter(|image| again || !same(image));
+        let gone = match (&props.image, used) {
+            (ImageSource::Directory { .. }, Some(image)) => !held(api, account, image).await?,
+            _ => false,
+        };
+        let known = known.filter(|_| !gone);
+        if let (None, ImageSource::Directory { path }) = (&known, &props.image) {
+            let engine = engine().await?.name();
+            notes.push(format!("the deploy builds {path} with {engine}"));
+        }
+        let Some(record) = record
+            .as_ref()
+            .filter(|_| !again && !known.as_ref().is_some_and(same))
+        else {
             return Ok(notes);
         };
-        let Some(record) = record(api, account, &prior.attrs.id).await? else {
-            return Ok(notes);
+        let unless = match known {
+            Some(_) => "",
+            None => ", unless the build gives the same image",
         };
-        let namespace = namespace(api, account, prior.props).await?;
-        if namespace.is_none_or(|id| record.durable_objects["namespace_id"] != id) {
-            notes.push("is made again for its class, which is new or gone".to_owned());
-            return Ok(notes);
-        }
-        let wanted = Wanted::new(account, name, props);
-        let rollouts = rollouts(api, account, &record.id).await?;
-        let last = rollouts.first();
-        let found = last.and_then(Rollout::internet);
-        let restarts = restarts(&wanted, found, Some(prior.attrs), request.changes);
-        let same = wanted.is(runs(&record, last)) && !restarts;
-        if same || request.changes.prop("script") {
-            return Ok(notes);
-        }
-        notes.push(match (record.idle(), paces(&wanted, &record).len()) {
-            (true, _) => "rolls out in one step, since no container runs".to_owned(),
-            (_, 1) => "rolls out to its running container: it stops, then starts again with an empty disk".to_owned(),
-            _ => "rolls out to its running containers, a part of them first: each stops, then starts again with an empty disk".to_owned(),
-        });
+        let rolls = match (record.idle(), paces(most, record).len()) {
+            (true, _) => "rolls out in one step, since no container runs",
+            (_, 1) => {
+                "rolls out to its running container: it stops, then starts again with an empty disk"
+            }
+            _ => {
+                "rolls out to its running containers, a part of them first: each stops, then starts again with an empty disk"
+            }
+        };
+        notes.push(format!("{rolls}{unless}"));
         let old = async {
             let running = &*record.configuration.image;
-            let kept = match running == wanted.image {
-                true => before(&rollouts, running),
-                false => Some(running),
+            let kept = match known.as_deref() {
+                Some(image) if image == running => before(&rollouts, running),
+                _ => Some(running),
             };
             let Some(kept) = kept else {
                 return Ok(0);
             };
             let registry = registry(api, account, &["pull"]).await?;
             let tags = registry.tags(&format!("{account}/{name}")).await?;
-            Ok::<_, Error>(old(tags, &[&wanted.image, kept]).len())
+            Ok::<_, Error>(old(tags, &[kept, known.as_deref().unwrap_or(kept)]).len())
         };
         match old.await {
             Ok(0) => {}
@@ -684,11 +818,13 @@ impl Remote for Application {
         let forecast = forecast
             .know(|a| &a.name, &name.to_owned())
             .know(|a| &a.account_id, &Some(account.to_owned()));
-        match (request.props, request.changes.unknown("image")) {
-            (Some(props), false) => {
-                forecast.know(|a| &a.image, &Wanted::new(account, name, props).image)
-            }
-            _ => forecast,
+        let last = request.prior.map(|prior| (prior.props, &prior.attrs.image));
+        let unknown = request.changes.unknown("image");
+        let image = (request.props.filter(|_| !unknown))
+            .and_then(|props| known(account, name, props, last, request.changes));
+        match image {
+            Some(image) => forecast.know(|a| &a.image, &image),
+            None => forecast,
         }
     }
 }

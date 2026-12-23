@@ -5,6 +5,7 @@ use spelter::{
 
 use crate::Cloudflare;
 use crate::ai::{SearchInstance, SearchInstanceAttrs};
+use crate::container::ImageSource;
 use crate::d1::{Database, DatabaseAttrs};
 use crate::kv::{Namespace, NamespaceAttrs};
 use crate::local::{self, LocalWorker};
@@ -71,7 +72,11 @@ impl Standing for crate::container::Application {
         Ok(crate::container::ApplicationAttrs {
             id: local::id(&name),
             name,
-            image: props.image.clone(),
+            image: match &props.image {
+                ImageSource::Executable { digest: image, .. }
+                | ImageSource::Reference(image)
+                | ImageSource::Directory { path: image } => image.clone(),
+            },
             instance: props.instance,
             max_instances: props.max_instances,
             internet: None,
@@ -81,7 +86,7 @@ impl Standing for crate::container::Application {
     }
 
     fn kept_locally(request: &Apply<'_, Self>, _: &Self::Attrs) -> Result<()> {
-        local::contain(request.props)
+        local::contain(request.props, request.changes.prop("files"))
     }
 
     fn forgotten_locally(props: &Self::Props, _: &Self::Attrs) -> Result<()> {
@@ -176,17 +181,21 @@ impl Standing for Secret {
 fn manages(r: &spelter::Inspection<'_>) -> spelter::Description {
     let mut props = r.props.clone();
     let mut description = spelter::Description::default();
-    for (key, digest) in [("executable", "/digest"), ("image", "")] {
-        if r.props["executable"].is_null() {
-            break;
-        }
-        let made = props.as_object_mut().and_then(|props| props.remove(key));
-        match made
-            .as_ref()
-            .and_then(|made| made.pointer(digest)?.as_str())
-        {
-            Some(digest) => drop(description.artifacts.insert(key.into(), digest.into())),
-            None => description.unpinned.push(key.into()),
+    let image = &r.props["image"];
+    if let Some(fields) = props.as_object_mut()
+        && ["reference", "directory"]
+            .iter()
+            .all(|kind| image[kind].is_null())
+        && fields.remove("image").is_some()
+    {
+        for (key, digest) in [
+            ("executable", "/executable/executable/digest"),
+            ("image", "/executable/digest"),
+        ] {
+            match image.pointer(digest).and_then(|digest| digest.as_str()) {
+                Some(digest) => drop(description.artifacts.insert(key.into(), digest.into())),
+                None => description.unpinned.push(key.into()),
+            }
         }
     }
     description.access = Some(serde_json::json!({ "manages": props }));
