@@ -263,7 +263,7 @@ fn evidence(object: &Object, identity: &Identity<'_>) -> Evidence {
 }
 
 fn attrs(name: &str, size: u64) -> Value {
-    json!({ "name": name, "size": size })
+    json!({ "name": name, "size": size, "address": format!("at {name}") })
 }
 
 fn unknown() -> Partial {
@@ -379,6 +379,7 @@ impl Provider for Sim {
                     Tree::Map(BTreeMap::from([
                         ("name".to_string(), name),
                         ("size".to_string(), size),
+                        ("address".to_string(), unknown()),
                     ]))
                 }
             };
@@ -971,6 +972,8 @@ struct ThingSpec {
 struct Lifecycle {
     former: Option<String>,
     peer: Option<usize>,
+    /// It takes from its peer what is known only once that is written.
+    late: bool,
     retain: bool,
     protect: bool,
 }
@@ -1092,8 +1095,13 @@ fn document(spec: &Spec) -> Document {
             }
             if let Some(index) = thing.lifecycle.peer {
                 let peer = &spec[index].id;
+                let field = if thing.lifecycle.late {
+                    "address"
+                } else {
+                    "name"
+                };
                 resource["given"] = json!({"peer":{"capability":"Sim.Peer","on":[peer],"allow":[],
-                    "wiring":{"$ref":[peer,"name"]}}});
+                    "wiring":{"$ref":[peer,field]}}});
             }
             resource
         })
@@ -1265,13 +1273,15 @@ impl Machine {
                 Uses::NameOf(index) => names[*index].clone().unwrap_or_default(),
                 Uses::SizeOf(index) => format!("size {}", spec[*index].size),
             };
-            let peer = thing.lifecycle.peer.and_then(|i| names[i].as_deref());
+            let peer = thing.lifecycle.peer.and_then(|i| names[i].clone());
+            let late = thing.lifecycle.late;
+            let peer = peer.map(|name| if late { format!("at {name}") } else { name });
             if (
                 object.region,
                 object.size,
                 &object.label,
                 object.peer.as_deref(),
-            ) != (thing.region, thing.size, &label, peer)
+            ) != (thing.region, thing.size, &label, peer.as_deref())
             {
                 return Err(format!(
                     "{name} is {object:?}, the document says region {}, size {}, label {label:?}",

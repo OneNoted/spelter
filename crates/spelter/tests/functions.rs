@@ -1511,7 +1511,7 @@ spelter::declare! {
 }
 
 #[tokio::test]
-async fn declarations_that_name_each_other_are_refused_with_the_cycle() {
+async fn declarations_that_name_each_other_are_refused_by_name() {
     let app = Stack::new("test").program(|cx| async move {
         cx.add(Hen);
         Ok(())
@@ -1519,7 +1519,10 @@ async fn declarations_that_name_each_other_are_refused_with_the_cycle() {
     let document = app.document(&options()).await.unwrap().write();
     assert_eq!(document["resources"].as_array().unwrap().len(), 2);
     let error = app.plan(&options()).await.unwrap_err().to_string();
-    assert!(error.contains("Egg") && error.contains("cycle"), "{error}");
+    assert!(
+        error.contains("Egg needs Hen.name, Hen needs Egg.name"),
+        "{error}"
+    );
 }
 
 static RACK_MOVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

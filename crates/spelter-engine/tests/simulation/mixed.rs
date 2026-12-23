@@ -78,12 +78,17 @@ fn change(
     if rng.below(3) == 0 && walk == Walk::Engine {
         if let Some(j) = spec[i].lifecycle.peer.take() {
             spec[j].lifecycle.peer = None;
+            spec[i].lifecycle.late = false;
+            spec[j].lifecycle.late = false;
         } else {
             let j = (i + 1 + rng.below(spec.len() - 1)) % spec.len();
             if let Some(k) = spec[j].lifecycle.peer.replace(i) {
                 spec[k].lifecycle.peer = None;
+                spec[k].lifecycle.late = false;
             }
             spec[i].lifecycle.peer = Some(j);
+            spec[i].lifecycle.late = rng.below(2) == 0;
+            spec[j].lifecycle.late = false;
         }
         coverage.cycles += 1;
     }
@@ -342,12 +347,19 @@ fn walk(seed: u64, walk: Walk, coverage: &mut Coverage) {
             );
             machine.restore(&base, None);
         }
-        let saved = save.then(|| {
-            coverage.saved += 1;
-            let (_, review) =
-                block_on(engine.save(&doc)).unwrap_or_else(|e| panic!("{} save: {e}", case(0)));
-            serde_json::to_value(review).unwrap()
-        });
+        let late = spec.iter().any(|thing| thing.lifecycle.late);
+        let saved = match save.then(|| block_on(engine.save(&doc))) {
+            None => None,
+            Some(Ok((_, review))) => {
+                coverage.saved += 1;
+                Some(serde_json::to_value(review).unwrap())
+            }
+            Some(Err(e)) if late && e.to_string().contains("has unresolved inputs") => {
+                machine.restore(&base, None);
+                None
+            }
+            Some(Err(e)) => panic!("{} save: {e}", case(0)),
+        };
         let apply = || -> Result<Deployment> {
             if let Some(bytes) = &saved {
                 let plan = SavedPlan::read(bytes.clone())?;

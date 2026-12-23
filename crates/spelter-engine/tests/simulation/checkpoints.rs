@@ -293,6 +293,10 @@ async fn inspect(d: &Durable, lock_probe: bool) -> StateArchive {
                 .rows
                 .values()
                 .any(|r| r.id() != id && r.references().any(|name| name == id));
+        let dangling = row
+            .references()
+            .any(|name| !archive.rows.contains_key(name));
+        let refused = refused || dangling;
         assert_eq!(
             archive
                 .forget_question(

@@ -6,11 +6,11 @@ use super::{
 use crate::graph::{Graph, Reservations};
 use crate::plan::{Action, Change, Decided, Disposition, Going, Plan};
 use crate::resolve::{Attrs, Resolver};
-use crate::seal::known;
+use crate::seal::{known, seal_inputs, settled, settled_inputs};
 use futures_util::future::LocalBoxFuture;
 use serde_json::Value;
 use spelter_core::{
-    Apply, Attempt, Data, Document, Error, Identity, Observe, Provider, Resource, Result,
+    Apply, Attempt, Data, Document, Error, Identity, Observe, Opaque, Provider, Resource, Result,
     ResultExt, Row, Transition, Tree, Verdict, step,
 };
 use std::cell::RefCell;
@@ -355,6 +355,7 @@ impl Rows<'_> {
 
 struct Doomed {
     row: Row,
+    early: BTreeSet<String>,
     orphan: bool,
     upstream: BTreeSet<String>,
 }
@@ -414,6 +415,7 @@ impl Engine<'_> {
         &self,
         (plan, i): (&CyclePlan<'_>, usize),
         (decision, action): (&Decided, Action),
+        inputs: &spelter_core::Inputs<spelter_core::Seal>,
         prior: Option<&Row>,
         generations: &super::Generations,
     ) -> Result<Option<Row>> {
@@ -428,10 +430,6 @@ impl Engine<'_> {
             instance: &decision.instance,
             naming_id: naming_id(prior, &decision.instance),
         };
-        let inputs = decision
-            .expect
-            .as_ref()
-            .ok_or_else(|| Error::invalid("unknown inputs in binding cycle"))?;
         let provider = self.provider(&resource.kind, &resource.provider)?;
         let target = self
             .target(
@@ -490,6 +488,24 @@ impl Engine<'_> {
         step(prior, intent)
     }
 
+    fn started_inputs(
+        &self,
+        resource: &Resource,
+        known: &spelter_core::Inputs<Opaque>,
+        instance: &str,
+    ) -> Result<spelter_core::Inputs<spelter_core::Seal>> {
+        let mut veiled = seal_inputs(known, self.runtime, &resource.id, instance)?;
+        veiled
+            .given
+            .retain(|_, given| settled(&given.allow).is_some() && settled(&given.wiring).is_some());
+        settled_inputs(&veiled).ok_or_else(|| {
+            Error::invalid(format!(
+                "another resource uses the name of {} before it is written, and its props are still unknown then",
+                resource.id
+            ))
+        })
+    }
+
     async fn checkpoint_cycle(
         &self,
         group: &[usize],
@@ -506,6 +522,7 @@ impl Engine<'_> {
             let prior = snapshot.get(&resource.id);
             let decision = &plan.decisions[i];
             let action = plan.changes[i].action;
+            let reservation = &plan.reserved[&resource.id];
             let (decision, action) = if decision.expect.is_some() {
                 (decision, action)
             } else {
@@ -517,7 +534,7 @@ impl Engine<'_> {
                         prior,
                         resolver,
                         &known,
-                        plan.reserved.get(&resource.id),
+                        Some(reservation),
                         &super::generations(snapshot.values(), Some(plan.document)),
                     )
                     .await
@@ -525,20 +542,34 @@ impl Engine<'_> {
                 if result.decided.instance != decision.instance
                     || result.decided.delete_first != decision.delete_first
                     || !(action == result.change.action || result.change.action == Action::Noop)
-                    || result.decided.expect.is_none()
+                    || result.decided.expect.is_none() && !reservation.late
                 {
                     return Err(Error::conflict(format!(
                         "{}: resolved inputs changed the binding cycle. Plan again",
                         resource.id
                     )));
                 }
-                let settled = resolved.entry(i).or_insert(result);
-                (&settled.decided, settled.change.action)
+                if result.decided.expect.is_some() {
+                    let settled = resolved.entry(i).or_insert(result);
+                    (&settled.decided, settled.change.action)
+                } else {
+                    (decision, action)
+                }
+            };
+            let inputs = match &decision.expect {
+                Some(inputs) => inputs.clone(),
+                None if reservation.awaited => {
+                    let known = self.known_inputs(resource, &attrs.borrow(), plan.reserved);
+                    let known = resolver.inputs(&resource.inputs, &known).await?;
+                    self.started_inputs(resource, &known, &decision.instance)?
+                }
+                None => continue,
             };
             if let Some(row) = self
                 .reserve_peer(
                     (plan, i),
                     (decision, action),
+                    &inputs,
                     prior,
                     &super::generations(snapshot.values(), Some(plan.document)),
                 )
@@ -581,7 +612,7 @@ impl Engine<'_> {
             ..
         } = plan;
         let document = &work.document;
-        let mut graph = Graph::new(document);
+        let mut graph = Graph::new(document, self.providers)?;
         let secrets = self.secrets(document).await?;
         let pins = self.pin_secrets(&secrets)?;
         if let Some(name) = pins
@@ -601,6 +632,9 @@ impl Engine<'_> {
         };
         let mut checkpoint = work.migration.is_some();
         let mut initial = work.migration.map_or(work.rows, |m| m.rows);
+        let built: BTreeMap<_, _> = (initial.iter())
+            .map(|(id, row)| (id.clone(), row.links().to_vec()))
+            .collect();
         if Claims::collect(self, document, &initial, &work.decided).await? != work.claims {
             return Err(Error::conflict(
                 "physical targets changed since planning. Plan again before applying",
@@ -626,10 +660,15 @@ impl Engine<'_> {
             if !work.reserved.contains_key(&resource.id) || deferred.contains(&graph.group(i)[0]) {
                 continue;
             }
+            let decision = &work.decided[i];
+            let Some(inputs) = &decision.expect else {
+                continue;
+            };
             if let Some(row) = self
                 .reserve_peer(
                     (&cycles, i),
-                    (&work.decided[i], planned[i].action),
+                    (decision, planned[i].action),
+                    inputs,
                     initial.get(&resource.id),
                     &super::generations(initial.values(), Some(document)),
                 )
@@ -808,8 +847,10 @@ impl Engine<'_> {
                     upstream.extend(row.current().upstream().iter().cloned());
                 }
                 upstream.remove(id);
+                let links = built.get(id).map_or(row.links(), Vec::as_slice);
                 doomed.push(Doomed {
                     row: row.clone(),
+                    early: self.early(links, &upstream, &rows.rows.borrow()),
                     orphan,
                     upstream,
                 });

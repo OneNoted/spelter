@@ -17,13 +17,25 @@ fn client(id: &str) -> Value {
 }
 
 fn pair(a: u64, b: u64) -> Document {
-    let node = |id, peer, region| {
+    linked("name", a, b)
+}
+
+fn chain(a: u64, b: u64) -> Document {
+    linked("address", a, b)
+}
+
+fn linked(field: &str, a: u64, b: u64) -> Document {
+    let node = |id, peer, field: &str, region| {
         let mut r = thing(id, region, 1);
         r["given"] = json!({"peer":{"capability":"Sim.Peer","on":[peer],"allow":[],
-            "wiring":{"$ref":[peer,"name"]}}});
+            "wiring":{"$ref":[peer,field]}}});
         r
     };
-    app(json!([node("A", "B", a), node("B", "A", b), client("A")]))
+    app(json!([
+        node("A", "B", field, a),
+        node("B", "A", "name", b),
+        client("A")
+    ]))
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -80,6 +92,11 @@ fn cases() -> Vec<Edit> {
     add("cycle-one", pair(1, 1), pair(2, 1), Deploy);
     add("cycle-both", pair(1, 1), pair(2, 2), Deploy);
     add("cycle-rollback", pair(1, 1), pair(2, 2), Rollback);
+    add("chain-one", chain(1, 1), chain(2, 1), Deploy);
+    add("chain-other", chain(1, 1), chain(1, 2), Deploy);
+    add("chain-rollback", chain(1, 1), chain(2, 2), Rollback);
+    add("cycle-destroy", pair(1, 1), empty(), Destroy);
+    add("chain-destroy", chain(1, 1), empty(), Destroy);
     add("destroy", old(), empty(), Destroy);
     add("repair", old(), old(), Repair);
     let partial = |size| {
@@ -318,7 +335,7 @@ impl Edit {
             for link in row.links() {
                 let source = &state.rows[&link.source.resource].current();
                 if g.inputs().write().pointer(&link.pointer)
-                    != Some(&source.attrs().unwrap()["name"])
+                    != Some(&source.attrs().unwrap()[&link.source.path[0]])
                 {
                     return Err(Error::msg("stale reference"));
                 }
