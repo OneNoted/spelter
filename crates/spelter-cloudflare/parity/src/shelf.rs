@@ -194,6 +194,30 @@ impl durable::Object for Shelf {
             sql.query::<Big>(rounded, &[]).is_err(),
             sql.query::<serde_json::Value>(rounded, &[])?
         ));
+        kv.put("card/ada", &0)?;
+        for refused in [
+            "PRAGMA user_version = 1",
+            "SELECT key FROM _cf_KV",
+            "SELECT sqlite_version() AS v",
+            "CREATE TEMP TABLE passing (n)",
+            "SELECT 1 UNION SELECT 2 UNION SELECT 3 UNION SELECT 4 UNION SELECT 5 UNION SELECT 6",
+            "SELECT 'a' LIKE '123456789012345678901234567890123456789012345678901'",
+            "SELECT nope FROM books",
+        ] {
+            let refused = sql.execute(refused, &[]).unwrap_err();
+            say(format!("{refused} {:?}", refused.kind()));
+        }
+        say(format!("{}", sql.execute("BEGIN", &[]).is_err()));
+        for half in [
+            "INSERT INTO more VALUES (1); INSERT INTO more VALUES (?1); INSERT INTO less VALUES (2)",
+            "INSERT INTO more VALUES (1); INSERT INTO less VALUES (?1)",
+        ] {
+            let half = sql.execute(half, &[1.into()]).unwrap_err();
+            let left: Vec<Big> = sql.query("SELECT n FROM more", &[])?;
+            say(format!("{half} {}", left.len()));
+        }
+        sql.execute("DELETE FROM more", &[])?;
+
         // What is left of a statement that is not read to its end.
         // https://sqlite.org/lang_returning.html
         let (four, one) = (

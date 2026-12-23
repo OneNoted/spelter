@@ -13,7 +13,7 @@ use spelter_cloudflare::worker::{Method, Request, Response, Service, StatusCode,
 use spelter_cloudflare::{d1, kv, queues, r2, tail};
 
 mod shelf;
-pub use shelf::{Flawed, FlawedCalls, Shelf, ShelfCalls};
+pub use shelf::{BOOKS, Flawed, FlawedCalls, Shelf, ShelfCalls};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Letter {
@@ -1045,7 +1045,7 @@ async fn calls(deps: &CallsDeps, request: Request) -> Result<Response> {
             let edited = shelf.books().await.unwrap_err();
             said.push(edited.to_string());
             let later = deps.shelves.named("later")?;
-            later.ran(shelf::BOOKS[0].to_owned(), true).await?;
+            later.ran(BOOKS[0].to_owned(), true).await?;
             later.panic().await.unwrap_err();
             let later = deps.shelves.named("later")?;
             said.push(format!("{:?}", later.books().await?));

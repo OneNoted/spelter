@@ -3,3 +3,4 @@ CREATE TABLE seats (
     who TEXT
 );
 CREATE INDEX taken ON seats (who);
+INSERT INTO seats (id) VALUES (1), (2), (3);

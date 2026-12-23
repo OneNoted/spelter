@@ -540,7 +540,7 @@ struct Stand {
 type Answer = spelter::futures::future::LocalBoxFuture<'static, spelter::Result<Response>>;
 
 #[cfg(all(feature = "testing", not(spelter_function)))]
-fn answering(answer: impl Fn(Request) -> Answer + 'static) -> Target {
+pub(crate) fn answering(answer: impl Fn(Request) -> Answer + 'static) -> Target {
     Target::Answering(std::sync::Arc::new(answer))
 }
 
@@ -606,6 +606,17 @@ impl Container {
             ended: RefCell::default(),
             declared,
         })
+    }
+
+    #[cfg(all(feature = "testing", not(spelter_function)))]
+    pub(crate) fn untested(declared: Declared) -> spelter::Result<Self> {
+        if declared.spec.is_none() {
+            return Container::new(declared, None);
+        }
+        Err(Error::invalid(format!(
+            "Objects::running starts no container for the class {}: hand the code that uses one a Container::answering instead",
+            declared.class
+        )))
     }
 
     /// Whether it runs or is about to. It may not answer yet, see

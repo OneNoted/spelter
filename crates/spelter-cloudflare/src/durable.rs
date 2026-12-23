@@ -78,6 +78,8 @@ use crate::binding::{Allow, binding_name, binding_name_of};
 use crate::calls::{Rpc, Wire, reply};
 use crate::worker::{Env, Request, Response, Target, Worker};
 
+#[cfg(all(feature = "testing", not(spelter_function)))]
+mod memory;
 mod socket;
 mod storage;
 
@@ -260,8 +262,8 @@ pub struct On<W>(PhantomData<fn() -> W>);
 /// both names: `CHAT_ROOM`.
 ///
 /// With the `testing` feature, [`Objects::answering`] hands each request to a
-/// function, and [`Objects::serving`] runs the class's own code, for a native
-/// test.
+/// function, and [`Objects::running`] runs the class's own code, with its
+/// storage in memory, for a native test.
 pub struct Objects<C, H = Here> {
     namespace: Lookup,
     class: PhantomData<fn() -> (C, H)>,
@@ -274,6 +276,15 @@ enum Lookup {
         made: std::cell::Cell<u64>,
         object: Box<dyn Fn(String) -> (Target, Wire)>,
     },
+    #[cfg(all(feature = "testing", not(spelter_function)))]
+    Running(Rc<memory::World>),
+}
+
+#[derive(Clone, Copy)]
+enum Asked<'a> {
+    Named(&'a str),
+    New,
+    WithId(&'a str),
 }
 
 fn subject<C: Object>() -> String {
@@ -370,7 +381,7 @@ impl<C, H> Objects<C, H> {
             let calls = Wire::Answering(Arc::new(|_, _| {
                 Box::pin(async {
                     Err(spelter::Error::invalid(
-                        "objects from Objects::answering answer only requests: make them with Objects::serving to answer calls",
+                        "objects from Objects::answering answer only requests: make them with Objects::running to answer calls",
                     ))
                 })
             }));
@@ -391,27 +402,28 @@ impl<C, H> Objects<C, H> {
 
     /// The same object wherever it is asked for, made on first use.
     pub fn named(&self, name: &str) -> spelter::Result<Stub<C>> {
-        self.stub(Some(name), |namespace| namespace.id_from_name(name))
+        self.stub(Asked::Named(name))
     }
 
     /// A new object with an ID no other has.
     pub fn unique(&self) -> spelter::Result<Stub<C>> {
-        self.stub(None, |namespace| namespace.unique_id())
+        self.stub(Asked::New)
     }
 
     /// The object with an ID from [`Stub::id`].
     pub fn with_id(&self, id: &str) -> spelter::Result<Stub<C>> {
-        self.stub(Some(id), |namespace| namespace.id_from_string(id))
+        self.stub(Asked::WithId(id))
     }
 
-    fn stub<'a>(
-        &'a self,
-        _given: Option<&str>,
-        id: impl FnOnce(&'a ::worker::ObjectNamespace) -> ::worker::Result<::worker::ObjectId<'a>>,
-    ) -> spelter::Result<Stub<C>> {
+    fn stub(&self, asked: Asked<'_>) -> spelter::Result<Stub<C>> {
         match &self.namespace {
             Lookup::Live(namespace, build) => {
-                let id = id(namespace).map_err(crate::refusal::worker)?;
+                let id = match asked {
+                    Asked::Named(name) => namespace.id_from_name(name),
+                    Asked::New => namespace.unique_id(),
+                    Asked::WithId(id) => namespace.id_from_string(id),
+                };
+                let id = id.map_err(crate::refusal::worker)?;
                 let stub = id.get_stub().map_err(crate::refusal::worker)?;
                 let calls = stub.into_rpc::<Rpc>();
                 let fetcher = calls
@@ -425,14 +437,24 @@ impl<C, H> Objects<C, H> {
                 })
             }
             #[cfg(all(feature = "testing", not(spelter_function)))]
+            Lookup::Running(world) => {
+                let (id, target, calls) = world.reach(asked)?;
+                Ok(Stub {
+                    id,
+                    target,
+                    calls,
+                    class: PhantomData,
+                })
+            }
+            #[cfg(all(feature = "testing", not(spelter_function)))]
             Lookup::Testing { made, object } => {
-                let id = _given.map_or_else(
-                    || {
+                let id = match asked {
+                    Asked::Named(id) | Asked::WithId(id) => id.to_owned(),
+                    Asked::New => {
                         made.set(made.get() + 1);
                         format!("{:064x}", made.get())
-                    },
-                    str::to_owned,
-                );
+                    }
+                };
                 let (target, calls) = object(id.clone());
                 Ok(Stub {
                     id,
@@ -446,9 +468,9 @@ impl<C, H> Objects<C, H> {
 }
 
 impl<C: Object, H> Objects<C, H> {
-    /// Objects that run the class's own code in a native test, each made
-    /// with `make` from its ID on first use and kept. A call goes through
-    /// the same encoding as on Cloudflare.
+    /// Objects each made with `make` from its ID on first use and kept, for a
+    /// class with a stand-in for what [`Objects::running`] does not have. A
+    /// call goes through the same encoding as on Cloudflare.
     #[cfg(all(feature = "testing", not(spelter_function)))]
     pub fn serving(given: C::Given, make: impl Fn(&str) -> C + 'static) -> Self {
         let given = Rc::new(given);
@@ -475,6 +497,75 @@ impl<C: Object, H> Objects<C, H> {
             }));
             (target, calls)
         })
+    }
+}
+
+#[cfg(all(feature = "testing", not(spelter_function)))]
+impl<C: Object, H> Objects<C, H> {
+    /// Objects that run the class's own code in a native test, from
+    /// [`Object::start`] on, with a [`State`] that keeps everything in memory:
+    /// [SQL](State::sql) with the class's [`SCHEMA`](Object::SCHEMA),
+    /// [keys](State::kv), transactions and the alarm.
+    ///
+    /// Time stands still, for all of them, until [`Objects::advance`], and only
+    /// that rings an alarm. What [`State::wait_until`] goes on with is over
+    /// before the caller has its answer. WebSockets and containers need local
+    /// Wrangler.
+    pub fn running(given: C::Given) -> Self {
+        Self::running_with(|_| given)
+    }
+
+    /// [`Objects::running`] for a Worker that binds the class it hosts: `given`
+    /// gets that binding, which reaches the same objects.
+    pub fn running_with(given: impl FnOnce(Objects<C>) -> C::Given) -> Self {
+        let container = crate::container::Declared::of::<C>(None);
+        let world = Rc::new(memory::World::new(C::CLASS, container, C::SCHEMA));
+        let given = Rc::new(given(Objects::of(world.clone())));
+        world.begin(Box::new(move |state| {
+            let given = given.clone();
+            Box::pin(async move {
+                let object = C::start(state, &given).await?;
+                let live = Live::<C> {
+                    given,
+                    object,
+                    build: None,
+                };
+                Ok(Rc::new(live) as Rc<dyn Running>)
+            })
+        }));
+        Objects::of(world)
+    }
+
+    fn of(world: Rc<memory::World>) -> Self {
+        Objects {
+            namespace: Lookup::Running(world),
+            class: PhantomData,
+        }
+    }
+
+    fn world(&self) -> spelter::Result<&memory::World> {
+        match &self.namespace {
+            Lookup::Running(world) => Ok(world),
+            _ => Err(spelter::Error::invalid(
+                "only objects from Objects::running can be restarted, and have a clock",
+            )),
+        }
+    }
+
+    /// Stop an object from [`Objects::running`], as a deploy or a crash does.
+    /// Its next event starts it again, with what its storage holds and without
+    /// what it held in memory.
+    pub fn restart(&self, object: &Stub<C>) -> spelter::Result<()> {
+        self.world()?.restart(&object.id);
+        Ok(())
+    }
+
+    /// Let `time` pass for all objects from [`Objects::running`], and ring each
+    /// alarm that is due by then, in order. One that fails rings again after 2,
+    /// 4, 8, 16, 32 and 64 seconds [as on Cloudflare](https://developers.cloudflare.com/durable-objects/api/alarms/),
+    /// if they pass too. One whose last ring failed is the error.
+    pub async fn advance(&self, time: Duration) -> spelter::Result<()> {
+        self.world()?.advance(time).await
     }
 }
 

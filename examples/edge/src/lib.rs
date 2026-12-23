@@ -391,10 +391,16 @@ mod tests {
     use super::*;
 
     fn api() -> ApiDeps {
-        api_with(Workflows::running_with(api_with))
+        let visits = Objects::running_with(|visits| api_with(publishing(), visits));
+        api_with(publishing(), visits)
     }
 
-    fn api_with(publishing: Workflows<Publish>) -> ApiDeps {
+    fn publishing<H>() -> Workflows<Publish, H> {
+        let unvisited = || Objects::answering(|_, _| async { Ok(Response::ok("0")) });
+        Workflows::running_with(|publishing| api_with(publishing, unvisited()))
+    }
+
+    fn api_with(publishing: Workflows<Publish>, visits: Objects<Visits>) -> ApiDeps {
         ApiDeps {
             notes: kv::Store::memory(),
             receipts: kv::Store::memory(),
@@ -403,9 +409,7 @@ mod tests {
             history: d1::Sql::migrated().unwrap(),
             max_note_bytes: Var::new(8),
             token: SecretValue::new("test-token"),
-            visits: Objects::answering(|id, request: Request| async move {
-                Ok(Response::ok(format!("{id} {}", request.path())))
-            }),
+            visits,
             publishing,
         }
     }
@@ -485,12 +489,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_visit_reaches_the_object_named_for_it() {
+    async fn each_name_counts_its_visits_and_the_alarms_they_set() {
         let deps = api();
-        let visit = fetch(&deps, Request::get("/visits/shopping")).await;
-        assert_eq!(text(visit).await, "shopping /visits/shopping");
-        let rang = fetch(&deps, Request::get("/rang/other")).await;
-        assert_eq!(text(rang).await, "other /rang/other");
+        let read = async |path: &str| text(fetch(&deps, Request::get(path)).await).await;
+        assert_eq!(read("/visits/shopping").await, "1");
+        let shopping = deps.visits.named("shopping").unwrap();
+        deps.visits.restart(&shopping).unwrap();
+        assert_eq!(read("/visits/shopping").await, "2");
+        assert_eq!(read("/visits/other").await, "1");
+        assert_eq!(read("/seen/shopping").await, "2");
+
+        assert_eq!(read("/rang/shopping").await, "0");
+        deps.visits
+            .advance(Duration::from_millis(10))
+            .await
+            .unwrap();
+        assert_eq!(read("/rang/shopping").await, "1");
     }
 
     #[tokio::test]
@@ -503,7 +517,7 @@ mod tests {
                 async move { fetch(&api, request).await }
             }),
             notebook,
-            publishing: Workflows::running_with(api_with),
+            publishing: publishing(),
         };
         let missing = gateway(&gateway_deps, Request::get("/nothing")).await;
         assert_eq!(missing.unwrap().into_inner().status(), 404);
@@ -520,7 +534,7 @@ mod tests {
         let gateway_deps = GatewayDeps {
             api: Service::answering(|_| async { Ok(Response::error("unused", 500)) }),
             notebook: Calls::answering(api()),
-            publishing: Workflows::running_with(api_with),
+            publishing: publishing(),
         };
         let proposal = |id: &str| gateway(&gateway_deps, Request::get(&format!("/proposal/{id}")));
         let id = text(gateway(&gateway_deps, Request::put("/propose/tea", "green")).await).await;
@@ -573,7 +587,7 @@ mod tests {
         let gateway_deps = GatewayDeps {
             api: Service::answering(|_| async { Ok(Response::error("unused", 500)) }),
             notebook: Calls::answering(deps),
-            publishing: Workflows::running_with(api_with),
+            publishing: publishing(),
         };
         let read = gateway(&gateway_deps, Request::get("/read/shopping")).await;
         assert_eq!(read.unwrap().text_body().await.unwrap(), "milk");

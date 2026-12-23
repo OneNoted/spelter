@@ -20,10 +20,16 @@ use crate::worker::{Response, StatusCode};
 /// [container](State::container). A clone is of the same object.
 #[derive(Clone)]
 pub struct State {
-    raw: Rc<DurableObjectState>,
-    pub(super) storage: JsStorage,
+    pub(super) place: Place,
     pub(super) steps: Rc<Steps>,
     container: Declared,
+}
+
+#[derive(Clone)]
+pub(super) enum Place {
+    Live(Rc<DurableObjectState>, JsStorage),
+    #[cfg(all(feature = "testing", not(spelter_function)))]
+    Memory(Rc<super::memory::Kept>),
 }
 
 pub(super) fn refused(error: JsValue) -> spelter::Error {
@@ -38,8 +44,20 @@ impl State {
     ) -> Self {
         let storage = raw.storage().map(JsValue::from).unwrap_or_default();
         State {
-            raw: Rc::new(raw),
-            storage: storage.unchecked_into(),
+            place: Place::Live(Rc::new(raw), storage.unchecked_into()),
+            steps: Rc::new(Steps::of(schema)),
+            container,
+        }
+    }
+
+    #[cfg(all(feature = "testing", not(spelter_function)))]
+    pub(super) fn kept(
+        kept: Rc<super::memory::Kept>,
+        container: Declared,
+        schema: &'static [&'static str],
+    ) -> Self {
+        State {
+            place: Place::Memory(kept),
             steps: Rc::new(Steps::of(schema)),
             container,
         }
@@ -47,14 +65,24 @@ impl State {
 
     /// The object's ID, as 64 hexadecimal digits.
     pub fn id(&self) -> String {
-        let id = self.raw.id().and_then(|id| id.to_string());
-        id.unwrap_or_default()
+        match &self.place {
+            Place::Live(raw, _) => {
+                let id = raw.id().and_then(|id| id.to_string());
+                id.unwrap_or_default()
+            }
+            #[cfg(all(feature = "testing", not(spelter_function)))]
+            Place::Memory(kept) => kept.id.clone(),
+        }
     }
 
     /// The name the object was reached by. `None` when it was reached by its
     /// ID, or its name is [longer than 1,024 bytes](https://developers.cloudflare.com/durable-objects/api/id/#name).
     pub fn name(&self) -> Option<String> {
-        self.raw.id().ok()?.name()
+        match &self.place {
+            Place::Live(raw, _) => raw.id().ok()?.name(),
+            #[cfg(all(feature = "testing", not(spelter_function)))]
+            Place::Memory(kept) => kept.name.clone(),
+        }
     }
 
     /// Go on with `work` after the event that started it is answered. It keeps
@@ -64,22 +92,40 @@ impl State {
         &self,
         work: impl Future<Output = spelter::Result<()>> + 'static,
     ) -> spelter::Result<()> {
-        let work = future_to_promise(async move {
+        let work = async move {
             if let Err(error) = work.await {
                 crate::log!("what an object went on with failed: {error}");
             }
-            Ok(JsValue::UNDEFINED)
-        });
-        self.raw.wait_until(&work).map_err(refused)
+        };
+        match &self.place {
+            Place::Live(raw, _) => {
+                let work = future_to_promise(async move {
+                    work.await;
+                    Ok(JsValue::UNDEFINED)
+                });
+                raw.wait_until(&work).map_err(refused)
+            }
+            #[cfg(all(feature = "testing", not(spelter_function)))]
+            Place::Memory(kept) => {
+                kept.go_on(Box::pin(work));
+                Ok(())
+            }
+        }
     }
 
     /// The container beside this object, as its class declares it in
     /// [`Object::CONTAINER`](super::Object::CONTAINER).
     pub fn container(&self) -> spelter::Result<Container> {
-        let raw: &JsValue = (*self.raw).as_ref();
-        let state = raw.clone().unchecked_into::<DurableObjectState>();
-        let state = ::worker::durable::State::from(state);
-        Container::new(self.container, state.container())
+        match &self.place {
+            Place::Live(raw, _) => {
+                let raw: &JsValue = (**raw).as_ref();
+                let state = raw.clone().unchecked_into::<DurableObjectState>();
+                let state = ::worker::durable::State::from(state);
+                Container::new(self.container, state.container())
+            }
+            #[cfg(all(feature = "testing", not(spelter_function)))]
+            Place::Memory(_) => Container::untested(self.container),
+        }
     }
 
     /// Take part in a WebSocket. The response goes back to the client that
@@ -89,10 +135,18 @@ impl State {
     /// in between. Tags find it again with [`State::sockets_tagged`]: at most
     /// 10, of at most 256 characters.
     pub fn accept(&self, tags: &[&str]) -> spelter::Result<(Socket, Response)> {
+        let raw = match &self.place {
+            Place::Live(raw, _) => raw,
+            #[cfg(all(feature = "testing", not(spelter_function)))]
+            Place::Memory(_) => {
+                return Err(spelter::Error::invalid(
+                    "an object from Objects::running takes no WebSocket: test them in local Wrangler",
+                ));
+            }
+        };
         let pair = WebSocketPair::new().map_err(refusal::worker)?;
         let tags = tags.iter().map(|tag| JsValue::from(*tag)).collect();
-        (self.raw)
-            .accept_websocket_with_tags(pair.server.as_ref(), tags)
+        raw.accept_websocket_with_tags(pair.server.as_ref(), tags)
             .map_err(refused)?;
         let mut response = Response::new(StatusCode::SWITCHING_PROTOCOLS, "");
         response.extensions_mut().insert(pair.client);
@@ -101,26 +155,44 @@ impl State {
 
     /// Every WebSocket the object accepted that is still open.
     pub fn sockets(&self) -> spelter::Result<Vec<Socket>> {
-        self.raw.get_websockets().map(open).map_err(refused)
+        match &self.place {
+            Place::Live(raw, _) => raw.get_websockets().map(open).map_err(refused),
+            #[cfg(all(feature = "testing", not(spelter_function)))]
+            Place::Memory(_) => Ok(Vec::new()),
+        }
     }
 
     /// Those accepted with this tag.
     pub fn sockets_tagged(&self, tag: &str) -> spelter::Result<Vec<Socket>> {
-        let tagged = self.raw.get_websockets_with_tag(tag);
-        tagged.map(open).map_err(refused)
+        match &self.place {
+            Place::Live(raw, _) => {
+                let tagged = raw.get_websockets_with_tag(tag);
+                tagged.map(open).map_err(refused)
+            }
+            #[cfg(all(feature = "testing", not(spelter_function)))]
+            Place::Memory(_) => Ok(Vec::new()),
+        }
     }
 
     pub fn tags(&self, socket: &Socket) -> spelter::Result<Vec<String>> {
-        self.raw.get_tags(socket.0.as_ref()).map_err(refused)
+        match &self.place {
+            Place::Live(raw, _) => raw.get_tags(socket.0.as_ref()).map_err(refused),
+            #[cfg(all(feature = "testing", not(spelter_function)))]
+            Place::Memory(_) => Ok(Vec::new()),
+        }
     }
 
     /// Answer each message that is exactly `message` with `reply`, [without
     /// waking the object](https://developers.cloudflare.com/durable-objects/api/state/#setwebsocketautoresponse).
     pub fn auto_reply(&self, message: &str, reply: &str) -> spelter::Result<()> {
-        let pair = WebSocketRequestResponsePair::new(message, reply).map_err(refused)?;
-        (self.raw)
-            .set_websocket_auto_response(&pair)
-            .map_err(refused)
+        match &self.place {
+            Place::Live(raw, _) => {
+                let pair = WebSocketRequestResponsePair::new(message, reply).map_err(refused)?;
+                raw.set_websocket_auto_response(&pair).map_err(refused)
+            }
+            #[cfg(all(feature = "testing", not(spelter_function)))]
+            Place::Memory(_) => Ok(()),
+        }
     }
 }
 

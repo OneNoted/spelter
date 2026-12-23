@@ -263,12 +263,10 @@ deleted.
 Local Wrangler gets the live classes and no renames or deletions, so a
 class renamed in local development starts empty.
 
-In a native test, `Objects::answering` gives objects that hand each request
-to a function with the object's ID; a named object's ID is its name.
-`Objects::serving(given, |id| make(id))` runs the class's own code instead,
-one object per ID, with calls going through the same JSON as on Cloudflare.
-A class that holds its `State` cannot be made outside Cloudflare yet, so
-test it in local Wrangler.
+In a native test, `Objects::running(given)` runs the class's own code with its
+storage in memory: see [Testing objects](#testing-objects).
+`Objects::answering` gives objects that hand each request to a function with
+the object's ID instead; there a named object's ID is its name.
 
 ### Storage
 
@@ -363,6 +361,42 @@ impl durable::Object for Theatre {
   after itself, for example when its alarm rings. The next statement runs the
   `SCHEMA` again and finds the tables there and empty.
 - `wait_until` goes on with work after the answer is sent.
+
+### Testing objects
+
+`Objects::running` starts each object with the class's own `start` and a
+`State` in memory, so the theatre above, whose `seats.sql` makes three seats, is
+tested like any other code, with its real SQL:
+
+```rust
+async fn a_seat_nobody_pays_for_is_free_again() -> Result<()> {
+    let theatres = Objects::<Theatre>::running(());
+    let royal = theatres.named("royal")?;
+    royal.hold(1, "ada".to_owned()).await?;
+    assert_eq!(royal.free().await?.len(), 2);
+
+    theatres.restart(&royal)?;
+    theatres.advance(Duration::from_secs(900)).await?;
+    assert_eq!(royal.free().await?.len(), 3);
+    Ok(())
+}
+```
+
+- A step of the `SCHEMA` that is wrong fails the first statement of the test.
+- `restart` stops an object, as a deploy or a crash does. Its storage stays,
+  and what it held in memory is gone.
+- Time stands still until `advance`, which rings each alarm that is due by
+  then. One that fails is tried again as on Cloudflare, after 2, 4, 8, 16, 32
+  and 64 seconds, and is the error when its last try failed.
+- `Objects::running_with(|own| given)` is for a Worker that binds the class it
+  hosts: `own` reaches the same objects.
+- SQL runs in SQLite with Cloudflare's limits, and what Cloudflare refuses,
+  such as `BEGIN` or most `PRAGMA`s, is refused with the same words or clearer
+  ones. The [differential suite](../crates/spelter-cloudflare/parity/tests/differential.rs)
+  runs one set of checks here and in local Wrangler.
+- What `wait_until` goes on with is over before the caller has its answer.
+  SQLite's mathematical functions, such as `sqrt`, may be missing. WebSockets
+  and containers need local Wrangler.
 
 ### WebSockets
 

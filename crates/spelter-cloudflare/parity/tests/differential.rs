@@ -6,7 +6,9 @@ use spelter_cloudflare::worker::{Response, Service};
 use spelter_cloudflare::{
     browser, d1, durable, flags, images, kv, loader, media, private, queues, r2,
 };
-use worker_parity::{Answer, Call, CallsDeps, Delivery, Letters, echo};
+use worker_parity::{
+    Answer, BOOKS, Call, CallsDeps, Delivery, Flawed, FlawedCalls, Letters, Shelf, ShelfCalls, echo,
+};
 
 fn memory() -> CallsDeps {
     CallsDeps {
@@ -502,6 +504,81 @@ fn a_flag_is_the_programs_default_until_someone_adds_a_rule_in_local_wrangler() 
     assert_eq!(read(), "true 100 [\"blue=1\"]");
 }
 
+const SHELF: [&str; 33] = [
+    r#"Some("one") 64"#,
+    "1",
+    "1",
+    r#"[Book { id: 1, title: "Emma", cover: Some([1, 2, 255]), read: 0 }, Book { id: 2, title: "'); DROP TABLE books; --", cover: None, read: 0 }]"#,
+    r#"["real", "real"]"#,
+    "2",
+    "0",
+    "[4, 24] true",
+    "UNIQUE constraint failed: books.title: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_UNIQUE)",
+    "Wrong number of parameter bindings for SQL query.",
+    "the integer 9223372036854775807 is beyond 2^53 - 1, up to where Cloudflare keeps one exactly: pass it as text and write CAST(?1 AS INTEGER)",
+    "true",
+    r#"true [Object {"n": Number(9007199254740992.0)}]"#,
+    "not authorized: SQLITE_AUTH Invalid",
+    "access to _cf_KV.key is prohibited: SQLITE_AUTH Invalid",
+    "not authorized to use function: sqlite_version at offset 7: SQLITE_ERROR Invalid",
+    "not authorized: SQLITE_AUTH Invalid",
+    "too many terms in compound SELECT: SQLITE_ERROR Invalid",
+    "LIKE or GLOB pattern too complex: SQLITE_ERROR Invalid",
+    "no such column: nope at offset 7: SQLITE_ERROR Invalid",
+    "true",
+    "When executing multiple SQL statements in a single call, only the last statement can have parameters. 1",
+    "no such table: less: SQLITE_ERROR 2",
+    "(Some(Big { _n: 1 }), Some(Big { _n: 1 })) Some(Big { _n: 1 }) enough undone 4",
+    "0",
+    "true Some(4294967295)",
+    r#"[("card/bob", Card { name: "bob", lent: Some(2) })] 2"#,
+    "true false",
+    "changed its mind Conflict 2 true None",
+    "true 1",
+    "true",
+    "0 None None",
+    "an alarm cannot be set for a time before 1970",
+];
+const EDITED: &str = r#"step 1 of the schema, "CREATE TABLE books (id TEXT)", was changed after this object ran it. Put it back as it was, and add another step for the change"#;
+const FLAWED: &str = r#"Err("step 3 of the schema, \"CREATE TABLE half (a);\" failed: near \"SELEC\": syntax error at offset 0: SQLITE_ERROR") true Some(true)"#;
+
+#[tokio::test]
+async fn an_objects_storage_in_memory_does_the_same() {
+    use durable::Objects;
+    let shelves = Objects::<Shelf>::running(());
+    let one = shelves.named("one").unwrap();
+    let said = one.check().await.unwrap();
+    assert_eq!(said.lines().collect::<Vec<_>>(), SHELF);
+    let failed = shelves.advance(Duration::from_secs(1)).await.unwrap_err();
+    assert_eq!(
+        failed.to_string(),
+        "the alarm of the Shelf \"one\" failed, and rings again after 2 seconds: the shelf's alarm fails once on purpose"
+    );
+    assert_eq!(one.rang().await.unwrap(), Some(0));
+    shelves.advance(Duration::from_secs(2)).await.unwrap();
+    assert_eq!(one.rang().await.unwrap(), Some(1));
+
+    let flawed = Objects::<Flawed>::running(()).named("one").unwrap();
+    assert_eq!(flawed.check().await.unwrap(), FLAWED);
+
+    let resets = shelves.named("resets").unwrap();
+    resets.add("Emma".to_owned()).await.unwrap();
+    shelves.restart(&resets).unwrap();
+    assert_eq!(resets.books().await.unwrap(), ["Emma"]);
+    assert_eq!(resets.undone().await.unwrap(), 0);
+    let first = "CREATE TABLE books (id TEXT)".to_owned();
+    resets.ran(first, false).await.unwrap();
+    shelves.restart(&resets).unwrap();
+    let edited = resets.books().await.unwrap_err();
+    assert_eq!(edited.to_string(), EDITED);
+    let later = shelves.named("later").unwrap();
+    later.ran(BOOKS[0].to_owned(), true).await.unwrap();
+    shelves.restart(&later).unwrap();
+    assert_eq!(later.books().await.unwrap(), [""; 0]);
+    later.wipe().await.unwrap();
+    assert_eq!(later.books().await.unwrap(), [""; 0]);
+}
+
 #[test]
 #[ignore = "scripts/check edge runs it inside local Wrangler"]
 fn an_objects_storage_does_what_it_says() {
@@ -531,42 +608,14 @@ fn an_objects_storage_does_what_it_says() {
         String::from_utf8(answered).unwrap()
     };
     let said = read("/shelf");
-    let expected = [
-        r#"Some("one") 64"#,
-        "1",
-        "1",
-        r#"[Book { id: 1, title: "Emma", cover: Some([1, 2, 255]), read: 0 }, Book { id: 2, title: "'); DROP TABLE books; --", cover: None, read: 0 }]"#,
-        r#"["real", "real"]"#,
-        "2",
-        "0",
-        "[4, 24] true",
-        "UNIQUE constraint failed: books.title: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_UNIQUE)",
-        "Wrong number of parameter bindings for SQL query.",
-        "the integer 9223372036854775807 is beyond 2^53 - 1, up to where Cloudflare keeps one exactly: pass it as text and write CAST(?1 AS INTEGER)",
-        "true",
-        r#"true [Object {"n": Number(9007199254740992.0)}]"#,
-        "(Some(Big { _n: 1 }), Some(Big { _n: 1 })) Some(Big { _n: 1 }) enough undone 4",
-        "0",
-        "true Some(4294967295)",
-        r#"[("card/bob", Card { name: "bob", lent: Some(2) })] 2"#,
-        "true false",
-        "changed its mind Conflict 2 true None",
-        "true 1",
-        "true",
-        "0 None None",
-        "an alarm cannot be set for a time before 1970",
-    ];
-    for (said, expected) in said.lines().zip(expected) {
-        assert_eq!(said, expected);
-    }
-    assert_eq!(said.lines().count(), expected.len());
+    assert_eq!(said.lines().collect::<Vec<_>>(), SHELF);
     let resets = [
         r#"Err("the call panic of the Durable Object class Shelf stopped because the Worker's code panicked; it starts again with its next event")"#,
         r#"["Emma"]"#,
         "0",
-        r#"step 1 of the schema, "CREATE TABLE books (id TEXT)", was changed after this object ran it. Put it back as it was, and add another step for the change"#,
+        EDITED,
         "[]",
-        r#"Err("step 3 of the schema, \"CREATE TABLE half (a);\" failed: near \"SELEC\": syntax error at offset 0: SQLITE_ERROR") true Some(true)"#,
+        FLAWED,
     ];
     assert_eq!(read("/shelf/resets").lines().collect::<Vec<_>>(), resets);
 

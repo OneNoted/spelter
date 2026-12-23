@@ -44,8 +44,27 @@ fn bound(params: &[Value]) -> Vec<Sqlite> {
         .collect()
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Of {
+    D1,
+    Object,
+}
+
+impl Of {
+    fn says(self, message: String) -> spelter::Error {
+        match self {
+            Of::D1 => spelter::Error::msg(format!("D1_ERROR: {message}")),
+            Of::Object => spelter::Error::invalid(message),
+        }
+    }
+
+    fn refused(self, error: rusqlite::Error) -> spelter::Error {
+        self.says(words(error))
+    }
+}
+
 #[derive(Clone, Debug)]
-pub(super) enum Js {
+pub(crate) enum Js {
     Null,
     Number(f64),
     String(String),
@@ -156,6 +175,10 @@ impl<'de> de::Deserializer<'de> for Js {
 }
 
 impl Js {
+    pub(crate) fn read<T: DeserializeOwned>(self) -> spelter::Result<T> {
+        T::deserialize(self).map_err(|error| Of::Object.says(error.to_string()))
+    }
+
     fn integer<'de, V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
         match self {
             Js::Number(n) => match whole(n) {
@@ -197,12 +220,17 @@ impl<'de> IntoDeserializer<'de, Error> for Js {
 }
 
 fn refused(error: rusqlite::Error) -> spelter::Error {
+    Of::D1.refused(error)
+}
+
+pub(crate) fn words(error: rusqlite::Error) -> String {
     use rusqlite::ffi;
     let code = |code: ffi::ErrorCode| match code {
         ffi::ErrorCode::ConstraintViolation => "SQLITE_CONSTRAINT",
         ffi::ErrorCode::TypeMismatch => "SQLITE_MISMATCH",
         ffi::ErrorCode::TooBig => "SQLITE_TOOBIG",
         ffi::ErrorCode::ReadOnly => "SQLITE_READONLY",
+        ffi::ErrorCode::AuthorizationForStatementDenied => "SQLITE_AUTH",
         _ => "SQLITE_ERROR",
     };
     let extended = |extended: i32| match extended {
@@ -213,7 +241,7 @@ fn refused(error: rusqlite::Error) -> spelter::Error {
         ffi::SQLITE_CONSTRAINT_CHECK => Some("SQLITE_CONSTRAINT_CHECK"),
         _ => None,
     };
-    let message = match error {
+    match error {
         rusqlite::Error::SqlInputError {
             error, msg, offset, ..
         } => format!("{msg} at offset {offset}: {}", code(error.code)),
@@ -227,18 +255,19 @@ fn refused(error: rusqlite::Error) -> spelter::Error {
             "Wrong number of parameter bindings for SQL query.".to_owned()
         }
         other => other.to_string(),
-    };
-    spelter::Error::msg(format!("D1_ERROR: {message}"))
+    }
 }
 
 /// In [workerd's multi-statement mode](https://github.com/cloudflare/workerd/blob/12d79f4236ce9115700f348e7fb9dbd31246c6fc/src/workerd/util/sqlite.c++#L933-L939), only the last statement can take parameters.
 fn each<T>(
     connection: &rusqlite::Connection,
+    of: Of,
     sql: &str,
     params: &[Value],
     mut run: impl FnMut(&mut rusqlite::Statement<'_>, &[Sqlite]) -> rusqlite::Result<T>,
 ) -> spelter::Result<Vec<T>> {
-    all_or_nothing(connection, || {
+    let refused = |error| of.refused(error);
+    let mut call = || {
         let params = bound(params);
         let mut results = Vec::new();
         let mut took_parameters = false;
@@ -254,8 +283,8 @@ fn each<T>(
             let wanted = statement.parameter_count();
             took_parameters = wanted > 0;
             if took_parameters && !matches!(statements.next(), Ok(None)) {
-                return Err(spelter::Error::msg(
-                    "D1_ERROR: When executing multiple SQL statements in a single call, only the last statement can have parameters.",
+                return Err(of.says(
+                    "When executing multiple SQL statements in a single call, only the last statement can have parameters.".to_owned(),
                 ));
             }
             let given: &[Sqlite] = if took_parameters { &params } else { &[] };
@@ -274,7 +303,11 @@ fn each<T>(
             )));
         }
         Ok(results)
-    })
+    };
+    match of {
+        Of::D1 => all_or_nothing(connection, call),
+        Of::Object => call(),
+    }
 }
 
 fn all_or_nothing<T>(
@@ -324,7 +357,7 @@ pub(super) fn execute(
     sql: &str,
     params: &[Value],
 ) -> spelter::Result<u64> {
-    let changed = each(connection, sql, params, |statement, params| {
+    let changed = each(connection, Of::D1, sql, params, |statement, params| {
         let before = connection.total_changes();
         let mut rows = statement.query(rusqlite::params_from_iter(params.iter()))?;
         while rows.next()?.is_some() {}
@@ -338,7 +371,18 @@ pub(crate) fn query<T: DeserializeOwned>(
     sql: &str,
     params: &[Value],
 ) -> spelter::Result<Vec<T>> {
-    let mut sets = each(connection, sql, params, |statement, params| {
+    (rows(connection, Of::D1, sql, params)?.into_iter())
+        .map(|row| T::deserialize(row).map_err(|error| spelter::Error::msg(error.to_string())))
+        .collect()
+}
+
+pub(crate) fn rows(
+    connection: &rusqlite::Connection,
+    of: Of,
+    sql: &str,
+    params: &[Value],
+) -> spelter::Result<Vec<Js>> {
+    let mut sets = each(connection, of, sql, params, |statement, params| {
         let mut columns = BTreeMap::new();
         for (index, name) in statement.column_names().enumerate() {
             columns.entry(name.to_owned()).or_insert((index, index)).1 = index;
@@ -361,8 +405,5 @@ pub(crate) fn query<T: DeserializeOwned>(
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
     })?;
-    let rows = sets.pop().unwrap_or_default();
-    rows.into_iter()
-        .map(|row| T::deserialize(row).map_err(|error| spelter::Error::msg(error.to_string())))
-        .collect()
+    Ok(sets.pop().unwrap_or_default())
 }
