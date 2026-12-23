@@ -601,8 +601,8 @@ async fn a_seat_nobody_pays_for_is_free_again() -> Result<()> {
   ones. The [differential suite](../crates/spelter-cloudflare/parity/tests/differential.rs)
   runs one set of checks here and in local Wrangler.
 - What `wait_until` goes on with is over before the caller has its answer.
-  SQLite's mathematical functions, such as `sqrt`, may be missing. WebSockets
-  and containers need local Wrangler.
+  SQLite's mathematical functions, such as `sqrt`, may be missing. Containers
+  need local Wrangler. For WebSockets see [below](#testing-a-websocket).
 
 ### WebSockets
 
@@ -697,6 +697,54 @@ impl durable::Object for Room {
   open. Tell the client yourself if it should know.
 - `auto_reply("ping", "pong")` answers a client's ping without starting the
   object.
+
+### Testing a WebSocket
+
+A test opens a WebSocket through the Worker's own handler and takes the client's
+end out of the response, here with the chat room above:
+
+```rust
+async fn everyone_in_the_room_hears_what_is_said() -> Result<()> {
+    let rooms = Objects::<Room>::running_with(|rooms| ChatDeps { rooms });
+    let deps = ChatDeps { rooms: rooms.clone() };
+    let ada = join(&deps, Request::websocket("/lobby/ada")).await?.client()?;
+    let bob = join(&deps, Request::websocket("/lobby/bob")).await?.client()?;
+
+    ada.send("hello").await?;
+    assert_eq!(bob.heard()?, ["ada: hello"]);
+
+    rooms.hibernate(&rooms.named("lobby")?)?;
+    bob.send("still there?").await?;
+    assert_eq!(ada.heard()?, ["ada: hello", "bob: still there?"]);
+
+    ada.close(&Close::new(1000, "bye")?).await?;
+    assert_eq!(bob.heard()?, ["bob: still there?", "ada: closed with 1000: bye"]);
+    Ok(())
+}
+```
+
+- **Nothing waits for time to pass.** `send` comes back when the object is done
+  with the message, so what it told anybody is there. An error of
+  `websocket_message`, which Cloudflare only logs, is the error of `send`. It does
+  not wait for an alarm or a job, which `advance` runs, nor for work of another
+  object that the handler did not await.
+- `heard` gives the texts since it was last asked, and `heard_bytes` the bytes.
+  Silence is a test as well: `assert!(bob.heard()?.is_empty())`.
+- **Let each room sleep once in a test.** `hibernate` drops what the object holds in
+  its fields and keeps its WebSockets with their tags and attachments. A room that
+  notes who is there in a field works until Cloudflare lets it sleep, and this
+  shows it.
+- `restart` is a deploy or a crash: it also cuts the clients off, and
+  `websocket_close` does not run for them. `closed` tells how a WebSocket ended.
+- `close` closes it from the client's side, and `lose` is a client whose network is
+  gone. When the object closes one, its `websocket_close` runs once the event that
+  closed it is over, so that event cannot wait for it.
+- Two messages at once, with `join`, run beside each other as on Cloudflare: where
+  one handler awaits something, the other may come in between, unless
+  `exclusively` keeps it out.
+- There is no network, so nothing here breaks the protocol, and nothing is too
+  large to send. The [differential suite](../crates/spelter-cloudflare/parity/tests/differential.rs)
+  holds one conversation both here and in local Wrangler.
 
 ## Containers
 

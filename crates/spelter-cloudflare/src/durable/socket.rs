@@ -13,6 +13,8 @@ use ::worker::wasm_bindgen_futures::{JsFuture, future_to_promise};
 use ::worker::worker_sys::{DurableObjectState, WebSocketRequestResponsePair};
 use ::worker::{WebSocket, WebSocketPair, web_sys};
 
+#[cfg(all(feature = "testing", not(spelter_function)))]
+use super::Message;
 use super::storage::{JsStorage, Steps};
 use crate::container::{Container, Declared};
 use crate::refusal;
@@ -225,10 +227,13 @@ impl State {
         let raw = match &self.place {
             Place::Live(raw, _) => raw,
             #[cfg(all(feature = "testing", not(spelter_function)))]
-            Place::Memory(_) => {
-                return Err(spelter::Error::invalid(
-                    "an object from Objects::running takes no WebSocket: test them in local Wrangler",
-                ));
+            Place::Memory(kept) => {
+                let opened = super::memory::World::accept(kept, tags)?;
+                let socket = Socket::from(opened.pair.clone());
+                let mut response = Response::new(StatusCode::SWITCHING_PROTOCOLS, "");
+                let opened = std::sync::Arc::new(::worker::send::SendWrapper(opened));
+                response.extensions_mut().insert(opened);
+                return Ok((socket, response));
             }
         };
         let pair = WebSocketPair::new().map_err(refusal::worker)?;
@@ -237,7 +242,7 @@ impl State {
             .map_err(refused)?;
         let mut response = Response::new(StatusCode::SWITCHING_PROTOCOLS, "");
         response.extensions_mut().insert(pair.client);
-        Ok((Socket(pair.server), response))
+        Ok((Socket(End::Live(pair.server)), response))
     }
 
     /// Every WebSocket the object accepted that is still open.
@@ -245,7 +250,7 @@ impl State {
         match &self.place {
             Place::Live(raw, _) => raw.get_websockets().map(open).map_err(refused),
             #[cfg(all(feature = "testing", not(spelter_function)))]
-            Place::Memory(_) => Ok(Vec::new()),
+            Place::Memory(kept) => Ok(kept.sockets(None)),
         }
     }
 
@@ -257,15 +262,19 @@ impl State {
                 tagged.map(open).map_err(refused)
             }
             #[cfg(all(feature = "testing", not(spelter_function)))]
-            Place::Memory(_) => Ok(Vec::new()),
+            Place::Memory(kept) => Ok(kept.sockets(Some(tag))),
         }
     }
 
     pub fn tags(&self, socket: &Socket) -> spelter::Result<Vec<String>> {
-        match &self.place {
-            Place::Live(raw, _) => raw.get_tags(socket.0.as_ref()).map_err(refused),
+        match (&self.place, &socket.0) {
+            (Place::Live(raw, _), End::Live(socket)) => {
+                raw.get_tags(socket.as_ref()).map_err(refused)
+            }
             #[cfg(all(feature = "testing", not(spelter_function)))]
-            Place::Memory(_) => Ok(Vec::new()),
+            (_, End::Held(held)) => Ok(held.tags.clone()),
+            #[cfg(all(feature = "testing", not(spelter_function)))]
+            (Place::Memory(_), End::Live(_)) => Ok(Vec::new()),
         }
     }
 
@@ -278,7 +287,7 @@ impl State {
                 raw.set_websocket_auto_response(&pair).map_err(refused)
             }
             #[cfg(all(feature = "testing", not(spelter_function)))]
-            Place::Memory(_) => Ok(()),
+            Place::Memory(kept) => kept.reply_to(message, reply),
         }
     }
 }
@@ -314,44 +323,99 @@ fn open(sockets: Vec<web_sys::WebSocket>) -> Vec<Socket> {
     sockets
         .into_iter()
         .filter(|socket| socket.ready_state() == web_sys::WebSocket::OPEN)
-        .map(|socket| Socket(socket.into()))
+        .map(|socket| Socket(End::Live(socket.into())))
         .collect()
 }
 
 /// The object's end of a WebSocket it accepted with [`State::accept`].
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Socket(WebSocket);
+pub struct Socket(End);
 
-impl From<web_sys::WebSocket> for Socket {
-    fn from(socket: web_sys::WebSocket) -> Self {
-        Socket(socket.into())
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum End {
+    Live(WebSocket),
+    #[cfg(all(feature = "testing", not(spelter_function)))]
+    Held(Rc<super::client::Pair>),
+}
+
+#[cfg(all(feature = "testing", not(spelter_function)))]
+impl From<Rc<super::client::Pair>> for Socket {
+    fn from(pair: Rc<super::client::Pair>) -> Self {
+        Socket(End::Held(pair))
     }
 }
 
+impl From<web_sys::WebSocket> for Socket {
+    fn from(socket: web_sys::WebSocket) -> Self {
+        Socket(End::Live(socket.into()))
+    }
+}
+
+#[cfg(all(feature = "testing", not(spelter_function)))]
+const LARGEST_ATTACHMENT: usize = 16_384;
+
 impl Socket {
     pub fn send(&self, text: impl AsRef<str>) -> spelter::Result<()> {
-        self.0.send_with_str(text).map_err(refusal::worker)
+        match &self.0 {
+            End::Live(socket) => socket.send_with_str(text).map_err(refusal::worker),
+            #[cfg(all(feature = "testing", not(spelter_function)))]
+            End::Held(held) => held.say(Message::String(text.as_ref().to_owned())),
+        }
     }
 
     pub fn send_bytes(&self, bytes: impl AsRef<[u8]>) -> spelter::Result<()> {
-        self.0.send_with_bytes(bytes).map_err(refusal::worker)
+        match &self.0 {
+            End::Live(socket) => socket.send_with_bytes(bytes).map_err(refusal::worker),
+            #[cfg(all(feature = "testing", not(spelter_function)))]
+            End::Held(held) => held.say(Message::Binary(bytes.as_ref().to_vec())),
+        }
     }
 
     /// Nothing can be sent after it. Closing twice does nothing.
     pub fn close(&self, close: &Close) -> spelter::Result<()> {
-        let reason = close.code.map(|_| &close.reason);
-        self.0.close(close.code, reason).map_err(refusal::worker)
+        match &self.0 {
+            End::Live(socket) => {
+                let reason = close.code.map(|_| &close.reason);
+                socket.close(close.code, reason).map_err(refusal::worker)
+            }
+            #[cfg(all(feature = "testing", not(spelter_function)))]
+            End::Held(held) => {
+                held.close(close);
+                Ok(())
+            }
+        }
     }
 
     /// Keep a value with the WebSocket while the object hibernates, in place
     /// of an earlier one. At most 16,384 bytes.
     pub fn attach(&self, value: &impl Serialize) -> spelter::Result<()> {
-        (self.0.serialize_attachment(value)).map_err(refusal::worker)
+        match &self.0 {
+            End::Live(socket) => (socket.serialize_attachment(value)).map_err(refusal::worker),
+            #[cfg(all(feature = "testing", not(spelter_function)))]
+            End::Held(held) => {
+                let value = serde_json::to_string(value)?;
+                if value.len() > LARGEST_ATTACHMENT {
+                    return Err(spelter::Error::invalid(format!(
+                        "A WebSocket 'attachment' cannot be larger than {LARGEST_ATTACHMENT} bytes.'attachment' was {} bytes.",
+                        value.len()
+                    )));
+                }
+                held.attached.replace(Some(value));
+                Ok(())
+            }
+        }
     }
 
     /// What [`Socket::attach`] kept.
     pub fn attached<T: DeserializeOwned>(&self) -> spelter::Result<Option<T>> {
-        self.0.deserialize_attachment().map_err(refusal::worker)
+        match &self.0 {
+            End::Live(socket) => socket.deserialize_attachment().map_err(refusal::worker),
+            #[cfg(all(feature = "testing", not(spelter_function)))]
+            End::Held(held) => {
+                let attached = held.attached.borrow();
+                Ok(attached.as_deref().map(serde_json::from_str).transpose()?)
+            }
+        }
     }
 }
 

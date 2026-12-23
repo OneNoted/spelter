@@ -2,13 +2,13 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
-use spelter_cloudflare::worker::{Response, Service};
+use spelter_cloudflare::worker::{Request, Response, Service};
 use spelter_cloudflare::{
     browser, d1, durable, flags, images, kv, loader, media, private, queues, r2,
 };
 use worker_parity::{
     Answer, BOOKS, CRONS, Call, CallsDeps, Delivery, Errands, ErrandsCalls, Flawed, FlawedCalls,
-    Letters, Shelf, ShelfCalls, Turns, echo, take_turns,
+    Letters, Room, Shelf, ShelfCalls, Turns, echo, take_turns,
 };
 
 fn memory() -> CallsDeps {
@@ -290,69 +290,207 @@ fn closed(code: u16, reason: &str) -> Got {
     Got::Close(Some(code), reason.to_owned())
 }
 
+enum Does {
+    Open,
+    Say(&'static str),
+    SayBytes(&'static [u8]),
+    Close(Option<u16>, &'static str),
+    Lose,
+    /// The object goes to sleep.
+    Sleep,
+    /// The object restarts because of what the client says.
+    Restart,
+}
+
+/// Who does what, and what each hears of it.
+type Talk = Vec<(&'static str, Does, Vec<(&'static str, Got)>)>;
+
+fn talk() -> Talk {
+    use Does::*;
+    let hi = || said("ada: hi (heard 1, starts 1)");
+    let back = || said("bob: back (heard 1, starts 2)");
+    let left = |who: &str, how: &str| said(&format!("{who} left: {how}"));
+    vec![
+        ("ada", Open, vec![]),
+        ("bob", Open, vec![]),
+        ("ada", Say("hi"), vec![("ada", hi()), ("bob", hi())]),
+        (
+            "bob",
+            SayBytes(&[0, 1, 255]),
+            vec![("bob", Got::Binary(vec![255, 1, 0]))],
+        ),
+        ("", Sleep, vec![]),
+        ("ada", Say("ping"), vec![("ada", said("pong"))]),
+        ("bob", Say("back"), vec![("ada", back()), ("bob", back())]),
+        (
+            "bob",
+            Say("tags"),
+            vec![("bob", said(r#"["all", "bob"], 1 with mine"#))],
+        ),
+        (
+            "ada",
+            Close(Some(4001), "done"),
+            vec![
+                ("ada", closed(4001, "done")),
+                ("bob", left("ada", "closed with 4001: done")),
+            ],
+        ),
+        ("eve", Open, vec![]),
+        (
+            "eve",
+            Close(None, ""),
+            vec![
+                ("eve", Got::Close(None, String::new())),
+                ("bob", left("eve", "closed")),
+            ],
+        ),
+        ("fay", Open, vec![]),
+        (
+            "fay",
+            Lose,
+            vec![("bob", left("fay", "the connection was lost"))],
+        ),
+        (
+            "bob",
+            Say("too many tags"),
+            vec![(
+                "bob",
+                said("a Hibernatable WebSocket cannot have more than 10 tags"),
+            )],
+        ),
+        (
+            "bob",
+            Say("a long tag"),
+            vec![(
+                "bob",
+                said("\"t…\" is longer than the max tag length (256 characters)."),
+            )],
+        ),
+        (
+            "bob",
+            Say("a large attachment"),
+            vec![(
+                "bob",
+                said("A WebSocket 'attachment' cannot be larger than 16384 bytes."),
+            )],
+        ),
+        ("zoe", Open, vec![]),
+        (
+            "bob",
+            Say("leave"),
+            vec![
+                ("bob", closed(4002, "bye")),
+                ("zoe", left("bob", "closed with 4002: bye")),
+            ],
+        ),
+        ("hal", Open, vec![]),
+        (
+            "hal",
+            Say("leave loudly"),
+            vec![
+                ("hal", closed(4002, "bye")),
+                ("zoe", said("Can't call WebSocket send() after close().")),
+                ("zoe", left("hal", "closed with 4002: bye")),
+            ],
+        ),
+        ("ian", Open, vec![]),
+        ("zoe", Restart, vec![("zoe", Got::End), ("ian", Got::End)]),
+    ]
+}
+
+const LEFT: &str = "0 here, starts 3, closes 5";
+
 #[test]
 #[ignore = "scripts/check edge runs it inside local Wrangler"]
-fn two_clients_talk_through_an_object_that_hibernates_and_each_side_closes() {
-    let mut ada = Client::open("/room/one/ada");
-    let mut bob = Client::open("/room/one/bob");
+fn clients_talk_through_an_object_that_hibernates_and_each_side_closes() {
+    let mut clients = std::collections::BTreeMap::new();
     let mut all = Vec::new();
-    ada.send(TEXT, b"hi");
-    let hi = || said("ada: hi (heard 1, starts 1)");
-    all.push(("ada hears herself", ada.next(), hi()));
-    all.push(("bob hears ada", bob.next(), hi()));
-    bob.send(BINARY, &[0, 1, 255]);
-    all.push(("bytes come back", bob.next(), Got::Binary(vec![255, 1, 0])));
-
-    // Local workerd puts an object to sleep after ten seconds without an event.
-    // https://github.com/cloudflare/workerd/blob/main/src/workerd/server/server/actor.rs
-    std::thread::sleep(Duration::from_secs(12));
-    ada.send(TEXT, b"ping");
-    all.push(("a ping is answered", ada.next(), said("pong")));
-    bob.send(TEXT, b"back");
-    let back = || said("bob: back (heard 1, starts 2)");
-    all.push(("ada hears bob after the sleep", ada.next(), back()));
-    all.push(("bob hears himself after it", bob.next(), back()));
-    bob.send(TEXT, b"tags");
-    let tags = said(r#"["all", "bob"], 1 with mine"#);
-    all.push(("tags survive the sleep", bob.next(), tags));
-
-    ada.close(4001, "done");
-    all.push(("ada's close is answered", ada.next(), closed(4001, "done")));
-    let left = said("ada left: closed with 4001: done");
-    all.push(("bob hears that ada left", bob.next(), left));
-
-    let mut eve = Client::open("/room/one/eve");
-    eve.send(CLOSE, &[]);
-    let answered = Got::Close(None, String::new());
-    all.push((
-        "eve's close without a code is answered",
-        eve.next(),
-        answered,
-    ));
-    all.push((
-        "bob hears that eve left",
-        bob.next(),
-        said("eve left: closed"),
-    ));
-
-    drop(Client::open("/room/one/fay"));
-    let lost = said("fay left: the connection was lost");
-    all.push(("bob hears that fay is gone", bob.next(), lost));
-
-    let mut gil = Client::open("/room/one/gil");
+    for (who, does, hears) in talk() {
+        let closes = matches!(does, Does::Close(..));
+        match does {
+            Does::Open => drop(clients.insert(who, Client::open(&format!("/room/one/{who}")))),
+            Does::Lose => drop(clients.remove(who)),
+            // Local workerd puts an object to sleep after ten seconds without an event.
+            // https://github.com/cloudflare/workerd/blob/main/src/workerd/server/server/actor.rs
+            Does::Sleep => std::thread::sleep(Duration::from_secs(12)),
+            Does::Say(text) => clients.get_mut(who).unwrap().send(TEXT, text.as_bytes()),
+            Does::Restart => clients.get_mut(who).unwrap().send(TEXT, b"restart"),
+            Does::SayBytes(bytes) => clients.get_mut(who).unwrap().send(BINARY, bytes),
+            Does::Close(Some(code), reason) => clients.get_mut(who).unwrap().close(code, reason),
+            Does::Close(None, _) => clients.get_mut(who).unwrap().send(CLOSE, &[]),
+        }
+        for (whom, expected) in hears {
+            let client: &mut Client = clients.get_mut(whom).unwrap();
+            let got = client.next();
+            if let (Got::Close(Some(code), reason), false) = (&got, closes) {
+                client.close(*code, reason);
+            }
+            all.push((whom, got, expected));
+        }
+    }
+    let mut kim = Client::open("/room/three/kim");
+    let mut gil = Client::open("/room/three/gil");
     let unknown_kind = 3;
     gil.send(unknown_kind, b"hi");
     let refused = closed(1002, "Unknown opcode 3");
     all.push(("gil hears what is wrong", gil.next(), refused));
     let lost = said("gil left: the connection was lost");
-    all.push(("bob hears that gil is gone", bob.next(), lost));
-
-    bob.send(TEXT, b"leave");
-    all.push(("the object closes bob", bob.next(), closed(4002, "bye")));
-    bob.close(4002, "bye");
+    all.push(("kim hears that gil is gone", kim.next(), lost));
     std::thread::sleep(Duration::from_millis(500));
     let here = String::from_utf8(answer("/room/one/here", Duration::from_secs(30)).1).unwrap();
-    all.push(("nobody is left", said(&here), said("0 here, starts 2")));
+    all.push(("who is left", said(&here), said(LEFT)));
+    agree(all);
+}
+
+#[tokio::test]
+async fn the_same_clients_hear_the_same_in_memory() {
+    let rooms = durable::Objects::<Room>::running(());
+    let room = rooms.named("one").unwrap();
+    let mut clients = std::collections::BTreeMap::new();
+    let mut heard = std::collections::BTreeMap::<&str, std::collections::VecDeque<Got>>::new();
+    let mut all = Vec::new();
+    for (who, does, hears) in talk() {
+        let close = |code: Option<u16>, reason: &str| {
+            code.map_or_else(Default::default, |code| {
+                durable::Close::new(code, reason).unwrap()
+            })
+        };
+        match does {
+            Does::Open => {
+                let asked = Request::websocket(&format!("/room/one/{who}"));
+                let client = room.fetch(asked).await.unwrap().client().unwrap();
+                clients.insert(who, client);
+            }
+            Does::Lose => clients[who].lose().await.unwrap(),
+            Does::Sleep => rooms.hibernate(&room).unwrap(),
+            Does::Say(text) => clients[who].send(text).await.unwrap(),
+            Does::Restart => drop(clients[who].send("restart").await.unwrap_err()),
+            Does::SayBytes(bytes) => clients[who].send_bytes(bytes).await.unwrap(),
+            Does::Close(code, reason) => clients[who].close(&close(code, reason)).await.unwrap(),
+        }
+        for (whom, expected) in hears {
+            let (client, heard) = (&clients[whom], heard.entry(whom).or_default());
+            match &expected {
+                Got::Close(..) => heard.extend(
+                    client
+                        .closed()
+                        .map(|close| Got::Close(close.code(), close.reason().to_owned())),
+                ),
+                Got::End => {
+                    let lost = client.closed().filter(durable::Close::is_lost);
+                    heard.extend(lost.map(|_| Got::End));
+                }
+                Got::Binary(_) => {
+                    heard.extend(client.heard_bytes().unwrap().into_iter().map(Got::Binary));
+                }
+                _ => heard.extend(client.heard().unwrap().into_iter().map(Got::Text)),
+            }
+            all.push((whom, heard.pop_front().unwrap_or(Got::Nothing), expected));
+        }
+    }
+    let here = room.fetch(Request::get("/room/one/here")).await.unwrap();
+    let here = here.text_body().await.unwrap();
+    all.push(("who is left", said(&here), said(LEFT)));
     agree(all);
 }
 
@@ -717,8 +855,8 @@ const NOTED: [&str; 8] = [
     "alarm 0 true",
     "second",
     "third",
-    "fail 1 Some((1, Some(\"the object stopped before it was done\")))",
     "the next",
+    "fail 1 Some((1, Some(\"the object stopped before it was done\")))",
     "alarm 1 true",
     "fail 2 Some((2, Some(\"the object stopped before it was done\")))",
 ];

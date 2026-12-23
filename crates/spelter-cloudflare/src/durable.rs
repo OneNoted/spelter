@@ -68,6 +68,10 @@ use spelter::{Bindings, Grant, Input};
 pub use crate::d1::Value;
 pub use crate::sql::Statement;
 pub use ::worker::WebSocketIncomingMessage as Message;
+#[cfg(all(feature = "testing", not(spelter_function)))]
+pub use client::Client;
+#[cfg(all(feature = "testing", not(spelter_function)))]
+pub(crate) use client::Opened;
 pub use jobs::{Jobs, Stored};
 pub use socket::{Close, Socket, State};
 pub use spelter_cloudflare_macros::object;
@@ -79,6 +83,8 @@ use crate::binding::{Allow, binding_name, binding_name_of};
 use crate::calls::{Rpc, Wire, reply};
 use crate::worker::{DeclaredWorker, Env, Request, Response, Target, Worker};
 
+#[cfg(all(feature = "testing", not(spelter_function)))]
+mod client;
 mod jobs;
 #[cfg(all(feature = "testing", not(spelter_function)))]
 mod memory;
@@ -285,12 +291,13 @@ pub struct Objects<C, H = Here> {
     class: PhantomData<fn() -> (C, H)>,
 }
 
+#[derive(Clone)]
 enum Lookup {
     Live(::worker::ObjectNamespace, Option<String>),
     #[cfg(all(feature = "testing", not(spelter_function)))]
     Testing {
-        made: std::cell::Cell<u64>,
-        object: Box<dyn Fn(String) -> (Target, Wire)>,
+        made: Rc<std::cell::Cell<u64>>,
+        object: Rc<dyn Fn(String) -> (Target, Wire)>,
     },
     #[cfg(all(feature = "testing", not(spelter_function)))]
     Running(Rc<memory::World>),
@@ -301,6 +308,15 @@ enum Asked<'a> {
     Named(&'a str),
     New,
     WithId(&'a str),
+}
+
+impl<C, H> Clone for Objects<C, H> {
+    fn clone(&self) -> Self {
+        Objects {
+            namespace: self.namespace.clone(),
+            class: PhantomData,
+        }
+    }
 }
 
 fn subject<C: Object>() -> String {
@@ -408,8 +424,8 @@ impl<C, H> Objects<C, H> {
     fn testing(object: impl Fn(String) -> (Target, Wire) + 'static) -> Self {
         Objects {
             namespace: Lookup::Testing {
-                made: std::cell::Cell::new(0),
-                object: Box::new(object),
+                made: Rc::default(),
+                object: Rc::new(object),
             },
             class: PhantomData,
         }
@@ -525,8 +541,8 @@ impl<C: Object, H> Objects<C, H> {
     ///
     /// Time stands still, for all of them, until [`Objects::advance`], and only
     /// that rings an alarm. What [`State::wait_until`] goes on with is over
-    /// before the caller has its answer. WebSockets and containers need local
-    /// Wrangler.
+    /// before the caller has its answer. [`Response::client`] is the client of a
+    /// WebSocket. Containers need local Wrangler.
     pub fn running(given: C::Given) -> Self {
         Self::running_with(|_| given)
     }
@@ -559,9 +575,18 @@ impl<C: Object, H> Objects<C, H> {
         }
     }
 
+    /// Let an object from [`Objects::running`] sleep, as Cloudflare does when nobody
+    /// says anything for a while. What it held in its fields is gone, and its
+    /// WebSockets stay, with their tags and attachments. Its next event starts it
+    /// again. An error while an event of it is not over.
+    pub fn hibernate(&self, object: &Stub<C>) -> spelter::Result<()> {
+        self.world()?.hibernate(&object.id)
+    }
+
     /// Stop an object from [`Objects::running`], as a deploy or a crash does.
     /// Its next event starts it again, with what its storage holds and without
-    /// what it held in memory.
+    /// what it held in memory. Its WebSockets are cut off, and
+    /// [`Object::websocket_close`] does not run for them.
     pub fn restart(&self, object: &Stub<C>) -> spelter::Result<()> {
         self.world()?.restart(&object.id);
         Ok(())
