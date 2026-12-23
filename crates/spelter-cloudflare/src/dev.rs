@@ -288,10 +288,12 @@ fn docker_config() -> Option<std::path::PathBuf> {
         .filter(|dir| dir.is_dir())
 }
 
-/// Asks the engine Wrangler will use, whose address of its own comes first.
+/// Asks the engine Wrangler will use, whose address of its own comes first and
+/// which is not given a context by name.
 fn info(docker: &std::ffi::OsStr, socket: Option<std::ffi::OsString>) -> std::process::Command {
     let mut info = std::process::Command::new(docker);
     info.arg("info").stdin(Stdio::null());
+    info.env_remove("DOCKER_CONTEXT");
     info.envs(socket.map(|socket| ("DOCKER_HOST", socket)));
     info
 }
@@ -593,6 +595,10 @@ mod tests {
     fn the_engine_asked_is_the_one_wrangler_uses() {
         let socket = |own: Option<&str>| {
             let info = super::info("docker".as_ref(), own.map(Into::into));
+            assert!(
+                info.get_envs()
+                    .any(|set| set == ("DOCKER_CONTEXT".as_ref(), None))
+            );
             let mut set = info.get_envs();
             set.find_map(|(name, socket)| socket.filter(|_| name == "DOCKER_HOST").map(Into::into))
         };

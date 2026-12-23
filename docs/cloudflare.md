@@ -412,8 +412,9 @@ A new image or instance type, and opening or closing the internet, rolls out
 to the containers after the Worker's new code is live, so **new Worker code
 talks to old containers until the rollout is through**. Change what the two
 say to each other in two deploys. The plan says that containers restart, and
-the deploy says how far the rollout is and waits up to two minutes for it. A
-container is asked to stop with SIGTERM and
+the deploy says how far the rollout is and waits up to two minutes for it.
+When Cloudflare gives a rollout up after that, `cargo spelter drift` shows it
+and `--repair` starts it again. A container is asked to stop with SIGTERM and
 [killed after 15 minutes](https://developers.cloudflare.com/containers/platform-details/rollouts/).
 Linux ignores a signal the first process of a container does not handle, so
 handle SIGTERM in your server or a rollout waits for the kill.

@@ -11,7 +11,7 @@ import tempfile
 import time
 import urllib.request
 
-from local_services import handle_cancellation
+from local_services import handle_cancellation, run_suite
 
 ROOT = Path(__file__).resolve().parents[1]
 KEY = "local-key with 'quotes' and = signs"
@@ -86,8 +86,8 @@ def main():
         env.update(SPELTER_DIR=str(Path(scratch) / "state"), SPELTER_STAGE="local", CONTAINER_API_KEY=KEY,
                    STATE_PASSPHRASE=secrets.token_urlsafe(32), CARGO_BUILD_WARNINGS="deny")
         env.pop("SPELTER_FUNCTION", None)
-        subprocess.run(["cargo", "run", "--quiet", "--locked", "-p", "worker-container", "--bin", "worker-container",
-                        "--", "dev", "--", sys.executable, __file__, "--probe"], cwd=ROOT, env=env, check=True)
+        run_suite(["cargo", "run", "--quiet", "--locked", "-p", "worker-container", "--bin", "worker-container",
+                   "--", "dev", "--", sys.executable, __file__, "--probe"], cwd=ROOT, env=env)
 
 
 main()
