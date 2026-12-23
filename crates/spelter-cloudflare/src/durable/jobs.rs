@@ -561,9 +561,11 @@ impl State {
         let (asked, repeats) = row.parts();
         let retry = now + pause(failed) * 1000;
         let regular = repeats.as_ref().map(|repeats| repeats.next(row.first, now));
-        let retry = regular
-            .and_then(Result::ok)
-            .map_or(retry, |regular| retry.min(regular));
+        let (regular, unread) = match regular.transpose() {
+            Ok(regular) => (regular, None),
+            Err(error) => (None, Some(error)),
+        };
+        let retry = regular.map_or(retry, |regular| retry.min(regular));
         // An object that dies in a job finds the next try on disk.
         // https://developers.cloudflare.com/durable-objects/api/alarms/#alarm
         let begun = "UPDATE spelter_jobs SET failed = ?2, since = ?3, due = ?4,
@@ -579,14 +581,15 @@ impl State {
             }
         }
         self.steps.rings.set(own.then_some(row.n));
-        let done = match own {
-            true if given_up => Err(Error::msg(row.error.clone().unwrap_or_default())),
-            true => {
+        let done = match (own, unread) {
+            (_, Some(error)) => Err(error),
+            (true, _) if given_up => Err(Error::msg(row.error.clone().unwrap_or_default())),
+            (true, _) => {
                 let scheduled = moment(row.first);
                 let retries = row.failed;
                 object.alarm(given, Alarm { scheduled, retries }).await
             }
-            false => ran(object.__job(given, &row.job, asked).await, &row),
+            (false, _) => ran(object.__job(given, &row.job, asked).await, &row),
         };
         self.steps.rings.set(None);
         let next = match &repeats {
@@ -929,6 +932,12 @@ mod tests {
         #[call]
         async fn real_alarm(&self, _: &()) -> Result<()> {
             self.0.set_real_alarm(Some(self.0.now() + 1000))
+        }
+
+        #[call]
+        async fn plan_from_before(&self, _: &(), schedule: String) -> Result<()> {
+            let arguments = format!("errand(what: String)\n[\"old\"]\n{schedule}");
+            self.0.keep("errand", "again", &arguments, self.0.now())
         }
 
         /// As a program did that had this job.
@@ -1327,6 +1336,22 @@ mod tests {
         assert_eq!(one.noted().await.unwrap(), ["wait"]);
         let every = Repeats::Every(10_000);
         assert_eq!(every.next(5_000, 47_000).unwrap(), 55_000);
+    }
+
+    #[tokio::test]
+    async fn a_job_whose_schedule_cannot_be_read_does_not_run() {
+        let errands = errands();
+        let one = errands.named("one").unwrap();
+        let cron = serde_json::json!({ "cron": ["0 9 * *", null] }).to_string();
+        one.plan_from_before(cron).await.unwrap();
+        for _ in 0..3 {
+            let failed = errands.advance(SECOND * 60).await.unwrap_err();
+            assert!(failed.to_string().contains("\"0 9 * *\""), "{failed}");
+        }
+        assert_eq!(one.noted().await.unwrap(), [""; 0]);
+        one.repeat("again".into(), 10).await.unwrap();
+        errands.advance(SECOND * 10).await.unwrap();
+        assert_eq!(one.noted().await.unwrap(), ["again"]);
     }
 
     #[tokio::test]
