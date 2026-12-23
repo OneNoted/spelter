@@ -2209,31 +2209,41 @@ impl Account {
     }
 }
 
+const INDEX: &str = "import * as b from './bindings.js';";
+const BINDINGS: &str = "export function fetch() {}";
+
+pub fn write_module(dir: &std::path::Path, wasm: &[u8]) {
+    std::fs::write(dir.join("index.js"), INDEX).unwrap();
+    std::fs::write(dir.join("bindings.js"), BINDINGS).unwrap();
+    std::fs::write(dir.join("index_bg.wasm"), wasm).unwrap();
+}
+
 /// Runs `deploy` with a module for a handler that is given `B`, without
 /// compiling the program.
 pub async fn prebuilt<B: spelter::Bindings<crate::worker::Worker>, T>(
     deploy: impl Future<Output = T>,
 ) -> T {
-    static MODULES: Mutex<BTreeMap<Vec<u8>, (tempfile::TempDir, spelter::Artifact)>> =
-        Mutex::new(BTreeMap::new());
-    let wasm = crate::build::evidence(&B::CONTRACT);
-    let module = MODULES
-        .lock()
-        .unwrap()
-        .entry(wasm)
-        .or_insert_with_key(|wasm| {
-            let dir = tempfile::tempdir().unwrap();
-            let write = |name: &str, bytes: &[u8]| {
-                std::fs::write(dir.path().join(name), bytes).unwrap();
-            };
-            write("index.js", b"import * as b from './bindings.js';");
-            write("bindings.js", b"export function fetch() {}");
-            write("index_bg.wasm", wasm);
-            let module = spelter::Artifact::from_path(dir.path()).unwrap();
-            (dir, module)
-        })
-        .1
-        .clone();
+    with_module(&[&B::CONTRACT], deploy).await
+}
+
+pub async fn with_module<T>(
+    contracts: &[&spelter::BindingContract],
+    deploy: impl Future<Output = T>,
+) -> T {
+    let mut wasm = b"\0asm\x01\0\0\0".to_vec();
+    for contract in contracts {
+        wasm.extend_from_slice(&crate::build::evidence(contract)[8..]);
+    }
+    let modules = std::env::current_exe().unwrap().with_file_name("modules");
+    let all = [INDEX.as_bytes(), BINDINGS.as_bytes(), &wasm].concat();
+    let kept = modules.join(spelter::Artifact::content_digest(all));
+    if !kept.is_dir() {
+        std::fs::create_dir_all(&modules).unwrap();
+        let new = tempfile::tempdir_in(&modules).unwrap();
+        write_module(new.path(), &wasm);
+        let _ = std::fs::rename(new.path(), &kept);
+    }
+    let module = spelter::Artifact::from_path(&kept).unwrap();
     crate::build::PREBUILT.scope(module, deploy).await
 }
 
