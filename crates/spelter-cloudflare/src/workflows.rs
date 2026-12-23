@@ -947,7 +947,7 @@ mod deploy {
     }
 }
 
-#[cfg(all(test, feature = "testing"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use spelter::ErrorKind;

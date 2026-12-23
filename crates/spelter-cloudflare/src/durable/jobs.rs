@@ -676,7 +676,7 @@ fn ran(outcome: Outcome, row: &Row) -> Result<()> {
     })
 }
 
-#[cfg(all(test, feature = "testing"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::durable::{Bookmark, Objects, object};

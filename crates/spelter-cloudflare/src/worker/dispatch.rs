@@ -130,7 +130,7 @@ impl<B: 'static> Dispatch for Ready<B> {
     }
 }
 
-#[cfg(all(test, feature = "testing"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::tail::{self, Cause, Invocation, Outcome};
