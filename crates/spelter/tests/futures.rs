@@ -82,7 +82,7 @@ fn a_deploy_and_a_destroy_go_through_on_half_the_stack_of_a_test() {
             assert!(app.plan(&options).await.unwrap().is_noop());
             app.destroy(&options).await.unwrap();
             let (_, saved) = app.save_plan(&options).await.unwrap();
-            let applied = app.apply_saved(&saved, saved.digest(), true).await;
+            let applied = app.apply_saved(&saved, saved.digest(), false).await;
             applied.unwrap();
             app.drift(&options).await.unwrap();
             app.destroy(&options).await.unwrap();
