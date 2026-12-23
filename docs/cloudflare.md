@@ -523,6 +523,96 @@ once in a test, where on Cloudflare it runs again after each sleep and
 event, and `start` in a test runs the instance at once up to its first
 wait.
 
+### When a run fails
+
+A run can fail without its own code getting to say so. Cloudflare can tell a
+queue [what a workflow's instances do](https://developers.cloudflare.com/queues/event-subscriptions/events-schemas/#workflows),
+and a `workflows::Subscription` asks for it:
+
+```rust
+use spelter::prelude::*;
+use spelter_cloudflare::log;
+use spelter_cloudflare::queues::{Batch, Queue};
+use spelter_cloudflare::worker::{Request, Response, Worker};
+use spelter_cloudflare::workflows::{
+    Change, Event, On, Run, Status, Step, Subscription, Workflow, Workflows,
+};
+
+declare! {
+    pub Shop: Worker<ShopDeps> = Worker::new("Shop").handler(serve).runs::<Refund>();
+    pub Runs: Queue<Run<Refund>> = Queue::new("Runs");
+    pub Failed: Subscription = |cx: &Scope| {
+        Subscription::of::<Refund, Shop, Runs>(cx, "Failed", [Change::Errored, Change::Terminated])
+    };
+    pub Watch: Worker<WatchDeps> = Worker::new("Watch").handler(watch);
+}
+
+pub async fn program(cx: Scope) -> Result<()> {
+    cx.add(Failed);
+    cx.add(Watch);
+    Ok(())
+}
+
+#[derive(Bindings)]
+pub struct ShopDeps {
+    refunds: Workflows<Refund>,
+}
+
+async fn serve(deps: &ShopDeps, request: Request) -> Result<Response> {
+    deps.refunds.start(&request.path().to_owned()).await?;
+    Ok(Response::ok("on its way"))
+}
+
+pub struct Refund;
+
+impl Workflow for Refund {
+    const NAME: &'static str = "Refund";
+    type Given = ShopDeps;
+    type Params = String;
+    type Output = ();
+
+    async fn run(_: &ShopDeps, order: Event<String>, step: &Step<Self>) -> Result<()> {
+        step.run("pay back", || pay_back(&order.params)).await
+    }
+}
+
+async fn pay_back(order: &str) -> Result<()> {
+    Err(spelter::Error::msg(format!("{order} was never paid")))
+}
+
+#[derive(Bindings)]
+pub struct WatchDeps {
+    refunds: Workflows<Refund, On<Shop>>,
+}
+
+async fn watch(deps: &WatchDeps, runs: Batch<Runs>) -> Result<()> {
+    runs.process(|run| async move {
+        let refund = deps.refunds.get(&run.body.instance).await?;
+        if let Status::Errored(why) = refund.status().await? {
+            log!("the refund {} failed: {why}", run.body.instance);
+        }
+        Ok(())
+    })
+    .await
+}
+```
+
+- The queue's messages are `Run<Refund>`. A queue of anything else, or of
+  another workflow's runs, does not compile.
+- An event says which instance changed, how and when, and not why. Ask the
+  workflow for the instance's status, as above. A subscriber can ask for
+  `Queued`, `Started`, `Paused`, `Errored`, `Terminated` and `Completed`.
+- Cloudflare allows one subscription for each workflow. Two in one program
+  are refused in the plan. When there is one from elsewhere, such as the
+  dashboard, the deploy says what to do.
+- The events and the queue change in place. Another workflow replaces the
+  subscription.
+- Cloudflare deletes a queue that a subscription still sends to, without a
+  word. Spelter deletes the subscription first.
+- Local Wrangler sends no such events, and `cargo spelter dev` says so for
+  each subscription. In a native test, call the consumer with
+  `Batch::new([Run::new("an-id", Change::Errored)])`.
+
 ## Static assets
 
 `.assets("public")` on a Worker uploads that directory, relative to the

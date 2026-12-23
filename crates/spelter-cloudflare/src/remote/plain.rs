@@ -510,8 +510,12 @@ async fn sent<R: Plain>(api: &Api, request: reqwest::RequestBuilder, name: &str)
             continue;
         }
         let why = words(&errors[0]).unwrap_or_default();
+        let code = match code {
+            0 => String::new(),
+            code => format!(" (code {code})"),
+        };
         return Err(Error::invalid(format!(
-            "Cloudflare refused {} {name}: {why} (code {code})",
+            "Cloudflare refused {} {name}: {why}{code}",
             R::TYPE,
         )));
     }

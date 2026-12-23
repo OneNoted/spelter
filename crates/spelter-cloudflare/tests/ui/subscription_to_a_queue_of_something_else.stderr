@@ -1,0 +1,22 @@
+error[E0271]: type mismatch resolving `<Jobs as Declare>::Resource == Queue<Run<Refund>>`
+  --> tests/ui/subscription_to_a_queue_of_something_else.rs:10:42
+   |
+10 |         Subscription::of::<Refund, Shop, Jobs>(cx, "Failed", [Change::Errored])
+   |                                          ^^^^ type mismatch resolving `<Jobs as Declare>::Resource == Queue<Run<Refund>>`
+   |
+note: expected this to be `spelter_cloudflare::queues::Queue<spelter_cloudflare::workflows::Run<Refund>>`
+  --> tests/ui/subscription_to_a_queue_of_something_else.rs:8:15
+   |
+ 8 |     pub Jobs: Queue<String> = Queue::new("Jobs");
+   |               ^^^^^^^^^^^^^
+   = note: expected struct `Queue<spelter_cloudflare::workflows::Run<Refund>>`
+              found struct `Queue<std::string::String>`
+note: required by a bound in `Subscription::of`
+  --> src/workflows/events.rs
+   |
+   | impl Subscription {
+...
+   |     pub fn of<W, H, Q>(
+...
+   |         Q: Declare<Resource = Queue<Run<W>>> + Default + 'static,
+   |                    ^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `Subscription::of`

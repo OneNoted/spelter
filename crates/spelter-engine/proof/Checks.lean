@@ -378,7 +378,8 @@ def single (additional : String) (bindings : List Binding := []) : Stack :=
 #guard Cloudflare.inert.map (·.1) == ["Cloudflare.KV.Namespace", "Cloudflare.D1.Database",
   "Cloudflare.R2.Bucket", "Cloudflare.Queue", "Cloudflare.Vectorize.Index", "Cloudflare.AiSearch.Instance",
   "Cloudflare.SecretsStore.Store", "Cloudflare.SecretsStore.Secret", "Cloudflare.Turnstile.Widget", "Cloudflare.MtlsCertificate", "Cloudflare.Hyperdrive.Config", "Cloudflare.Tunnel",
-  "Cloudflare.Private.Service", "Cloudflare.Private.Postgres"]
+  "Cloudflare.Private.Service", "Cloudflare.Private.Postgres",
+  "Cloudflare.Workflow.Subscription"]
 
 -- A queue delivering to a Worker outside the program may deliver anywhere.
 #guard (stackOf [inert "C" "Cloudflare.Queue.Consumer" r#"{"queue":{"$ref":["Changes","name"]},"script":"other"}"#, api]).consumers "Changes" == ["C", "Api"]

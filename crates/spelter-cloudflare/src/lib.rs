@@ -175,6 +175,7 @@ spelter::manages!(
     tunnel::Ingress,
     private::Service,
     private::Postgres,
+    workflows::Subscription,
     worker::Domain,
     container::Application,
     remote::WorkerScript,
