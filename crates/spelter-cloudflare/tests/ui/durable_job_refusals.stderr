@@ -1,0 +1,23 @@
+error: the job count answers u32, and nobody waits for a job: write `-> Result<()>`
+  --> tests/ui/durable_job_refusals.rs:16:5
+   |
+16 |     async fn count(&self, _: &(), seat: u32) -> Result<u32> {
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: a method is a call or a job: let one that others call schedule a job of its own
+  --> tests/ui/durable_job_refusals.rs:33:5
+   |
+33 |     #[job]
+   |     ^^^^^^
+
+error: the argument who of the job tell is borrowed, and a job's arguments travel as values: write an owned type, such as String for &str
+  --> tests/ui/durable_job_refusals.rs:51:5
+   |
+51 |     async fn tell(&self, _: &(), who: &str) -> Result<()> {
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: the jobs of an object already have `all`: give the job another name
+  --> tests/ui/durable_job_refusals.rs:68:5
+   |
+68 |     async fn all(&self, _: &()) -> Result<()> {
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

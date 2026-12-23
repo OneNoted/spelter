@@ -70,7 +70,7 @@ error: the calls of a class make one trait, so they share one visibility: write 
 206 |     async fn said(&self, _: &()) -> Result<u64> {
     |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-error: #[durable::object] gives a class calls, and Silent has none: mark a method with #[call], or remove the attribute
+error: #[durable::object] gives a class calls and jobs, and Silent has none: mark a method with #[call] or #[job], or remove the attribute
    --> tests/ui/durable_call_refusals.rs:213:1
     |
 213 | #[durable::object]

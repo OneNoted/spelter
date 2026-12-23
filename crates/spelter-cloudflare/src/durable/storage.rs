@@ -62,7 +62,7 @@ extern "C" {
     #[wasm_bindgen(method, catch, js_name = onNextSessionRestoreBookmark)]
     fn restore_next(this: &JsStorage, to: &str) -> Result<Promise, JsValue>;
 
-    type JsCursor;
+    pub(super) type JsCursor;
 
     #[wasm_bindgen(method, catch)]
     fn next(this: &JsCursor) -> Result<JsValue, JsValue>;
@@ -119,13 +119,22 @@ pub(super) struct Steps {
     all: &'static [&'static str],
     /// They have not run since the object started, or all was deleted since.
     due: Cell<bool>,
+    /// The class has [jobs](super::Object::JOBS).
+    pub(super) has_jobs: bool,
+    /// Whether the object keeps any, once that is known.
+    pub(super) jobs: Cell<Option<bool>>,
+    /// The object's own alarm, while it rings among the jobs.
+    pub(super) rings: Cell<Option<u64>>,
 }
 
 impl Steps {
-    pub(super) fn of(all: &'static [&'static str]) -> Self {
+    pub(super) fn of(all: &'static [&'static str], has_jobs: bool) -> Self {
         Steps {
             all,
             due: Cell::new(!all.is_empty()),
+            has_jobs,
+            jobs: Cell::default(),
+            rings: Cell::default(),
         }
     }
 }
@@ -134,7 +143,7 @@ fn unreadable(error: serde_wasm_bindgen::Error) -> spelter::Error {
     spelter::Error::invalid(crate::refusal::message(&error.into()))
 }
 
-fn milliseconds(at: SystemTime) -> spelter::Result<f64> {
+pub(super) fn milliseconds(at: SystemTime) -> spelter::Result<f64> {
     match at.duration_since(UNIX_EPOCH) {
         Ok(since) if since.as_millis() > 0 => Ok(since.as_millis() as f64),
         _ => Err(spelter::Error::invalid(
@@ -207,7 +216,7 @@ impl State {
             #[cfg(all(feature = "testing", not(spelter_function)))]
             Place::Memory(kept) => {
                 let done = kept.transaction(writes);
-                return done.inspect_err(|_| self.steps.due.set(due));
+                return done.inspect_err(|_| self.undone(due));
             }
         };
         let (mut writes, mut done) = (Some(writes), None);
@@ -221,7 +230,7 @@ impl State {
             }
         });
         if ended.is_err() {
-            self.steps.due.set(due);
+            self.undone(due);
         }
         match (done, ended) {
             (Some(Err(error)), _) => Err(error),
@@ -229,6 +238,11 @@ impl State {
             (Some(done), Ok(_)) => done,
             (None, Ok(_)) => Err(spelter::Error::msg("the transaction did not run")),
         }
+    }
+
+    fn undone(&self, due: bool) {
+        self.steps.due.set(due);
+        self.steps.jobs.set(None);
     }
 
     /// Ring [`Object::alarm`](super::Object::alarm) at `at`, or at once when
@@ -240,51 +254,77 @@ impl State {
     /// Ring [`Object::alarm`](super::Object::alarm) after `delay`, in place of
     /// an alarm set before.
     pub fn set_alarm_in(&self, delay: Duration) -> spelter::Result<()> {
-        let now = match &self.place {
-            Place::Live(..) => js_sys::Date::now(),
-            #[cfg(all(feature = "testing", not(spelter_function)))]
-            Place::Memory(kept) => kept.now() as f64,
-        };
-        self.ring_at(now + delay.as_millis() as f64)
+        self.ring_at((self.now() + delay.as_millis() as u64) as f64)
     }
 
-    fn ring_at(&self, at: f64) -> spelter::Result<()> {
+    pub(super) fn now(&self) -> u64 {
         match &self.place {
-            Place::Live(_, storage) => {
-                noted(
-                    storage.set_alarm(at).map_err(refused)?,
-                    "the alarm was not set",
-                );
-                Ok(())
-            }
+            Place::Live(..) => js_sys::Date::now() as u64,
             #[cfg(all(feature = "testing", not(spelter_function)))]
-            Place::Memory(kept) => kept.set_alarm(Some(at as u64)),
+            Place::Memory(kept) => kept.now(),
         }
     }
 
-    pub fn delete_alarm(&self) -> spelter::Result<()> {
-        match &self.place {
-            Place::Live(_, storage) => {
+    fn ring_at(&self, at: f64) -> spelter::Result<()> {
+        match self.steps.has_jobs || self.keeps_jobs()? {
+            true => self.set_own_alarm(Some(at as u64)),
+            false => self.set_real_alarm(Some(at as u64)),
+        }
+    }
+
+    pub(super) fn set_real_alarm(&self, at: Option<u64>) -> spelter::Result<()> {
+        match (&self.place, at) {
+            (Place::Live(_, storage), Some(at)) => {
+                let set = storage.set_alarm(at as f64).map_err(refused)?;
+                noted(set, "the alarm was not set");
+                Ok(())
+            }
+            (Place::Live(_, storage), None) => {
                 let deleted = storage.delete_alarm().map_err(refused)?;
                 noted(deleted, "the alarm was not deleted");
                 Ok(())
             }
             #[cfg(all(feature = "testing", not(spelter_function)))]
-            Place::Memory(kept) => kept.set_alarm(None),
+            (Place::Memory(kept), at) => kept.set_alarm(at),
+        }
+    }
+
+    pub fn delete_alarm(&self) -> spelter::Result<()> {
+        match self.keeps_jobs()? {
+            true => self.set_own_alarm(None),
+            false => self.set_real_alarm(None),
         }
     }
 
     /// When the alarm rings. `None` without one, and while it is ringing.
     pub async fn alarm_time(&self) -> spelter::Result<Option<SystemTime>> {
-        let at = match &self.place {
-            Place::Live(_, storage) => {
-                let at = JsFuture::from(storage.get_alarm().map_err(refused)?);
-                at.await.map_err(refused)?.as_f64().map(|at| at as u64)
-            }
-            #[cfg(all(feature = "testing", not(spelter_function)))]
-            Place::Memory(kept) => kept.alarm()?,
+        let at = match self.keeps_jobs()? {
+            true => self.own_alarm()?,
+            false => self.real_alarm().await?,
         };
         Ok(at.map(|at| UNIX_EPOCH + Duration::from_millis(at)))
+    }
+
+    pub(super) async fn real_alarm(&self) -> spelter::Result<Option<u64>> {
+        match &self.place {
+            Place::Live(_, storage) => {
+                let at = JsFuture::from(storage.get_alarm().map_err(refused)?);
+                Ok(at.await.map_err(refused)?.as_f64().map(|at| at as u64))
+            }
+            #[cfg(all(feature = "testing", not(spelter_function)))]
+            Place::Memory(kept) => kept.alarm(),
+        }
+    }
+
+    /// Say how a job ended.
+    pub(super) fn job_ended(&self, _job: &str, _id: &str, error: Option<spelter::Error>) {
+        if let Some(error) = &error {
+            crate::log!("{error}");
+        }
+        #[cfg(all(feature = "testing", not(spelter_function)))]
+        if let Place::Memory(kept) = &self.place {
+            kept.job_ended(_job, _id, error);
+        }
     }
 
     /// This moment, for a later [`State::restore`]. Cloudflare keeps every moment
@@ -353,7 +393,7 @@ impl State {
                     "the object would forget its way back, which it keeps in itself: store it outside, such as in KV",
                 ));
             }
-            let class = self.container.class();
+            let class = self.class();
             let reason = format!(
                 "an object of the class {class} went back to {to}: restore {before} to undo it"
             );
@@ -417,12 +457,14 @@ impl State {
             Place::Memory(kept) => {
                 kept.delete_all()?;
                 self.steps.due.set(!self.steps.all.is_empty());
+                self.steps.jobs.set(Some(false));
                 return Ok(());
             }
         };
         let alarm = storage.delete_alarm().map_err(refused)?;
         let all = storage.delete_all().map_err(refused)?;
         self.steps.due.set(!self.steps.all.is_empty());
+        self.steps.jobs.set(Some(false));
         for deleted in [alarm, all] {
             JsFuture::from(deleted).await.map_err(refused)?;
         }
@@ -568,6 +610,15 @@ impl Sql {
 
     fn run(&self, statement: &Statement, params: &[Value]) -> spelter::Result<Rows> {
         self.prepare()?;
+        self.unprepared(statement, params)
+    }
+
+    /// Without the class's schema, for what is ours.
+    pub(super) fn unprepared(
+        &self,
+        statement: &Statement,
+        params: &[Value],
+    ) -> spelter::Result<Rows> {
         params.iter().try_for_each(exact)?;
         match &self.engine {
             Engine::Live(sql) => {
@@ -584,7 +635,7 @@ impl Sql {
     }
 }
 
-enum Rows {
+pub(super) enum Rows {
     Live(JsCursor),
     #[cfg(all(feature = "testing", not(spelter_function)))]
     Memory(std::vec::IntoIter<Js>),
@@ -608,7 +659,7 @@ impl Rows {
 
     // Cloudflare gives no promise about a cursor that is read later.
     // https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/#exec
-    fn all<T: DeserializeOwned>(&mut self) -> spelter::Result<Vec<T>> {
+    pub(super) fn all<T: DeserializeOwned>(&mut self) -> spelter::Result<Vec<T>> {
         match self {
             Rows::Live(cursor) => cursor.rest().map_err(refused)?.iter().map(row).collect(),
             #[cfg(all(feature = "testing", not(spelter_function)))]

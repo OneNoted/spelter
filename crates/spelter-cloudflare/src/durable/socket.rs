@@ -43,12 +43,12 @@ impl State {
     pub(crate) fn new(
         raw: DurableObjectState,
         container: Declared,
-        schema: &'static [&'static str],
+        (schema, has_jobs): super::Keeps,
     ) -> Self {
         let storage = raw.storage().map(JsValue::from).unwrap_or_default();
         State {
             place: Place::Live(Rc::new(raw), storage.unchecked_into()),
-            steps: Rc::new(Steps::of(schema)),
+            steps: Rc::new(Steps::of(schema, has_jobs)),
             container,
         }
     }
@@ -57,11 +57,11 @@ impl State {
     pub(super) fn kept(
         kept: Rc<super::memory::Kept>,
         container: Declared,
-        schema: &'static [&'static str],
+        (schema, has_jobs): super::Keeps,
     ) -> Self {
         State {
             place: Place::Memory(kept),
-            steps: Rc::new(Steps::of(schema)),
+            steps: Rc::new(Steps::of(schema, has_jobs)),
             container,
         }
     }
@@ -155,6 +155,10 @@ impl State {
         done
     }
 
+    pub(super) fn class(&self) -> &'static str {
+        self.container.class()
+    }
+
     /// Stop the object now, and start it again with its next event. What its
     /// storage holds is on disk before. What it held in memory is gone.
     ///
@@ -174,7 +178,7 @@ impl State {
     /// [rings again](https://developers.cloudflare.com/durable-objects/api/state/#abort).
     pub async fn restart(&self, reason: &str) -> spelter::Result<!> {
         self.synced().await?;
-        let class = self.container.class();
+        let class = self.class();
         self.stop(&format!(
             "an object of the class {class} restarted: {reason}"
         ))

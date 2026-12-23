@@ -34,6 +34,7 @@ pub(super) struct Kept {
     next: RefCell<Option<Database>>,
     only: Mutex<()>,
     exclusive: Cell<bool>,
+    failing: RefCell<BTreeMap<(String, String), Error>>,
 }
 
 /// What an object goes on with, beside its events.
@@ -497,6 +498,14 @@ impl Kept {
         .await
     }
 
+    pub(super) fn job_ended(&self, job: &str, id: &str, error: Option<Error>) {
+        let job = (job.to_owned(), id.to_owned());
+        match error {
+            Some(error) => self.failing.borrow_mut().insert(job, error),
+            None => self.failing.borrow_mut().remove(&job),
+        };
+    }
+
     pub(super) fn go_on(&self, work: LocalBoxFuture<'static, ()>) {
         let inside = self.exclusive.get();
         self.going.borrow_mut().push(Going { work, inside });
@@ -564,7 +573,7 @@ type Begin = dyn Fn(State) -> LocalBoxFuture<'static, spelter::Result<Rc<dyn Run
 pub(super) struct World {
     class: &'static str,
     container: Declared,
-    schema: &'static [&'static str],
+    keeps: super::Keeps,
     begin: OnceCell<Box<Begin>>,
     made: Cell<u64>,
     clock: Rc<Cell<u64>>,
@@ -594,16 +603,12 @@ impl One {
 const MOST_RINGS: u32 = 10_000;
 
 impl World {
-    pub(super) fn new(
-        class: &'static str,
-        container: Declared,
-        schema: &'static [&'static str],
-    ) -> Self {
+    pub(super) fn new(class: &'static str, container: Declared, keeps: super::Keeps) -> Self {
         let now = SystemTime::now().duration_since(UNIX_EPOCH);
         World {
             class,
             container,
-            schema,
+            keeps,
             begin: OnceCell::new(),
             made: Cell::new(0),
             clock: Rc::new(Cell::new(now.unwrap_or_default().as_millis() as u64)),
@@ -677,6 +682,7 @@ impl World {
                 next: RefCell::default(),
                 only: Mutex::default(),
                 exclusive: Cell::default(),
+                failing: RefCell::default(),
             }),
             starting: Mutex::default(),
             running: RefCell::default(),
@@ -737,7 +743,7 @@ impl World {
         if let Some(running) = one.running.borrow().clone() {
             return Ok(running);
         }
-        let state = State::kept(one.kept.clone(), self.container, self.schema);
+        let state = State::kept(one.kept.clone(), self.container, self.keeps);
         let begin = self.begin.get().ok_or_else(|| {
             Error::invalid("the objects from Objects::running_with answer once their class has what it is given")
         })?;
@@ -769,6 +775,10 @@ impl World {
 
     pub(super) async fn advance(&self, time: Duration) -> spelter::Result<()> {
         let end = self.clock.get() + time.as_millis() as u64;
+        let objects = || self.objects.borrow().values().cloned().collect::<Vec<_>>();
+        for one in objects() {
+            one.kept.failing.take();
+        }
         let mut failed: BTreeMap<String, Error> = BTreeMap::new();
         let mut rings = 0;
         while let Some((one, due)) = self.next(end)? {
@@ -786,7 +796,8 @@ impl World {
             };
         }
         self.clock.set(self.clock.get().max(end));
-        failed.into_values().next().map_or(Ok(()), Err)
+        let jobs = (objects().into_iter()).flat_map(|one| one.kept.failing.take().into_values());
+        failed.into_values().chain(jobs).next().map_or(Ok(()), Err)
     }
 
     async fn ring(&self, one: &One, due: Due) -> spelter::Result<Option<Error>> {

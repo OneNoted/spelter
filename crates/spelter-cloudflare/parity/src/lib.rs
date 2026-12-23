@@ -12,8 +12,10 @@ use spelter_cloudflare::private;
 use spelter_cloudflare::worker::{Method, Request, Response, Service, StatusCode, Worker};
 use spelter_cloudflare::{d1, kv, queues, r2, tail};
 
+mod errands;
 mod shelf;
 mod turns;
+pub use errands::{Errands, ErrandsCalls};
 pub use shelf::{BOOKS, Flawed, FlawedCalls, Shelf, ShelfCalls};
 pub use turns::{Turns, TurnsCalls, take_turns};
 
@@ -37,6 +39,7 @@ spelter::declare! {
         .hosts::<Fault>().hosts::<Shelf>().hosts::<Flawed>()
         .hosts::<Room>()
         .hosts::<Bare>()
+        .hosts::<Errands>()
         .tailed_by::<Watch>();
     pub Heard: kv::Namespace = kv::Namespace::new("Heard");
     pub Flags: flags::App = flags::App::new("Flags");
@@ -251,6 +254,7 @@ pub struct CallsDeps {
     pub rooms: Objects<Room, On<Echo>>,
     pub bares: Objects<Bare, On<Echo>>,
     pub turns: Objects<Turns>,
+    pub errands: Objects<Errands, On<Echo>>,
     pub images: images::Edit,
     pub loader: loader::Load,
     pub media: media::Convert,
@@ -1018,6 +1022,20 @@ async fn calls(deps: &CallsDeps, request: Request) -> Result<Response> {
             let (checkout, limit) = (deps.checkout.get(&who).await?, deps.limit.get(&who).await?);
             let colours = deps.colours.get(&who).await?;
             return Ok(Response::ok(format!("{checkout} {limit} {colours:?}")));
+        }
+        "/errands/go" => {
+            deps.errands.named("one")?.go().await?;
+            return Ok(Response::ok("going"));
+        }
+        "/errands/die" => {
+            deps.errands.named("dying")?.die_once().await?;
+            return Ok(Response::ok("dying"));
+        }
+        path if path.starts_with("/errands/of/") => {
+            let one = deps
+                .errands
+                .named(path.trim_start_matches("/errands/of/"))?;
+            return Ok(Response::ok(serde_json::to_string(&one.noted().await?)?));
         }
         path if path.starts_with("/turns/") => {
             let how = path.trim_start_matches("/turns/").replace('-', " ");

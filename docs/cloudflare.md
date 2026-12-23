@@ -362,12 +362,73 @@ impl durable::Object for Theatre {
   any other type, such as `f64` or `serde_json::Value`, gets it rounded without
   an error. Keep it as text.
 - An object has one alarm. One that fails rings again up to six times, and
-  `Alarm` says how often it did.
+  `Alarm` says how often it did. For more than one thing to do later, see
+  [Jobs](#jobs).
 - `delete_all` deletes everything, the alarm too. Cloudflare forgets an object
   that keeps nothing, so an object for one session or upload can clean up
   after itself, for example when its alarm rings. The next statement runs the
   `SCHEMA` again and finds the tables there and empty.
 - `wait_until` goes on with work after the answer is sent.
+
+### Jobs
+
+A job is a method an object calls on itself later. Mark it `#[job]` in the
+class's `#[durable::object]` block, and schedule it by its name:
+
+```rust
+#[durable::object]
+impl durable::Object for Hall {
+    const CLASS: &'static str = "Hall";
+    type Given = ();
+
+    async fn start(state: State, _: &()) -> Result<Self> {
+        Ok(Hall(state))
+    }
+
+    #[job]
+    async fn give_up(&self, _: &(), seat: u32) -> Result<()> {
+        self.0.kv().delete(&format!("seat-{seat}")).map(drop)
+    }
+
+    #[call]
+    pub async fn hold(&self, _: &(), seat: u32, who: String) -> Result<()> {
+        let id = format!("seat-{seat}");
+        self.0.transaction(|| {
+            self.0.kv().put(&id, &who)?;
+            let minutes = Duration::from_secs(15 * 60);
+            self.0.jobs::<Self>().give_up(&id).after(minutes, seat)
+        })
+    }
+
+    #[call]
+    pub async fn pay(&self, _: &(), seat: u32) -> Result<bool> {
+        self.0.jobs::<Self>().give_up(format!("seat-{seat}")).cancel()
+    }
+}
+```
+
+- Read it as what, for which ID, when, and with what. The compiler checks the
+  name and the arguments. `at` takes a time instead of a delay.
+- The ID is the job's own: `give_up("seat-4")` and `remind("seat-4")` are two
+  jobs. Scheduling the same one again replaces it. `cancel()` says whether there
+  was one, and does not stop one that runs already.
+- **A job runs at least once, so it can run twice**, for example when the object
+  stops in the middle of it. What it does outside the object has to bear that.
+- One that fails is never dropped. It runs again after 2 seconds, then after
+  twice as long each time, up to once an hour, until it succeeds or is cancelled.
+  An object that stops in a job counts as a failure. The Worker's log says since
+  when the job fails and how to cancel it.
+- Due jobs run one after the other, in the order they are due. **A slow one holds
+  up the rest**, up to the [15 minutes](https://developers.cloudflare.com/durable-objects/platform/limits/)
+  Cloudflare gives an alarm. Longer work belongs in a [Workflow](#workflows).
+- Scheduling is part of a `transaction`, as here: the seat and its job are kept
+  together, or neither is.
+- `jobs::<Self>().all()` lists what is stored: when each runs next, how often and
+  since when it failed, and why. An entry can be cancelled there too.
+- `set_alarm` and `alarm` work beside jobs as they do without them.
+- A deploy can lack a job, or change its arguments, while some are stored. Those
+  fail with an error that names the form they were stored with, and are kept, so
+  they run once the method is back.
 
 ### Alone, again and back
 
@@ -433,6 +494,8 @@ async fn a_seat_nobody_pays_for_is_free_again() -> Result<()> {
 - `State::exclusively`, `restart`, `bookmark` and `restore` work as above, and
   their callers get the same errors. `bookmark_at` needs Cloudflare. Work that
   another event has begun goes on beside `exclusively`; only new events wait.
+- `advance` runs the jobs that are due too. One whose last try failed is the
+  error, with the words of the log.
 - `Objects::running_with(|own| given)` is for a Worker that binds the class it
   hosts: `own` reaches the same objects.
 - SQL runs in SQLite with Cloudflare's limits, and what Cloudflare refuses,
