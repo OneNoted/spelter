@@ -64,7 +64,6 @@ pub struct Identity {
     pub owner: String,
 }
 
-#[cfg(not(spelter_function))]
 pub(crate) struct Declared {
     id: String,
     resource: Box<dyn Beside>,
@@ -77,18 +76,18 @@ impl Declared {
     }
 }
 
-#[cfg(not(spelter_function))]
 trait Beside: Send {
     fn as_any(&self) -> &dyn std::any::Any;
+    #[cfg(not(spelter_function))]
     fn declare(self: Box<Self>, cx: &Scope);
 }
 
-#[cfg(not(spelter_function))]
 impl<R: Resource + PartialEq + Send> Beside for R {
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
 
+    #[cfg(not(spelter_function))]
     fn declare(self: Box<Self>, cx: &Scope) {
         cx.add(*self);
     }
@@ -160,7 +159,6 @@ pub(crate) fn too_early(date: &str, flags: &[String]) -> Option<String> {
 
 struct Asking {
     worker: String,
-    #[cfg(not(spelter_function))]
     beside: Vec<Declared>,
 }
 
@@ -188,19 +186,17 @@ pub fn of(cx: &Scope) -> spelter::Result<Handle<Identity>> {
 /// that name gets a number after it. Two are the same when every prop and
 /// choice is, and a value is the same when it refers to the same thing. Values
 /// made with a closure, as by `map`, are the same only as clones of one.
+///
+/// The running Worker gives the same IDs as the plan.
 pub fn beside<R: Resource + PartialEq + Send>(
     cx: &Scope,
     name: &str,
-    #[cfg_attr(spelter_function, allow(unused_variables))] declare: impl Fn(&str) -> R,
+    declare: impl Fn(&str) -> R,
 ) -> spelter::Result<Handle<R>> {
-    #[cfg(not(spelter_function))]
     let id = asking(|asking| asking.declare(name, declare))?;
-    #[cfg(spelter_function)]
-    let id = asking(|asking| format!("{}{name}", asking.worker))?;
     Ok(cx.reference(&id))
 }
 
-#[cfg(not(spelter_function))]
 impl Asking {
     fn declare<R: Resource + PartialEq + Send>(
         &mut self,
@@ -237,24 +233,24 @@ fn asking<T>(ask: impl FnOnce(&mut Asking) -> T) -> spelter::Result<T> {
     })
 }
 
-#[cfg(not(spelter_function))]
 pub(crate) fn asked_by<T>(worker: &str, given: impl FnOnce() -> T) -> (T, Vec<Declared>) {
-    let before = ASKING.replace(Some(Asking {
-        worker: worker.to_owned(),
-        beside: Vec::new(),
-    }));
+    let before = ask_for(worker);
     let given = given();
-    let asked = ASKING.replace(before);
-    (given, asked.map(|asked| asked.beside).unwrap_or_default())
+    (given, asked(before))
 }
 
-#[cfg(spelter_function)]
-pub(crate) fn asked_by<T>(worker: &str, given: impl FnOnce() -> T) -> T {
-    let worker = worker.to_owned();
-    let before = ASKING.replace(Some(Asking { worker }));
-    let given = given();
-    ASKING.replace(before);
-    given
+#[inline(never)]
+fn ask_for(worker: &str) -> Option<Asking> {
+    ASKING.replace(Some(Asking {
+        worker: worker.to_owned(),
+        beside: Vec::new(),
+    }))
+}
+
+#[inline(never)]
+fn asked(before: Option<Asking>) -> Vec<Declared> {
+    let asked = ASKING.replace(before);
+    asked.map(|asked| asked.beside).unwrap_or_default()
 }
 
 #[cfg(all(test, not(spelter_function)))]
