@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::common::entropy;
 use futures::executor::block_on;
 use futures::future::BoxFuture;
 use serde_json::{Value, json};
@@ -13,15 +14,9 @@ use spelter_engine::{
     Status,
 };
 
-#[path = "simulation/checkpoints.rs"]
 mod checkpoints;
-#[path = "common/entropy.rs"]
-mod entropy;
-#[path = "simulation/features.rs"]
 mod features;
-#[path = "simulation/mixed.rs"]
 mod mixed;
-#[path = "simulation/protocol.rs"]
 mod protocol;
 
 const PASSWORD: &str = "generated-secret-78425";
@@ -1786,7 +1781,7 @@ fn the_same_saved_plan_recovers_at_every_durable_boundary() {
     assert!(interruptions > 30);
 }
 
-#[path = "../../spelter-core/src/state/fencing.rs"]
+#[path = "../../../spelter-core/src/state/fencing.rs"]
 mod fencing;
 
 #[test]

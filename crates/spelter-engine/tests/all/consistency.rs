@@ -1,4 +1,4 @@
-mod common;
+use crate::common;
 
 use common::{Meanwhile, World, document, document_with, reference, widget};
 use futures::executor::block_on;

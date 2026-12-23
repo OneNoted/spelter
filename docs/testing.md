@@ -26,8 +26,8 @@ container runtime and match the exact name in the log before removing one.
 | `scripts/check edge` | Node.js 24, npm, Wrangler, `workerd`, and the Wasm target. CI installs `npm install --global wrangler@4.176.2 workerd@1.20261217.1`. Wrangler downloads a Chrome on first use; without one that starts, the Browser test says so and is skipped, except where `CI` is `true`. The container check needs the Rust musl target, access to Docker Hub, and Docker, or Podman beside the `docker` command, which it gives storage of its own; without either it says so and is skipped, except where `CI` is `true`. The module build uses the wasm-bindgen library directly. Checks typed bindings, GitHub identity, conditional SQL, KV, queues, reload, drift, and a generated AI application. Compares Worker upload metadata for every binding kind and persisted logs with Wrangler's dry run. |
 
 A failing simulation prints a seed; rerun that case with
-`SIM_SEED=<seed> cargo test -p spelter-engine --test simulation`. The proof
-suite clears `SIM_SEED` to replay the full simulation.
+`SIM_SEED=<seed> cargo test -p spelter-engine --test all simulation::`. The
+proof suite clears `SIM_SEED` to replay the full simulation.
 
 Compile-fail tests compare compiler output word for word, so a compiler
 upgrade can change them. Regenerate with `TRYBUILD=overwrite` and read the

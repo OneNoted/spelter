@@ -1,4 +1,4 @@
-use spelter_cloudflare::{queues, worker::{Worker}};
+use spelter_cloudflare::{queues, worker::Worker};
 
 async fn jobs(_: &(), _: queues::Batch<Jobs>) -> spelter::Result<()> {
     Ok(())
@@ -19,5 +19,3 @@ spelter::declare! {
         .handler(mail)
         .max_retries(3);
 }
-
-fn main() {}

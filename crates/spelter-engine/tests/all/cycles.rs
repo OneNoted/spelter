@@ -1,4 +1,4 @@
-mod common;
+use crate::common;
 use common::{Meanwhile, World, document, reference, widget};
 use serde_json::{Value, json};
 use spelter_core::{Status, Step};

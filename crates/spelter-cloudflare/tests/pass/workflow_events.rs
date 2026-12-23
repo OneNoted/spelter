@@ -64,5 +64,3 @@ async fn watch(deps: &WatchDeps, runs: Batch<Runs>) -> Result<()> {
     })
     .await
 }
-
-fn main() {}

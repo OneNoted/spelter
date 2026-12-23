@@ -1,4 +1,4 @@
-mod common;
+use crate::common;
 use common::{Cloud, Widget, options};
 use spelter::prelude::*;
 use spelter::{Action, MemoryState, Options};

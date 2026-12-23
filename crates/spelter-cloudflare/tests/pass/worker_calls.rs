@@ -28,7 +28,11 @@ mod api {
         }
 
         #[call]
-        pub async fn opened(given: &(), n: u32, mut from: Option<u64>) -> Result<Result<Vec<String>, String>> {
+        pub async fn opened(
+            given: &(),
+            n: u32,
+            mut from: Option<u64>,
+        ) -> Result<Result<Vec<String>, String>> {
             let _: &() = given;
             from.take();
             Ok(Ok(vec![n.to_string()]))
@@ -74,5 +78,3 @@ async fn front(deps: &FrontDeps, _: Request) -> Result<Response> {
     deps.ledger.named("given".to_owned(), 1, 2).await?;
     Ok(Response::ok(balance.to_string()))
 }
-
-fn main() {}

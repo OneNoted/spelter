@@ -1,4 +1,4 @@
-mod common;
+use crate::common;
 
 use common::{Cloud, Widget, app, options};
 use spelter::prelude::*;
@@ -329,7 +329,7 @@ async fn lean_and_rust_agree_on_all_committed_fields_and_composition() {
 #[tokio::test]
 async fn a_rotated_or_missing_secret_stops_the_whole_apply_and_never_appears_in_evidence() {
     const TEST: &str =
-        "a_rotated_or_missing_secret_stops_the_whole_apply_and_never_appears_in_evidence";
+        "approval::a_rotated_or_missing_secret_stops_the_whole_apply_and_never_appears_in_evidence";
     const KEY: &str = "SPELTER_APPROVAL_CANARY";
     const CANARY: &str = "not-serializable-9aca39e9";
     struct Token;
@@ -889,7 +889,7 @@ async fn two_secret_implementations_cannot_silently_change_each_others_reads() {
 
 #[tokio::test]
 async fn a_rotated_env_file_is_seen_without_restarting_the_host() -> Result<()> {
-    const TEST: &str = "a_rotated_env_file_is_seen_without_restarting_the_host";
+    const TEST: &str = "approval::a_rotated_env_file_is_seen_without_restarting_the_host";
     const KEY: &str = "SPELTER_TEST_FILE_READER";
     const MARKER: &str = "SPELTER_TEST_DOTENV_DIRECTORY";
     let Some(path) = std::env::var_os(MARKER) else {

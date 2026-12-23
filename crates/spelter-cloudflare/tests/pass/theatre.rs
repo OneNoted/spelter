@@ -37,7 +37,9 @@ impl durable::Object for Theatre {
 
     #[call]
     pub async fn free(&self, _: &()) -> Result<Vec<Seat>> {
-        self.0.sql().query("SELECT id, who FROM seats WHERE who IS NULL", &[])
+        self.0
+            .sql()
+            .query("SELECT id, who FROM seats WHERE who IS NULL", &[])
     }
 
     #[call]
@@ -53,10 +55,9 @@ impl durable::Object for Theatre {
     }
 }
 
-#[cfg(feature = "testing")]
 use spelter_cloudflare::durable::Objects;
 
-#[cfg(feature = "testing")]
+#[tokio::test]
 async fn a_seat_nobody_pays_for_is_free_again() -> Result<()> {
     let theatres = Objects::<Theatre>::running(());
     let royal = theatres.named("royal")?;
@@ -67,13 +68,4 @@ async fn a_seat_nobody_pays_for_is_free_again() -> Result<()> {
     theatres.advance(Duration::from_secs(900)).await?;
     assert_eq!(royal.free().await?.len(), 3);
     Ok(())
-}
-
-#[cfg(not(feature = "testing"))]
-fn main() {}
-
-#[cfg(feature = "testing")]
-#[tokio::main]
-async fn main() {
-    a_seat_nobody_pays_for_is_free_again().await.unwrap();
 }

@@ -20,5 +20,3 @@ async fn read(deps: &ApiDeps, request: Request) -> Result<Response> {
     let page = format!("/pages{}", request.path());
     deps.wiki.fetch(Request::get(&page)).await
 }
-
-fn main() {}

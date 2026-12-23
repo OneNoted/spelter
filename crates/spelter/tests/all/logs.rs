@@ -1,4 +1,4 @@
-mod common;
+use crate::common;
 use common::{Cloud, Widget, app, options};
 use spelter::futures::TryStreamExt;
 use spelter::{LogLine, LogQuery, MemoryState, StateStore};

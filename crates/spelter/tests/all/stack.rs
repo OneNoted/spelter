@@ -1,4 +1,4 @@
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -380,7 +380,10 @@ async fn named_secrets_resolve_before_any_provider_write() {
         for case in ["missing", "present"] {
             let mut child = std::process::Command::new(std::env::current_exe().unwrap());
             child
-                .args(["--exact", "named_secrets_resolve_before_any_provider_write"])
+                .args([
+                    "--exact",
+                    "stack::named_secrets_resolve_before_any_provider_write",
+                ])
                 .env("SPELTER_TEST_SECRET_CASE", case)
                 .env_remove(KEY);
             if case == "present" {

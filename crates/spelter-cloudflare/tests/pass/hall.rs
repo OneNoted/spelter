@@ -31,16 +31,15 @@ impl durable::Object for Hall {
 
     #[call]
     pub async fn pay(&self, _: &(), seat: u32) -> Result<bool> {
-        self.0.jobs::<Self>().give_up(format!("seat-{seat}")).cancel()
+        self.0
+            .jobs::<Self>()
+            .give_up(format!("seat-{seat}"))
+            .cancel()
     }
 }
 
-#[cfg(not(feature = "testing"))]
-fn main() {}
-
-#[cfg(feature = "testing")]
-#[tokio::main]
-async fn main() {
+#[tokio::test]
+async fn a_seat_nobody_pays_for_is_given_up_by_its_job() {
     let halls = durable::Objects::<Hall>::running(());
     let one = halls.named("one").unwrap();
     one.hold(4, "ada".to_owned()).await.unwrap();

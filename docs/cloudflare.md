@@ -362,7 +362,9 @@ impl durable::Object for Theatre {
 
     #[call]
     pub async fn free(&self, _: &()) -> Result<Vec<Seat>> {
-        self.0.sql().query("SELECT id, who FROM seats WHERE who IS NULL", &[])
+        self.0
+            .sql()
+            .query("SELECT id, who FROM seats WHERE who IS NULL", &[])
     }
 
     #[call]
@@ -448,7 +450,10 @@ impl durable::Object for Hall {
 
     #[call]
     pub async fn pay(&self, _: &(), seat: u32) -> Result<bool> {
-        self.0.jobs::<Self>().give_up(format!("seat-{seat}")).cancel()
+        self.0
+            .jobs::<Self>()
+            .give_up(format!("seat-{seat}"))
+            .cancel()
     }
 }
 ```
@@ -490,7 +495,8 @@ impl durable::Object for Shop {
     async fn start(state: State, _: &()) -> Result<Self> {
         let jobs = state.jobs::<Self>();
         jobs.sweep("all").every(Duration::from_secs(600))?;
-        jobs.report("daily").cron(cron!("0 9 * * MON-FRI", "Europe/Stockholm"), 7)?;
+        jobs.report("daily")
+            .cron(cron!("0 9 * * MON-FRI", "Europe/Stockholm"), 7)?;
         Ok(Shop(state))
     }
 
@@ -706,9 +712,15 @@ end out of the response, here with the chat room above:
 ```rust
 async fn everyone_in_the_room_hears_what_is_said() -> Result<()> {
     let rooms = Objects::<Room>::running_with(|rooms| ChatDeps { rooms });
-    let deps = ChatDeps { rooms: rooms.clone() };
-    let ada = join(&deps, Request::websocket("/lobby/ada")).await?.client()?;
-    let bob = join(&deps, Request::websocket("/lobby/bob")).await?.client()?;
+    let deps = ChatDeps {
+        rooms: rooms.clone(),
+    };
+    let ada = join(&deps, Request::websocket("/lobby/ada"))
+        .await?
+        .client()?;
+    let bob = join(&deps, Request::websocket("/lobby/bob"))
+        .await?
+        .client()?;
 
     ada.send("hello").await?;
     assert_eq!(bob.heard()?, ["ada: hello"]);
@@ -718,7 +730,10 @@ async fn everyone_in_the_room_hears_what_is_said() -> Result<()> {
     assert_eq!(ada.heard()?, ["ada: hello", "bob: still there?"]);
 
     ada.close(&Close::new(1000, "bye")?).await?;
-    assert_eq!(bob.heard()?, ["bob: still there?", "ada: closed with 1000: bye"]);
+    assert_eq!(
+        bob.heard()?,
+        ["bob: still there?", "ada: closed with 1000: bye"]
+    );
     Ok(())
 }
 ```

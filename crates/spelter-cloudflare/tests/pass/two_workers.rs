@@ -58,5 +58,3 @@ impl durable::Object for Account {
         self.0.kv().put("open", &true)
     }
 }
-
-fn main() {}
