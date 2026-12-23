@@ -44,7 +44,7 @@ pub(crate) fn module<B: Bindings<Worker>>() -> Output<Artifact> {
 #[derive(PartialEq, Eq)]
 struct Module;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 tokio::task_local! {
     pub(crate) static PREBUILT: Artifact;
 }
@@ -53,7 +53,7 @@ impl spelter::Computation for Module {
     type Output = Artifact;
 
     async fn run(&self) -> Result<Artifact> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "testing"))]
         if let Ok(module) = PREBUILT.try_with(Clone::clone) {
             return Ok(module);
         }
@@ -617,7 +617,7 @@ fn inline_snippets(glue: &str, snippets: &BTreeMap<String, String>) -> Result<St
     Ok(format!("{}\n{objects}{out}", imports.join("\n")))
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 fn custom_section(wasm: &mut Vec<u8>, name: &str, data: &[u8]) {
     use wasm_encoder::{CustomSection, Encode, Section};
     let section = CustomSection {
@@ -750,14 +750,14 @@ pub(crate) fn compare(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 pub(crate) fn record_module(text: &str) -> Vec<u8> {
     let mut wasm = b"\0asm\x01\0\0\0".to_vec();
     custom_section(&mut wasm, SECTION, text.as_bytes());
     wasm
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 pub(crate) fn evidence(contract: &BindingContract) -> Vec<u8> {
     fn record(contract: &BindingContract, out: &mut String) {
         if let BindingContract::Fields(name, fields) = contract {

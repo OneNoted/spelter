@@ -15,6 +15,7 @@ use super::tags_of;
 use super::worker::Whose;
 use crate::ai::{SearchInstance, SearchInstanceAttrs};
 use crate::d1::{Database, DatabaseAttrs};
+use crate::identity::{Identity as WorkerIdentity, IdentityAttrs};
 use crate::kv::{Namespace, NamespaceAttrs};
 use crate::queues::{Queue, QueueAttrs};
 use crate::r2::{Bucket, BucketAttrs, StorageClass};
@@ -202,6 +203,7 @@ accounted!(
     DatabaseAttrs,
     IndexAttrs,
     DomainAttrs,
+    IdentityAttrs,
     crate::container::ApplicationAttrs
 );
 
@@ -1212,6 +1214,145 @@ fn valid_hostname(hostname: &str) -> Result<()> {
     Ok(())
 }
 
+async fn worker_parent(api: &Api, account: &str, worker: &str) -> Result<Parent> {
+    let tags = tags_of(api, account, worker).await?;
+    Ok(Parent {
+        kind: crate::worker::TYPE.to_owned(),
+        address: format!("{account}/workers/{worker}"),
+        mark: super::owner_mark(&tags),
+    })
+}
+
+impl Remote for WorkerIdentity {
+    const KIND: &'static str = "worker-id";
+    const DRIFTS: bool = true;
+
+    async fn drifted(
+        api: &Api,
+        account: &str,
+        request: &Planning<'_, Self>,
+        name: &str,
+    ) -> Result<Vec<String>> {
+        let Some(props) = request.props.filter(|_| request.prior.is_none()) else {
+            return Ok(Vec::new());
+        };
+        let there = Self::find(api, account, name, props, None).await?;
+        Ok(vec![match there {
+            Some(_) => format!("{} is there already. This only reads its ID.", props.worker),
+            None => format!(
+                "Makes {} without code first, so that what trusts its ID is there before the code.",
+                props.worker
+            ),
+        }])
+    }
+
+    fn name(_: Identity<'_>, props: &Self::Props) -> String {
+        props.name.clone()
+    }
+
+    fn generated(_: &Self::Props) -> bool {
+        false
+    }
+
+    fn same(found: &IdentityAttrs, recorded: &IdentityAttrs) -> bool {
+        found.id == recorded.id
+    }
+
+    async fn held(
+        api: &Api,
+        account: &str,
+        _: Identity<'_>,
+        props: &Self::Props,
+        _: &IdentityAttrs,
+    ) -> Result<(Option<Parent>, Option<String>)> {
+        let parent = worker_parent(api, account, &props.name).await?;
+        Ok((
+            Some(parent),
+            Some(format!("the owner of Worker {}", props.name)),
+        ))
+    }
+
+    fn declares(props: &Self::Props, parent: &Parent) -> bool {
+        super::carries(&props.owner, &parent.mark)
+    }
+
+    fn found_name(attrs: &IdentityAttrs) -> &str {
+        &attrs.name
+    }
+
+    async fn find(
+        api: &Api,
+        account: &str,
+        name: &str,
+        _: &Self::Props,
+        _: Option<&IdentityAttrs>,
+    ) -> Result<Option<IdentityAttrs>> {
+        let path = format!("/accounts/{account}/workers/workers/{name}");
+        let found = super::worker_record(api, &path).await?;
+        let attrs = |id| IdentityAttrs::new(id, name.to_owned(), Some(account.to_owned()));
+        Ok(found.map(|worker| attrs(worker.id)))
+    }
+
+    async fn create(
+        api: &Api,
+        account: &str,
+        name: &str,
+        request: &Apply<'_, Self>,
+    ) -> Result<IdentityAttrs> {
+        let props = request.props;
+        let instance = props
+            .owner
+            .strip_prefix(super::OWNER_TAG)
+            .unwrap_or_default();
+        let tags = super::tags(Identity {
+            id: &props.worker,
+            instance,
+            naming_id: None,
+            ..request.identity
+        })?;
+        let service = super::Service {
+            account_id: account.to_owned(),
+            name: name.to_owned(),
+            owner: props.owner.clone(),
+        };
+        let worker = service.create(api, &tags).await?;
+        let account = Some(account.to_owned());
+        Ok(IdentityAttrs::new(worker.id, name.to_owned(), account))
+    }
+
+    async fn update(
+        _: &Api,
+        _: &str,
+        _: &str,
+        _: &Apply<'_, Self>,
+        found: IdentityAttrs,
+    ) -> Result<IdentityAttrs> {
+        Ok(found)
+    }
+
+    async fn delete(_: &Api, _: &str, _: &IdentityAttrs) -> Result<()> {
+        Ok(())
+    }
+
+    fn forecast(
+        request: &Planning<'_, Self>,
+        name: &str,
+        account: &str,
+        forecast: Forecast<Self>,
+    ) -> Forecast<Self> {
+        let forecast = forecast
+            .know(|i| &i.name, &name.to_owned())
+            .know(|i| &i.account_id, &Some(account.to_owned()))
+            .know(|i| &i.issuer, &crate::identity::issuer(account));
+        match request.prior {
+            Some(prior) => forecast
+                .know(|i| &i.id, &prior.attrs.id)
+                .know(|i| &i.subject, &prior.attrs.subject),
+            None => forecast,
+        }
+    }
+}
+
 impl Remote for Domain {
     const KIND: &'static str = "domain";
 
@@ -1236,17 +1377,7 @@ impl Remote for Domain {
     ) -> Result<(Option<Parent>, Option<String>)> {
         let worker = &found.worker;
         if *worker == props.worker {
-            let address = format!("{account}/workers/{worker}");
-            let tags = tags_of(api, account, worker).await?;
-            let (kind, mark) = (crate::worker::TYPE.to_owned(), super::owner_mark(&tags));
-            return Ok((
-                Some(Parent {
-                    kind,
-                    address,
-                    mark,
-                }),
-                None,
-            ));
+            return Ok((Some(worker_parent(api, account, worker).await?), None));
         }
         let held = Whose::of(api, account, worker, identity).await? == Whose::Spelter;
         Ok((None, held.then(|| format!("the owner of Worker {worker}"))))

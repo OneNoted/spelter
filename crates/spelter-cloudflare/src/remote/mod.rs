@@ -5,6 +5,8 @@ mod consumer;
 mod container;
 mod d1;
 mod domain;
+#[cfg(test)]
+mod identity_tests;
 mod logs;
 mod migrations;
 pub(crate) mod plain;
@@ -406,19 +408,17 @@ impl Service {
         Ok((jwt, latest))
     }
 
-    async fn create(&self, api: &Api, tags: &[String]) -> Result<()> {
+    async fn create(&self, api: &Api, tags: &[String]) -> Result<WorkerRecord> {
         // Starting an asset session creates the Worker, untagged, as seen on the
         // service on 2026-12-19. The reference does not say so:
         // https://developers.cloudflare.com/api/workers/assets/upload/methods/create-session/
         let url = format!("/accounts/{}/workers/workers", self.account_id);
-        let _: Value = api
-            .send(api.request(Method::POST, &url).json(&json!({
-                "name": self.name,
-                "tags": tags,
-                "subdomain": {"enabled": false, "previews_enabled": false}
-            })))
-            .await?;
-        Ok(())
+        api.send(api.request(Method::POST, &url).json(&json!({
+            "name": self.name,
+            "tags": tags,
+            "subdomain": {"enabled": false, "previews_enabled": false}
+        })))
+        .await
     }
 
     async fn check_subdomain(&self, api: &Api, expected: &str) -> Result<()> {
@@ -553,7 +553,10 @@ impl Service {
             ..Evidence::default()
         };
         let path = self.path();
-        let deployments: Deployments = api.get(&format!("{path}/deployments")).await?;
+        let deployments = match api.get(&format!("{path}/deployments")).await {
+            Err(error) if error.kind() == ErrorKind::NotFound => Deployments::default(),
+            found => found?,
+        };
         let (version, digest) = match deployments.deployments.first() {
             None => (None, None),
             Some(deployment) => {
@@ -639,7 +642,7 @@ pub(crate) async fn tags_of(api: &Api, account: &str, script: &str) -> Result<Ve
         .unwrap_or_default())
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct Deployments {
     deployments: Vec<Deployment>,
 }
@@ -657,6 +660,8 @@ struct Version {
 
 #[derive(Debug, Default, Deserialize)]
 struct WorkerRecord {
+    #[serde(default)]
+    id: String,
     #[serde(default, deserialize_with = "nullable")]
     tags: Vec<String>,
     #[serde(default, deserialize_with = "nullable")]

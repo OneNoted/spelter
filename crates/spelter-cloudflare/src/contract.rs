@@ -227,6 +227,7 @@ fn matches_kind(value: &Binding, kind: &str) -> bool {
         | Binding::Browser {}
         | Binding::VpcService { .. }
         | Binding::Flagship { .. }
+        | Binding::FederatedCredential { .. }
         | Binding::MtlsCertificate { .. }
         | Binding::Ratelimit { .. }
         | Binding::AnalyticsEngine { .. }

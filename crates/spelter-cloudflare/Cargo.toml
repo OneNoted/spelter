@@ -7,7 +7,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
-testing = ["dep:wiremock", "dep:rusqlite", "spelter-image/testing"]
+testing = ["dep:wasm-encoder", "dep:wiremock", "dep:rusqlite", "spelter-image/testing"]
 postgres = ["worker/tokio-postgres", "dep:tokio-postgres"]
 
 [dependencies]
@@ -40,6 +40,7 @@ tempfile = "3"
 tokio = { version = "1", features = ["sync", "rt", "macros", "process", "io-util", "time"] }
 wasm-bindgen-cli-support = "=0.2.130"
 wasmparser = { version = "0.245", default-features = false, features = ["std", "validate", "simd"] }
+wasm-encoder = { version = "0.245", default-features = false, optional = true }
 wiremock = { version = "0.6", optional = true }
 rusqlite = { version = "0.44", features = ["backup","bundled","hooks","limits"], optional = true }
 

@@ -52,6 +52,13 @@ pub enum Binding {
     Flagship {
         app_id: String,
     },
+    /// Cloudflare signs the Worker's requests with what this [exchanges the
+    /// Worker's identity](https://developers.cloudflare.com/workers/configuration/federated-credentials/) for.
+    FederatedCredential {
+        provider: String,
+        role_arn: String,
+        region: String,
+    },
     DurableObjectNamespace {
         class_name: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -168,7 +175,8 @@ pub enum Allow {
 }
 
 impl Allow {
-    pub(crate) fn binding<'a>(
+    /// Ask for a binding of this type, with fields that may be outputs.
+    pub fn binding<'a>(
         name: &str,
         kind: &'static str,
         fields: impl IntoIterator<Item = (&'a str, Input<serde_json::Value>)>,

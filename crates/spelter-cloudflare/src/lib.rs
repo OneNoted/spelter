@@ -68,6 +68,7 @@ pub mod d1;
 pub mod durable;
 pub mod flags;
 pub mod hyperdrive;
+pub mod identity;
 pub mod images;
 pub mod kv;
 pub mod loader;
@@ -181,6 +182,7 @@ spelter::manages!(
     flags::App,
     flags::Flag<(), ()>,
     worker::Domain,
+    identity::Identity,
     container::Application,
     remote::WorkerScript,
     remote::CustomDomain

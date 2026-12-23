@@ -155,6 +155,8 @@ pub struct Worker<B = NoHandler> {
     object_updates: Option<crate::durable::Updates>,
     #[cfg_attr(not(all(target_arch = "wasm32", spelter_function)), allow(dead_code))]
     wiring: Arc<std::sync::OnceLock<spelter::Result<spelter::Wired>>>,
+    #[cfg(not(spelter_function))]
+    beside: Arc<std::sync::Mutex<Vec<crate::identity::Declared>>>,
 }
 
 /// A Worker while handlers are attached. The type tracks which events have one,
@@ -240,6 +242,8 @@ impl Worker {
                 schemas: Schemas::new(),
                 object_updates: None,
                 wiring: Arc::default(),
+                #[cfg(not(spelter_function))]
+                beside: Arc::default(),
             },
             slots: PhantomData,
         }
@@ -974,6 +978,20 @@ pub(crate) const DELIVERY_FIELD: &str = "@trigger";
 const HANDLER_FIELD: &str = "@handler";
 const TAIL_FIELD: &str = "@tail";
 
+impl<B: Bindings<Worker>> Worker<B> {
+    fn bound(&self, cx: &Scope) -> spelter::Result<Given> {
+        let given = || Given::of::<Worker, B>(cx);
+        let given = crate::identity::asked_by(self.declaration.id(), given);
+        #[cfg(not(spelter_function))]
+        let given = {
+            let (given, beside) = given;
+            *self.beside.lock().unwrap() = beside;
+            given
+        };
+        given
+    }
+}
+
 impl<B> Resource for Worker<B>
 where
     B: Bindings<Worker>,
@@ -999,9 +1017,9 @@ where
 
     fn given(&self, cx: &Scope) -> spelter::Result<Given> {
         #[cfg(not(spelter_function))]
-        let (handler, calling) = crate::calls::calling(|| Given::of::<Worker, B>(cx));
+        let (handler, calling) = crate::calls::calling(|| self.bound(cx));
         #[cfg(spelter_function)]
-        let handler = Given::of::<Worker, B>(cx);
+        let handler = self.bound(cx);
         let handler = handler?;
         #[cfg(not(spelter_function))]
         {
@@ -1100,6 +1118,10 @@ where
 
     fn companions(&self, cx: &Scope, this: &Handle<Self>) {
         let id = this.id().rsplit('/').next().unwrap_or_default();
+        #[cfg(not(spelter_function))]
+        for declared in std::mem::take(&mut *self.beside.lock().unwrap()) {
+            (declared.declare)(cx);
+        }
         for (index, hostname) in self.domains.iter().enumerate() {
             let suffix = if index == 0 {
                 String::new()
@@ -1126,7 +1148,7 @@ where
         if cx.is_runtime() {
             let _ = self
                 .wiring
-                .set(Given::of::<Worker, B>(cx).and_then(|given| given.plain_wiring()));
+                .set(self.bound(cx).and_then(|given| given.plain_wiring()));
         }
     }
 
@@ -1171,6 +1193,8 @@ impl<B> Clone for Worker<B> {
             object_updates: self.object_updates,
             assets: self.assets.clone(),
             wiring: self.wiring.clone(),
+            #[cfg(not(spelter_function))]
+            beside: self.beside.clone(),
         }
     }
 }

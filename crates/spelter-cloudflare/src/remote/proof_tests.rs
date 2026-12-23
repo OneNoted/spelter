@@ -300,6 +300,10 @@ async fn everything() -> spelter::Permissions {
                 cx.add(Colour);
                 cx.add(Watch);
                 let api = cx.add(Api);
+                let name = "ApiIdentity";
+                cx.add(crate::identity::Identity::new(
+                    name, "Api", &api.name, &api.owner,
+                ));
                 cx.add(
                     Application::new(
                         "Built",

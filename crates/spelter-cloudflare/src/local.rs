@@ -519,6 +519,38 @@ pub(crate) fn bindings(allow: Vec<Allow>) -> Result<(BTreeMap<String, Binding>, 
     Ok((bindings, deliveries))
 }
 
+pub(crate) fn check_signed(
+    given: &BTreeMap<String, spelter_core::Given<spelter_core::Veil>>,
+) -> Result<()> {
+    use spelter_core::Tree;
+    for (path, given) in given {
+        let Tree::List(allow) = &given.allow else {
+            continue;
+        };
+        let provider = allow.iter().find_map(|allow| match allow {
+            Tree::Map(fields) => match (fields.get("type")?, fields.get("provider")?) {
+                (Tree::String(kind), Tree::String(to)) if kind == "federated_credential" => {
+                    Some(to)
+                }
+                _ => None,
+            },
+            _ => None,
+        });
+        let Some(provider) = provider else {
+            continue;
+        };
+        let on = match given.on.is_empty() {
+            true => String::new(),
+            false => format!(" on {}", given.on.join(", ")),
+        };
+        return Err(Error::invalid(format!(
+            "the field `{path}` ({}{on}) reaches {provider} as this Worker, and Cloudflare signs that only for a deployed Worker; local development cannot run it. Give the handler the field's form in memory in a native test",
+            given.capability
+        )));
+    }
+    Ok(())
+}
+
 impl LocalWorker {
     pub(crate) fn new(
         identity: Identity<'_>,
@@ -622,6 +654,11 @@ impl LocalWorker {
                     "ratelimits",
                     json!({"name": name, "namespace_id": namespace_id, "simple": simple}),
                 ),
+                Binding::FederatedCredential { provider, .. } => {
+                    return Err(Error::invalid(format!(
+                        "local development cannot run the binding {name}, which reaches {provider} as this Worker"
+                    )));
+                }
                 Binding::MtlsCertificate { certificate_id, .. } => listed(
                     &mut optional,
                     "mtls_certificates",

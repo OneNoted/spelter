@@ -469,6 +469,7 @@ def inert : List (String × List String) := [
   ("Cloudflare.Private.Service", ["scheme", "host", "tunnel_id", "port", "verify", "authority", "name"]),
   ("Cloudflare.Private.Postgres", ["host", "tunnel_id", "port", "verify", "authority", "name"]),
   ("Cloudflare.Workflow.Subscription", ["script", "workflow", "events", "destination", "name"]),
+  ("Cloudflare.Worker.Identity", ["worker", "name", "owner"]),
   ("Cloudflare.Flagship.App", ["name"]),
   ("Cloudflare.Flagship.Flag", ["app_id", "name", "kind", "default", "variations", "description"])]
 
