@@ -642,7 +642,7 @@ impl<B: Bindings<Worker>> Provider<Worker<B>> for Cloudflare {
             &crate::remote::disclosed!(crate::worker::WorkerProps {
                 public, crons, events, classes, containers, online, workflows, entrypoints;
                 module, compatibility_date, compatibility_flags, logs, cpu_ms, subrequests,
-                renamed_classes, schemas, object_updates, assets, asset_handling, placement
+                renamed_classes, schemas, jobs, object_updates, assets, asset_handling, placement
             }),
             "module",
             Some("assets"),

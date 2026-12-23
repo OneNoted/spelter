@@ -7,8 +7,8 @@ use spelter_cloudflare::{
     browser, d1, durable, flags, images, kv, loader, media, private, queues, r2,
 };
 use worker_parity::{
-    Answer, BOOKS, Call, CallsDeps, Delivery, Flawed, FlawedCalls, Letters, Shelf, ShelfCalls,
-    Turns, echo, take_turns,
+    Answer, BOOKS, Call, CallsDeps, Delivery, Errands, ErrandsCalls, Flawed, FlawedCalls, Letters,
+    Shelf, ShelfCalls, Turns, echo, take_turns,
 };
 
 fn memory() -> CallsDeps {
@@ -28,6 +28,7 @@ fn memory() -> CallsDeps {
         rooms: durable::Objects::answering(|_, _| async { Ok(Response::ok("")) }),
         bares: durable::Objects::answering(|_, _| async { Ok(Response::ok("")) }),
         turns: durable::Objects::answering(|_, _| async { Ok(Response::ok("")) }),
+        errands: durable::Objects::answering(|_, _| async { Ok(Response::ok("")) }),
         loader: loader::Load::answering(|_, _| async { Ok(Response::ok("")) }),
         media: media::Convert::answering(|_, _| unreachable!()),
         wiki: private::Client::answering("http://127.0.0.1", |_| async { unreachable!() }),
@@ -709,6 +710,54 @@ async fn exclusive_work_and_a_restart_in_memory_do_the_same() {
     for (how, said) in TURNS {
         assert_eq!(take_turns(&turns, how).await.unwrap(), said, "{how}");
     }
+}
+
+const NOTED: [&str; 8] = [
+    "3 stored, true",
+    "alarm 0 true",
+    "second",
+    "third",
+    "fail 1 Some((1, Some(\"the object stopped before it was done\")))",
+    "the next",
+    "alarm 1 true",
+    "fail 2 Some((2, Some(\"the object stopped before it was done\")))",
+];
+
+#[test]
+#[ignore = "scripts/check edge runs it inside local Wrangler"]
+fn jobs_share_the_one_alarm_and_outlive_a_crash() {
+    let read = |path: &str| answer(path, Duration::from_secs(30)).1;
+    let until = |name: &str, lines: usize| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let noted: (Vec<String>, usize) =
+                serde_json::from_slice(&read(&format!("/errands/of/{name}"))).unwrap();
+            if noted.0.len() >= lines && noted.1 == 0 {
+                return noted.0;
+            }
+            assert!(Instant::now() < deadline, "{noted:?}");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    };
+    read("/errands/go");
+    read("/errands/die");
+    read("/errands/wipe");
+    assert_eq!(until("one", NOTED.len()), NOTED);
+    assert_eq!(until("dying", 1), ["died Some(2)"]);
+    assert_eq!(until("wiped", 1), ["new"]);
+}
+
+#[tokio::test]
+async fn jobs_in_memory_run_in_the_same_order() {
+    let errands = durable::Objects::<Errands>::running(());
+    let one = errands.named("one").unwrap();
+    one.go().await.unwrap();
+    errands.advance(Duration::from_secs(10)).await.unwrap();
+    let (noted, left) = one.noted().await.unwrap();
+    assert_eq!(
+        (noted.iter().map(|line| &**line).collect(), left),
+        (NOTED.to_vec(), 0)
+    );
 }
 
 #[test]

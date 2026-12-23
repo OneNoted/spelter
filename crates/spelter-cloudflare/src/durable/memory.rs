@@ -5,7 +5,7 @@ use std::pin::pin;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::task::{Poll, Waker};
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
@@ -13,7 +13,7 @@ use rusqlite::{Connection, OptionalExtension};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use spelter::Error;
-use spelter::futures::future::{LocalBoxFuture, join_all};
+use spelter::futures::future::LocalBoxFuture;
 use spelter::futures::lock::Mutex;
 
 use super::storage::{Alarm, List};
@@ -28,12 +28,23 @@ pub(super) struct Kept {
     pub(super) name: Option<String>,
     clock: Rc<Cell<u64>>,
     database: RefCell<Rc<Database>>,
-    going: RefCell<Vec<LocalBoxFuture<'static, ()>>>,
+    going: RefCell<Vec<Going>>,
     life: RefCell<Rc<Life>>,
     marks: RefCell<Vec<Database>>,
     next: RefCell<Option<Database>>,
     only: Mutex<()>,
+    sections: Cell<u64>,
     exclusive: Cell<bool>,
+    ended: RefCell<Vec<(String, String, Option<Error>)>>,
+}
+
+/// What an object goes on with, beside its events.
+struct Going {
+    work: LocalBoxFuture<'static, ()>,
+    /// The section it began in, which no other event interrupts.
+    began: Option<u64>,
+    /// The section that was open after it ran last, so its own if one is.
+    holds: Option<u64>,
 }
 
 /// From one start of the object to the next.
@@ -49,6 +60,7 @@ struct Waiting<'a>(&'a Life, u64);
 impl Drop for Waiting<'_> {
     fn drop(&mut self) {
         self.0.waiting.borrow_mut().remove(&self.1);
+        self.0.wake();
     }
 }
 
@@ -56,6 +68,11 @@ impl Life {
     fn end(&self, reason: &str) {
         self.ended.replace(Some(reason.to_owned()));
         self.waiting.take().into_values().for_each(Waker::wake);
+    }
+
+    /// Each event looks again at what the object goes on with.
+    fn wake(&self) {
+        self.waiting.borrow().values().for_each(Waker::wake_by_ref);
     }
 
     fn over(&self) -> Option<Error> {
@@ -472,7 +489,11 @@ impl Kept {
     ) -> spelter::Result<T> {
         let _only = match self.exclusive.get() {
             true => None,
-            false => Some(self.only.lock().await),
+            false => {
+                let only = self.only.lock().await;
+                self.sections.set(self.sections.get() + 1);
+                Some(only)
+            }
         };
         let mut work = pin!(work);
         poll_fn(|cx| {
@@ -484,18 +505,79 @@ impl Kept {
         .await
     }
 
+    pub(super) fn job_ended(&self, job: &str, id: &str, error: Option<Error>) {
+        let ended = (job.to_owned(), id.to_owned(), error);
+        self.ended.borrow_mut().push(ended);
+    }
+
     pub(super) fn go_on(&self, work: LocalBoxFuture<'static, ()>) {
-        self.going.borrow_mut().push(work);
+        let began = self.exclusive.get().then(|| self.sections.get());
+        let holds = None;
+        self.going.borrow_mut().push(Going { work, began, holds });
+    }
+
+    fn section(&self) -> Option<u64> {
+        let open = self.only.try_lock().is_none();
+        open.then(|| self.sections.get())
+    }
+
+    fn poll_going(&self, cx: &mut Context<'_>) {
+        loop {
+            let mut held_back = false;
+            let mut all = self.going.take();
+            let before = all.len();
+            all.retain_mut(|going| {
+                let section = self.section();
+                if section.is_some() && ![going.began, going.holds].contains(&section) {
+                    held_back = true;
+                    return true;
+                }
+                let inside = section.is_some() && going.began == section;
+                let outer = self.exclusive.replace(inside);
+                let polled = going.work.as_mut().poll(cx);
+                self.exclusive.set(outer);
+                going.holds = self.section();
+                polled.is_pending()
+            });
+            let ended = all.len() < before;
+            let more = {
+                let mut going = self.going.borrow_mut();
+                let more = !going.is_empty();
+                all.append(&mut going);
+                *going = all;
+                more
+            };
+            if ended {
+                self.life.borrow().wake();
+            }
+            if !more && !(held_back && self.section().is_none()) {
+                return;
+            }
+        }
+    }
+
+    /// What `event` gives, while the object goes on with the rest beside it.
+    async fn beside<T>(&self, event: impl Future<Output = T>) -> T {
+        let mut event = pin!(event);
+        poll_fn(|cx| {
+            let done = event.as_mut().poll(cx);
+            if done.is_pending() {
+                self.poll_going(cx);
+            }
+            done
+        })
+        .await
     }
 
     async fn settled(&self) {
-        loop {
-            let going = self.going.take();
-            if going.is_empty() {
-                return;
+        poll_fn(|cx| {
+            self.poll_going(cx);
+            match self.going.borrow().is_empty() {
+                true => Poll::Ready(()),
+                false => Poll::Pending,
             }
-            join_all(going).await;
-        }
+        })
+        .await;
     }
 }
 
@@ -504,7 +586,7 @@ type Begin = dyn Fn(State) -> LocalBoxFuture<'static, spelter::Result<Rc<dyn Run
 pub(super) struct World {
     class: &'static str,
     container: Declared,
-    schema: &'static [&'static str],
+    keeps: super::Keeps,
     begin: OnceCell<Box<Begin>>,
     made: Cell<u64>,
     clock: Rc<Cell<u64>>,
@@ -514,6 +596,7 @@ pub(super) struct World {
 struct One {
     kept: Rc<Kept>,
     starting: Mutex<()>,
+    ringing: Mutex<()>,
     running: RefCell<Option<Rc<dyn Running>>>,
 }
 
@@ -534,16 +617,12 @@ impl One {
 const MOST_RINGS: u32 = 10_000;
 
 impl World {
-    pub(super) fn new(
-        class: &'static str,
-        container: Declared,
-        schema: &'static [&'static str],
-    ) -> Self {
+    pub(super) fn new(class: &'static str, container: Declared, keeps: super::Keeps) -> Self {
         let now = SystemTime::now().duration_since(UNIX_EPOCH);
         World {
             class,
             container,
-            schema,
+            keeps,
             begin: OnceCell::new(),
             made: Cell::new(0),
             clock: Rc::new(Cell::new(now.unwrap_or_default().as_millis() as u64)),
@@ -616,9 +695,12 @@ impl World {
                 marks: RefCell::default(),
                 next: RefCell::default(),
                 only: Mutex::default(),
+                sections: Cell::default(),
                 exclusive: Cell::default(),
+                ended: RefCell::default(),
             }),
             starting: Mutex::default(),
+            ringing: Mutex::default(),
             running: RefCell::default(),
         });
         self.objects.borrow_mut().insert(id.to_owned(), one.clone());
@@ -654,13 +736,16 @@ impl World {
                 self.class
             )));
         }
-        drop(one.kept.only.lock().await);
         let life = one.kept.life.borrow().clone();
         let event = life.of(async {
-            let running = self.started(one).await?;
-            let done = run(running).await;
+            drop(one.kept.beside(one.kept.only.lock()).await);
+            let event = async {
+                let running = self.started(one).await?;
+                Ok(run(running).await)
+            };
+            let done = one.kept.beside(event).await;
             one.kept.settled().await;
-            Ok(done)
+            done
         });
         event.await.and_then(|done| done).inspect_err(|_| {
             if life.ended.borrow().is_some() {
@@ -670,22 +755,11 @@ impl World {
     }
 
     async fn started(&self, one: &One) -> spelter::Result<Rc<dyn Running>> {
-        if let Some(running) = one.running.borrow().clone() {
-            return Ok(running);
-        }
-        let started = self.start(one).await;
-        if started.is_err() {
-            one.kept.settled().await;
-        }
-        started
-    }
-
-    async fn start(&self, one: &One) -> spelter::Result<Rc<dyn Running>> {
         let _only = one.starting.lock().await;
         if let Some(running) = one.running.borrow().clone() {
             return Ok(running);
         }
-        let state = State::kept(one.kept.clone(), self.container, self.schema);
+        let state = State::kept(one.kept.clone(), self.container, self.keeps);
         let begin = self.begin.get().ok_or_else(|| {
             Error::invalid("the objects from Objects::running_with answer once their class has what it is given")
         })?;
@@ -718,6 +792,7 @@ impl World {
     pub(super) async fn advance(&self, time: Duration) -> spelter::Result<()> {
         let end = self.clock.get() + time.as_millis() as u64;
         let mut failed: BTreeMap<String, Error> = BTreeMap::new();
+        let mut jobs: BTreeMap<_, Error> = BTreeMap::new();
         let mut rings = 0;
         while let Some((one, due)) = self.next(end)? {
             rings += 1;
@@ -732,9 +807,17 @@ impl World {
                 Some(error) => failed.insert(one.kept.id.clone(), error),
                 None => failed.remove(&one.kept.id),
             };
+            for (job, id, error) in one.kept.ended.take() {
+                let job = (one.kept.id.clone(), job, id);
+                match error {
+                    Some(error) => jobs.insert(job, error),
+                    None => jobs.remove(&job),
+                };
+            }
         }
         self.clock.set(self.clock.get().max(end));
-        failed.into_values().next().map_or(Ok(()), Err)
+        let mut failed = failed.into_values().chain(jobs.into_values());
+        failed.next().map_or(Ok(()), Err)
     }
 
     async fn ring(&self, one: &One, due: Due) -> spelter::Result<Option<Error>> {
@@ -742,6 +825,7 @@ impl World {
             scheduled: UNIX_EPOCH + Duration::from_millis(due.scheduled),
             retries: due.retries,
         };
+        let _one_at_a_time = one.ringing.lock().await;
         let rung = Cell::new(false);
         // The object starts before its alarm rings, and may set another one.
         // https://developers.cloudflare.com/durable-objects/api/alarms/#setalarm
@@ -1325,8 +1409,23 @@ mod tests {
         assert!(life.waiting.borrow().is_empty());
     }
 
-    /// What its start goes on with waits for its first call.
-    struct Greeter(Rc<tokio::sync::Notify>);
+    /// Its start and its calls go on with work that waits for them, or that they
+    /// wait for.
+    struct Greeter {
+        state: State,
+        ours: Rc<tokio::sync::Notify>,
+        theirs: Rc<tokio::sync::Notify>,
+        said: Rc<RefCell<Vec<String>>>,
+    }
+
+    impl Greeter {
+        fn go_on(&self, work: impl Future<Output = ()> + 'static) -> spelter::Result<()> {
+            self.state.wait_until(async move {
+                work.await;
+                Ok(())
+            })
+        }
+    }
 
     #[object]
     impl Object for Greeter {
@@ -1334,27 +1433,251 @@ mod tests {
         type Given = ();
 
         async fn start(state: State, _: &()) -> spelter::Result<Self> {
-            let greeted = Rc::new(tokio::sync::Notify::new());
-            let first = greeted.clone();
-            let kv = state.kv();
-            state.wait_until(async move {
-                first.notified().await;
-                kv.put("greeted", &true)
+            let (ours, theirs) = (Rc::default(), Rc::default());
+            let said = Rc::default();
+            let greeter = Greeter {
+                state,
+                ours,
+                theirs,
+                said,
+            };
+            let (ours, theirs) = (greeter.ours.clone(), greeter.theirs.clone());
+            greeter.go_on(async move {
+                theirs.notify_one();
+                ours.notified().await;
             })?;
-            Ok(Greeter(greeted))
+            Ok(greeter)
         }
 
         #[call]
         async fn greet(&self, _: &()) -> spelter::Result<()> {
-            self.0.notify_one();
+            self.theirs.notified().await;
+            self.ours.notify_one();
             Ok(())
+        }
+
+        #[call]
+        async fn by_turns(&self, given: &()) -> spelter::Result<Vec<String>> {
+            self.greet(given).await?;
+            let (ours, theirs, said) = (self.ours.clone(), self.theirs.clone(), self.said.clone());
+            self.go_on(async move {
+                for _ in 0..3 {
+                    ours.notified().await;
+                    said.borrow_mut().push("pong".into());
+                    theirs.notify_one();
+                }
+            })?;
+            for _ in 0..3 {
+                self.said.borrow_mut().push("ping".into());
+                self.ours.notify_one();
+                self.theirs.notified().await;
+            }
+            Ok(self.said.take())
+        }
+
+        /// Never answers, and leaves work that writes a little later.
+        #[call]
+        async fn leave(&self, _: &()) -> spelter::Result<()> {
+            let kv = self.state.kv();
+            self.state.wait_until(async move {
+                for _ in 0..2 {
+                    tokio::task::yield_now().await;
+                }
+                kv.put("left", &true)
+            })?;
+            std::future::pending().await
+        }
+
+        #[call]
+        async fn left(&self, _: &()) -> spelter::Result<Option<bool>> {
+            self.ours.notify_one();
+            self.state.kv().get("left")
+        }
+
+        /// Work that adds work, begun before a section and in it.
+        #[call]
+        async fn alone(&self, given: &()) -> spelter::Result<Vec<String>> {
+            self.greet(given).await?;
+            let (state, said) = (self.state.clone(), self.said.clone());
+            self.go_on(async move {
+                said.borrow_mut().push("before".into());
+                tokio::task::yield_now().await;
+                said.borrow_mut().push("held back".into());
+                let _ = state.wait_until(async move {
+                    said.borrow_mut().push("added".into());
+                    Ok(())
+                });
+            })?;
+            tokio::task::yield_now().await;
+            let section = self.state.exclusively(async {
+                self.said.borrow_mut().push("in".into());
+                let (ours, said) = (self.ours.clone(), self.said.clone());
+                self.go_on(async move {
+                    said.borrow_mut().push("begun inside".into());
+                    ours.notify_one();
+                })?;
+                self.ours.notified().await;
+                for _ in 0..3 {
+                    tokio::task::yield_now().await;
+                }
+                self.said.borrow_mut().push("out".into());
+                Ok(())
+            });
+            section.await?;
+            self.said(given).await
+        }
+
+        /// Work begun in a first section, and still there in a second.
+        #[call]
+        async fn one_and_another(&self, given: &()) -> spelter::Result<Vec<String>> {
+            self.greet(given).await?;
+            let said = self.said.clone();
+            let first = self.state.exclusively(async {
+                self.go_on(async move {
+                    for _ in 0..3 {
+                        said.borrow_mut().push("first".into());
+                        tokio::task::yield_now().await;
+                    }
+                })
+            });
+            first.await?;
+            let second = self.state.exclusively(async {
+                self.said.borrow_mut().push("in".into());
+                for _ in 0..5 {
+                    tokio::task::yield_now().await;
+                }
+                self.said.borrow_mut().push("out".into());
+                Ok(())
+            });
+            second.await?;
+            Ok(self.said.borrow().clone())
+        }
+
+        /// Work that is held back by a section, and then awaited by who left it.
+        #[call]
+        async fn meet(&self, given: &()) -> spelter::Result<()> {
+            self.greet(given).await?;
+            let (ours, theirs) = (self.ours.clone(), self.theirs.clone());
+            self.go_on(async move {
+                ours.notified().await;
+                theirs.notify_one();
+            })?;
+            let (ours, theirs) = (self.ours.clone(), self.theirs.clone());
+            let state = self.state.clone();
+            self.state.wait_until(async move {
+                let section = async {
+                    ours.notify_one();
+                    for _ in 0..2 {
+                        tokio::task::yield_now().await;
+                    }
+                    Ok(())
+                };
+                state.exclusively(section).await?;
+                theirs.notified().await;
+                Ok(())
+            })
+        }
+
+        /// Works that each wait in two sections of their own.
+        #[call]
+        async fn sections(&self, _: &(), works: Vec<[String; 2]>) -> spelter::Result<()> {
+            for [open, close] in works {
+                let (state, said) = (self.state.clone(), self.said.clone());
+                self.state.wait_until(async move {
+                    for _ in 0..2 {
+                        let section = async {
+                            said.borrow_mut().push(open.clone());
+                            for _ in 0..3 {
+                                tokio::task::yield_now().await;
+                            }
+                            said.borrow_mut().push(close.clone());
+                            Ok(())
+                        };
+                        state.exclusively(section).await?;
+                    }
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        }
+
+        #[call]
+        async fn said(&self, _: &()) -> spelter::Result<Vec<String>> {
+            Ok(self.said.borrow().clone())
         }
     }
 
     #[tokio::test]
-    async fn a_start_can_go_on_with_what_waits_for_the_first_event() {
+    async fn what_an_object_goes_on_with_runs_beside_its_events() {
         let greeters = Objects::<Greeter>::running(());
         greeters.named("one").unwrap().greet().await.unwrap();
+        let two = greeters.named("two").unwrap();
+        assert_eq!(
+            two.by_turns().await.unwrap(),
+            ["ping", "pong", "ping", "pong", "ping", "pong"]
+        );
+    }
+
+    #[tokio::test]
+    async fn what_an_object_goes_on_with_ends_with_its_life() {
+        let greeters = Objects::<Greeter>::running(());
+        let one = || greeters.named("one").unwrap();
+        for (restarts, left) in [(true, None), (false, Some(true))] {
+            let asked = one();
+            let mut leaving = Box::pin(asked.leave());
+            assert!(spelter::futures::poll!(leaving.as_mut()).is_pending());
+            if restarts {
+                greeters.restart(&asked).unwrap();
+            }
+            assert_eq!(one().left().await.unwrap(), None);
+            assert_eq!(one().left().await.unwrap(), left);
+            drop(leaving);
+            greeters.restart(&one()).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_section_holds_back_what_began_before_it_and_not_its_own() {
+        let greeters = Objects::<Greeter>::running(());
+        let one = greeters.named("one").unwrap();
+        let in_order = ["before", "in", "begun inside", "out"];
+        assert_eq!(one.alone().await.unwrap(), in_order);
+        assert_eq!(one.said().await.unwrap()[4..], ["held back", "added"]);
+    }
+
+    #[tokio::test]
+    async fn what_began_in_one_section_is_held_back_in_the_next() {
+        let greeters = Objects::<Greeter>::running(());
+        let one = greeters.named("one").unwrap();
+        assert_eq!(one.one_and_another().await.unwrap(), ["in", "out"]);
+        assert_eq!(one.said().await.unwrap().len(), 5);
+    }
+
+    #[tokio::test]
+    async fn what_a_section_held_back_goes_on_once_it_is_left() {
+        let greeters = Objects::<Greeter>::running(());
+        greeters.named("one").unwrap().meet().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn work_that_goes_on_can_wait_in_a_section_of_its_own() {
+        let greeters = Objects::<Greeter>::running(());
+        let works = [["(", ")"], ["[", "]"]].map(|work| work.map(str::to_owned));
+        for (count, hangs_up) in [(1, false), (2, false), (2, true)] {
+            let one = greeters.unique().unwrap();
+            one.greet().await.unwrap();
+            let mut asked = Box::pin(one.sections(works[..count].to_vec()));
+            match hangs_up {
+                true => assert!(spelter::futures::poll!(asked.as_mut()).is_pending()),
+                false => asked.as_mut().await.unwrap(),
+            }
+            drop(asked);
+            one.said().await.unwrap();
+            let said = one.said().await.unwrap().concat();
+            assert_eq!(said.len(), count * 4, "{said}");
+            let left = said.replace("()", "").replace("[]", "");
+            assert_eq!(left, "", "{said}");
+        }
     }
 
     #[tokio::test]

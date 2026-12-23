@@ -68,6 +68,7 @@ use spelter::{Bindings, Grant, Input};
 pub use crate::d1::Value;
 pub use crate::sql::Statement;
 pub use ::worker::WebSocketIncomingMessage as Message;
+pub use jobs::{Jobs, Stored};
 pub use socket::{Close, Socket, State};
 pub use spelter_cloudflare_macros::object;
 pub use storage::{Alarm, Bookmark, Kv, List, Sql};
@@ -78,6 +79,7 @@ use crate::binding::{Allow, binding_name, binding_name_of};
 use crate::calls::{Rpc, Wire, reply};
 use crate::worker::{Env, Request, Response, Target, Worker};
 
+mod jobs;
 #[cfg(all(feature = "testing", not(spelter_function)))]
 mod memory;
 mod socket;
@@ -213,6 +215,20 @@ pub trait Object: Sized + 'static {
 
     #[doc(hidden)]
     const CALLS: &'static [&'static str] = &[];
+
+    /// Each job's name and form.
+    #[doc(hidden)]
+    const JOBS: &'static [(&'static str, &'static str)] = &[];
+
+    #[doc(hidden)]
+    fn __job<'a>(
+        &'a self,
+        _given: &'a Self::Given,
+        _name: &'a str,
+        _arguments: &'a str,
+    ) -> impl Future<Output = __private::Outcome> + 'a {
+        async { __private::Outcome::Unknown }
+    }
 
     #[doc(hidden)]
     fn __call<'a>(
@@ -484,6 +500,7 @@ impl<C: Object, H> Objects<C, H> {
                     given,
                     object,
                     build: None,
+                    state: None,
                 }) as Rc<dyn Running>
             });
             let (fetching, calling) = (object.clone(), object.clone());
@@ -519,19 +536,10 @@ impl<C: Object, H> Objects<C, H> {
     /// gets that binding, which reaches the same objects.
     pub fn running_with(given: impl FnOnce(Objects<C>) -> C::Given) -> Self {
         let container = crate::container::Declared::of::<C>(None);
-        let world = Rc::new(memory::World::new(C::CLASS, container, C::SCHEMA));
+        let world = Rc::new(memory::World::new(C::CLASS, container, kept::<C>()));
         let given = Rc::new(given(Objects::of(world.clone())));
         world.begin(Box::new(move |state| {
-            let given = given.clone();
-            Box::pin(async move {
-                let object = C::start(state, &given).await?;
-                let live = Live::<C> {
-                    given,
-                    object,
-                    build: None,
-                };
-                Ok(Rc::new(live) as Rc<dyn Running>)
-            })
+            Box::pin(begin::<C>(state, given.clone(), None))
         }));
         Objects::of(world)
     }
@@ -580,10 +588,12 @@ pub struct Stub<C> {
 
 #[doc(hidden)]
 pub mod __private {
+    pub use super::jobs::Job;
     pub use crate::calls::{Outcome, answer, arguments};
     pub use crate::worker::{Request, Response};
     pub use spelter::Result;
     pub use std::future::Future;
+    pub use std::time::{Duration, SystemTime};
 
     use serde::Serialize;
     use serde::de::DeserializeOwned;
@@ -638,6 +648,7 @@ struct Live<C: Object> {
     given: Rc<C::Given>,
     object: C,
     build: Option<String>,
+    state: Option<State>,
 }
 
 impl<C: Object> Running for Live<C> {
@@ -645,7 +656,14 @@ impl<C: Object> Running for Live<C> {
         Box::pin(self.object.fetch(&self.given, request))
     }
     fn alarm(&self, alarm: Alarm) -> LocalBoxFuture<'_, spelter::Result<()>> {
-        Box::pin(self.object.alarm(&self.given, alarm))
+        Box::pin(async move {
+            match &self.state {
+                Some(state) if state.keeps_jobs()? => {
+                    state.run_jobs(&self.object, &self.given, alarm).await
+                }
+                _ => self.object.alarm(&self.given, alarm).await,
+            }
+        })
     }
     fn message(&self, socket: Socket, message: Message) -> LocalBoxFuture<'_, spelter::Result<()>> {
         Box::pin(self.object.websocket_message(&self.given, socket, message))
@@ -681,19 +699,34 @@ pub(crate) type Start<B> = Arc<
         + Sync,
 >;
 
+/// The steps of its schema, and whether it has jobs.
+type Keeps = (&'static [&'static str], bool);
+
+fn kept<C: Object>() -> Keeps {
+    (C::SCHEMA, !C::JOBS.is_empty())
+}
+
+async fn begin<C: Object>(
+    state: State,
+    given: Rc<C::Given>,
+    build: Option<String>,
+) -> spelter::Result<Rc<dyn Running>> {
+    state.adopt_alarm().await?;
+    let object = C::start(state.clone(), &given).await?;
+    Ok(Rc::new(Live::<C> {
+        given,
+        object,
+        build,
+        state: Some(state),
+    }))
+}
+
 pub(crate) fn start<C: Object>() -> Start<C::Given> {
     Arc::new(
         |given: Rc<C::Given>, (raw, online): Handed, build: Option<String>| {
             let container = crate::container::Declared::of::<C>(online.as_deref());
-            let state = State::new(raw, container, C::SCHEMA);
-            Box::pin(async move {
-                let object = C::start(state, &given).await?;
-                Ok(Rc::new(Live::<C> {
-                    given,
-                    object,
-                    build,
-                }) as Rc<dyn Running>)
-            })
+            let state = State::new(raw, container, kept::<C>());
+            Box::pin(begin::<C>(state, given, build))
         },
     )
 }
@@ -999,7 +1032,29 @@ mod deploy {
                 ));
             }
         }
+        notes.extend(prior.into_iter().flat_map(|prior| lost_jobs(props, prior)));
         notes
+    }
+
+    /// The jobs an object can still keep, and this program runs no longer.
+    fn lost_jobs(props: &WorkerProps, prior: &WorkerProps) -> Vec<String> {
+        let mut lost = Vec::new();
+        for class in &props.classes {
+            let renamed = || prior.jobs.get(props.renamed_classes.get(class)?);
+            let had = prior.jobs.get(class).or_else(renamed);
+            let now = |job: &String| props.jobs.get(class)?.get(job);
+            for (job, form) in had.into_iter().flatten() {
+                let (what, back) = match now(job) {
+                    Some(now) if now == form => continue,
+                    Some(now) => (format!("is now `{now}` and was `{form}`"), "as it was"),
+                    None => (format!("is gone, `{form}`"), "back"),
+                };
+                lost.push(format!(
+                    "the job {job} of the Durable Object class {class} {what}: those stored fail and are kept until it is {back}, or they are cancelled"
+                ));
+            }
+        }
+        lost
     }
 
     impl Updates {

@@ -13,8 +13,9 @@ use syn::{
     PathArguments, ReceiverKind, ReturnType, Token, Type, Visibility,
 };
 
-/// Give a Durable Object class calls that a caller makes through a stub,
-/// checked by the compiler on both sides. See `spelter_cloudflare::durable`.
+/// Give a Durable Object class calls that a caller makes through a stub, and
+/// jobs that it schedules for itself, checked by the compiler on both sides. See
+/// `spelter_cloudflare::durable`.
 #[proc_macro_attribute]
 pub fn object(arguments: TokenStream, input: TokenStream) -> TokenStream {
     attribute(Mode::Object, arguments, input)
@@ -81,6 +82,21 @@ impl Mode {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Call,
+    Job,
+}
+
+impl Kind {
+    fn word(self) -> &'static str {
+        match self {
+            Kind::Call => "call",
+            Kind::Job => "job",
+        }
+    }
+}
+
 struct Refused {
     kept: TokenStream2,
     error: Error,
@@ -114,15 +130,16 @@ fn expand(
     let mut object: ItemImpl = syn::parse2(input)?;
     let class = class_of(mode, &object)?;
     let mut errors: Vec<Error> = Vec::new();
-    let mut calls = Vec::new();
+    let (mut calls, mut jobs) = (Vec::new(), Vec::new());
     let mut kept = Vec::new();
     for item in std::mem::take(&mut object.items) {
         match item {
             ImplItem::Fn(mut method) => match marked(&mut method.attrs) {
-                Ok(false) => kept.push(ImplItem::Fn(method)),
-                Ok(true) => match call(mode, method) {
-                    Ok(call) => calls.push(call),
-                    Err(error) => errors.push(error),
+                Ok(None) => kept.push(ImplItem::Fn(method)),
+                Ok(Some(kind)) => match (kind, call(mode, kind, method)) {
+                    (Kind::Call, Ok(call)) => calls.push(call),
+                    (Kind::Job, Ok(job)) => jobs.push(job),
+                    (_, Err(error)) => errors.push(error),
                 },
                 Err(error) => errors.push(error),
             },
@@ -147,12 +164,12 @@ fn expand(
             Mode::Entrypoint => "an entrypoint is not generic: give it a type of its own",
         };
         errors.insert(0, Error::new_spanned(&object.generics, message));
-    } else if calls.is_empty() && errors.is_empty() {
+    } else if calls.is_empty() && jobs.is_empty() && errors.is_empty() {
         errors.push(Error::new(
             Span::call_site(),
             match mode {
                 Mode::Object => format!(
-                    "#[durable::object] gives a class calls, and {class} has none: mark a method with #[call], or remove the attribute"
+                    "#[durable::object] gives a class calls and jobs, and {class} has none: mark a method with #[call] or #[job], or remove the attribute"
                 ),
                 Mode::Entrypoint => format!(
                     "#[worker::entrypoint] gives an entrypoint calls, and {class} has none: mark a method with #[call]"
@@ -160,9 +177,12 @@ fn expand(
             },
         ));
     }
-    if let Some(first) = calls.first() {
+    for (kind, marked) in [(Kind::Call, &calls), (Kind::Job, &jobs)] {
+        let Some(first) = marked.first() else {
+            continue;
+        };
         let vis = first.method.vis.to_token_stream().to_string();
-        for call in &calls[1..] {
+        for call in &marked[1..] {
             if call.method.vis.to_token_stream().to_string() != vis {
                 let shown = match &first.method.vis {
                     Visibility::Inherited => "no visibility".to_owned(),
@@ -171,7 +191,8 @@ fn expand(
                 errors.push(Error::new_spanned(
                     &call.method.sig,
                     format!(
-                        "the calls of {} make one trait, so they share one visibility: write the same as on {}, {shown}, on {}",
+                        "the {}s of {} make one trait, so they share one visibility: write the same as on {}, {shown}, on {}",
+                        kind.word(),
                         mode.noun(),
                         first.method.sig.ident,
                         call.method.sig.ident
@@ -207,45 +228,47 @@ fn expand(
             error,
         });
     }
-    let vis = calls[0].method.vis.clone();
+    if !jobs.is_empty() {
+        let names = (jobs.iter()).map(|job| (job.method.sig.ident.to_string(), &job.shape));
+        let names = names.map(|(name, shape)| quote!((#name, #shape)));
+        object.items.push(syn::parse_quote! {
+            #[doc(hidden)]
+            const JOBS: &'static [(&'static str, &'static str)] = &[#(#names),*];
+        });
+        let dispatch = dispatch(mode, &private, &jobs);
+        object.items.push(syn::parse_quote! {
+            #[doc(hidden)]
+            fn __job<'a>(
+                &'a self,
+                __given: &'a <Self as #module::Object>::Given,
+                __name: &'a str,
+                __arguments: &'a str,
+            ) -> impl #private::Future<Output = #private::Outcome> + 'a {
+                #dispatch
+            }
+        });
+    }
+    let handles = handles(&module, &private, &class, &jobs);
+    let job_methods = jobs.iter().map(|job| &job.method);
+    let Some(first) = calls.first() else {
+        return Ok(quote! {
+            #object
+            impl #class {
+                #(#job_methods)*
+            }
+            #handles
+        });
+    };
+    let vis = first.method.vis.clone();
     let calls_trait = renamed.unwrap_or_else(|| format_ident!("{class}Calls"));
     let names: Vec<String> = (calls.iter())
         .map(|call| call.method.sig.ident.to_string())
         .collect();
-    let arms = calls.iter().zip(&names).map(|(call, name)| {
-        let method = &call.method.sig.ident;
-        let (bound, types): (Vec<_>, Vec<_>) = call.arguments.iter().cloned().unzip();
-        let shape = &call.shape;
-        let read = quote_spanned! {call.method.sig.inputs.span()=>
-            #private::arguments::<(#(#types,)*)>(__arguments, #shape)
-        };
-        let answered = match mode {
-            Mode::Object => quote_spanned! {call.answer.span()=>
-                #private::answer(self.#method(__given, #(#bound),*).await)
-            },
-            Mode::Entrypoint => quote_spanned! {call.answer.span()=>
-                #private::answer(Self::#method(__given, #(#bound),*).await)
-            },
-        };
-        quote! {
-            #name => match #read {
-                Ok((#(#bound,)*)) => #answered,
-                Err(__unread) => __unread,
-            },
-        }
-    });
     object.items.push(syn::parse_quote! {
         #[doc(hidden)]
         const CALLS: &'static [&'static str] = &[#(#names),*];
     });
-    let dispatch = quote! {
-        async move {
-            match __name {
-                #(#arms)*
-                _ => #private::Outcome::Unknown,
-            }
-        }
-    };
+    let dispatch = dispatch(mode, &private, &calls);
     object.items.push(match mode {
         Mode::Object => syn::parse_quote! {
             #[doc(hidden)]
@@ -319,13 +342,135 @@ fn expand(
         #object
         impl #class {
             #(#methods)*
+            #(#job_methods)*
         }
+        #handles
         #[doc = #doc]
         #vis trait #calls_trait {
             #(#declared)*
         }
         #made
     })
+}
+
+fn dispatch(mode: Mode, private: &TokenStream2, calls: &[Call]) -> TokenStream2 {
+    let arms = calls.iter().map(|call| {
+        let method = &call.method.sig.ident;
+        let name = method.to_string();
+        let (bound, types): (Vec<_>, Vec<_>) = call.arguments.iter().cloned().unzip();
+        let shape = &call.shape;
+        let read = quote_spanned! {call.method.sig.inputs.span()=>
+            #private::arguments::<(#(#types,)*)>(__arguments, #shape)
+        };
+        let answered = match mode {
+            Mode::Object => quote_spanned! {call.answer.span()=>
+                #private::answer(self.#method(__given, #(#bound),*).await)
+            },
+            Mode::Entrypoint => quote_spanned! {call.answer.span()=>
+                #private::answer(Self::#method(__given, #(#bound),*).await)
+            },
+        };
+        quote! {
+            #name => match #read {
+                Ok((#(#bound,)*)) => #answered,
+                Err(__unread) => __unread,
+            },
+        }
+    });
+    quote! {
+        async move {
+            match __name {
+                #(#arms)*
+                _ => #private::Outcome::Unknown,
+            }
+        }
+    }
+}
+
+fn handles(
+    module: &TokenStream2,
+    private: &TokenStream2,
+    class: &Ident,
+    jobs: &[Call],
+) -> TokenStream2 {
+    let Some(first) = jobs.first() else {
+        return TokenStream2::new();
+    };
+    let vis = &first.method.vis;
+    let jobs_trait = format_ident!("{class}Jobs");
+    let (mut declared, mut made, mut handles) = (Vec::new(), Vec::new(), Vec::new());
+    for job in jobs {
+        let method = &job.method.sig.ident;
+        let (name, shape) = (method.to_string(), &job.shape);
+        let words = name.trim_start_matches("r#").split('_');
+        let words = words.map(|word| {
+            let mut letters = word.chars();
+            let first = letters
+                .next()
+                .map(|letter| letter.to_uppercase().to_string());
+            first.unwrap_or_default() + letters.as_str()
+        });
+        let handle = format_ident!(
+            "{class}{}Job",
+            words.collect::<String>(),
+            span = method.span()
+        );
+        let docs: Vec<_> = (job.method.attrs.iter())
+            .filter(|attr| attr.path().is_ident("doc"))
+            .collect();
+        let (bound, types): (Vec<_>, Vec<_>) = job.arguments.iter().cloned().unzip();
+        let when = |name| Ident::new(name, Span::mixed_site());
+        let (time, delay) = (when("time"), when("delay"));
+        declared.push(quote!(#(#docs)* fn #method(&self, id: impl Into<String>) -> #handle;));
+        made.push(quote! {
+            fn #method(&self, id: impl Into<String>) -> #handle {
+                #handle(self.__job(#name, #shape, id))
+            }
+        });
+        let doc = format!(" The job [`{class}::{name}`] of one ID.");
+        handles.push(quote! {
+            #[doc = #doc]
+            #[must_use = "say when it runs, or cancel it"]
+            #vis struct #handle(#private::Job);
+
+            #[allow(dead_code)]
+            impl #handle {
+                /// Run it at this time, or at once when that is over, in place of
+                /// one scheduled before.
+                #vis fn at(self, #time: #private::SystemTime, #(#bound: #types),*) -> #private::Result<()> {
+                    self.0.at(#time, (#(#bound,)*))
+                }
+
+                /// Run it after this time, in place of one scheduled before.
+                #vis fn after(self, #delay: #private::Duration, #(#bound: #types),*) -> #private::Result<()> {
+                    self.0.after(#delay, (#(#bound,)*))
+                }
+
+                /// Forget it. One that runs already is not stopped. `false` when
+                /// there is none.
+                #vis fn cancel(self) -> #private::Result<bool> {
+                    self.0.cancel()
+                }
+
+                /// What the object keeps of it, if any.
+                #vis fn stored(self) -> #private::Result<Option<#module::Stored>> {
+                    self.0.stored()
+                }
+            }
+        });
+    }
+    let doc =
+        format!(" The jobs of the Durable Object class [`{class}`], in `state.jobs::<{class}>()`.");
+    quote! {
+        #[doc = #doc]
+        #vis trait #jobs_trait {
+            #(#declared)*
+        }
+        impl #jobs_trait for #module::Jobs<#class> {
+            #(#made)*
+        }
+        #(#handles)*
+    }
 }
 
 fn renamed(mode: Mode, arguments: TokenStream2) -> syn::Result<Ident> {
@@ -363,36 +508,61 @@ fn class_of(mode: Mode, object: &ItemImpl) -> syn::Result<Ident> {
     Err(Error::new_spanned(&object.self_ty, message))
 }
 
-fn marked(attrs: &mut Vec<Attribute>) -> syn::Result<bool> {
-    let Some(index) = attrs.iter().position(|a| a.path().is_ident("call")) else {
-        return Ok(false);
+fn marked(attrs: &mut Vec<Attribute>) -> syn::Result<Option<Kind>> {
+    let kind = |attr: &Attribute| {
+        let kinds = [Kind::Call, Kind::Job];
+        kinds
+            .into_iter()
+            .find(|kind| attr.path().is_ident(kind.word()))
+    };
+    let Some(index) = attrs.iter().position(|attr| kind(attr).is_some()) else {
+        return Ok(None);
     };
     let attr = attrs.remove(index);
+    let found = kind(&attr);
+    let word = found.map_or("", Kind::word);
     if !matches!(attr.meta, syn::Meta::Path(_)) {
         return Err(Error::new_spanned(
             attr,
-            "#[call] takes nothing: write #[call]",
+            format!("#[{word}] takes nothing: write #[{word}]"),
         ));
     }
-    Ok(true)
+    if let Some(other) = attrs.iter().find(|attr| kind(attr).is_some()) {
+        return Err(Error::new_spanned(
+            other,
+            "a method is a call or a job: let one that others call schedule a job of its own",
+        ));
+    }
+    Ok(found)
 }
 
-fn call(mode: Mode, method: ImplItemFn) -> syn::Result<Call> {
+fn call(mode: Mode, kind: Kind, method: ImplItemFn) -> syn::Result<Call> {
+    let word = kind.word();
     let sig = &method.sig;
     let name = &sig.ident;
     let at = |message: String| Err(Error::new_spanned(sig, message));
     if sig.asyncness.is_none() {
         return at(format!(
-            "the call {name} is not async: write `{} -> Result<T>`",
+            "the {word} {name} is not async: write `{} -> Result<T>`",
             mode.given(name)
         ));
     }
     if !sig.generics.params.is_empty() || sig.generics.where_clause.is_some() {
         return at(format!(
-            "the call {name} is generic: give its arguments and its answer concrete types"
+            "the {word} {name} is generic: give its arguments and its answer concrete types"
         ));
     }
-    if matches!(mode, Mode::Object) && (name == "fetch" || name == "id") {
+    if matches!((mode, kind), (Mode::Entrypoint, Kind::Job)) {
+        return at(format!(
+            "the job {name} has no object to keep it: an entrypoint keeps nothing between calls"
+        ));
+    }
+    if kind == Kind::Job && name == "all" {
+        return at(
+            "the jobs of an object already have `all`: give the job another name".to_owned(),
+        );
+    }
+    if matches!((mode, kind), (Mode::Object, Kind::Call)) && (name == "fetch" || name == "id") {
         return at(format!(
             "a stub already has `{name}`: give the call another name"
         ));
@@ -405,13 +575,13 @@ fn call(mode: Mode, method: ImplItemFn) -> syn::Result<Call> {
     match mode {
         Mode::Object if !by_reference(inputs.next()) => {
             return at(format!(
-                "the call {name} takes `&self` first: write `{}`",
+                "the {word} {name} takes `&self` first: write `{}`",
                 mode.given(name)
             ));
         }
         Mode::Entrypoint if matches!(inputs.peek(), Some(FnArg::Receiver(_))) => {
             return at(format!(
-                "the call {name} of an entrypoint takes no `self`, since an entrypoint keeps nothing between calls: write `{}`",
+                "the {word} {name} of an entrypoint takes no `self`, since an entrypoint keeps nothing between calls: write `{}`",
                 mode.given(name)
             ));
         }
@@ -425,7 +595,7 @@ fn call(mode: Mode, method: ImplItemFn) -> syn::Result<Call> {
             Mode::Entrypoint => ("Worker", "first"),
         };
         return at(format!(
-            "the call {name} takes what its {whose} is given {when}: write `{}`",
+            "the {word} {name} takes what its {whose} is given {when}: write `{}`",
             mode.given(name)
         ));
     }
@@ -445,7 +615,7 @@ fn call(mode: Mode, method: ImplItemFn) -> syn::Result<Call> {
                 _ => format!("in position {}", index + 1),
             };
             return at(format!(
-                "the argument {argument} of the call {name} is borrowed, and a call's arguments travel as values: write an owned type, such as String for &str"
+                "the argument {argument} of the {word} {name} is borrowed, and a {word}'s arguments travel as values: write an owned type, such as String for &str"
             ));
         }
         let label = match &*typed.pat {
@@ -458,14 +628,14 @@ fn call(mode: Mode, method: ImplItemFn) -> syn::Result<Call> {
     let answer = match &sig.output {
         ReturnType::Default => {
             return at(format!(
-                "the call {name} answers nothing: write `-> Result<()>`, or what it answers"
+                "the {word} {name} answers nothing: write `-> Result<()>`, or what it answers"
             ));
         }
         ReturnType::Type(_, ty) => match answered(ty) {
             Some(answer) => answer,
             None => {
                 return at(format!(
-                    "the call {name} answers a value, not a Result: write `-> Result<{}>`",
+                    "the {word} {name} answers a value, not a Result: write `-> Result<{}>`",
                     shown(ty)
                 ));
             }
@@ -473,14 +643,20 @@ fn call(mode: Mode, method: ImplItemFn) -> syn::Result<Call> {
     };
     if borrowed(&answer) {
         return at(format!(
-            "the call {name} answers a borrowed value, and an answer travels as a value: write an owned type, such as String for &str"
+            "the {word} {name} answers a borrowed value, and an answer travels as a value: write an owned type, such as String for &str"
         ));
     }
-    let shape = format!(
-        "{name}({}) -> {}",
-        shown_arguments.join(", "),
-        shown(&answer)
-    );
+    let shape = format!("{name}({})", shown_arguments.join(", "));
+    let shape = match kind {
+        Kind::Call => format!("{shape} -> {}", shown(&answer)),
+        Kind::Job if matches!(&answer, Type::Tuple(none) if none.elems.is_empty()) => shape,
+        Kind::Job => {
+            return at(format!(
+                "the job {name} answers {}, and nobody waits for a job: write `-> Result<()>`",
+                shown(&answer)
+            ));
+        }
+    };
     Ok(Call {
         method,
         arguments,
@@ -591,6 +767,72 @@ impl durable::Object for Room {
                 _ => String::new(),
             })
             .collect()
+    }
+
+    const ERRANDS: &str = r#"
+impl durable::Object for Errands {
+    const CLASS: &'static str = "Errands";
+    type Given = ();
+
+    async fn start(state: State, _: &()) -> Result<Self> {
+        Ok(Errands(state))
+    }
+
+    #[job]
+    async fn give_up(&self, _: &(), seat: u32) -> Result<()> {
+        Ok(())
+    }
+}
+"#;
+
+    #[test]
+    fn a_class_can_have_jobs_and_no_calls() {
+        let file = expanded(Mode::Object, "", ERRANDS);
+        let [
+            syn::Item::Impl(object),
+            syn::Item::Impl(methods),
+            syn::Item::Trait(jobs),
+            syn::Item::Impl(on_jobs),
+            syn::Item::Struct(handle),
+            syn::Item::Impl(on_handle),
+        ] = &file.items[..]
+        else {
+            panic!("{}", file.items.len());
+        };
+        assert_eq!(
+            names(&object.items),
+            ["CLASS", "Given", "start", "fetch", "JOBS", "__job"]
+        );
+        assert_eq!(names(&methods.items), ["give_up"]);
+        assert_eq!(jobs.ident, "ErrandsJobs");
+        assert_eq!(names(&on_jobs.items), ["give_up"]);
+        assert_eq!(handle.ident, "ErrandsGiveUpJob");
+        let kept = ["at", "after", "cancel", "stored"];
+        assert_eq!(names(&on_handle.items), kept);
+        let shape = object.to_token_stream().to_string();
+        assert!(
+            shape.contains("(\"give_up\" , \"give_up(seat: u32)\")"),
+            "{shape}"
+        );
+    }
+
+    #[test]
+    fn a_job_answers_nobody_and_an_entrypoint_has_none() {
+        let answers = ERRANDS.replace("seat: u32) -> Result<()>", "seat: u32) -> Result<u32>");
+        assert_eq!(
+            refused(&answers).0,
+            "the job give_up answers u32, and nobody waits for a job: write `-> Result<()>`"
+        );
+        let both = ERRANDS.replace("#[job]", "#[job]\n    #[call]");
+        assert_eq!(
+            refused(&both).0,
+            "a method is a call or a job: let one that others call schedule a job of its own"
+        );
+        let entrypoint = refused_as(Mode::Entrypoint, "", ERRANDS).0;
+        assert_eq!(
+            entrypoint,
+            "the job give_up has no object to keep it: an entrypoint keeps nothing between calls"
+        );
     }
 
     #[test]
@@ -750,7 +992,7 @@ impl durable::Object for Room {
         let none = "impl durable::Object for Room {\n    const CLASS: &'static str = \"Room\";\n}";
         assert_eq!(
             refused(none).0,
-            "#[durable::object] gives a class calls, and Room has none: mark a method with #[call], or remove the attribute"
+            "#[durable::object] gives a class calls and jobs, and Room has none: mark a method with #[call] or #[job], or remove the attribute"
         );
         let inherent = "impl Room {\n    #[call]\n    pub async fn say(&self, _: &ChatDeps) -> Result<u64> { Ok(1) }\n}";
         assert_eq!(

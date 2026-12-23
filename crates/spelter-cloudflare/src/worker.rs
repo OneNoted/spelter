@@ -151,6 +151,8 @@ pub struct Worker<B = NoHandler> {
     placement: Option<Placement>,
     #[cfg(not(spelter_function))]
     schemas: Schemas,
+    #[cfg(not(spelter_function))]
+    jobs: Forms,
     #[cfg_attr(spelter_function, allow(dead_code))]
     object_updates: Option<crate::durable::Updates>,
     #[cfg_attr(not(all(target_arch = "wasm32", spelter_function)), allow(dead_code))]
@@ -240,6 +242,8 @@ impl Worker {
                 placement: None,
                 #[cfg(not(spelter_function))]
                 schemas: Schemas::new(),
+                #[cfg(not(spelter_function))]
+                jobs: Forms::new(),
                 object_updates: None,
                 wiring: Arc::default(),
                 #[cfg(not(spelter_function))]
@@ -531,6 +535,14 @@ impl<B: 'static, F, Q, S, T> Draft<B, F, Q, S, T> {
             let schemas = &mut self.worker.schemas;
             schemas.insert(C::CLASS.to_owned(), crate::durable::schema(C::SCHEMA));
             (self.worker.declaration).set::<Schemas>("schemas", schemas.clone());
+        }
+        #[cfg(not(spelter_function))]
+        if !C::JOBS.is_empty() {
+            let forms = C::JOBS.iter();
+            let forms = forms.map(|(name, form)| ((*name).to_owned(), (*form).to_owned()));
+            let jobs = &mut self.worker.jobs;
+            jobs.insert(C::CLASS.to_owned(), forms.collect());
+            (self.worker.declaration).set::<Forms>("jobs", jobs.clone());
         }
         if let Some(spec) = C::CONTAINER {
             let containers = &mut self.worker.containers;
@@ -917,6 +929,10 @@ pub struct WorkerAttrs {
     pub fixtures: Option<String>,
 }
 
+/// The form of each job by its name, by class.
+pub(crate) type Forms =
+    std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>;
+
 pub(crate) type Schemas = std::collections::BTreeMap<String, Vec<crate::durable::SchemaStep>>;
 
 /// The props of a [`Worker`] as its provider reads them.
@@ -948,6 +964,9 @@ pub struct WorkerProps {
     /// The steps of each hosted class's [`SCHEMA`](crate::durable::Object::SCHEMA).
     #[serde(default, skip_serializing_if = "Schemas::is_empty")]
     pub schemas: Schemas,
+    /// The jobs of each hosted class.
+    #[serde(default, skip_serializing_if = "Forms::is_empty")]
+    pub jobs: Forms,
     /// When its Durable Objects in use take new code.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub object_updates: Option<crate::durable::Updates>,
@@ -1195,6 +1214,8 @@ impl<B> Clone for Worker<B> {
             placement: self.placement.clone(),
             #[cfg(not(spelter_function))]
             schemas: self.schemas.clone(),
+            #[cfg(not(spelter_function))]
+            jobs: self.jobs.clone(),
             object_updates: self.object_updates,
             assets: self.assets.clone(),
             wiring: self.wiring.clone(),
