@@ -275,7 +275,7 @@ impl CargoWorkspace {
 
 /// Keeps the watcher alive. Edits coalesce into one rebuild.
 pub struct SourceChanges {
-    _watcher: notify::RecommendedWatcher,
+    watcher: notify::RecommendedWatcher,
     edits: tokio::sync::mpsc::Receiver<()>,
     changed: Arc<Mutex<BTreeSet<PathBuf>>>,
 }
@@ -348,13 +348,20 @@ impl CargoWorkspace {
         }
 
         Ok(SourceChanges {
-            _watcher: watcher,
+            watcher,
             edits,
             changed,
         })
     }
 }
 impl SourceChanges {
+    /// Watch the sources in this directory of a package too, but none below.
+    pub fn watch(&mut self, directory: &Path) -> Result<()> {
+        self.watcher
+            .watch(&directory.canonicalize()?, RecursiveMode::NonRecursive)
+            .map_err(|error| Error::msg(error.to_string()))
+    }
+
     pub fn has_pending(&self) -> bool {
         !self.changed.lock().unwrap().is_empty()
     }

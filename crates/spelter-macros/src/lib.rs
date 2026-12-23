@@ -66,6 +66,7 @@ impl Parse for ResourceArgs {
 struct PropFlags {
     required: bool,
     immutable: bool,
+    by_hand: bool,
 }
 
 fn take_prop_flags(field: &mut Field) -> Result<PropFlags> {
@@ -81,8 +82,10 @@ fn take_prop_flags(field: &mut Field) -> Result<PropFlags> {
                 flags.required = true;
             } else if meta.path.is_ident("immutable") {
                 flags.immutable = true;
+            } else if meta.path.is_ident("by_hand") {
+                flags.by_hand = true;
             } else {
-                return Err(meta.error("expected `required` or `immutable`"));
+                return Err(meta.error("expected `required`, `immutable` or `by_hand`"));
             }
             Ok(())
         })?;
@@ -189,6 +192,7 @@ fn named_fields<'a>(
 ///
 /// - `required`: an argument of `new` instead of a setter.
 /// - `immutable`: a change replaces the resource instead of updating it.
+/// - `by_hand`: no setter, for a type that writes one itself.
 ///
 /// Options after the type name:
 ///
@@ -287,6 +291,9 @@ fn expand_resource(arguments: ResourceArgs, mut item: DeriveInput) -> Result<Tok
             #[serde(default)]
             #field_visibility #ident: #ty
         });
+        if flags.by_hand {
+            continue;
+        }
         let setter = if let Some(inner) = &optional {
             quote! {
                 #(#docs)*
