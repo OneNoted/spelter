@@ -628,14 +628,18 @@ impl Engine<'_> {
                 }
             })
         };
-        walk(
+        let walked = walk(
             &graph,
             self.options.concurrency,
             |_| false,
             visit,
             |_, _| {},
-        )
-        .await;
+        );
+        let partial = self.options.selection.is_some();
+        let named: BTreeSet<&str> = document.resources.iter().map(|r| r.id.as_str()).collect();
+        let place = (document.stack.as_str(), document.stage.as_str());
+        let by_hand = self.by_hand(place, rows, |row| !partial || named.contains(row.id()));
+        let (_, by_hand) = futures_util::future::join(walked, by_hand).await;
 
         let mut open = BTreeMap::<String, BTreeSet<String>>::new();
         for (resource, planned) in document.resources.iter().zip(planned.borrow().iter()) {
@@ -831,9 +835,11 @@ impl Engine<'_> {
             );
         }
         self.check_removals(document, rows, &mut changes).await?;
-        let problems = self
+        let mut problems = self
             .contents(document, rows, &claims, &decided, &mut changes)
             .await?;
+        let by_hand = by_hand?;
+        problems.extend(super::by_hand::blocked(&by_hand, &changes));
         if !problems.is_empty() {
             return Err(Error::conflict(summarize(problems)));
         }
@@ -848,6 +854,7 @@ impl Engine<'_> {
             stage: document.stage.clone(),
             selection: self.options.selection.clone(),
             changes,
+            by_hand: super::by_hand::findings(by_hand),
             first_key: self.runtime.installing && (!saved.is_empty() || outputs.is_some()),
             work: Work {
                 key: self.runtime.record.clone(),

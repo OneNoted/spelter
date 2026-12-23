@@ -774,7 +774,7 @@ pub(super) fn takes_anything(action: Action) -> bool {
     matches!(action, Action::Update | Action::Create | Action::Adopt)
 }
 
-fn deletions(change: &Change) -> impl Iterator<Item = &crate::Removal> {
+pub(super) fn deletions(change: &Change) -> impl Iterator<Item = &crate::Removal> {
     change
         .removals
         .iter()

@@ -1,6 +1,7 @@
 mod admit;
 pub use admit::More;
 pub(crate) mod approval;
+pub(crate) mod by_hand;
 mod claims;
 mod contents;
 mod execution;

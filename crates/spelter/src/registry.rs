@@ -280,6 +280,23 @@ impl<R: Resource> spelter_core::Provider for Typed<R> {
         })
     }
 
+    fn by_hand<'a>(
+        &'a self,
+        request: spelter_core::Observe<'a>,
+        ours: &'a BTreeSet<String>,
+    ) -> BoxFuture<'a, Result<Vec<spelter_core::ByHand>>> {
+        Box::pin(async move {
+            let props = props::<R, _>(&request.identity, request.props)?;
+            let known = request.attrs.map(public::<R>).transpose()?;
+            let observe = Observe {
+                identity: request.identity,
+                props: &props,
+                attrs: known.as_ref(),
+            };
+            self.provider.by_hand(observe, ours).await
+        })
+    }
+
     fn logs(
         &self,
         request: spelter_core::Observe<'_>,

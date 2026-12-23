@@ -5,9 +5,9 @@ use std::sync::Arc;
 use serde::Serialize;
 use serde_json::Value;
 use spelter_core::{
-    ACTION, BoxFuture, Call, Data, Document, Error, ErrorKind, Exemption, Expr, Hidden, Hole,
-    Identity, InputLink, Inputs, Observe, Partial, Program, Ref, Resource, Result, ResultExt, Row,
-    SecretRef, Status, Tree, Verdict,
+    ACTION, BoxFuture, ByHand, Call, Data, Document, Error, ErrorKind, Exemption, Expr, Hidden,
+    Hole, Identity, InputLink, Inputs, Observe, Partial, Program, Ref, Resource, Result, ResultExt,
+    Row, SecretRef, Status, Tree, Verdict,
 };
 
 use crate::Engine;
@@ -35,16 +35,33 @@ pub enum Drift {
 #[derive(Debug, Serialize)]
 pub struct DriftReport {
     pub resources: BTreeMap<String, Drift>,
+    /// What somebody added or changed outside Spelter and no repair undoes.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub by_hand: BTreeMap<String, Vec<ByHand>>,
 }
 
 impl DriftReport {
+    /// Whether something differs that a repair looks at, as opposed to what is
+    /// only in `by_hand`.
+    pub fn repairs(&self) -> bool {
+        let differs = |drift: &Drift| drift.needs_repair() || *drift == Drift::Unowned;
+        self.resources.values().any(differs)
+    }
+
+    /// One line for each finding in `by_hand`, with how to undo it.
+    pub fn sentences(&self) -> impl Iterator<Item = (&str, String)> {
+        self.by_hand.iter().flat_map(|(id, found)| {
+            let sentence = crate::engine::by_hand::sentence;
+            found
+                .iter()
+                .map(move |found| (id.as_str(), sentence(found)))
+        })
+    }
+
     /// 1 is reserved for a failed check or repair.
     pub fn exit_code(&self) -> u8 {
-        if self
-            .resources
-            .values()
-            .any(|d| d.needs_repair() || *d == Drift::Unowned)
-        {
+        let mut by_hand = self.by_hand.values().flatten();
+        if self.repairs() || by_hand.any(|found| matches!(found, ByHand::Found { .. })) {
             2
         } else if self.resources.values().any(|d| *d == Drift::Interrupted) {
             3
@@ -191,26 +208,32 @@ impl Engine<'_> {
         stage: &str,
         rows: &BTreeMap<String, Row>,
     ) -> Result<DriftReport> {
-        let mut resources = BTreeMap::new();
-        let generations = generations(rows.values(), None);
-        for row in rows.values() {
-            let status = if row.status() != Status::Live || !row.retired().is_empty() {
-                Drift::Interrupted
-            } else if row.kind() == ACTION
-                || self
-                    .provider_of(row, row.current().provider())?
-                    .observation()
-                    == spelter_core::Observation::StateOnly
-            {
-                Drift::Skipped
-            } else {
-                self.current_drift((stack, stage), row, &generations)
-                    .await?
-                    .drift
-            };
-            resources.insert(row.id().to_owned(), status);
-        }
-        Ok(DriftReport { resources })
+        let generations = &generations(rows.values(), None);
+        let observed = async {
+            let mut resources = BTreeMap::new();
+            for row in rows.values() {
+                let status = if row.status() != Status::Live || !row.retired().is_empty() {
+                    Drift::Interrupted
+                } else if row.kind() == ACTION
+                    || self
+                        .provider_of(row, row.current().provider())?
+                        .observation()
+                        == spelter_core::Observation::StateOnly
+                {
+                    Drift::Skipped
+                } else {
+                    self.current_drift((stack, stage), row, generations)
+                        .await?
+                        .drift
+                };
+                resources.insert(row.id().to_owned(), status);
+            }
+            Ok(resources)
+        };
+        let by_hand = self.by_hand((stack, stage), rows, |_| true);
+        let (resources, by_hand) = futures_util::future::try_join(observed, by_hand).await?;
+        let by_hand = crate::engine::by_hand::findings(by_hand);
+        Ok(DriftReport { resources, by_hand })
     }
 
     pub async fn repair(&self, stack: &str, stage: &str) -> Result<DriftReport> {

@@ -855,6 +855,10 @@ pub struct Plan {
     pub stage: String,
     /// Declared resources first, in declaration order.
     pub changes: Vec<Change>,
+    /// By resource, what somebody added or changed outside Spelter. The deploy
+    /// leaves it as it is.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub by_hand: std::collections::BTreeMap<String, Vec<spelter_core::ByHand>>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub first_key: bool,
     #[serde(
@@ -928,13 +932,20 @@ impl Plan {
 
     /// [`Plan::render`], with what to do in the words of `advise`.
     pub fn render_with(&self, color: bool, advise: fn(&Advice) -> String) -> String {
-        render_changes(
+        let mut text = render_changes(
             &self.changes,
             color,
             self.is_partial(),
             self.first_key,
             advise,
-        )
+        );
+        for (id, found) in &self.by_hand {
+            for found in found {
+                let sentence = crate::engine::by_hand::sentence(found);
+                text.push_str(&format!("! {}: {sentence}\n", Paint { color }.bold(id)));
+            }
+        }
+        text
     }
 }
 
