@@ -1,0 +1,121 @@
+use spelter::prelude::*;
+use spelter_aws::lambda::{self, Body, RequestExt};
+use spelter_aws::{s3, sqs};
+use spelter_cloudflare::kv;
+use spelter_cloudflare::worker::{Request, Response, Worker};
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct Photo {
+    pub key: String,
+}
+
+spelter::vars! {
+    pub Largest: usize = 1_000_000;
+}
+
+spelter::secret! {
+    pub UploadToken = "BOTH_CLOUDS_UPLOAD_TOKEN";
+}
+
+spelter::declare! {
+    pub Photos: s3::Bucket = s3::Bucket::new("Photos");
+    pub Uploaded: sqs::Queue<Photo> = sqs::Queue::new("Uploaded");
+    pub Resize: lambda::Function<ResizeDeps, Photo, u64> =
+        lambda::Function::new("Resize").build(code()).handler(resize);
+    pub Pages: kv::Namespace = kv::Namespace::new("Pages");
+    pub Front: Worker<FrontDeps> = Worker::new("Front").handler(front);
+}
+
+fn code() -> lambda::Build {
+    match std::env::var_os("BOTH_CLOUDS_EXECUTABLE") {
+        Some(executable) => lambda::Build::new().prebuilt(executable),
+        None => lambda::Build::new(),
+    }
+}
+
+#[derive(Bindings)]
+pub struct UploadDeps {
+    photos: s3::PutObject<Photos>,
+    uploaded: sqs::Send<Uploaded>,
+    token: SecretValue<UploadToken>,
+    largest: Var<Largest>,
+}
+
+async fn upload(deps: &UploadDeps, request: lambda::Request) -> Result<lambda::Response<Body>> {
+    let answer = |status: u16, said: &str| {
+        Ok(lambda::Response::builder()
+            .status(status)
+            .body(said.into())?)
+    };
+    let query = request.query_string_parameters();
+    if query.first("token") != Some(deps.token.expose().as_str()) {
+        return answer(401, "a photo needs the token");
+    }
+    if request.body().len() > *deps.largest {
+        return answer(413, "that photo is too large");
+    }
+    let key = request.raw_http_path().trim_start_matches('/').to_owned();
+    let photo = deps.photos.request(&key, request.body().to_vec());
+    photo.content_type("image/png").send().await?;
+    deps.uploaded.send(&Photo { key }).await?;
+    answer(202, "saved")
+}
+
+#[derive(Bindings)]
+pub struct ConsumeDeps {
+    resize: lambda::Invoke<Resize>,
+}
+
+async fn consume(deps: &ConsumeDeps, batch: sqs::Batch<Uploaded>) -> Result<()> {
+    batch
+        .process(|message| async move {
+            let request = lambda::context().map(|context| context.request_id);
+            let size = deps.resize.invoke(&message.body).await?;
+            println!("{} is {size} bytes, in {request:?}", message.body.key);
+            Ok(())
+        })
+        .await
+}
+
+#[derive(Bindings)]
+pub struct ResizeDeps {
+    photos: s3::GetObject<Photos>,
+    kept: s3::ListObjects<Photos>,
+    old: s3::DeleteObject<Photos>,
+}
+
+async fn resize(deps: &ResizeDeps, photo: Photo) -> Result<u64> {
+    let bytes = deps.photos.get(&photo.key).await?.unwrap_or_default();
+    for old in deps.kept.keys("old/").await? {
+        deps.old.delete(&old).await?;
+    }
+    Ok(bytes.len() as u64)
+}
+
+#[derive(Bindings)]
+pub struct FrontDeps {
+    pages: kv::Store<Pages>,
+}
+
+async fn front(deps: &FrontDeps, request: Request) -> Result<Response> {
+    Ok(match deps.pages.get(request.path()).await? {
+        Some(page) => Response::ok(page),
+        None => Response::error("missing", 404),
+    })
+}
+
+pub async fn stack(cx: Scope) -> Result<Outputs> {
+    let upload = cx.add(
+        lambda::Function::new("Upload")
+            .build(code())
+            .handler(upload)
+            .url(true),
+    );
+    cx.add(
+        lambda::Function::new("Consume")
+            .build(code())
+            .handler(consume),
+    );
+    let front = cx.add(Front);
+    Ok(outputs! { upload: upload.url, front: front.name })
+}

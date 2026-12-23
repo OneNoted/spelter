@@ -1,6 +1,6 @@
 //! Amazon S3 buckets and the bindings that let a function use one.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::marker::PhantomData;
 
 #[cfg(all(feature = "testing", not(spelter_function)))]
@@ -8,14 +8,10 @@ mod memory;
 #[cfg(all(feature = "testing", not(spelter_function)))]
 pub use memory::Memory;
 
-use aws_sdk_s3::operation::get_object::builders::GetObjectFluentBuilder;
-use aws_sdk_s3::operation::put_object::builders::PutObjectFluentBuilder;
-use aws_sdk_s3::primitives::ByteStream;
-use aws_sdk_s3::types::EncodingType;
 use spelter::prelude::*;
 use spelter::{Error, Grant};
 
-use crate::aws::{Aws, describe, is_missing};
+use crate::Aws;
 use crate::iam::Statement;
 use crate::lambda::{self, Function};
 
@@ -58,6 +54,8 @@ pub struct Bucket {
 
 #[cfg(not(spelter_function))]
 mod deploy;
+#[cfg(not(target_arch = "wasm32"))]
+mod live;
 
 fn grant<B>(
     cx: &Scope,
@@ -85,9 +83,77 @@ where
 
 #[derive(Clone)]
 enum Backend {
+    #[cfg(not(target_arch = "wasm32"))]
     Live(aws_sdk_s3::Client),
     #[cfg(all(feature = "testing", not(spelter_function)))]
     Memory(Memory),
+}
+
+impl Backend {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn connect(env: &lambda::Env) -> Result<Self> {
+        Ok(Backend::Live(aws_sdk_s3::Client::new(env.config())))
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn connect(_: &lambda::Env) -> Result<Self> {
+        Err(lambda::elsewhere())
+    }
+
+    async fn read(&self, bucket: &str, key: &str, read: Read) -> Result<Option<Vec<u8>>> {
+        match *self {
+            #[cfg(not(target_arch = "wasm32"))]
+            Backend::Live(ref client) => live::read(client, bucket, key, read).await,
+            #[cfg(all(feature = "testing", not(spelter_function)))]
+            Backend::Memory(ref memory) => memory.read(key, &read),
+        }
+    }
+
+    async fn put(&self, bucket: &str, key: &str, write: Write) -> Result<()> {
+        match *self {
+            #[cfg(not(target_arch = "wasm32"))]
+            Backend::Live(ref client) => live::put(client, bucket, key, write).await,
+            #[cfg(all(feature = "testing", not(spelter_function)))]
+            Backend::Memory(ref memory) => memory.put(key, write.body).map(drop),
+        }
+    }
+
+    async fn delete(&self, bucket: &str, key: &str) -> Result<()> {
+        match *self {
+            #[cfg(not(target_arch = "wasm32"))]
+            Backend::Live(ref client) => live::delete(client, bucket, key).await,
+            #[cfg(all(feature = "testing", not(spelter_function)))]
+            Backend::Memory(ref memory) => {
+                memory.delete(key);
+                Ok(())
+            }
+        }
+    }
+
+    async fn keys(&self, bucket: &str, prefix: &str) -> Result<Vec<String>> {
+        match *self {
+            #[cfg(not(target_arch = "wasm32"))]
+            Backend::Live(ref client) => live::keys(client, bucket, prefix).await,
+            #[cfg(all(feature = "testing", not(spelter_function)))]
+            Backend::Memory(ref memory) => Ok(memory.keys(prefix)),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Read {
+    version: Option<String>,
+    range: Option<String>,
+    if_match: Option<String>,
+    if_none_match: Option<String>,
+}
+
+#[derive(Default)]
+struct Write {
+    body: Vec<u8>,
+    content_type: Option<String>,
+    cache_control: Option<String>,
+    metadata: HashMap<String, String>,
 }
 
 macro_rules! bucket_capability {
@@ -155,7 +221,7 @@ macro_rules! bucket_capability {
 
             async fn connect(bucket: String, env: &lambda::Env) -> Result<Self> {
                 Ok($name {
-                    backend: Backend::Live(aws_sdk_s3::Client::new(env.config())),
+                    backend: Backend::connect(env)?,
                     bucket,
                     declared: PhantomData,
                 })
@@ -216,40 +282,22 @@ impl<B> GetObject<B> {
 /// another bucket.
 #[must_use = "a read does nothing until it is sent"]
 pub struct Get<'a> {
-    request: GetRequest,
+    backend: &'a Backend,
     bucket: &'a str,
     key: String,
-}
-
-enum GetRequest {
-    Live(Box<GetObjectFluentBuilder>),
-    #[cfg(all(feature = "testing", not(spelter_function)))]
-    Memory(Memory, memory::Read),
+    read: Read,
 }
 
 impl<'a> Get<'a> {
-    fn new(backend: &Backend, bucket: &'a str, key: &str, version: Option<&str>) -> Self {
-        let request = match backend {
-            Backend::Live(client) => GetRequest::Live(Box::new(
-                client
-                    .get_object()
-                    .bucket(bucket)
-                    .key(key)
-                    .set_version_id(version.map(str::to_owned)),
-            )),
-            #[cfg(all(feature = "testing", not(spelter_function)))]
-            Backend::Memory(memory) => GetRequest::Memory(
-                memory.clone(),
-                memory::Read {
-                    version: version.map(str::to_owned),
-                    ..Default::default()
-                },
-            ),
-        };
+    fn new(backend: &'a Backend, bucket: &'a str, key: &str, version: Option<&str>) -> Self {
         Get {
-            request,
+            backend,
             bucket,
             key: key.to_owned(),
+            read: Read {
+                version: version.map(str::to_owned),
+                ..Read::default()
+            },
         }
     }
 
@@ -257,33 +305,21 @@ impl<'a> Get<'a> {
     /// two ranges or `bytes=5-2`, reads the whole object. One starting past the
     /// end fails with `InvalidRange`.
     pub fn range(mut self, range: impl Into<String>) -> Self {
-        match &mut self.request {
-            GetRequest::Live(request) => **request = (**request).clone().range(range),
-            #[cfg(all(feature = "testing", not(spelter_function)))]
-            GetRequest::Memory(_, read) => read.range = Some(range.into()),
-        }
+        self.read.range = Some(range.into());
         self
     }
 
     /// Read only if the object's ETag is this one, quoted or not. Otherwise the
     /// read fails with `PreconditionFailed`.
     pub fn if_match(mut self, etag: impl Into<String>) -> Self {
-        match &mut self.request {
-            GetRequest::Live(request) => **request = (**request).clone().if_match(etag),
-            #[cfg(all(feature = "testing", not(spelter_function)))]
-            GetRequest::Memory(_, read) => read.if_match = Some(etag.into()),
-        }
+        self.read.if_match = Some(etag.into());
         self
     }
 
     /// Read only if the object's ETag is none of these: one ETag, a list, or
     /// `*`. Otherwise the read fails with `NotModified`.
     pub fn if_none_match(mut self, etag: impl Into<String>) -> Self {
-        match &mut self.request {
-            GetRequest::Live(request) => **request = (**request).clone().if_none_match(etag),
-            #[cfg(all(feature = "testing", not(spelter_function)))]
-            GetRequest::Memory(_, read) => read.if_none_match = Some(etag.into()),
-        }
+        self.read.if_none_match = Some(etag.into());
         self
     }
 
@@ -292,25 +328,12 @@ impl<'a> Get<'a> {
     /// `InvalidArgument`.
     pub async fn send(self) -> Result<Option<Vec<u8>>> {
         let (bucket, key) = (self.bucket, self.key.as_str());
-        check_key(key).map_err(|error| error.context(format!("getting s3://{bucket}/{key}")))?;
-        match self.request {
-            GetRequest::Live(request) => match request.send().await {
-                Ok(object) => collect(object.body, bucket, key).await.map(Some),
-                Err(error) if is_missing(&error) => Ok(None),
-                Err(error)
-                    if error
-                        .raw_response()
-                        .is_some_and(|response| response.status().as_u16() == 304) =>
-                {
-                    Err(not_modified().context(format!("getting s3://{bucket}/{key}")))
-                }
-                Err(error) => Err(describe(&error).context(format!("getting s3://{bucket}/{key}"))),
-            },
-            #[cfg(all(feature = "testing", not(spelter_function)))]
-            GetRequest::Memory(memory, read) => memory
-                .read(key, &read)
-                .map_err(|error| error.context(format!("getting s3://{bucket}/{key}"))),
-        }
+        let read = async {
+            check_key(key)?;
+            self.backend.read(bucket, key, self.read).await
+        };
+        read.await
+            .map_err(|error| error.context(format!("getting s3://{bucket}/{key}")))
     }
 }
 
@@ -348,18 +371,6 @@ fn check_key(key: &str) -> Result<()> {
     Ok(())
 }
 
-fn not_modified() -> Error {
-    Error::msg("NotModified: The object's ETag matches If-None-Match")
-}
-
-async fn collect(body: ByteStream, bucket: &str, key: &str) -> Result<Vec<u8>> {
-    let bytes = body
-        .collect()
-        .await
-        .map_err(|error| Error::msg(format!("reading s3://{bucket}/{key}: {error}")))?;
-    Ok(bytes.to_vec())
-}
-
 bucket_capability! {
     /// The capability to write objects to the bucket `B`: `s3:PutObject`
     /// on its objects.
@@ -375,22 +386,14 @@ impl<B> PutObject<B> {
     /// A write with content type, caching or metadata, to this capability's
     /// bucket only.
     pub fn request(&self, key: &str, body: impl Into<Vec<u8>>) -> Put<'_> {
-        let body = body.into();
-        let request = match &self.backend {
-            Backend::Live(client) => PutRequest::Live(Box::new(
-                client
-                    .put_object()
-                    .bucket(&self.bucket)
-                    .key(key)
-                    .body(ByteStream::from(body)),
-            )),
-            #[cfg(all(feature = "testing", not(spelter_function)))]
-            Backend::Memory(memory) => PutRequest::Memory(memory.clone(), body),
-        };
         Put {
-            request,
+            backend: &self.backend,
             bucket: &self.bucket,
             key: key.to_owned(),
+            write: Write {
+                body: body.into(),
+                ..Write::default()
+            },
         }
     }
 }
@@ -399,62 +402,39 @@ impl<B> PutObject<B> {
 /// another bucket.
 #[must_use = "a write does nothing until it is sent"]
 pub struct Put<'a> {
-    request: PutRequest,
+    backend: &'a Backend,
     bucket: &'a str,
     key: String,
-}
-
-enum PutRequest {
-    Live(Box<PutObjectFluentBuilder>),
-    #[cfg(all(feature = "testing", not(spelter_function)))]
-    Memory(Memory, Vec<u8>),
+    write: Write,
 }
 
 impl Put<'_> {
-    fn with(
-        mut self,
-        change: impl FnOnce(PutObjectFluentBuilder) -> PutObjectFluentBuilder,
-    ) -> Self {
-        self.request = match self.request {
-            PutRequest::Live(request) => PutRequest::Live(Box::new(change(*request))),
-            #[cfg(all(feature = "testing", not(spelter_function)))]
-            memory => memory,
-        };
+    /// Such as `text/plain; charset=utf-8`.
+    pub fn content_type(mut self, value: impl Into<String>) -> Self {
+        self.write.content_type = Some(value.into());
         self
     }
 
-    /// Such as `text/plain; charset=utf-8`.
-    pub fn content_type(self, value: impl Into<String>) -> Self {
-        self.with(|request| request.content_type(value))
-    }
-
-    pub fn cache_control(self, value: impl Into<String>) -> Self {
-        self.with(|request| request.cache_control(value))
+    pub fn cache_control(mut self, value: impl Into<String>) -> Self {
+        self.write.cache_control = Some(value.into());
+        self
     }
 
     /// Stored as `x-amz-meta-{name}`.
-    pub fn metadata(self, name: impl Into<String>, value: impl Into<String>) -> Self {
-        self.with(|request| request.metadata(name, value))
+    pub fn metadata(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.write.metadata.insert(name.into(), value.into());
+        self
     }
 
     /// Replaces any object already there.
     pub async fn send(self) -> Result<()> {
-        let (bucket, key) = (self.bucket, self.key);
-        check_key(&key).map_err(|error| error.context(format!("putting s3://{bucket}/{key}")))?;
-        match self.request {
-            PutRequest::Live(request) => {
-                request.send().await.map_err(|error| {
-                    describe(&error).context(format!("putting s3://{bucket}/{key}"))
-                })?;
-            }
-            #[cfg(all(feature = "testing", not(spelter_function)))]
-            PutRequest::Memory(memory, body) => {
-                memory
-                    .put(&key, body)
-                    .map_err(|error| error.context(format!("putting s3://{bucket}/{key}")))?;
-            }
-        }
-        Ok(())
+        let (bucket, key) = (self.bucket, self.key.as_str());
+        let put = async {
+            check_key(key)?;
+            self.backend.put(bucket, key, self.write).await
+        };
+        put.await
+            .map_err(|error| error.context(format!("putting s3://{bucket}/{key}")))
     }
 }
 
@@ -468,26 +448,14 @@ impl<B> DeleteObject<B> {
     /// Deleting a missing key succeeds. With versioning, a delete marker
     /// becomes the key's current version.
     pub async fn delete(&self, key: &str) -> Result<()> {
-        check_key(key)
-            .map_err(|error| error.context(format!("deleting s3://{}/{key}", self.bucket)))?;
-        let client = match &self.backend {
-            Backend::Live(client) => client,
-            #[cfg(all(feature = "testing", not(spelter_function)))]
-            Backend::Memory(memory) => {
-                memory.delete(key);
-                return Ok(());
-            }
+        let bucket = self.bucket.as_str();
+        let delete = async {
+            check_key(key)?;
+            self.backend.delete(bucket, key).await
         };
-        client
-            .delete_object()
-            .bucket(&self.bucket)
-            .key(key)
-            .send()
+        delete
             .await
-            .map_err(|error| {
-                describe(&error).context(format!("deleting s3://{}/{key}", self.bucket))
-            })?;
-        Ok(())
+            .map_err(|error| error.context(format!("deleting s3://{bucket}/{key}")))
     }
 }
 
@@ -496,6 +464,7 @@ impl<B> DeleteObject<B> {
 /// <https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-keys.html>
 /// advises. S3 encodes them as a form does: a space is `+`, and `+` itself
 /// is `%2B`.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn listed_key(key: Option<&str>) -> Result<String> {
     let key = key.ok_or_else(|| Error::invalid("S3 omitted an object key"))?;
     percent_encoding::percent_decode_str(&key.replace('+', " "))
@@ -513,32 +482,8 @@ bucket_capability! {
 impl<B> ListObjects<B> {
     /// In order. Pass `""` for all.
     pub async fn keys(&self, prefix: &str) -> Result<Vec<String>> {
-        let client = match &self.backend {
-            Backend::Live(client) => client,
-            #[cfg(all(feature = "testing", not(spelter_function)))]
-            Backend::Memory(memory) => return Ok(memory.keys(prefix)),
-        };
-        let mut keys = Vec::new();
-        let mut continuation: Option<String> = None;
-        loop {
-            let page = client
-                .list_objects_v2()
-                .bucket(&self.bucket)
-                .prefix(prefix)
-                .encoding_type(EncodingType::Url)
-                .set_continuation_token(continuation.take())
-                .send()
-                .await
-                .map_err(|error| {
-                    describe(&error).context(format!("listing s3://{}/{prefix}", self.bucket))
-                })?;
-            for object in page.contents() {
-                keys.push(listed_key(object.key())?);
-            }
-            match page.next_continuation_token() {
-                Some(token) => continuation = Some(token.to_string()),
-                None => return Ok(keys),
-            }
-        }
+        let bucket = self.bucket.as_str();
+        let keys = self.backend.keys(bucket, prefix).await;
+        keys.map_err(|error| error.context(format!("listing s3://{bucket}/{prefix}")))
     }
 }

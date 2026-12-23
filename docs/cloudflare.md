@@ -1230,6 +1230,19 @@ served. A module built with the deployer inside is refused. Everything the
 program links must build for `wasm32-unknown-unknown`; when a dependency
 does not, the build names it.
 
+One program can declare Lambda functions and Workers together. The Worker's
+module then holds the names of the functions and nothing of their handlers,
+the AWS SDK or the Lambda runtime.
+
+- A Lambda handler is still compiled for the Worker's target. What
+  `spelter_aws` gives it is there: the bindings, `lambda::Request` with its
+  parameters, `lambda::context` and `sqs::Batch`. Another crate that only
+  builds for Lambda, such as an SDK client of your own, needs
+  `#[cfg(not(target_arch = "wasm32"))]` on the code that names it, and its
+  dependency under the same `cfg` in `Cargo.toml`.
+- `cargo spelter dev` runs a program of one cloud. Test the handlers of a
+  program with both in native tests.
+
 Cargo takes compiler flags from one place. Spelter passes its flag for the
 `wasm32-unknown-unknown` target, so flags under
 `[target.wasm32-unknown-unknown]` or a matching `[target.'cfg(...)']` in a

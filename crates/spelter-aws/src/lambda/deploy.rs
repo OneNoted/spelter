@@ -22,10 +22,8 @@ use spelter::{
     Provider, STAGE_ENV,
 };
 
-use super::function::{
-    Allow, Architecture, Function, FunctionAttrs, FunctionProps, LOGS_FIELD, SECRETS_ENV,
-    SECRETS_VERSION_ENV, WIRING_ENV,
-};
+use super::function::{Allow, Architecture, Function, FunctionAttrs, FunctionProps, LOGS_FIELD};
+use super::runtime::{SECRETS_ENV, SECRETS_VERSION_ENV, WIRING_ENV};
 use super::trigger::Trigger;
 use crate::aws::{Aws, code, describe, is_missing};
 use crate::iam::{Statement, policy_document};

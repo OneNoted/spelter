@@ -54,7 +54,7 @@ pub async fn cold_start<B>(
 where
     B: spelter::Bindings<super::Function>,
 {
-    let wiring = super::function::wiring(config, |name| environment.get(name).cloned()).await?;
+    let wiring = super::runtime::wiring(config, |name| environment.get(name).cloned()).await?;
     let wiring = super::function::handler_wiring(wiring);
     spelter::connect::<super::Function, B>(
         wiring,
@@ -268,7 +268,7 @@ impl LocalLambda {
     /// The wiring a deploy would pass, by field: for `struct ApiDeps { notes:
     /// s3::GetObject<Notes> }`, `{"notes": "<bucket>"}`.
     pub fn wiring(&self, wiring: &Value) -> Vec<(String, String)> {
-        vec![(super::function::WIRING_ENV.to_string(), wiring.to_string())]
+        vec![(super::runtime::WIRING_ENV.to_string(), wiring.to_string())]
     }
 
     /// Where the function finds its secret wiring: the name and version of a
@@ -276,11 +276,11 @@ impl LocalLambda {
     pub fn secret_wiring(&self, parameter: &str, version: i64) -> Vec<(String, String)> {
         vec![
             (
-                super::function::SECRETS_ENV.to_string(),
+                super::runtime::SECRETS_ENV.to_string(),
                 parameter.to_string(),
             ),
             (
-                super::function::SECRETS_VERSION_ENV.to_string(),
+                super::runtime::SECRETS_VERSION_ENV.to_string(),
                 version.to_string(),
             ),
         ]

@@ -59,6 +59,12 @@ pub(crate) const QUEUE_EVENT_SOURCE: &str = "AWS.SQS.QueueEventSource";
 mod function;
 #[cfg(feature = "invoke")]
 mod invoke;
+#[cfg(not(target_arch = "wasm32"))]
+mod runtime;
+#[cfg(target_arch = "wasm32")]
+#[path = "runtime/wasm.rs"]
+mod runtime;
+#[cfg(not(target_arch = "wasm32"))]
 mod ssm;
 #[cfg(feature = "invoke")]
 pub use invoke::{Invoke, InvokeError};
@@ -68,11 +74,14 @@ mod trigger;
 
 pub use build::{Build, CodeArtifact, Tool};
 pub use function::{
-    Allow, Architecture, Env, EnvValue, Function, FunctionAttrs, FunctionAttrsOutputs,
-    FunctionProps, Handler, NoHandler, NoReply,
+    Allow, Architecture, EnvValue, Function, FunctionAttrs, FunctionAttrsOutputs, FunctionProps,
+    Handler, NoHandler, NoReply,
 };
-pub use lambda_http::{self, Body, Request, RequestExt, Response};
-pub use lambda_runtime::{self, Context, Diagnostic};
+#[cfg(target_arch = "wasm32")]
+pub(crate) use runtime::elsewhere;
+pub use runtime::{
+    Body, Context, Diagnostic, Env, Request, RequestExt, Response, lambda_http, lambda_runtime,
+};
 pub use trigger::{Answer, HANDLER_ERROR, Respond, Trigger, context, diagnose, serve_events};
 
 #[cfg(feature = "invoke")]
