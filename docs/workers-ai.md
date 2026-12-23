@@ -45,11 +45,33 @@ code does not narrow the permission.
 
 ## Search a collection of documents
 
-`cx.lookup` borrows an existing AI Search instance in the default
-namespace; Spelter never creates, changes or deletes it. Use compatibility
-date 2026-03-27 or later. The Worker can manage the instance as well as
-search and chat. Retrieved chunks do not show which passages shaped an
-answer.
+`ai::SearchInstance::new("Help")` makes an [AI Search](https://developers.cloudflare.com/ai-search/)
+instance: files, the index over them and a search. Use compatibility date
+2026-03-27 or later.
+
+- **Its files.** With `.website("docs.example.com")` it reads the pages in the
+  site's sitemap, once a day unless `.sync_interval` says otherwise. The domain
+  has to be on the same account. A Worker with an `ai::Files<Help>` field
+  uploads, lists and deletes files, with or without a website. An upload
+  replaces the file of the same key, and a search finds it some minutes later.
+- **Buckets and databases** need a service token, which only a person can make
+  and which reads every bucket and D1 database of the account. Make such an
+  instance [in the dashboard](https://dash.cloudflare.com/?to=/:account/ai/ai-search)
+  and borrow it with `cx.lookup` and `.name("help-center")`. Spelter never
+  changes or deletes what it only looks up.
+- **What replaces it:** another name, website or embedding model. The index and
+  every uploaded file go with the old one, and the plan says so. With a fixed
+  `.name(…)` the old one has to go first, and a Worker gets errors from the new
+  one for up to a minute. Without a name the new one is made first.
+- **What changes in place:** patterns, passages, metadata fields such as
+  `.metadata([("team", FieldType::Text)])`, what a search compares, and
+  reranking. New metadata fields index every file again, which
+  [Cloudflare bills](https://developers.cloudflare.com/ai-search/platform/limits-pricing/).
+  Files keep the passages they were cut into until they change.
+- `ai::Search<Help>` searches and chats. Either field can manage the whole
+  instance, which the binding cannot narrow. Retrieved chunks do not show which
+  passages shaped an answer.
+- In a native test, `ai::Files::memory()` keeps the files.
 
 ## Search your own vectors
 
@@ -78,7 +100,8 @@ by `SPELTER_AI_FIXTURES`. A call matches `model`, `input` and the optional
 - Indexes use binding names and exact cosine similarity. Writes are
   visible at once and reset when the isolate reloads.
 - The optional `models` list supplies the catalog.
-- Search fixtures are keyed by binding, method and exact input.
+- Search fixtures are keyed by binding, method and exact input. Files a Worker
+  uploads are kept until the isolate reloads, and no search finds them.
 - An invalid file stops the build without printing its contents.
 
 Fixture data lives only in a local entry module beside the Worker's local

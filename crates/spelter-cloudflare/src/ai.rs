@@ -38,15 +38,18 @@ use wasm_bindgen::{JsCast, JsValue, prelude::wasm_bindgen};
 use crate::binding::Allow;
 use crate::worker::{self, Env, Worker};
 
+mod files;
 #[cfg(not(spelter_function))]
 mod fixtures;
+mod instance;
 mod search;
 
+pub use files::{Files, IndexedFile};
 #[cfg(not(spelter_function))]
 pub use fixtures::Fixtures;
+pub use instance::{FieldType, IndexBy, SearchInstance, SearchInstanceAttrs};
 pub use search::{
-    Search, SearchAnswer, SearchChunk, SearchInfo, SearchInstance, SearchInstanceAttrs, SearchItem,
-    SearchResults, SearchStats,
+    Search, SearchAnswer, SearchChunk, SearchInfo, SearchItem, SearchResults, SearchStats,
 };
 
 /// Cloudflare allows [one Workers AI binding](https://developers.cloudflare.com/workers/wrangler/configuration/#workers-ai) per Worker.

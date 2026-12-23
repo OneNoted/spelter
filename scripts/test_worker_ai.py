@@ -259,7 +259,8 @@ def check(base):
     assert bindings == {
         "ai": [{"name": "AI", "type": "ai"}],
         "docs": [{"name": "DOCS", "type": "vectorize", "index_name": {"$ref": ["Docs", "name"]}}],
-        "help": [{"name": "HELP", "type": "ai_search", "instance_name": {"$ref": ["Help", "name"]}}],
+        **{field: [{"name": "HELP", "type": "ai_search", "instance_name": {"$ref": ["Help", "name"]}}]
+           for field in ("help", "files")},
     }, bindings
     assert graph["resources"]["Help"]["lookup"] is True
     serve("models")

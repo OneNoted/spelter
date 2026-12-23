@@ -100,7 +100,18 @@ spelter::declare! {
         .name("docs")
         .description("documents")
         .metadata_indexes(BTreeMap::from([("kind".to_owned(), vectorize::MetadataType::String)]));
-    pub Help: ai::SearchInstance = ai::SearchInstance::new("Help", "help-center");
+    pub Help: ai::SearchInstance = ai::SearchInstance::new("Help")
+        .name("help-center")
+        .website("docs.example.com")
+        .include(["**/docs/**"])
+        .exclude(["**/old/**"])
+        .sync_interval(3600u32)
+        .chunk_size(512u32)
+        .chunk_overlap(10u32)
+        .index_by(ai::IndexBy::Both)
+        .metadata([("team", ai::FieldType::Text)])
+        .reranking(true)
+        .embedding_model("@cf/baai/bge-m3");
     pub Keys: secrets_store::Store = secrets_store::Store::new("Keys").name("default_secrets_store");
     pub Key: secrets_store::Secret = secrets_store::Secret::new("Key", STORE, "stripe-key");
     pub Stripe: ManagedSecret = ManagedSecret::new("Stripe", STORE, Token)
@@ -189,6 +200,7 @@ pub struct ApiDeps {
     stripe: Read<Stripe>,
     ai: ai::Run,
     help: ai::Search<Help>,
+    pages: ai::Files<Help>,
     docs: vectorize::Vectors<Docs>,
     version: version::Metadata,
     signups: ratelimit::Limiter<Signups>,
@@ -263,7 +275,7 @@ async fn everything() -> spelter::Permissions {
                 cx.add(Files);
                 cx.add(Orders);
                 cx.add(Docs);
-                cx.lookup(Help);
+                cx.add(Help);
                 cx.lookup(Keys);
                 cx.lookup(Key);
                 cx.add(Stripe);

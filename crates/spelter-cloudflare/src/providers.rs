@@ -4,7 +4,6 @@ use spelter::{
 };
 
 use crate::Cloudflare;
-use crate::ai::{SearchInstance, SearchInstanceAttrs};
 use crate::container::ImageSource;
 use crate::d1::{Database, DatabaseAttrs, Migrations};
 use crate::kv::{Namespace, NamespaceAttrs};
@@ -176,16 +175,6 @@ impl Standing for Index {
             account_id: None,
             metadata_indexes: props.metadata_indexes.clone(),
             created: None,
-        })
-    }
-}
-
-impl Standing for SearchInstance {
-    const KIND: &'static str = "ai-search";
-    const LOOKUP: bool = true;
-    fn local_attrs(_: spelter::Identity<'_>, props: &Self::Props) -> Result<SearchInstanceAttrs> {
-        Ok(SearchInstanceAttrs {
-            name: props.name.clone(),
         })
     }
 }
@@ -395,8 +384,6 @@ macro_rules! lookup_provider {
     };
 }
 
-lookup_provider!(SearchInstance, crate::remote::find_search_instance);
-
 macro_rules! plain_provider {
     ($resource:ty, $attrs:ty $(, $generic:ident)*) => {
         impl<$($generic: 'static),*> crate::remote::Remote for $resource {
@@ -552,6 +539,7 @@ plain_provider!(
     crate::workflows::SubscriptionAttrs
 );
 plain_provider!(crate::flags::App, crate::flags::AppAttrs);
+plain_provider!(crate::ai::SearchInstance, crate::ai::SearchInstanceAttrs);
 plain_provider!(crate::flags::Flag<T, A>, crate::flags::FlagAttrs, T, A);
 plain_provider!(crate::tunnel::Ingress, crate::tunnel::IngressAttrs);
 plain_provider!(

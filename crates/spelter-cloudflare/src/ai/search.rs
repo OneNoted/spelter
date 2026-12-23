@@ -5,23 +5,9 @@ use spelter::prelude::*;
 use spelter::{Bindings, Grant, Input};
 use wasm_bindgen::{JsCast, JsValue, prelude::wasm_bindgen};
 
-use super::{Chat, Message, encode};
+use super::{Chat, Message, SearchInstance, encode};
 use crate::binding::{Allow, binding_name_of};
 use crate::worker::{self, Env, Worker};
-
-#[spelter::attrs]
-pub struct SearchInstanceAttrs {
-    /// The name a binding uses.
-    pub name: String,
-}
-
-/// An AI Search instance in the account's [default namespace](https://developers.cloudflare.com/ai-search/api/search/workers-binding/#instance-binding). Spelter
-/// does not create or change it: declare it with `cx.lookup`.
-#[spelter::resource("Cloudflare.AiSearch.Instance", attrs = SearchInstanceAttrs, provider = crate::Cloudflare)]
-pub struct SearchInstance {
-    #[prop(required, immutable)]
-    pub name: String,
-}
 
 /// The capability to query the AI Search instance `S`.
 ///
@@ -39,39 +25,48 @@ where
     type Wiring = String;
 
     fn grant(cx: &Scope) -> spelter::Result<Grant<Worker, String>> {
-        let name = binding_name_of::<S>();
-        let instance = cx.resolve::<S>();
-        Ok(Grant::new("Cloudflare.AiSearch.Search", name.clone())
-            .may("search", &instance)
-            .allow(Allow::binding(
-                &name,
-                "ai_search",
-                [("instance_name", Input::from(&instance.name).erase())],
-            )))
+        Ok(grant::<S>(cx, "Cloudflare.AiSearch.Search", "search"))
     }
 
     async fn connect(name: String, env: &Env) -> spelter::Result<Self> {
-        use ::worker::js_sys::Reflect;
-        let missing =
-            || spelter::Error::invalid(format!("expected an AI Search instance for {name}"));
-        let binding = Reflect::get(env, &name.as_str().into()).map_err(|_| missing())?;
-        if !binding.is_object()
-            || !Reflect::get(&binding, &"search".into())
-                .map_err(|_| missing())?
-                .is_function()
-        {
-            return Err(missing());
-        }
         Ok(Search {
-            instance: binding.unchecked_into(),
+            instance: bound(&name, env)?,
             declared: PhantomData,
         })
     }
 }
 
+pub(super) fn bound(name: &str, env: &Env) -> spelter::Result<Instance> {
+    use ::worker::js_sys::Reflect;
+    let missing = || spelter::Error::invalid(format!("expected an AI Search instance for {name}"));
+    let binding = Reflect::get(env, &name.into()).map_err(|_| missing())?;
+    let search = binding
+        .is_object()
+        .then(|| Reflect::get(&binding, &"search".into()));
+    match search {
+        Some(Ok(search)) if search.is_function() => Ok(binding.unchecked_into()),
+        _ => Err(missing()),
+    }
+}
+
+pub(super) fn grant<S>(cx: &Scope, capability: &str, may: &str) -> Grant<Worker, String>
+where
+    S: Declare<Resource = SearchInstance> + Default + 'static,
+{
+    let name = binding_name_of::<S>();
+    let instance = cx.resolve::<S>();
+    Grant::new(capability, name.clone())
+        .may(may, &instance)
+        .allow(Allow::binding(
+            &name,
+            "ai_search",
+            [("instance_name", Input::from(&instance.name).erase())],
+        ))
+}
+
 #[wasm_bindgen]
 extern "C" {
-    type Instance;
+    pub(super) type Instance;
     #[wasm_bindgen(structural, method, catch)]
     fn info(this: &Instance) -> std::result::Result<::worker::js_sys::Promise, JsValue>;
     #[wasm_bindgen(structural, method, catch)]
@@ -152,7 +147,7 @@ fn check(chunks: &[SearchChunk]) -> spelter::Result<()> {
     Ok(())
 }
 
-async fn resolve(promise: ::worker::js_sys::Promise) -> spelter::Result<JsValue> {
+pub(super) async fn resolve(promise: ::worker::js_sys::Promise) -> spelter::Result<JsValue> {
     crate::js(::worker::js_sys::futures::JsFuture::from(promise).await)
 }
 

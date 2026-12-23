@@ -10,6 +10,7 @@ use super::api::Api;
 pub(crate) enum Update {
     Never,
     Put,
+    PutSome,
     Patch,
 }
 
@@ -56,6 +57,9 @@ pub(crate) trait Plain: Resource<Props: Serialize> {
     const PAGING: Paging = Paging::Numbered;
     /// The ID is the name, which no two objects share.
     const KEYED: bool = false;
+    /// A read of one object answers for a while what was there before. The list
+    /// does not.
+    const READ_LATE: bool = false;
     /// Others own fields of the object, which a write has to give back:
     /// [`Plain::joined`].
     const SHARED: bool = false;
@@ -66,6 +70,10 @@ pub(crate) trait Plain: Resource<Props: Serialize> {
     const USED_BY: &'static [User] = &[];
     /// Users nothing lists, and why.
     const UNSEEN_USERS: Option<(&'static str, &'static str)> = None;
+
+    fn note_on(_: &dyn Fn(&str) -> bool) -> Option<&'static str> {
+        None
+    }
 
     /// Why Cloudflare would not do what these say, though it takes them.
     fn check(_: &Self::Props) -> Option<String> {
@@ -239,8 +247,9 @@ pub(crate) fn generated<R: Plain>(props: &R::Props) -> bool {
 }
 
 pub(crate) fn same<R: Plain>(found: &PublicAttrs<R>, recorded: &PublicAttrs<R>) -> bool {
-    let id = json(recorded)[R::ID].clone();
-    !id.is_null() && json(found)[R::ID] == id
+    let (found, recorded) = (json(found), json(recorded));
+    let same = |field: &str| found[field] == recorded[field];
+    !recorded[R::ID].is_null() && same(R::ID) && same("created_at")
 }
 
 pub(crate) fn id<R: Plain>(found: &PublicAttrs<R>) -> String {
@@ -380,7 +389,11 @@ fn shown(value: &Value) -> String {
 
 async fn read_one<R: Plain>(api: &Api, at: &Place, id: &str) -> Result<Option<Value>> {
     let missing: Vec<(u16, u64)> = R::MISSING.into_iter().chain(R::PARENT_GONE).collect();
-    let read = api.found(&spot::<R>(at, id), &missing).await;
+    let read = match R::READ_LATE {
+        true => (listed(api, &at.path, R::ID, &missing, &[("search", id)]).await)
+            .map(|all| all.into_iter().find(|record| record[R::ID] == id)),
+        false => api.found(&spot::<R>(at, id), &missing).await,
+    };
     let gone = |record: &Value| R::GONE_WHEN.is_some_and(|field| !record[field].is_null());
     let placed = |record| at.placed(record);
     read.map(|found| (found.filter(|record| !gone(record)).and_then(flattened::<R>)).map(placed))
@@ -836,7 +849,7 @@ pub(crate) async fn delete<R: Plain>(
                 let code = told(&errors[0]).0;
                 let (_, what) = R::IN_USE.unwrap_or_default();
                 return Err(Error::conflict(format!(
-                    "{} {id} is still in use after half a minute of deletes (code {code}): {what}. Remove that binding, then deploy again",
+                    "{} {id} is still in use after half a minute of deletes (code {code}): {what}",
                     R::TYPE
                 )));
             }
@@ -934,6 +947,10 @@ pub(crate) fn forecast<R: Plain>(
             *known = value;
         }
     }
+    let forecast = match R::note_on(&|prop| changes.prop(prop)) {
+        Some(note) => forecast.note(note),
+        None => forecast,
+    };
     match read(attrs, account) {
         Ok(attrs) => forecast.attrs(&attrs),
         Err(_) => forecast,

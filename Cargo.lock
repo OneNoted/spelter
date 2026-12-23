@@ -4134,6 +4134,7 @@ dependencies = [
  "serde-wasm-bindgen",
  "serde_json",
  "spelter",
+ "spelter-cloudflare",
  "spelter-cloudflare-macros",
  "spelter-core",
  "spelter-image",
