@@ -278,6 +278,8 @@ pub struct SourceChanges {
     watcher: notify::RecommendedWatcher,
     edits: tokio::sync::mpsc::Receiver<()>,
     changed: Arc<Mutex<BTreeSet<PathBuf>>>,
+    /// An edit of a source below one of these counts.
+    sources: Arc<Mutex<BTreeSet<PathBuf>>>,
 }
 impl CargoWorkspace {
     pub fn changes(&self) -> Result<SourceChanges> {
@@ -292,7 +294,8 @@ impl CargoWorkspace {
     ) -> Result<SourceChanges> {
         let mut inputs = BTreeSet::new();
         let mut parents: BTreeSet<_> = self.package_roots().map(Path::to_owned).collect();
-        let sources = parents.clone();
+        let sources = Arc::new(Mutex::new(parents.clone()));
+        let within = Arc::clone(&sources);
         for path in files {
             let path = std::path::absolute(path)?;
             let Some((parent, name)) = path.parent().zip(path.file_name()) else {
@@ -321,7 +324,11 @@ impl CargoWorkspace {
                                 || (matches!(
                                     p.extension().and_then(OsStr::to_str),
                                     Some("rs" | "toml" | "sql" | "html" | "css" | "js")
-                                ) && sources.iter().any(|root| p.starts_with(root)))
+                                ) && within
+                                    .lock()
+                                    .unwrap()
+                                    .iter()
+                                    .any(|root| p.starts_with(root)))
                         })
                         .collect();
                     if !matched.is_empty() {
@@ -351,14 +358,18 @@ impl CargoWorkspace {
             watcher,
             edits,
             changed,
+            sources,
         })
     }
 }
 impl SourceChanges {
-    /// Watch the sources in this directory of a package too, but none below.
+    /// Watch the sources in this directory too, but none below. It can be
+    /// outside every package.
     pub fn watch(&mut self, directory: &Path) -> Result<()> {
+        let directory = directory.canonicalize()?;
+        self.sources.lock().unwrap().insert(directory.clone());
         self.watcher
-            .watch(&directory.canonicalize()?, RecursiveMode::NonRecursive)
+            .watch(&directory, RecursiveMode::NonRecursive)
             .map_err(|error| Error::msg(error.to_string()))
     }
 
@@ -386,6 +397,29 @@ impl SourceChanges {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn an_edit_in_a_directory_outside_every_package_counts_once_it_is_watched() {
+        let home = tempfile::tempdir().unwrap();
+        let (package, shared) = (home.path().join("app"), home.path().join("shared"));
+        std::fs::create_dir_all(package.join("src")).unwrap();
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::write(
+            package.join("Cargo.toml"),
+            "[workspace]\n[package]\nname='app'\nversion='1.0.0'\nedition='2024'\n",
+        )
+        .unwrap();
+        std::fs::write(package.join("src/main.rs"), "fn main() {}").unwrap();
+        let mut context = Command::new(env!("CARGO"));
+        context.current_dir(&package);
+        let workspace = CargoWorkspace::discover(context).await.unwrap();
+        let mut changes = workspace.changes().unwrap();
+        changes.watch(&shared).unwrap();
+        std::fs::write(shared.join("0001_orders.sql"), "SELECT 1").unwrap();
+        let edited = tokio::time::timeout(Duration::from_secs(10), changes.changed_paths()).await;
+        let expected = shared.canonicalize().unwrap().join("0001_orders.sql");
+        assert_eq!(edited.expect("the edit was not seen").unwrap(), [expected]);
+    }
 
     #[tokio::test]
     async fn runtime_builds_in_different_workspaces_do_not_share_freshness_records() {
