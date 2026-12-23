@@ -1655,6 +1655,14 @@ impl Account {
                 Some(q) => ok(self.queue_json(id, q)),
                 None => fail(404, 11000),
             },
+            ("DELETE", ["queues", id])
+                if self.queues.get(*id).is_some_and(|queue| {
+                    let mut scripts = self.scripts.values();
+                    scripts.any(|script| script.bound("queue", "queue_name").any(|q| q == queue.name))
+                }) =>
+            {
+                fail(400, 11005)
+            }
             ("DELETE", ["queues", id]) => match self.queues.remove(*id) {
                 Some(_) => {
                     self.consumers.remove(*id);
@@ -2167,6 +2175,9 @@ impl Account {
                 ok(json!(tailed.map(|(user, _)| json!({"producer": {"script": user}})).collect::<Vec<_>>()))
             }
             ("DELETE", ["workers", "workers", name]) if query(req, "force").is_some() => {
+                if self.consumers.values().any(|c| c.script == *name) {
+                    return fail(403, 10064);
+                }
                 self.namespaces.retain(|_, namespace| namespace.script != *name);
                 match self.scripts.remove(*name) {
                     Some(_) => ok(Value::Null),

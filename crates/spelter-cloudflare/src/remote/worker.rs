@@ -590,9 +590,9 @@ impl Cloudflare {
     }
 
     /// Cloudflare refuses to delete a script that still consumes a queue
-    /// (code 10064, seen on the service on 2026-12-19) unless the request sets
+    /// (code 10064, seen on the service on 2026-12-19), also with
     /// [`force`](https://developers.cloudflare.com/api/workers/legacy/scripts/methods/delete/).
-    /// The same goes for one that another Worker refers to. Workers that refer to each
+    /// One that another Worker refers to goes only with it. Workers that refer to each
     /// other need it, and only when nobody else does and none consumes a queue.
     pub(crate) async fn worker_delete(
         &self,
