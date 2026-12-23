@@ -1,0 +1,11 @@
+error: cron! takes text that the compiler can read: for an expression or a time zone known only while the program runs, write Cron::parse(expression)?.zone(name)
+ --> tests/ui/durable_cron_unread.rs:5:19
+  |
+5 |     let _ = cron!(expression);
+  |                   ^^^^^^^^^^
+
+error: there is no time zone "Europe/Stokholm": write one such as Europe/Stockholm
+ --> tests/ui/durable_cron_unread.rs:6:32
+  |
+6 |     let _ = cron!("0 9 * * *", "Europe/Stokholm");
+  |                                ^^^^^^^^^^^^^^^^^

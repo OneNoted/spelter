@@ -433,6 +433,62 @@ impl durable::Object for Hall {
   they run once the method is back. The plan says which jobs are gone or changed.
   It cannot see whether any is stored.
 
+A job can also run again and again:
+
+```rust
+pub struct Shop(State);
+
+#[durable::object]
+impl durable::Object for Shop {
+    const CLASS: &'static str = "Shop";
+    type Given = ();
+
+    async fn start(state: State, _: &()) -> Result<Self> {
+        let jobs = state.jobs::<Self>();
+        jobs.sweep("all").every(Duration::from_secs(600))?;
+        jobs.report("daily").cron(cron!("0 9 * * MON-FRI", "Europe/Stockholm"), 7)?;
+        Ok(Shop(state))
+    }
+
+    #[job]
+    async fn sweep(&self, _: &()) -> Result<()> {
+        self.0.kv().delete("old").map(drop)
+    }
+
+    #[job]
+    async fn report(&self, _: &(), days: u32) -> Result<()> {
+        self.0.kv().put("report", &days)
+    }
+}
+```
+
+- `every` and `cron` run a job until it is cancelled. `every` runs first after
+  one pause, and a second is the shortest. Scheduling the same again changes
+  nothing, so `start` can do it each time the object wakes. Another pause,
+  expression, zone or argument replaces the old schedule.
+- **One that fails is tried again like any other job, and at its next regular
+  time at the latest.** It is still one job, so it never runs twice at once. Once
+  it succeeds it is back on its schedule: one for 9:00 that succeeds at 9:07 runs
+  next at 9:00 the day after.
+- Regular times that passed while the object could not run become one run.
+- A cron expression has the five fields of a Worker's
+  [cron trigger](https://developers.cloudflare.com/workers/configuration/cron-triggers/#supported-cron-expressions),
+  in UTC or in a time zone. A weekday is written by its name, since `1` is Sunday
+  in a Worker's trigger and Monday almost everywhere else. `L`, `W` and `#` are
+  not known here.
+- **The compiler refuses a wrong expression, one that never comes such as
+  `0 0 30 2 *`, and a time zone that does not exist.** For what is known only
+  while the program runs, write `Cron::parse(&text)?.zone(&name)`. `parse` then
+  answers with the error, and scheduling does for the zone, by its name. Nothing
+  is stored.
+- **When the clocks go forward**, a time they skip runs an hour later:
+  `30 2 * * *` in Stockholm runs at 3:30 that day. No day is left out.
+- **When the clocks go back**, a time that is there twice runs once, the first
+  time.
+- With `*` for the hour, a job runs in every hour that really passes: none is
+  made up in spring, and both run in autumn. `every` counts real time and does
+  not notice the clocks.
+
 ### Alone, again and back
 
 An object runs one piece of code at a time, but another event can come in

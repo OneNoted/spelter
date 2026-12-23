@@ -31,7 +31,7 @@ unicode-ident = "1"
 async-stream = "0.3"
 blake3 = "1"
 getrandom = "0.4"
-jiff = { version = "0.2", default-features = false, features = ["std"] }
+jiff = { version = "0.2", default-features = false, features = ["std", "tzdb-bundle-platform", "tzdb-zoneinfo"] }
 mime_guess = "2"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "multipart"] }
 spelter-core.workspace = true

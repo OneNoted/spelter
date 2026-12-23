@@ -1,0 +1,47 @@
+error[E0080]: evaluation panicked: a minute is 0 to 59
+  --> tests/ui/durable_cron_refusals.rs:16:36
+   |
+16 |         jobs.sweep("a").cron(cron!("61 9 * * *"))?;
+   |                                    ^^^^^^^^^^^^ evaluation of `<Shop as spelter_cloudflare::durable::Object>::start::{closure#0}::CRON` failed inside this call
+   |
+note: inside `spelter_cloudflare::durable::Cron::__checked`
+  --> $RUST/core/src/panic.rs
+   |
+   = note: the failure occurred here
+   |
+  ::: src/durable/cron.rs
+   |
+   |             panic!("{}", why);
+   |             ----------------- in this macro invocation
+
+error[E0080]: evaluation panicked: a weekday is a name, SUN to SAT, since 1 is Sunday in a Worker's cron trigger and Monday elsewhere
+  --> tests/ui/durable_cron_refusals.rs:17:36
+   |
+17 |         jobs.sweep("b").cron(cron!("0 9 * * 1"))?;
+   |                                    ^^^^^^^^^^^ evaluation of `<Shop as spelter_cloudflare::durable::Object>::start::{closure#0}::CRON` failed inside this call
+   |
+note: inside `spelter_cloudflare::durable::Cron::__checked`
+  --> $RUST/core/src/panic.rs
+   |
+   = note: the failure occurred here
+   |
+  ::: src/durable/cron.rs
+   |
+   |             panic!("{}", why);
+   |             ----------------- in this macro invocation
+
+error[E0080]: evaluation panicked: it never comes, since none of its months has that day
+  --> tests/ui/durable_cron_refusals.rs:18:36
+   |
+18 |         jobs.sweep("c").cron(cron!("0 0 30 2 *", "Europe/Stockholm"))?;
+   |                                    ^^^^^^^^^^^^ evaluation of `<Shop as spelter_cloudflare::durable::Object>::start::{closure#0}::CRON` failed inside this call
+   |
+note: inside `spelter_cloudflare::durable::Cron::__checked`
+  --> $RUST/core/src/panic.rs
+   |
+   = note: the failure occurred here
+   |
+  ::: src/durable/cron.rs
+   |
+   |             panic!("{}", why);
+   |             ----------------- in this macro invocation

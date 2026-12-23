@@ -1,15 +1,16 @@
-//! The `#[durable::object]` and `#[worker::entrypoint]` attributes of
+//! The `#[durable::object]` and `#[worker::entrypoint]` attributes and `cron!` of
 //! [spelter-cloudflare](https://docs.rs/spelter-cloudflare), used as
-//! `spelter_cloudflare::durable::object` and
+//! `spelter_cloudflare::durable::object`, `spelter_cloudflare::durable::cron` and
 //! `spelter_cloudflare::worker::entrypoint`.
 
 use proc_macro::TokenStream;
 use proc_macro2::{Span, TokenStream as TokenStream2};
 use quote::{ToTokens, format_ident, quote, quote_spanned};
 use syn::ext::IdentExt;
+use syn::parse::{ParseStream, Parser};
 use syn::spanned::Spanned;
 use syn::{
-    Attribute, Error, FnArg, GenericArgument, Ident, ImplItem, ImplItemFn, ItemImpl, Pat,
+    Attribute, Error, FnArg, GenericArgument, Ident, ImplItem, ImplItemFn, ItemImpl, LitStr, Pat,
     PathArguments, ReceiverKind, ReturnType, Token, Type, Visibility,
 };
 
@@ -27,6 +28,42 @@ pub fn object(arguments: TokenStream, input: TokenStream) -> TokenStream {
 #[proc_macro_attribute]
 pub fn entrypoint(arguments: TokenStream, input: TokenStream) -> TokenStream {
     attribute(Mode::Entrypoint, arguments, input)
+}
+
+/// A `Cron` that the compiler has read: `cron!("0 9 * * MON-FRI")` in UTC, or
+/// `cron!("0 9 * * MON-FRI", "Europe/Stockholm")` in a time zone.
+#[proc_macro]
+pub fn cron(input: TokenStream) -> TokenStream {
+    let literal = |input: ParseStream<'_>| {
+        input.parse::<LitStr>().map_err(|error| {
+            let says = "cron! takes text that the compiler can read: for an expression or a time zone known only while the program runs, write Cron::parse(expression)?.zone(name)";
+            Error::new(error.span(), says)
+        })
+    };
+    let read = |input: ParseStream<'_>| {
+        let text = literal(input)?;
+        let mut zone = quote!(None);
+        if input.parse::<Option<Token![,]>>()?.is_some() && !input.is_empty() {
+            let name = literal(input)?;
+            if jiff_tzdb::get(&name.value()).is_none() {
+                let says = format!(
+                    "there is no time zone {:?}: write one such as Europe/Stockholm",
+                    name.value()
+                );
+                return Err(Error::new(name.span(), says));
+            }
+            zone = quote!(Some(#name));
+        }
+        Ok(quote_spanned! {text.span()=>
+            {
+                const CRON: ::spelter_cloudflare::durable::Cron =
+                    ::spelter_cloudflare::durable::Cron::__checked(#text, #zone);
+                CRON
+            }
+        })
+    };
+    let read = read.parse(input);
+    read.unwrap_or_else(Error::into_compile_error).into()
 }
 
 fn attribute(mode: Mode, arguments: TokenStream, input: TokenStream) -> TokenStream {
@@ -421,6 +458,7 @@ fn handles(
         let (bound, types): (Vec<_>, Vec<_>) = job.arguments.iter().cloned().unzip();
         let when = |name| Ident::new(name, Span::mixed_site());
         let (time, delay) = (when("time"), when("delay"));
+        let (pause, cron) = (when("pause"), when("cron"));
         declared.push(quote!(#(#docs)* fn #method(&self, id: impl Into<String>) -> #handle;));
         made.push(quote! {
             fn #method(&self, id: impl Into<String>) -> #handle {
@@ -444,6 +482,18 @@ fn handles(
                 /// Run it after this time, in place of one scheduled before.
                 #vis fn after(self, #delay: #private::Duration, #(#bound: #types),*) -> #private::Result<()> {
                     self.0.after(#delay, (#(#bound,)*))
+                }
+
+                /// Run it again and again with this pause, first after one, until it
+                /// is cancelled. Saying the same again changes nothing.
+                #vis fn every(self, #pause: #private::Duration, #(#bound: #types),*) -> #private::Result<()> {
+                    self.0.every(#pause, (#(#bound,)*))
+                }
+
+                /// Run it whenever this says, such as `cron!("0 9 * * MON-FRI")`, until
+                /// it is cancelled. Saying the same again changes nothing.
+                #vis fn cron(self, #cron: #module::Cron, #(#bound: #types),*) -> #private::Result<()> {
+                    self.0.cron(#cron, (#(#bound,)*))
                 }
 
                 /// Forget it. One that runs already is not stopped. `false` when
@@ -807,7 +857,7 @@ impl durable::Object for Errands {
         assert_eq!(jobs.ident, "ErrandsJobs");
         assert_eq!(names(&on_jobs.items), ["give_up"]);
         assert_eq!(handle.ident, "ErrandsGiveUpJob");
-        let kept = ["at", "after", "cancel", "stored"];
+        let kept = ["at", "after", "every", "cron", "cancel", "stored"];
         assert_eq!(names(&on_handle.items), kept);
         let shape = object.to_token_stream().to_string();
         assert!(

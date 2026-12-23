@@ -1,7 +1,19 @@
 use std::time::Duration;
 
 use spelter::prelude::*;
-use spelter_cloudflare::durable::{self, Alarm, State};
+use spelter_cloudflare::durable::{self, Alarm, Cron, State};
+
+/// In a time zone, from a moment on, in seconds.
+pub const CRONS: [(&str, &str, u64); 8] = [
+    ("0 9 * * *", "Europe/Stockholm", 1_806_105_600),
+    ("30 2 * * *", "Europe/Stockholm", 1_806_105_600),
+    ("30 2 * * *", "Europe/Stockholm", 1_824_854_400),
+    ("0 * * * *", "America/New_York", 1_825_563_600),
+    ("0 0 * * SUN", "Asia/Kathmandu", 1_798_000_000),
+    ("*/45 0,12 29 FEB *", "UTC", 1_798_000_000),
+    ("0 9 * * *", "Europe/Nowhere", 0),
+    ("0 9 * * 7", "UTC", 0),
+];
 
 /// Schedules jobs and notes which run, and when.
 pub struct Errands(State);
@@ -45,6 +57,16 @@ impl durable::Object for Errands {
                 .after(TICK, "the next".to_owned(), false),
             false => Ok(()),
         }
+    }
+
+    #[job]
+    async fn tick(&self, _: &()) -> Result<()> {
+        let ticks: Vec<String> = self.0.kv().get("noted")?.unwrap_or_default();
+        self.note("tick")?;
+        if ticks.len() == 2 {
+            self.0.jobs::<Self>().tick("x").cancel()?;
+        }
+        Ok(())
     }
 
     #[job]
@@ -103,6 +125,36 @@ impl durable::Object for Errands {
             jobs.all()?.len(),
             undone.is_err()
         ))
+    }
+
+    #[call]
+    pub async fn tick_on(&self, _: &()) -> Result<()> {
+        self.0
+            .jobs::<Self>()
+            .tick("x")
+            .every(Duration::from_secs(1))
+    }
+
+    /// The three times after `from`, in seconds, or why there are none.
+    #[call]
+    pub async fn comes(&self, _: &(), cron: String, zone: String, from: u64) -> Result<String> {
+        let cron = match Cron::parse(cron) {
+            Ok(cron) => cron.zone(zone),
+            Err(error) => return Ok(error.to_string()),
+        };
+        let mut time = std::time::UNIX_EPOCH + Duration::from_secs(from);
+        let mut all = Vec::new();
+        for _ in 0..3 {
+            match cron.next(time) {
+                Ok(next) => time = next,
+                Err(error) => return Ok(error.to_string()),
+            }
+            let next = time
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default();
+            all.push(next.as_secs() - from);
+        }
+        Ok(format!("{all:?}"))
     }
 
     #[call]

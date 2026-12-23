@@ -68,9 +68,10 @@ use spelter::{Bindings, Grant, Input};
 pub use crate::d1::Value;
 pub use crate::sql::Statement;
 pub use ::worker::WebSocketIncomingMessage as Message;
+pub use cron::Cron;
 pub use jobs::{Jobs, Stored};
 pub use socket::{Close, Socket, State};
-pub use spelter_cloudflare_macros::object;
+pub use spelter_cloudflare_macros::{cron, object};
 pub use storage::{Alarm, Bookmark, Kv, List, Sql};
 
 use wasm_bindgen::JsCast;
@@ -79,6 +80,7 @@ use crate::binding::{Allow, binding_name, binding_name_of};
 use crate::calls::{Rpc, Wire, reply};
 use crate::worker::{Env, Request, Response, Target, Worker};
 
+mod cron;
 mod jobs;
 #[cfg(all(feature = "testing", not(spelter_function)))]
 mod memory;

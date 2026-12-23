@@ -5,6 +5,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use spelter::{Error, Result};
 
+use super::cron::{Cron, civil};
 use super::storage::{Alarm, milliseconds};
 use super::{Object, State};
 use crate::calls::{Outcome, finite};
@@ -31,6 +32,34 @@ const MOST_RETRIES: u32 = 6;
 
 const LONGEST_PAUSE: u64 = 3600;
 
+/// How a job runs again after it is done, stored behind its arguments.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Repeats {
+    Every(u64),
+    Cron(String, Option<String>),
+}
+
+impl Repeats {
+    /// The first time after `now`, so that those missed meanwhile are one.
+    fn next(&self, first: u64, now: u64) -> Result<u64> {
+        match self {
+            Repeats::Every(pause) => Ok(first + pause * ((now.max(first) - first) / pause + 1)),
+            Repeats::Cron(text, zone) => {
+                let cron = Cron::stored(text.clone(), zone.clone());
+                cron.after(now as i64).map(|next| next as u64)
+            }
+        }
+    }
+
+    fn shown(&self) -> String {
+        match self {
+            Repeats::Every(pause) => format!("every {:?}", Duration::from_millis(*pause)),
+            Repeats::Cron(text, zone) => Cron::stored(text.clone(), zone.clone()).to_string(),
+        }
+    }
+}
+
 /// The jobs of an object of the class `C`, from [`State::jobs`]. Each method
 /// marked `#[job]` is one here, by its name: give it the ID, then say when.
 pub struct Jobs<C> {
@@ -52,6 +81,9 @@ pub struct Stored {
     pub since: Option<SystemTime>,
     /// Why it failed last.
     pub error: Option<String>,
+    /// How it runs again once it is done, such as `every 60s` or `0 9 * * * in
+    /// UTC`.
+    pub repeats: Option<String>,
     n: u64,
     state: State,
 }
@@ -65,6 +97,7 @@ impl std::fmt::Debug for Stored {
             .field("failed", &self.failed)
             .field("since", &self.since)
             .field("error", &self.error)
+            .field("repeats", &self.repeats)
             .finish()
     }
 }
@@ -100,6 +133,18 @@ struct Row {
     error: Option<String>,
 }
 
+impl Row {
+    /// Its form and arguments, and how it repeats.
+    fn parts(&self) -> (&str, Option<Repeats>) {
+        let lines = self.arguments.match_indices('\n').nth(1);
+        let Some((at, _)) = lines else {
+            return (&self.arguments, None);
+        };
+        let repeats = serde_json::from_str(&self.arguments[at + 1..]).ok();
+        (&self.arguments[..at], repeats)
+    }
+}
+
 #[doc(hidden)]
 pub struct Job {
     state: State,
@@ -113,26 +158,12 @@ fn moment(milliseconds: u64) -> SystemTime {
     UNIX_EPOCH + Duration::from_millis(milliseconds)
 }
 
-// https://howardhinnant.github.io/date_algorithms.html#civil_from_days
 fn written(milliseconds: u64) -> String {
     let seconds = milliseconds / 1000;
-    let (days, second) = (seconds / 86_400 + 719_468, seconds % 86_400);
-    let (era, day) = (days / 146_097, days % 146_097);
-    let year = (day - day / 1460 + day / 36_524 - day / 146_096) / 365;
-    let day = day - (365 * year + year / 4 - year / 100);
-    let shifted = (5 * day + 2) / 153;
-    let month = if shifted < 10 {
-        shifted + 3
-    } else {
-        shifted - 9
-    };
-    format!(
-        "{}-{month:02}-{:02} {:02}:{:02} UTC",
-        year + era * 400 + u64::from(month <= 2),
-        day - (153 * shifted + 2) / 5 + 1,
-        second / 3600,
-        second / 60 % 60,
-    )
+    let (days, second) = (seconds / 86_400, seconds % 86_400);
+    let (year, month, day) = civil(days as i64);
+    let (hour, minute) = (second / 3600, second / 60 % 60);
+    format!("{year}-{month:02}-{day:02} {hour:02}:{minute:02} UTC")
 }
 
 fn pause(failed: u32) -> u64 {
@@ -160,11 +191,32 @@ impl<C: Object> Jobs<C> {
 
 impl Job {
     pub fn at(self, time: SystemTime, arguments: impl Serialize) -> Result<()> {
-        self.keep(milliseconds(time)? as u64, arguments)
+        self.keep(milliseconds(time)? as u64, arguments, None)
     }
 
     pub fn after(self, delay: Duration, arguments: impl Serialize) -> Result<()> {
-        self.keep(self.state.now() + delay.as_millis() as u64, arguments)
+        self.keep(self.state.now() + delay.as_millis() as u64, arguments, None)
+    }
+
+    pub fn every(self, pause: Duration, arguments: impl Serialize) -> Result<()> {
+        if pause < Duration::from_secs(1) {
+            return Err(Error::invalid(format!(
+                "the job {} cannot run every {pause:?}: a second is the least",
+                self.name
+            )));
+        }
+        let repeats = Repeats::Every(pause.as_millis() as u64);
+        self.repeat(repeats, arguments)
+    }
+
+    pub fn cron(self, when: Cron, arguments: impl Serialize) -> Result<()> {
+        let (text, zone) = when.into_parts();
+        self.repeat(Repeats::Cron(text, zone), arguments)
+    }
+
+    fn repeat(self, repeats: Repeats, arguments: impl Serialize) -> Result<()> {
+        let now = self.state.now();
+        self.keep(repeats.next(now, now)?, arguments, Some(repeats))
     }
 
     pub fn cancel(self) -> Result<bool> {
@@ -178,7 +230,7 @@ impl Job {
         Ok(stored.into_iter().next())
     }
 
-    fn keep(&self, due: u64, arguments: impl Serialize) -> Result<()> {
+    fn keep(&self, due: u64, arguments: impl Serialize, repeats: Option<Repeats>) -> Result<()> {
         let (name, class) = (self.name, self.state.class());
         if class != self.class {
             return Err(Error::invalid(format!(
@@ -192,7 +244,16 @@ impl Job {
             )));
         }
         let arguments = serde_json::to_string(&arguments)?;
-        let arguments = format!("{}\n{arguments}", self.shape);
+        let mut arguments = format!("{}\n{arguments}", self.shape);
+        if let Some(repeats) = &repeats {
+            arguments = format!("{arguments}\n{}", serde_json::to_string(repeats)?);
+            // An object can say so each time it starts, and keeps its rhythm.
+            let same = "job = ?1 AND id = ?2 AND arguments = ?3";
+            let which = [name.into(), (&self.id).into(), (&arguments).into()];
+            if !self.state.stored(same, &which)?.is_empty() {
+                return Ok(());
+            }
+        }
         self.state.keep(name, &self.id, &arguments, due)
     }
 }
@@ -246,6 +307,42 @@ impl State {
     /// **A job runs at least once, so it can run twice.** One that fails runs
     /// again after 2 seconds, then after twice as long each time, up to once an
     /// hour, until it succeeds or is cancelled. Due jobs run one after the other.
+    ///
+    /// `every` and `cron` run a job until it is cancelled. **Saying the same again
+    /// changes nothing**, so [`Object::start`](super::Object::start) can do it each
+    /// time. One that fails is tried again as above, and at its next regular time at
+    /// the latest:
+    ///
+    /// ```
+    /// # use std::time::Duration;
+    /// # use spelter::prelude::*;
+    /// # use spelter_cloudflare::durable::{self, State, cron};
+    /// pub struct Shop(State);
+    ///
+    /// #[durable::object]
+    /// impl durable::Object for Shop {
+    ///     const CLASS: &'static str = "Shop";
+    ///     type Given = ();
+    ///
+    ///     async fn start(state: State, _: &()) -> Result<Self> {
+    ///         let jobs = state.jobs::<Self>();
+    ///         jobs.sweep("all").every(Duration::from_secs(600))?;
+    ///         let nine = cron!("0 9 * * MON-FRI", "Europe/Stockholm");
+    ///         jobs.report("daily").cron(nine, 7)?;
+    ///         Ok(Shop(state))
+    ///     }
+    ///
+    ///     #[job]
+    ///     async fn sweep(&self, _: &()) -> Result<()> {
+    ///         self.0.kv().delete("old").map(drop)
+    ///     }
+    ///
+    ///     #[job]
+    ///     async fn report(&self, _: &(), days: u32) -> Result<()> {
+    ///         self.0.kv().put("report", &days)
+    ///     }
+    /// }
+    /// ```
     pub fn jobs<C: Object>(&self) -> Jobs<C> {
         Jobs {
             state: self.clone(),
@@ -266,6 +363,7 @@ impl State {
         let rows: Vec<Row> = self.sql().unprepared(&rows, params)?.all()?;
         Ok((rows.into_iter())
             .map(|row| Stored {
+                repeats: row.parts().1.map(|repeats| repeats.shown()),
                 job: row.job,
                 id: row.id,
                 due: moment(row.due),
@@ -429,12 +527,17 @@ impl State {
         let (n, failed) = (row.n as i64, row.failed + u32::from(!given_up));
         let now = self.now().max(until);
         let since = row.since.unwrap_or(now);
-        let next = now + pause(failed) * 1000;
+        let (asked, repeats) = row.parts();
+        let retry = now + pause(failed) * 1000;
+        let regular = repeats.as_ref().map(|repeats| repeats.next(row.first, now));
+        let retry = regular
+            .and_then(Result::ok)
+            .map_or(retry, |regular| retry.min(regular));
         // An object that dies in a job finds the next try on disk.
         // https://developers.cloudflare.com/durable-objects/api/alarms/#alarm
         let begun = "UPDATE spelter_jobs SET failed = ?2, since = ?3, due = ?4,
             error = 'the object stopped before it was done' WHERE n = ?1";
-        let times = [failed.into(), (since as i64).into(), (next as i64).into()];
+        let times = [failed.into(), (since as i64).into(), (retry as i64).into()];
         if !given_up {
             self.rows::<Row>(begun, &[&[n.into()], &times[..]].concat())?;
             match (more, self.steps.real.get()) {
@@ -452,20 +555,39 @@ impl State {
                 let retries = row.failed;
                 object.alarm(given, Alarm { scheduled, retries }).await
             }
-            false => ran(object.__job(given, &row.job, &row.arguments).await, &row),
+            false => ran(object.__job(given, &row.job, asked).await, &row),
         };
         self.steps.rings.set(None);
+        let next = match &repeats {
+            Some(repeats) if done.is_ok() => {
+                (repeats.next(row.first, self.now().max(until))).map(Some)
+            }
+            _ => Ok(None),
+        };
+        let (done, next) = match next {
+            Ok(next) => (done, next),
+            Err(error) => (Err(error), None),
+        };
         let over = done.is_ok() || (own && failed > MOST_RETRIES);
         // It can have been cancelled or scheduled anew while it ran.
         // https://sqlite.org/lang_returning.html
         let error = done.as_ref().err().map(ToString::to_string);
-        let ended = match over {
-            true => "DELETE FROM spelter_jobs WHERE n = ?1 RETURNING n",
-            false => "UPDATE spelter_jobs SET error = ?2 WHERE n = ?1 RETURNING n",
+        let (ended, with) = match (next, over) {
+            (Some(next), _) => (
+                "UPDATE spelter_jobs SET first = ?2, due = ?2, failed = 0, since = NULL,
+                error = NULL WHERE n = ?1 RETURNING n",
+                vec![n.into(), (next as i64).into()],
+            ),
+            (None, true) => (
+                "DELETE FROM spelter_jobs WHERE n = ?1 RETURNING n",
+                vec![n.into()],
+            ),
+            (None, false) => (
+                "UPDATE spelter_jobs SET error = ?2 WHERE n = ?1 RETURNING n",
+                vec![n.into(), error.into()],
+            ),
         };
-        let with = [n.into(), error.into()];
-        let with = if over { &with[..1] } else { &with[..] };
-        let ours = self.keeps_jobs()? && !self.rows::<Number>(ended, with)?.is_empty();
+        let ours = self.keeps_jobs()? && !self.rows::<Number>(ended, &with)?.is_empty();
         let error = done.err().map(|error| {
             let what = match own {
                 true => format!("the alarm of the class {}", C::CLASS),
@@ -475,10 +597,11 @@ impl State {
                 1 => "failed".to_owned(),
                 _ => format!("failed {failed} times since {}", written(since)),
             };
-            let then = match (over, pause(failed)) {
+            let then = match (over, (retry - now).div_ceil(1000)) {
                 _ if !ours => "was cancelled or scheduled anew meanwhile".to_owned(),
                 (true, _) => "is given up, as Cloudflare does".to_owned(),
                 (_, LONGEST_PAUSE) => "runs again in an hour".to_owned(),
+                (_, 1) => "runs again in a second".to_owned(),
                 (_, pause) => format!("runs again in {pause} seconds"),
             };
             let stop = match C::JOBS.iter().any(|(name, _)| *name == row.job) {
@@ -638,6 +761,12 @@ mod tests {
         }
 
         #[call]
+        async fn repeat_begin_anew(&self, _: &()) -> Result<()> {
+            let job = self.0.jobs::<Self>().begin_anew("one");
+            job.every(SECOND, false, false)
+        }
+
+        #[call]
         async fn empty(&self, _: &()) -> Result<bool> {
             Ok(self.0.real_alarm().await?.is_none() && !self.0.keeps_jobs()?)
         }
@@ -657,6 +786,45 @@ mod tests {
                 .jobs::<Self>()
                 .change("one")
                 .after(SECOND, off, fails)
+        }
+
+        #[call]
+        async fn repeat(&self, _: &(), what: String, seconds: u64) -> Result<()> {
+            self.0
+                .jobs::<Self>()
+                .errand("again")
+                .every(SECOND * seconds as u32, what)
+        }
+
+        #[call]
+        async fn repeat_wait(&self, _: &(), seconds: u64) -> Result<()> {
+            let until = self.0.now() + seconds * 1000;
+            self.0
+                .jobs::<Self>()
+                .wait("again")
+                .every(SECOND * 10, until)
+        }
+
+        #[call]
+        async fn repeat_cron(&self, _: &(), cron: String, zone: Option<String>) -> Result<()> {
+            let cron = Cron::parse(cron)?;
+            let cron = match zone {
+                Some(zone) => cron.zone(zone),
+                None => cron,
+            };
+            self.0
+                .jobs::<Self>()
+                .errand("again")
+                .cron(cron, "cron".to_owned())
+        }
+
+        #[call]
+        async fn when(&self, _: &(), id: String) -> Result<Option<(u64, Option<String>)>> {
+            let stored = self.0.jobs::<Self>().errand(id).stored()?;
+            Ok(stored.map(|job| {
+                let due = job.due.duration_since(moment(self.0.now()));
+                (due.unwrap_or_default().as_secs(), job.repeats)
+            }))
         }
 
         #[call]
@@ -955,7 +1123,10 @@ mod tests {
             alarm.plan("a".into(), "a".into(), 1).await.unwrap();
             assert_eq!(errands.advance(SECOND).await.is_err(), fails);
             errands.advance(SECOND * 10_000).await.unwrap();
-            for one in [job, alarm] {
+            let repeating = errands.unique().unwrap();
+            repeating.repeat_begin_anew().await.unwrap();
+            errands.advance(SECOND * 10).await.unwrap();
+            for one in [job, alarm, repeating] {
                 assert_eq!(one.noted().await.unwrap(), <[&str; 0]>::default());
                 assert!(one.empty().await.unwrap());
             }
@@ -991,6 +1162,78 @@ mod tests {
         assert!(first.unwrap_err().to_string().ends_with("too early"));
         second.unwrap();
         assert_eq!(two.noted().await.unwrap(), ["slow", "b", "c"]);
+    }
+
+    #[tokio::test]
+    async fn a_job_that_repeats_keeps_its_rhythm_until_it_is_cancelled() {
+        let errands = errands();
+        let one = errands.named("one").unwrap();
+        one.repeat("sweep".into(), 10).await.unwrap();
+        let every = |left: u64| Some((left, Some("every 10s".to_owned())));
+        assert_eq!(one.when("again".into()).await.unwrap(), every(10));
+        errands.advance(SECOND * 25).await.unwrap();
+        assert_eq!(one.noted().await.unwrap(), ["sweep", "sweep"]);
+        one.repeat("sweep".into(), 10).await.unwrap();
+        assert_eq!(one.when("again".into()).await.unwrap(), every(5));
+        one.repeat("other".into(), 10).await.unwrap();
+        assert_eq!(one.when("again".into()).await.unwrap(), every(10));
+        assert!(one.cancel("again".into()).await.unwrap());
+        errands.advance(SECOND * 100).await.unwrap();
+        assert_eq!(one.noted().await.unwrap(), [""; 0]);
+
+        let often = one.repeat("often".into(), 0).await.unwrap_err().to_string();
+        assert_eq!(
+            often,
+            "the job errand cannot run every 0ns: a second is the least"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_repeating_job_that_fails_runs_at_its_next_regular_time_at_the_latest() {
+        let errands = errands();
+        let one = errands.named("one").unwrap();
+        one.repeat_wait(47).await.unwrap();
+        for (seconds, runs, says) in [
+            (11, 1, "failed and runs again in 2 seconds"),
+            (8, 2, "runs again in 4 seconds"),
+            (4, 1, "failed 4 times since "),
+            (17, 2, "runs again in 10 seconds"),
+        ] {
+            let failed = errands.advance(SECOND * seconds).await.unwrap_err();
+            assert!(failed.to_string().contains(says), "{failed}");
+            assert_eq!(one.noted().await.unwrap().len(), runs, "{failed}");
+        }
+        errands.advance(SECOND * 15).await.unwrap();
+        assert_eq!(one.noted().await.unwrap(), ["wait"]);
+        let list = one.list().await.unwrap();
+        assert_eq!(list, [("wait".to_owned(), "again".to_owned(), 0, None)]);
+        errands.advance(SECOND * 5).await.unwrap();
+        assert_eq!(one.noted().await.unwrap(), ["wait"]);
+        let every = Repeats::Every(10_000);
+        assert_eq!(every.next(5_000, 47_000).unwrap(), 55_000);
+    }
+
+    #[tokio::test]
+    async fn a_job_runs_by_a_cron_expression_in_its_time_zone() {
+        let errands = errands();
+        let one = errands.named("one").unwrap();
+        let zone = Some("Europe/Stockholm".to_owned());
+        one.repeat_cron("0 9 * * *".into(), zone).await.unwrap();
+        let (left, repeats) = one.when("again".into()).await.unwrap().unwrap();
+        assert!(left <= 25 * 3600);
+        assert_eq!(repeats.as_deref(), Some("0 9 * * * in Europe/Stockholm"));
+        errands.advance(SECOND * 3 * 86_400).await.unwrap();
+        assert_eq!(one.noted().await.unwrap(), ["cron"; 3]);
+        assert!(one.cancel("again".into()).await.unwrap());
+        for (cron, zone, says) in [
+            ("0 0 30 2 *", None, "none of its months has that day"),
+            ("0 9 * * *", Some("Europe/Stokholm"), "\"Europe/Stokholm\""),
+        ] {
+            let zone = zone.map(str::to_owned);
+            let wrong = one.repeat_cron(cron.into(), zone).await.unwrap_err();
+            assert!(wrong.to_string().contains(says), "{wrong}");
+            assert_eq!(one.list().await.unwrap(), []);
+        }
     }
 
     #[tokio::test]
