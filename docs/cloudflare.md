@@ -577,7 +577,7 @@ impl Workflow for Refund {
 }
 
 async fn pay_back(order: &str) -> Result<()> {
-    Err(spelter::Error::msg(format!("{order} was never paid")))
+    Err(spelter::Error::invalid(format!("{order} was never paid")))
 }
 
 #[derive(Bindings)]
@@ -599,6 +599,9 @@ async fn watch(deps: &WatchDeps, runs: Batch<Runs>) -> Result<()> {
 
 - The queue's messages are `Run<Refund>`. A queue of anything else, or of
   another workflow's runs, does not compile.
+- A step that fails with `Error::invalid` is not tried again, so this run
+  fails at once. After any other error Cloudflare tries the step again, by
+  default for about five minutes, before the run fails.
 - An event says which instance changed, how and when, and not why. Ask the
   workflow for the instance's status, as above. A subscriber can ask for
   `Queued`, `Started`, `Paused`, `Errored`, `Terminated` and `Completed`.

@@ -273,7 +273,7 @@ impl<W: Workflow> Step<W> {
                 let mut done = JsFuture::from(crate::js(started)?);
                 loop {
                     match select(&mut done, asks.next()).await {
-                        Either::Left((kept, _)) => return read(&text(&crate::js(kept)?)),
+                        Either::Left((kept, _)) => return read(&text(&kept.map_err(given_up)?)),
                         Either::Right(((resolve, reject), _)) => {
                             let ran = step().await.and_then(|value| write(unkept, &value));
                             let _ = match ran {
@@ -759,6 +759,24 @@ fn thrown(non_retryable: &Function, error: &spelter::Error) -> JsValue {
     js_sys::Error::new(&error.to_string()).into()
 }
 
+/// The error of a step that is not tried again, in the program's own words
+/// and of the kind it had. Cloudflare hands back an `Error` whose message
+/// starts with the name of a `NonRetryableError`.
+fn given_up(error: JsValue) -> spelter::Error {
+    let message = js_sys::Reflect::get(&error, &"message".into()).ok();
+    match message.and_then(|message| message.as_string()) {
+        Some(message) => own_words(message),
+        None => js_error(error),
+    }
+}
+
+fn own_words(message: String) -> spelter::Error {
+    match message.strip_prefix("NonRetryableError: ") {
+        Some(refused) => spelter::Error::invalid(refused),
+        None => spelter::Error::msg(message),
+    }
+}
+
 #[wasm_bindgen]
 extern "C" {
     type JsStep;
@@ -1026,6 +1044,15 @@ mod tests {
         let gauges = Workflows::<Gauge>::running(());
         let status = gauges.start(&flaky).await.unwrap().status().await.unwrap();
         (status, TRIED.with(Cell::get))
+    }
+
+    #[test]
+    fn a_step_that_failed_for_good_keeps_its_words_and_its_kind() {
+        let refused = super::own_words("NonRetryableError: never paid".to_owned());
+        assert_eq!(refused.kind(), spelter::ErrorKind::Invalid);
+        assert_eq!(refused.to_string(), "never paid");
+        let late = "WorkflowTimeoutError: Execution timed out after 60ms";
+        assert_eq!(super::own_words(late.to_owned()).to_string(), late);
     }
 
     #[tokio::test]

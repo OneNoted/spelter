@@ -45,7 +45,7 @@ impl Workflow for Refund {
 }
 
 async fn pay_back(order: &str) -> Result<()> {
-    Err(spelter::Error::msg(format!("{order} was never paid")))
+    Err(spelter::Error::invalid(format!("{order} was never paid")))
 }
 
 #[derive(Bindings)]
