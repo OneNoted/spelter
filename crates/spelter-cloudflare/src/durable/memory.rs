@@ -35,6 +35,7 @@ pub(super) struct Kept {
     only: Mutex<()>,
     sections: Cell<u64>,
     exclusive: Cell<bool>,
+    pub(super) waits: Cell<u32>,
     ended: RefCell<Vec<(String, String, Option<Error>)>>,
 }
 
@@ -697,6 +698,7 @@ impl World {
                 only: Mutex::default(),
                 sections: Cell::default(),
                 exclusive: Cell::default(),
+                waits: Cell::default(),
                 ended: RefCell::default(),
             }),
             starting: Mutex::default(),

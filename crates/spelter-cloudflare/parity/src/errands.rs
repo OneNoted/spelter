@@ -159,7 +159,11 @@ impl durable::Object for Errands {
 
     #[call]
     pub async fn die_once(&self, _: &()) -> Result<()> {
-        self.0.jobs::<Self>().die("x").after(Duration::ZERO)
+        let jobs = self.0.jobs::<Self>();
+        let errand = |id: &str| jobs.errand(id).after(Duration::ZERO, id.to_owned(), false);
+        errand("a").and(errand("b"))?;
+        jobs.die("x").after(Duration::ZERO)?;
+        errand("c").and(errand("d"))
     }
 
     #[call]
