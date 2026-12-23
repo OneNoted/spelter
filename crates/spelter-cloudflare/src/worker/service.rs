@@ -5,7 +5,7 @@ use spelter::futures::future::LocalBoxFuture;
 use spelter::prelude::*;
 use spelter::{Bindings, Grant, Input};
 
-use super::{Body, Env, Request, Response, Worker};
+use super::{Body, DeclaredWorker, Env, Request, Response, Worker};
 use crate::binding::{Allow, binding_name_of};
 
 /// The capability to call the Worker `W` over HTTP, and no other.
@@ -122,16 +122,12 @@ pub(crate) enum Target {
     ),
 }
 
-impl<W, B> Bindings<Worker> for Service<W>
-where
-    W: Declare<Resource = Worker<B>> + Default + 'static,
-    B: Bindings<Worker>,
-{
+impl<W: DeclaredWorker> Bindings<Worker> for Service<W> {
     type Wiring = String;
 
     fn grant(cx: &Scope) -> spelter::Result<Grant<Worker, String>> {
         let name = binding_name_of::<W>();
-        let target = cx.resolve::<W>();
+        let target = W::resolve(cx);
         let binding = name.clone();
         cx.require(&target, "events", move |id, events| {
             let serves = events

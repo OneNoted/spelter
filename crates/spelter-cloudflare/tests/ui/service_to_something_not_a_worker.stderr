@@ -1,16 +1,15 @@
-error[E0271]: type mismatch resolving `<Notes as Declare>::Resource == Worker<_>`
+error[E0277]: `Namespace` is not a Worker
   --> tests/ui/service_to_something_not_a_worker.rs:18:14
    |
 18 |     pub Api: Worker<Deps> = Worker::new("Api").handler(fetch);
-   |              ^^^^^^^^^^^^ type mismatch resolving `<Notes as Declare>::Resource == Worker<_>`
+   |              ^^^^^^^^^^^^ the trait `spelter_cloudflare::worker::AnyWorker` is not implemented for `Namespace`
    |
-note: expected this to be `Worker<_>`
-  --> tests/ui/service_to_something_not_a_worker.rs:5:16
+help: the trait `spelter_cloudflare::worker::AnyWorker` is implemented for `Worker<B>`
+  --> src/worker.rs
    |
- 5 |     pub Notes: kv::Namespace = kv::Namespace::new("Notes");
-   |                ^^^^^^^^^^^^^
-   = note: expected struct `Worker<_>`
-              found struct `Namespace`
+   | impl<B> AnyWorker for Worker<B> {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = note: required for `Notes` to implement `DeclaredWorker`
    = note: required for `spelter_cloudflare::worker::Service<Notes>` to implement `Bindings<Worker>`
 note: required for `Deps` to implement `spelter::BindingFields<Worker>`
   --> tests/ui/service_to_something_not_a_worker.rs:9:12
@@ -30,19 +29,18 @@ note: required by a bound in `spelter::Declare::Resource`
    |     type Resource: Resource;
    |                    ^^^^^^^^ required by this bound in `Declare::Resource`
 
-error[E0271]: type mismatch resolving `<Notes as Declare>::Resource == Worker<_>`
+error[E0277]: `Namespace` is not a Worker
   --> tests/ui/service_to_something_not_a_worker.rs:18:29
    |
 18 |     pub Api: Worker<Deps> = Worker::new("Api").handler(fetch);
-   |                             ^^^^^^^^^^^^^^^^^^ type mismatch resolving `<Notes as Declare>::Resource == Worker<_>`
+   |                             ^^^^^^^^^^^^^^^^^^ the trait `spelter_cloudflare::worker::AnyWorker` is not implemented for `Namespace`
    |
-note: expected this to be `Worker<_>`
-  --> tests/ui/service_to_something_not_a_worker.rs:5:16
+help: the trait `spelter_cloudflare::worker::AnyWorker` is implemented for `Worker<B>`
+  --> src/worker.rs
    |
- 5 |     pub Notes: kv::Namespace = kv::Namespace::new("Notes");
-   |                ^^^^^^^^^^^^^
-   = note: expected struct `Worker<_>`
-              found struct `Namespace`
+   | impl<B> AnyWorker for Worker<B> {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = note: required for `Notes` to implement `DeclaredWorker`
    = note: required for `spelter_cloudflare::worker::Service<Notes>` to implement `Bindings<Worker>`
 note: required for `Deps` to implement `spelter::BindingFields<Worker>`
   --> tests/ui/service_to_something_not_a_worker.rs:9:12

@@ -459,14 +459,19 @@ impl<B: 'static, F, Q, S, T> Draft<B, F, Q, S, T> {
 
     /// Turn on Cloudflare's [compatibility flags](https://developers.cloudflare.com/workers/configuration/compatibility-flags/)
     /// beyond what the date gives, such as `nodejs_compat`, in local Wrangler
-    /// as on Cloudflare. A flag Cloudflare refuses fails the deploy by name.
+    /// as on Cloudflare. A flag Cloudflare refuses fails the deploy by name. Call
+    /// again for more.
     pub fn compatibility_flags<I: Into<String>>(
         mut self,
         flags: impl IntoIterator<Item = I>,
     ) -> Self {
-        let flags: Vec<String> = flags.into_iter().map(Into::into).collect();
-        (self.worker.declaration).set::<Vec<String>>("compatibility_flags", flags.clone());
-        self.worker.compatibility_flags = flags;
+        let all = &mut self.worker.compatibility_flags;
+        for flag in flags.into_iter().map(Into::into) {
+            if !all.contains(&flag) {
+                all.push(flag);
+            }
+        }
+        (self.worker.declaration).set::<Vec<String>>("compatibility_flags", all.clone());
         self
     }
 
@@ -1006,6 +1011,46 @@ impl<B: Bindings<Worker>> Worker<B> {
             *self.beside.lock().unwrap() = _beside;
         }
         given
+    }
+}
+
+/// A type that `declare!` made for a [`Worker`], as a binding to another Worker
+/// names it. What that Worker is given is checked where it is declared, and not
+/// here, so two Workers can name each other.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not a Worker",
+    label = "names no Worker",
+    note = "name the type `declare!` made for a Worker"
+)]
+pub trait DeclaredWorker: Declare + Default + 'static {
+    #[doc(hidden)]
+    fn resolve(cx: &Scope) -> spelter::Handle<Worker<()>, spelter::Unsettled>;
+    #[doc(hidden)]
+    fn tails(info: &spelter::StackInfo) -> Vec<crate::tail::Consumer>;
+}
+
+impl<W: Declare + Default + 'static> DeclaredWorker for W
+where
+    W::Resource: AnyWorker,
+{
+    fn resolve(cx: &Scope) -> spelter::Handle<Worker<()>, spelter::Unsettled> {
+        cx.resolve::<W>().alike()
+    }
+
+    fn tails(info: &spelter::StackInfo) -> Vec<crate::tail::Consumer> {
+        W::default().declare(info).tails()
+    }
+}
+
+#[doc(hidden)]
+#[diagnostic::on_unimplemented(message = "`{Self}` is not a Worker")]
+pub trait AnyWorker {
+    fn tails(self) -> Vec<crate::tail::Consumer>;
+}
+
+impl<B> AnyWorker for Worker<B> {
+    fn tails(self) -> Vec<crate::tail::Consumer> {
+        self.tails
     }
 }
 

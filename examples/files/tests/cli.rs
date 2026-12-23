@@ -513,3 +513,49 @@ fn postgres_cli(socket: Option<&std::ffi::OsStr>) {
     }
     fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+fn applying_a_saved_plan_shows_each_resource_as_a_deploy_does() {
+    let root = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_files"))
+            .current_dir(root.path())
+            .env("SPELTER_DIR", "state")
+            .env_remove("SPELTER_FUNCTION")
+            .args(["--stage", "check"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?} {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let saved = |args: &[&str], file: &str| {
+        let plan = run(&[args, &["--json", "--out", file]].concat());
+        let plan: spelter::serde_json::Value = spelter::serde_json::from_str(&plan).unwrap();
+        plan["approval"].as_str().unwrap().to_owned()
+    };
+    let shown = |text: &str| -> Vec<String> {
+        let lines = text.lines().take_while(|line| !line.starts_with('{'));
+        let timed = |line: &str| {
+            line.trim_end_matches(|c| "0123456789.s".contains(c))
+                .to_owned()
+        };
+        lines
+            .map(|line| timed(line).trim_end().to_owned())
+            .collect()
+    };
+    let digest = saved(&["plan"], "first.plan");
+    let applied = run(&["apply", "first.plan", "--expect", &digest]);
+    assert_eq!(
+        shown(&applied),
+        [
+            "✓ Greeting (Example.File) created",
+            "✓ Index (Example.File) created",
+            "Applied 2 approved operation(s) on check"
+        ]
+    );
+    let digest = saved(&["plan", "--destroy"], "last.plan");
+    let receipt = run(&["apply", "last.plan", "--expect", &digest, "--json"]);
+    let receipt: spelter::serde_json::Value = spelter::serde_json::from_str(&receipt).unwrap();
+    assert_eq!(receipt["effects"].as_array().unwrap().len(), 2);
+}

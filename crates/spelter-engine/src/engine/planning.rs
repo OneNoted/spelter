@@ -227,6 +227,7 @@ impl Engine<'_> {
                     instance,
                     delete_first: false,
                     takes: Default::default(),
+                    there: false,
                 },
                 attrs,
             });
@@ -255,6 +256,7 @@ impl Engine<'_> {
                     delete_first: false,
                     expect: expect("lookup")?,
                     takes: Default::default(),
+                    there: false,
                 },
                 attrs,
             });
@@ -341,6 +343,7 @@ impl Engine<'_> {
                             } else {
                                 Default::default()
                             },
+                            there: true,
                         },
                         change: Change {
                             adopting,
@@ -384,6 +387,7 @@ impl Engine<'_> {
         };
         let candidate = identity(&instance);
         let mut takes = spelter_core::Contents::default();
+        let mut there = false;
         let attrs = if let Some(props) = settled(&veiled.props) {
             let target = self
                 .target(
@@ -398,6 +402,7 @@ impl Engine<'_> {
                 )
                 .await?;
             delete_first |= target.delete_first;
+            there = target.observed().is_some();
             adoption = target
                 .observed()
                 .filter(|found| found.verdict != Verdict::Ours)
@@ -438,6 +443,7 @@ impl Engine<'_> {
                 instance,
                 delete_first,
                 takes,
+                there,
             },
             attrs,
         })
@@ -693,6 +699,7 @@ impl Engine<'_> {
             changes.push(entry.0);
             decided.push(entry.1);
         }
+        problems.extend(self.not_there_yet(document, &reserved.borrow(), (&changes, &decided))?);
         for (id, row) in rows {
             if self.options.selection.is_some() && !declared.contains(id.as_str()) {
                 continue;
@@ -876,6 +883,37 @@ impl Engine<'_> {
                 secret_pins,
             },
         })
+    }
+
+    /// A name in a circle that the cloud refuses until its object is there.
+    fn not_there_yet(
+        &self,
+        document: &Document,
+        reserved: &Reservations,
+        (changes, decided): (&[Change], &[Decided]),
+    ) -> Result<Option<Error>> {
+        let named = |id: &str| document.resources.iter().find(|r| r.id == id);
+        let made = |id: &str| {
+            let mut made = changes.iter().zip(decided);
+            made.any(|(change, decided)| {
+                let makes = matches!(change.action, Action::Create | Action::Replace);
+                change.id == id && makes && !decided.there
+            })
+        };
+        for (id, reservation) in reserved {
+            for peer in reservation.early.iter().filter(|peer| made(peer)) {
+                let (Some(user), Some(used)) = (named(id), named(peer)) else {
+                    continue;
+                };
+                let provider = self.provider(&used.kind, &used.provider)?;
+                if provider.named_only_there(&user.kind) {
+                    return Ok(Some(Error::invalid(format!(
+                        "{id} and {peer} need each other, and {id} can use the name of {peer} only once {peer} is there. Deploy {id} without it first, then with it"
+                    ))));
+                }
+            }
+        }
+        Ok(None)
     }
 
     async fn leaves(

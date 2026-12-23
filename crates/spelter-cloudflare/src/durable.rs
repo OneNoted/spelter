@@ -77,7 +77,7 @@ use wasm_bindgen::JsCast;
 
 use crate::binding::{Allow, binding_name, binding_name_of};
 use crate::calls::{Rpc, Wire, reply};
-use crate::worker::{Env, Request, Response, Target, Worker};
+use crate::worker::{DeclaredWorker, Env, Request, Response, Target, Worker};
 
 mod jobs;
 #[cfg(all(feature = "testing", not(spelter_function)))]
@@ -345,18 +345,17 @@ impl<C: Object> Bindings<Worker> for Objects<C> {
     }
 }
 
-impl<C, W, B> Bindings<Worker> for Objects<C, On<W>>
+impl<C, W> Bindings<Worker> for Objects<C, On<W>>
 where
     C: Object,
-    W: Declare<Resource = Worker<B>> + Default + 'static,
-    B: Bindings<Worker>,
+    W: DeclaredWorker,
 {
     type Wiring = String;
 
     fn grant(cx: &Scope) -> spelter::Result<Grant<Worker, String>> {
         let name = format!("{}_{}", binding_name_of::<W>(), binding_name(C::CLASS));
         calls::<C>(&name);
-        let target = cx.resolve::<W>();
+        let target = W::resolve(cx);
         let words = ["classes", "the Durable Object class", "host"];
         crate::worker::exports(cx, &target, words, &name, C::CLASS);
         let grant = Grant::new("Cloudflare.DurableObject.Objects", name.clone());

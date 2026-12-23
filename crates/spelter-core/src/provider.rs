@@ -260,6 +260,9 @@ pub struct Delete<'a> {
     /// What the engine found on the object when it decided to delete it.
     /// See [`crate::may_write`].
     pub expected: Option<&'a crate::Evidence>,
+    /// Every object of its circle that the same run deletes, this one too. They
+    /// refer to each other until they are gone. Empty outside a circle.
+    pub circle: &'a [Identity<'a>],
 }
 
 /// What the service deletes along with a generation besides the object itself,
@@ -479,6 +482,12 @@ pub trait Provider: Send + Sync + 'static {
     /// in plans, so include no credentials or fingerprints.
     fn physical_key(&self, identity: Identity<'_>, _props: &Sealed) -> Result<String> {
         Ok(identity.instance.to_owned())
+    }
+
+    /// Whether the cloud refuses a `by` that uses the name of one of these before
+    /// it is there.
+    fn named_only_there(&self, _by: &str) -> bool {
+        false
     }
 
     /// What no two resources of a program may both hold. Override it where an

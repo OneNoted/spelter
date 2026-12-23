@@ -490,7 +490,12 @@ async fn execute(app: &mut App, cli: Cli, color: bool) -> Result<ExitCode> {
             saved.expect(&expect)?;
             inspect::check(&saved, policy.as_deref(), proof, json)?;
             let recording = receipt.as_deref().map(Recording::new).transpose()?;
-            let (deployment, record) = app.apply_saved(&saved, &expect, proof).await?;
+            let reporter: &dyn Reporter = if json { &Silent } else { &console };
+            let applied = app.apply_saved_with(&saved, &expect, proof, reporter).await;
+            if applied.is_err() {
+                let _ = console.tell();
+            }
+            let (deployment, record) = applied?;
             if let Some(recording) = recording {
                 recording
                     .finish(&record)
@@ -520,6 +525,7 @@ async fn execute(app: &mut App, cli: Cli, color: bool) -> Result<ExitCode> {
                 {
                     print_json(&outputs)?;
                 }
+                console.tell()?;
             }
         }
         Command::Verify {
@@ -631,7 +637,7 @@ async fn execute(app: &mut App, cli: Cli, color: bool) -> Result<ExitCode> {
             let result = app.deploy_with(&options, reporter, &terminal).await;
             interrupt.abort();
             if result.is_err() {
-                console.tell()?;
+                let _ = console.tell();
             }
             let Some(deployment) = cancelled(&terminal, result)? else {
                 return Ok(ExitCode::FAILURE);

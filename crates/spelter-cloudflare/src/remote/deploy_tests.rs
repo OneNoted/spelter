@@ -511,7 +511,10 @@ mod compatibility_flags {
             .state(state.clone())
             .program(move |cx| {
                 let api = Worker::new("Api").handler(serve);
-                cx.add(api.compatibility_flags(flags.iter().copied()));
+                let api = flags.iter().fold(api, |api, flag| {
+                    api.compatibility_flags([*flag, "nodejs_compat"])
+                });
+                cx.add(api);
                 async { Ok(()) }
             })
     }
@@ -535,11 +538,10 @@ mod compatibility_flags {
             .await
             .unwrap();
         assert_eq!(uploaded(), serde_json::json!(["nodejs_compat"]));
-        let refused =
-            prebuilt(app(&server, &state, &["nodejs_compat", "no_such_flag"]).deploy(&options))
-                .await
-                .unwrap_err()
-                .to_string();
+        let refused = prebuilt(app(&server, &state, &["no_such_flag"]).deploy(&options))
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(
             refused.contains("Cloudflare refused the compatibility flag no_such_flag of this Worker (code 10021): No such compatibility flag: no_such_flag"),
             "{refused}"
@@ -548,6 +550,278 @@ mod compatibility_flags {
             .await
             .unwrap();
         assert!(uploaded().is_null());
+    }
+}
+
+mod circle {
+    use super::*;
+    use crate::durable::{self, Objects, On, State};
+    use crate::worker::Service;
+
+    spelter::declare! {
+        pub Bills: crate::queues::Queue<String> = crate::queues::Queue::new("Bills");
+        pub Api: Worker<ApiDeps> = Worker::new("Api").handler(api);
+        pub Billing: Worker<BillingDeps> = Worker::new("Billing").handler(bill).handler(pay).hosts::<Account>().destroy();
+    }
+
+    type ApiDeps = Objects<Account, On<Billing>>;
+    type BillingDeps = Service<Api>;
+
+    async fn api(_: &ApiDeps, _: Request) -> spelter::Result<Response> {
+        Ok(Response::ok(""))
+    }
+
+    async fn pay(_: &BillingDeps, _: crate::queues::Batch<Bills>) -> spelter::Result<()> {
+        Ok(())
+    }
+
+    async fn bill(_: &BillingDeps, _: Request) -> spelter::Result<Response> {
+        Ok(Response::ok(""))
+    }
+
+    pub struct Account;
+
+    impl durable::Object for Account {
+        const CLASS: &'static str = "Account";
+        type Given = BillingDeps;
+
+        async fn start(_: State, _: &BillingDeps) -> spelter::Result<Self> {
+            Ok(Account)
+        }
+
+        async fn fetch(&self, _: &BillingDeps, _: Request) -> spelter::Result<Response> {
+            Ok(Response::ok(""))
+        }
+    }
+
+    pub struct Empty;
+
+    impl durable::Object for Empty {
+        const CLASS: &'static str = "Account";
+        type Given = ();
+
+        async fn start(_: State, _: &()) -> spelter::Result<Self> {
+            Ok(Empty)
+        }
+
+        async fn fetch(&self, _: &(), _: Request) -> spelter::Result<Response> {
+            Ok(Response::ok(""))
+        }
+    }
+
+    fn app(
+        server: &wiremock::MockServer,
+        state: &MemoryState,
+        program: fn(&Scope),
+    ) -> spelter::App {
+        Stack::new("web")
+            .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
+            .state(state.clone())
+            .program(move |cx| {
+                program(&cx);
+                async { Ok(()) }
+            })
+    }
+
+    fn apart(cx: &Scope) {
+        cx.add(Worker::new("Api").handler(serve));
+        cx.add(
+            Worker::new("Billing")
+                .handler(serve)
+                .hosts::<Empty>()
+                .destroy(),
+        );
+    }
+
+    fn together(cx: &Scope) {
+        cx.add(Api);
+        cx.add(Billing);
+        cx.add(Bills);
+    }
+
+    #[tokio::test]
+    async fn two_workers_that_need_each_other_are_made_apart_and_go_together() {
+        let (server, account) = simulator::account().await;
+        let state = MemoryState::new();
+        let options = Options::stage("prod");
+        let refused = prebuilt(app(&server, &state, together).deploy(&options)).await;
+        let refused = refused.unwrap_err().to_string();
+        assert!(
+            refused.contains("Api and Billing need each other, and Api can use the name of Billing only once Billing is there. Deploy Api without it first, then with it"),
+            "{refused}"
+        );
+        assert!(account.lock().unwrap().writes.is_empty());
+
+        for program in [apart, together] {
+            let app = app(&server, &state, program);
+            prebuilt(app.deploy(&options)).await.unwrap();
+        }
+        let app = app(&server, &state, together);
+        assert!(prebuilt(app.plan(&options)).await.unwrap().is_noop());
+        prebuilt(app.destroy(&options)).await.unwrap();
+        let account = account.lock().unwrap();
+        assert!(account.scripts.is_empty() && account.namespaces.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_worker_of_a_circle_stays_while_anything_else_uses_it() {
+        let services =
+            |name: &str| serde_json::json!([{"type": "service", "name": "O", "service": name}]);
+        let objects = |name: &str| serde_json::json!([{"type": "durable_object_namespace", "name": "O", "script_name": name}]);
+        for (uses, id) in [
+            ("bindings", "-api-"),
+            ("objects", "-billing-"),
+            ("tail_consumers", "-api-"),
+        ] {
+            let (server, account) = simulator::account().await;
+            let state = MemoryState::new();
+            let options = Options::stage("prod");
+            for program in [apart, together] {
+                let app = app(&server, &state, program);
+                prebuilt(app.deploy(&options)).await.unwrap();
+            }
+            let used = {
+                let mut account = account.lock().unwrap();
+                let used = account
+                    .scripts
+                    .keys()
+                    .find(|name| name.contains(id))
+                    .unwrap()
+                    .clone();
+                let mut other = simulator::Script::default();
+                match uses {
+                    "bindings" => other.metadata["bindings"] = services(&used),
+                    "objects" => other.metadata["bindings"] = objects(&used),
+                    _ => other.metadata[uses] = serde_json::json!([{"service": &used}]),
+                }
+                account.scripts.insert("somebody-else".into(), other);
+                used
+            };
+            let app = app(&server, &state, together);
+            let refused = prebuilt(app.destroy(&options))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                refused.contains(&format!(
+                    "Cloudflare keeps the Worker {used}, used by somebody-else: "
+                )),
+                "{refused}"
+            );
+            assert_eq!(account.lock().unwrap().scripts.len(), 3);
+            account.lock().unwrap().scripts.remove("somebody-else");
+            prebuilt(app.destroy(&options)).await.unwrap();
+            assert!(account.lock().unwrap().scripts.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn after_a_refused_destroy_the_same_program_deploys_again() {
+        let (server, account) = simulator::account().await;
+        let state = MemoryState::new();
+        let options = Options::stage("prod");
+        for program in [apart, together] {
+            let app = app(&server, &state, program);
+            prebuilt(app.deploy(&options)).await.unwrap();
+        }
+        {
+            let mut account = account.lock().unwrap();
+            let mut names = account.scripts.keys();
+            let used = names.find(|name| name.contains("-api-")).unwrap().clone();
+            let mut other = simulator::Script::default();
+            other.metadata["bindings"] =
+                serde_json::json!([{"type": "service", "name": "O", "service": used}]);
+            account.scripts.insert("somebody-else".into(), other);
+        }
+        let app = app(&server, &state, together);
+        prebuilt(app.destroy(&options)).await.unwrap_err();
+        prebuilt(app.deploy(&options)).await.unwrap();
+        let rows = app.resources(&options).await.unwrap();
+        assert!(
+            rows.iter()
+                .all(|row| row.status() == spelter_core::Status::Live)
+        );
+        assert!(prebuilt(app.plan(&options)).await.unwrap().is_noop());
+        assert_eq!(account.lock().unwrap().scripts.len(), 3);
+    }
+
+    /// Somebody takes one of the Workers once the first delete has begun.
+    struct Taken(
+        std::sync::Arc<std::sync::Mutex<simulator::Account>>,
+        &'static str,
+    );
+
+    impl spelter::Reporter for Taken {
+        fn event(&self, event: spelter::Event<'_>) {
+            if let spelter::Event::Started { .. } = event {
+                let mut account = self.0.lock().unwrap();
+                let mut scripts = account.scripts.iter_mut();
+                let (_, script) = scripts.find(|(name, _)| name.contains(self.1)).unwrap();
+                script.metadata["tags"] = serde_json::json!(["spelter-owner-somebody"]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_circle_stays_while_one_of_it_has_another_owner() {
+        for taken in ["-api-", "-billing-"] {
+            let (server, account) = simulator::account().await;
+            let state = MemoryState::new();
+            let options = Options::stage("prod");
+            for program in [apart, together] {
+                let app = app(&server, &state, program);
+                prebuilt(app.deploy(&options)).await.unwrap();
+            }
+            let app = app(&server, &state, together);
+            let takes = Taken(account.clone(), taken);
+            let destroy = app.destroy_with(&options, &takes, &spelter::ApproveAll);
+            let refused = prebuilt(destroy).await.unwrap_err().to_string();
+            assert!(
+                refused.contains(" has another owner by now, so "),
+                "{refused}"
+            );
+            assert_eq!(account.lock().unwrap().scripts.len(), 2, "{taken}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_worker_goes_once_the_one_that_kept_it_has_gone() {
+        let (server, account) = simulator::account().await;
+        let app = app(&server, &MemoryState::new(), |cx| {
+            cx.add(Worker::new("Api").handler(serve));
+        });
+        let options = Options::stage("prod");
+        prebuilt(app.deploy(&options)).await.unwrap();
+        {
+            let mut account = account.lock().unwrap();
+            let api = account.scripts.keys().next().unwrap().clone();
+            let mut other = simulator::Script::default();
+            other.metadata["bindings"] =
+                serde_json::json!([{"type": "service", "name": "O", "service": api}]);
+            account.scripts.insert("somebody-else".into(), other);
+            account.leaves = Some("somebody-else".into());
+        }
+        prebuilt(app.destroy(&options)).await.unwrap();
+        assert!(account.lock().unwrap().scripts.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_worker_of_a_circle_stays_while_another_of_the_stack_is_kept() {
+        let (server, account) = simulator::account().await;
+        let state = MemoryState::new();
+        let options = Options::stage("prod");
+        fn kept(cx: &Scope) {
+            let billing = cx.add(Billing.declare(cx.info()).retain());
+            cx.bind::<Billing>(&billing).add(Api);
+        }
+        for program in [apart, kept] {
+            let app = app(&server, &state, program);
+            prebuilt(app.deploy(&options)).await.unwrap();
+        }
+        let refused = prebuilt(app(&server, &state, kept).destroy(&options)).await;
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains(", used by web-billing-prod-"), "{refused}");
+        assert_eq!(account.lock().unwrap().scripts.len(), 2);
     }
 }
 
@@ -1795,6 +2069,7 @@ mod consumers {
                 props: &props,
                 attrs: Some(&attrs),
                 expected: None,
+                circle: &[],
             })
             .await
             .unwrap_err();
@@ -3665,6 +3940,7 @@ mod recreated {
                 props: &props,
                 attrs: Some(&attrs),
                 expected: None,
+                circle: &[],
             })
             .await
             .unwrap_err();

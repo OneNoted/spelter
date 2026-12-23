@@ -81,7 +81,7 @@ use wasm_bindgen::{JsCast, JsValue};
 pub use crate::durable::{Here, On};
 
 use crate::binding::{Allow, binding_name, binding_name_of};
-use crate::worker::{Env, Worker};
+use crate::worker::{DeclaredWorker, Env, Worker};
 
 #[cfg(all(feature = "testing", not(spelter_function)))]
 mod memory;
@@ -443,17 +443,16 @@ impl<W: Workflow> Bindings<Worker> for Workflows<W> {
     }
 }
 
-impl<W, H, B> Bindings<Worker> for Workflows<W, On<H>>
+impl<W, H> Bindings<Worker> for Workflows<W, On<H>>
 where
     W: Workflow,
-    H: Declare<Resource = Worker<B>> + Default + 'static,
-    B: Bindings<Worker>,
+    H: DeclaredWorker,
 {
     type Wiring = String;
 
     fn grant(cx: &Scope) -> spelter::Result<Grant<Worker, String>> {
         let name = format!("{}_{}", binding_name_of::<H>(), binding_name(W::NAME));
-        let target = cx.resolve::<H>();
+        let target = H::resolve(cx);
         let words = ["workflows", "the workflow", "run"];
         crate::worker::exports(cx, &target, words, &name, W::NAME);
         let grant = Grant::new("Cloudflare.Workflow.Workflows", name.clone());

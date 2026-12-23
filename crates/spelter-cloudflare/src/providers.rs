@@ -686,6 +686,10 @@ impl<B: Bindings<Worker>> Provider<Worker<B>> for Cloudflare {
         Ok(format!("{}/workers/{name}", self.account_id()?))
     }
 
+    fn named_only_there(&self, by: &str) -> bool {
+        !self.is_local() && by == <Worker<()> as spelter::Resource>::TYPE
+    }
+
     fn stable_identity(&self, identity: spelter::Identity<'_>) -> Option<Forecast<Worker<B>>> {
         let forecast = Forecast::<Worker<B>>::update()
             .know(|w| &w.name, &local::name(identity))
@@ -878,9 +882,12 @@ impl<B: Bindings<Worker>> Provider<Worker<B>> for Cloudflare {
     async fn delete(&self, request: Delete<'_, Worker<B>>) -> Result<()> {
         if !self.is_local() {
             let script = crate::remote::script_name(request.identity);
+            self.circle_may_go(&script, request.circle).await?;
             self.delete_undeclared(&script, &[]).await?;
             let may_write = |evidence: &spelter::Evidence| request.may_write(evidence);
-            return self.worker_delete(request.identity, may_write).await;
+            return self
+                .worker_delete(request.identity, request.circle, may_write)
+                .await;
         }
         LocalWorker::delete(&local::name(request.identity))
     }

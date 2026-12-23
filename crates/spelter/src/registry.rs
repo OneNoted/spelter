@@ -243,6 +243,10 @@ impl<R: Resource> spelter_core::Provider for Typed<R> {
         self.provider.physical_key(identity, &props)
     }
 
+    fn named_only_there(&self, by: &str) -> bool {
+        self.provider.named_only_there(by)
+    }
+
     fn claim(&self, identity: Identity<'_>, inputs: &Sealed) -> Result<String> {
         let props = props::<R, _>(&identity, inputs)?;
         self.provider.claim(identity, &props)
@@ -280,6 +284,7 @@ impl<R: Resource> spelter_core::Provider for Typed<R> {
                     props: &props,
                     attrs: known.as_ref(),
                     expected: request.expected,
+                    circle: request.circle,
                 })
                 .await
         })
@@ -487,6 +492,7 @@ impl<R: Resource> spelter_core::Provider for Typed<R> {
                     props: &props,
                     attrs: known.as_ref(),
                     expected: request.expected,
+                    circle: request.circle,
                 })
                 .await
         })
