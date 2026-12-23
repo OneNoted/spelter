@@ -4,9 +4,11 @@ use std::rc::Rc;
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 
-use ::worker::wasm_bindgen_futures::future_to_promise;
+use ::worker::js_sys::{Function, Promise};
+use ::worker::wasm_bindgen_futures::{JsFuture, future_to_promise};
 use ::worker::worker_sys::{DurableObjectState, WebSocketRequestResponsePair};
 use ::worker::{WebSocket, WebSocketPair, web_sys};
 
@@ -22,7 +24,7 @@ use crate::worker::{Response, StatusCode};
 pub struct State {
     pub(super) place: Place,
     pub(super) steps: Rc<Steps>,
-    container: Declared,
+    pub(super) container: Declared,
 }
 
 #[derive(Clone)]
@@ -113,6 +115,45 @@ impl State {
         }
     }
 
+    /// Let no other event of the object in while `work` runs, also while it waits
+    /// for something. Other events wait, and so does what is still running of
+    /// earlier ones, even beside it in the same event.
+    ///
+    /// SQL, keys and [`State::transaction`] never wait, so they need none of this.
+    /// It is for work that asks something outside the object and relies on what
+    /// it read before.
+    ///
+    /// **What `work` waits for has to begin in it.** A future that was polled
+    /// before, or a call to this very object, cannot go on until `work` is over.
+    /// After [30 seconds](https://developers.cloudflare.com/durable-objects/api/state/#blockconcurrencywhile)
+    /// Cloudflare resets the object. So keep it short.
+    ///
+    /// An error `work` returns comes back, and the object lives on. A panic
+    /// resets it, as any panic does.
+    pub async fn exclusively<T>(
+        &self,
+        work: impl Future<Output = spelter::Result<T>>,
+    ) -> spelter::Result<T> {
+        let raw = match &self.place {
+            Place::Live(raw, _) => raw,
+            #[cfg(all(feature = "testing", not(spelter_function)))]
+            Place::Memory(kept) => return kept.exclusively(work).await,
+        };
+        let (begun, begin) = signal();
+        let (ended, end) = signal();
+        let section = Closure::once_into_js(move || {
+            drop(begin);
+            ended
+        });
+        let section = (raw.block_concurrency_while(section.unchecked_ref())).map_err(refused)?;
+        let section = JsFuture::from(section);
+        JsFuture::from(begun).await.map_err(refused)?;
+        let done = work.await;
+        drop(end);
+        section.await.map_err(refused)?;
+        done
+    }
+
     /// The container beside this object, as its class declares it in
     /// [`Object::CONTAINER`](super::Object::CONTAINER).
     pub fn container(&self) -> spelter::Result<Container> {
@@ -194,6 +235,20 @@ impl State {
             Place::Memory(_) => Ok(()),
         }
     }
+}
+
+struct Signal(Function);
+
+impl Drop for Signal {
+    fn drop(&mut self) {
+        let _ = self.0.call0(&JsValue::UNDEFINED);
+    }
+}
+
+fn signal() -> (Promise, Signal) {
+    let mut resolve = None;
+    let promise = Promise::new(&mut |done, _| resolve = Some(done));
+    (promise, Signal(resolve.unwrap_or_default()))
 }
 
 // Cloudflare still lists one that is closing, and sending to it throws.

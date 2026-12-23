@@ -366,6 +366,18 @@ impl durable::Object for Theatre {
   `SCHEMA` again and finds the tables there and empty.
 - `wait_until` goes on with work after the answer is sent.
 
+### Work that nothing interrupts
+
+An object runs one piece of code at a time, but another event can come in
+wherever a handler waits for something outside, such as `fetch`.
+
+`state.exclusively(async { … }).await?` lets no other event in until the work
+is over, also while it waits. An error it returns comes back, and the object
+lives on. SQL, keys and `transaction` never wait and need none of this. What
+the work waits for has to begin in it: a call to the object itself, or a
+future polled before, waits forever, and after 30 seconds Cloudflare resets
+the object.
+
 ### Testing objects
 
 `Objects::running` starts each object with the class's own `start` and a
@@ -392,6 +404,8 @@ async fn a_seat_nobody_pays_for_is_free_again() -> Result<()> {
 - Time stands still until `advance`, which rings each alarm that is due by
   then. One that fails is tried again as on Cloudflare, after 2, 4, 8, 16, 32
   and 64 seconds, and is the error when its last try failed.
+- `State::exclusively` keeps new events waiting. What another event has begun
+  goes on beside it, which Cloudflare holds back too.
 - `Objects::running_with(|own| given)` is for a Worker that binds the class it
   hosts: `own` reaches the same objects.
 - SQL runs in SQLite with Cloudflare's limits, and what Cloudflare refuses,

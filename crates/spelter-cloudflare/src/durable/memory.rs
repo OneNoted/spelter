@@ -1,5 +1,7 @@
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::BTreeMap;
+use std::future::poll_fn;
+use std::pin::pin;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -26,6 +28,8 @@ pub(super) struct Kept {
     clock: Rc<Cell<u64>>,
     database: RefCell<Rc<Database>>,
     going: RefCell<Vec<LocalBoxFuture<'static, ()>>>,
+    only: Mutex<()>,
+    exclusive: Cell<bool>,
 }
 
 struct Database {
@@ -368,6 +372,24 @@ impl Kept {
         }))
     }
 
+    pub(super) async fn exclusively<T>(
+        &self,
+        work: impl Future<Output = spelter::Result<T>>,
+    ) -> spelter::Result<T> {
+        let _only = match self.exclusive.get() {
+            true => None,
+            false => Some(self.only.lock().await),
+        };
+        let mut work = pin!(work);
+        poll_fn(|cx| {
+            let outer = self.exclusive.replace(true);
+            let polled = work.as_mut().poll(cx);
+            self.exclusive.set(outer);
+            polled
+        })
+        .await
+    }
+
     pub(super) fn go_on(&self, work: LocalBoxFuture<'static, ()>) {
         self.going.borrow_mut().push(work);
     }
@@ -453,19 +475,17 @@ impl World {
         let target = crate::container::answering(move |request| {
             let (world, one) = fetched.clone();
             Box::pin(async move {
-                let running = world.started(&one).await?;
-                let answer = running.fetch(request).await;
-                one.kept.settled().await;
-                answer
+                let run = async |running: Rc<dyn Running>| running.fetch(request).await;
+                world.event(&one, run).await?
             })
         });
         let calls = Wire::answering(move |name, arguments| {
             let (world, one) = called.clone();
             Box::pin(async move {
-                let running = world.started(&one).await?;
-                let answer = running.call(name.to_owned(), arguments, None).await;
-                one.kept.settled().await;
-                Ok(answer)
+                let run = async |running: Rc<dyn Running>| {
+                    running.call(name.to_owned(), arguments, None).await
+                };
+                world.event(&one, run).await
             })
         });
         Ok((id, target, calls))
@@ -482,12 +502,34 @@ impl World {
                 clock: self.clock.clone(),
                 database: RefCell::new(Rc::new(Database::open().map_err(broken)?)),
                 going: RefCell::default(),
+                only: Mutex::default(),
+                exclusive: Cell::default(),
             }),
             starting: Mutex::default(),
             running: RefCell::default(),
         });
         self.objects.borrow_mut().insert(id.to_owned(), one.clone());
         Ok(one)
+    }
+
+    /// One event of the object, from its start if it does not run, up to the end
+    /// of what it goes on with.
+    async fn event<T>(
+        &self,
+        one: &One,
+        run: impl AsyncFnOnce(Rc<dyn Running>) -> T,
+    ) -> spelter::Result<T> {
+        if one.kept.exclusive.get() {
+            return Err(Error::invalid(format!(
+                "an object of the class {} calls itself in State::exclusively, and would wait for itself until Cloudflare resets it",
+                self.class
+            )));
+        }
+        drop(one.kept.only.lock().await);
+        let running = self.started(one).await?;
+        let done = run(running).await;
+        one.kept.settled().await;
+        Ok(done)
     }
 
     async fn started(&self, one: &One) -> spelter::Result<Rc<dyn Running>> {
@@ -559,18 +601,21 @@ impl World {
             scheduled: UNIX_EPOCH + Duration::from_millis(due.scheduled),
             retries: due.retries,
         };
-        let started = self.started(one).await;
+        let rung = Cell::new(false);
         // The object starts before its alarm rings, and may set another one.
         // https://developers.cloudflare.com/durable-objects/api/alarms/#setalarm
-        if started.is_ok() && one.kept.alarm()? != Some(due.at) {
-            return Ok(None);
-        }
-        one.kept.set_due(None)?;
-        let rang = match started {
-            Ok(running) => running.alarm(alarm).await,
-            Err(error) => Err(error),
+        let run = async |running: Rc<dyn Running>| {
+            if one.kept.alarm()? != Some(due.at) {
+                return Ok(());
+            }
+            rung.set(true);
+            one.kept.set_due(None)?;
+            running.alarm(alarm).await
         };
-        one.kept.settled().await;
+        let rang = self.event(one, run).await.and_then(|rang| rang);
+        if rang.is_err() && !rung.get() {
+            one.kept.set_due(None)?;
+        }
         let Err(error) = rang else { return Ok(None) };
         let after = 2u64 << due.retries;
         let then = match (one.kept.due()?, due.retries) {
