@@ -100,6 +100,68 @@ the rest. It polls the emulator queue and hands batches to the handler, so
 a local retry exercises the poller and handler. The live test below checks
 AWS delivery.
 
+## Asking a model
+
+A function or a [Worker](cloudflare.md#aws-from-a-worker) can ask a model on
+[Amazon Bedrock](https://docs.aws.amazon.com/bedrock/latest/userguide/model-cards.html)
+without a key. This Worker sends an answer on while the model writes it:
+
+```rust
+use spelter::prelude::*;
+use spelter_aws::bedrock::{self, Message};
+use spelter_cloudflare::worker::{Body, Request, Response, StatusCode, Worker};
+
+declare! {
+    pub Claude: bedrock::Model = bedrock::Model::new("Claude", "anthropic.claude-sonnet-5-5");
+    pub Chat: Worker<ChatDeps> = Worker::new("Chat").handler(chat);
+}
+
+#[derive(Bindings)]
+pub struct ChatDeps {
+    claude: bedrock::Converse<Claude>,
+}
+
+async fn chat(deps: &ChatDeps, request: Request) -> Result<Response> {
+    let question = request.text().await?;
+    let answer = deps.claude.stream(&[Message::User(&question)]).await?;
+    Ok(Response::new(
+        StatusCode::OK,
+        Body::from_stream(answer.text()),
+    ))
+}
+```
+
+The program looks the model up with `cx.lookup(Claude)`. Spelter creates
+nothing for it.
+
+- `chat` waits for the whole answer. `converse` and `converse_stream` take
+  [Bedrock's own JSON](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_Converse.html),
+  for tools, images and settings.
+- **Where it answers.** Spelter takes the model in the stack's region if it
+  runs there, and otherwise the one [profile](https://docs.aws.amazon.com/bedrock/latest/userguide/cross-region-inference.html)
+  for that part of the world. The plan lists the regions. Without exactly one
+  such profile the plan stops and names the choices, such as
+  `.through("global")`, with which any commercial region may answer. The newest
+  models often have no other.
+- **The terms.** Somebody has to accept a provider's terms once for the
+  account, by asking the model something in the
+  [playground](https://console.aws.amazon.com/bedrock/home). For a Claude
+  before Opus 4.7, Anthropic also asks there what it is for. Spelter never
+  accepts them, and the role of a function or Worker cannot. The plan says when
+  nobody has, and does not stop. AWS refuses the calls until then.
+- **Rights.** The role may call the model and its profile, in the regions the
+  plan lists, and nothing else. A model that also runs in one of those regions
+  by itself can be called there directly. A policy file asks for it with
+  `stack.holders .converse (.resource "Claude")`.
+- The deployer needs `bedrock:GetFoundationModel`,
+  `bedrock:ListInferenceProfiles` and
+  `bedrock:GetFoundationModelAvailability`.
+- A call that AWS refuses because it is busy is tried again, up to three times
+  in all. Once an answer has begun nothing is repeated, and a stream that breaks
+  off ends with an error.
+- `cargo spelter dev` has no models: a call from a local function fails. In a
+  native test, `bedrock::Converse::answering` stands in for the model.
+
 ## Reading object versions
 
 `s3::GetObject<B>` reads the current value. It requests `s3:GetObject` on

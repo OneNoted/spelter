@@ -38,11 +38,11 @@ async fn a_worker_sends_what_amazons_client_sends() {
     let json = |body: &[u8]| serde_json::from_slice::<serde_json::Value>(body).unwrap();
     assert_eq!(json(&body), json(&theirs.body));
     assert_eq!(
-        hashed(Request::get("/"), b"").headers()["x-amz-content-sha256"],
+        hashed(http::Request::new(()), b"").headers()["x-amz-content-sha256"],
         "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     );
     assert_eq!(
-        hashed(Request::get("/"), &body).headers()["x-amz-content-sha256"],
+        hashed(http::Request::new(()), &body).headers()["x-amz-content-sha256"],
         hash
     );
 }

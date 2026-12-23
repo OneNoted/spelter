@@ -7,13 +7,13 @@ use serde_json::json;
 
 #[test]
 #[ignore = "scripts/check edge"]
-fn a_worker_uses_s3_sqs_and_lambda_in_workerd() {
+fn a_worker_uses_s3_sqs_lambda_and_a_model_in_workerd() {
     let gallery = module(env!("CARGO_BIN_EXE_gallery"));
     let front = module(env!("CARGO_BIN_EXE_front-alone"));
     let (with, without) = (gallery.len(), front.len());
     assert!(
-        with < without + 300_000,
-        "{with} bytes with six fields in AWS, {without} without"
+        with < without + 340_000,
+        "{with} bytes with seven fields in AWS, {without} without"
     );
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("gallery");
     let modules = ["index.js", "bindings.js"].map(|name| {
@@ -45,6 +45,7 @@ fn a_worker_uses_s3_sqs_and_lambda_in_workerd() {
         ("SPELTER_FUNCTION", "Gallery"),
         ("SPELTER_STAGE", "prod"),
         ("AWS_REGION", "eu-north-1"),
+        ("NOVA_MODEL", "eu.amazon.nova-micro-v1:0"),
         ("PHOTOS_BUCKET", "photos"),
         (
             "UPLOADED_QUEUE",

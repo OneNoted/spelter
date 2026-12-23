@@ -1,8 +1,9 @@
+use bytes::Bytes;
 #[cfg(not(spelter_function))]
 use spelter::ResourceExt;
 use spelter::{Declare, Error, Grant, Input, Output, Result, Scope};
 use spelter_cloudflare::identity::Signer;
-use spelter_cloudflare::worker::{Env, Request, Response, Worker, header};
+use spelter_cloudflare::worker::{Body, Env, Request, Response, Worker};
 use spelter_cloudflare::{Allow, binding_name_of};
 #[cfg(not(spelter_function))]
 use spelter_cloudflare::{
@@ -12,15 +13,14 @@ use spelter_cloudflare::{
 
 #[cfg(not(spelter_function))]
 use crate::Aws;
+pub(crate) use crate::again::Service;
+use crate::again::{self, Line, Unread};
 #[cfg(not(spelter_function))]
 use crate::iam::Statement;
 use crate::iam::{Needs, Reaches};
 
-mod again;
 #[cfg(not(spelter_function))]
 mod deploy;
-
-pub(crate) use again::Service;
 
 const BINDING: &str = "AWS";
 const REGION: &str = "AWS_REGION";
@@ -156,13 +156,42 @@ impl Client {
     }
 
     pub(crate) async fn fetch(&self, service: Service, request: Request) -> Result<Response> {
-        again::send(&self.signer, service, request).await
+        let (head, body) = request.into_inner().into_parts();
+        let request = http::Request::from_parts(head, body.bytes().await?);
+        let answered = again::send(&self.signer, service, request).await?;
+        Ok(answered.map(Body::from).into())
+    }
+
+    pub(crate) async fn open(&self, request: http::Request<Bytes>) -> Result<Unread> {
+        let body = request.body().clone();
+        crate::bedrock::opened(&self.signer, hashed(request, &body)).await
     }
 }
 
-// https://developers.cloudflare.com/workers/configuration/federated-credentials/aws/
+impl Line for Signer {
+    async fn fetch(&self, request: http::Request<Bytes>) -> Result<http::Response<Unread>> {
+        let answered = Signer::fetch(self, request.map(Body::from).into()).await?;
+        Ok(answered.into_inner().map(Body::chunks))
+    }
+
+    fn pause(&self, duration: std::time::Duration) -> impl Future<Output = ()> + Send {
+        Signer::pause(self, duration)
+    }
+
+    fn chance(&self) -> f64 {
+        Signer::chance(self)
+    }
+}
+
 #[cfg(any(feature = "sqs", feature = "invoke"))]
-pub(crate) fn hashed(mut request: Request, body: &[u8]) -> Request {
+pub(crate) async fn refused(service: &str, response: Response) -> crate::refusal::Refused {
+    let (head, body) = response.into_inner().into_parts();
+    let body = body.bytes().await.unwrap_or_default();
+    crate::refusal::refused(service, http::Response::from_parts(head, ()), &body)
+}
+
+// https://developers.cloudflare.com/workers/configuration/federated-credentials/aws/
+pub(crate) fn hashed<T>(mut request: http::Request<T>, body: &[u8]) -> http::Request<T> {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(body);
     let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
@@ -170,61 +199,4 @@ pub(crate) fn hashed(mut request: Request, body: &[u8]) -> Request {
         request.headers_mut().insert("x-amz-content-sha256", hex);
     }
     request
-}
-
-#[cfg(any(feature = "sqs", feature = "invoke"))]
-pub(crate) struct Refused {
-    pub(crate) code: Option<String>,
-    pub(crate) error: Error,
-}
-
-// https://smithy.io/2.0/aws/protocols/aws-json-1_0-protocol.html#operation-error-serialization
-pub(crate) fn code_of(headers: &header::HeaderMap, body: &[u8]) -> Option<String> {
-    if body.trim_ascii_start().starts_with(b"<") {
-        return elements(&String::from_utf8_lossy(body), "Code").next();
-    }
-    let header = headers.get("x-amzn-errortype");
-    let header = header.and_then(|value| Some(value.to_str().ok()?.to_owned()));
-    let code = header.or_else(|| {
-        let body: serde_json::Value = serde_json::from_slice(body).ok()?;
-        let said = body.get("__type").or_else(|| body.get("code"));
-        said?.as_str().map(str::to_owned)
-    })?;
-    let code = code.split(':').next().unwrap_or_default();
-    Some(code.rsplit('#').next().unwrap_or_default().to_owned())
-}
-
-pub(crate) fn elements(xml: &str, name: &str) -> impl Iterator<Item = String> {
-    let (open, close) = (format!("<{name}>"), format!("</{name}>"));
-    let parts = xml.split(open.as_str()).skip(1);
-    let texts = parts.filter_map(|part| part.split_once(close.as_str()));
-    let texts: Vec<String> = texts.map(|(text, _)| plain(text)).collect();
-    texts.into_iter()
-}
-
-// https://www.w3.org/TR/xml/#sec-predefined-ent
-fn plain(text: &str) -> String {
-    text.replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&amp;", "&")
-}
-
-#[cfg(any(feature = "sqs", feature = "invoke"))]
-pub(crate) async fn refused(service: &str, response: Response) -> Refused {
-    let (head, body) = response.into_inner().into_parts();
-    let status = head.status;
-    let body = body.bytes().await.unwrap_or_default();
-    let code = code_of(&head.headers, &body);
-    let body: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
-    let mut said = ["message", "Message"].iter();
-    let said = said.find_map(|name| body.get(name)?.as_str());
-    let kind = crate::refusal::kind_of(code.as_deref(), Some(status.as_u16()));
-    let error = match (&code, said) {
-        (Some(code), Some(message)) => Error::new(kind, format!("{code}: {message}")),
-        (Some(code), None) => Error::new(kind, code.clone()),
-        _ => Error::new(kind, format!("{service} answered {status}")),
-    };
-    Refused { code, error }
 }

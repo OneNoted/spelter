@@ -5,7 +5,6 @@ use aws_config::stalled_stream_protection::StalledStreamProtectionConfig;
 use aws_sdk_s3::config::retry::{RetryConfig, RetryPartition};
 use aws_sdk_s3::config::timeout::TimeoutConfig;
 use aws_sdk_s3::config::{AsyncSleep, SharedAsyncSleep, Sleep};
-use spelter_cloudflare::worker::StatusCode;
 use wiremock::{Mock, MockServer, ResponseTemplate, matchers::any};
 
 use super::*;
@@ -55,23 +54,22 @@ impl Scripted {
 }
 
 impl Line for Scripted {
-    async fn fetch(&self, request: Request) -> Result<Response> {
+    async fn fetch(&self, request: Request<Bytes>) -> Result<Response<Unread>> {
         let head = format!(
             "{} {} {:?}",
             request.method(),
             request.uri(),
             request.headers()
         );
-        let body = request.into_inner().into_body().bytes().await?.to_vec();
+        let body = request.into_body().to_vec();
         self.sent.lock().unwrap().push((head, body));
         let answer = self.answers.lock().unwrap().pop_front().unwrap()?;
-        let status = StatusCode::from_u16(answer.status).unwrap();
-        let mut response = Response::new(status, answer.body);
+        let mut response = Response::builder().status(answer.status);
         for (name, value) in answer.headers {
-            let value = value.parse().unwrap();
-            response.headers_mut().insert(name, value);
+            response = response.header(name, value);
         }
-        Ok(response)
+        let body = stream::iter([Ok(answer.body.into())]).boxed();
+        Ok(response.body(body).unwrap())
     }
 
     async fn pause(&self, duration: Duration) {
@@ -81,6 +79,11 @@ impl Line for Scripted {
     fn chance(&self) -> f64 {
         1.0
     }
+}
+
+fn request() -> Request<Bytes> {
+    let request = Request::post("https://aws.example/a?b");
+    request.body("body".into()).unwrap()
 }
 
 struct Amazon {
@@ -133,6 +136,7 @@ impl Amazon {
     async fn asked(&self, service: Service, partition: &RetryPartition) -> Vec<Duration> {
         let partition = partition.clone();
         match service {
+            Service::Bedrock => unreachable!("Amazon's client for it is not here"),
             Service::S3 => {
                 let config = aws_sdk_s3::config::Builder::from(&self.config);
                 let config = config.retry_partition(partition).force_path_style(true);
@@ -164,6 +168,7 @@ fn partition() -> RetryPartition {
 
 fn refusal_of(service: Service, status: u16, code: &str) -> Answer {
     match service {
+        Service::Bedrock => unreachable!("Amazon's client for it is not here"),
         Service::S3 => {
             let body = format!("<Error><Code>{code}</Code><Message>no</Message></Error>");
             answer_of(status, &[], &body)
@@ -182,6 +187,7 @@ fn refusal_of(service: Service, status: u16, code: &str) -> Answer {
 
 fn accepted(service: Service) -> Answer {
     match service {
+        Service::Bedrock => unreachable!("Amazon's client for it is not here"),
         Service::S3 => answer_of(204, &[], ""),
         Service::Sqs => answer_of(
             200,
@@ -223,8 +229,7 @@ async fn compare(service: Service, answers: Vec<Answer>) {
     let amazon = Amazon::answering(answers.clone()).await;
     let theirs = amazon.asked(service, &partition()).await;
     let line = Scripted::new(answers.iter().cloned().map(Ok));
-    let request = Request::post("https://aws.example/a?b", "body");
-    let answered = attempts(&line, &Quota::new(), service, request)
+    let answered = attempts(&line, &Quota::new(), service, request(), true)
         .await
         .unwrap();
     assert_eq!(
@@ -237,7 +242,11 @@ async fn compare(service: Service, answers: Vec<Answer>) {
     assert!(sent.iter().all(|again| *again == sent[0]), "{sent:?}");
     let last = &answers[theirs.len()];
     assert_eq!(answered.status().as_u16(), last.status);
-    assert_eq!(answered.text_body().await.unwrap(), last.body);
+    let body = match answered.into_body() {
+        Ok(unread) => read(unread).await.unwrap(),
+        Err(refusal) => refusal,
+    };
+    assert_eq!(body, last.body);
 }
 
 #[tokio::test]
@@ -298,18 +307,19 @@ async fn a_worker_tries_again_when_aws_gives_no_answer() {
         let theirs = amazon.asked(service, &partition()).await;
         let lost = || Err(Error::not_ready("Network connection lost."));
         let line = Scripted::new([lost(), lost(), lost()]);
-        let request = Request::get("https://aws.example/");
-        let answered = attempts(&line, &Quota::new(), service, request).await;
+        let answered = attempts(&line, &Quota::new(), service, request(), true).await;
         assert_eq!(
-            answered.unwrap_err().to_string(),
+            answered.err().unwrap().to_string(),
             "Network connection lost."
         );
         assert_eq!((theirs.len(), &*line.waits.0.lock().unwrap()), (2, &theirs));
     }
     let line = Scripted::new([Err(Error::msg("aws_host_not_allowed: x"))]);
-    let request = Request::get("https://aws.example/");
-    let refused = attempts(&line, &Quota::new(), Service::S3, request).await;
-    assert_eq!(refused.unwrap_err().to_string(), "aws_host_not_allowed: x");
+    let refused = attempts(&line, &Quota::new(), Service::S3, request(), true).await;
+    assert_eq!(
+        refused.err().unwrap().to_string(),
+        "aws_host_not_allowed: x"
+    );
 }
 
 #[tokio::test]
@@ -343,8 +353,7 @@ async fn an_outage_uses_the_quota_up_and_answers_fill_it_as_with_amazons_client(
                 false => refusal_of(Service::S3, status, code),
             };
             let line = Scripted::new([Ok(answer.clone()), Ok(answer.clone()), Ok(answer)]);
-            let request = Request::get("https://aws.example/");
-            let _ = attempts(&line, &quota, Service::S3, request).await;
+            let _ = attempts(&line, &quota, Service::S3, request(), true).await;
             mine.push(std::mem::take(&mut *line.waits.0.lock().unwrap()));
         }
         assert_eq!(mine, theirs, "{code}");

@@ -35,6 +35,8 @@ def actions : List (String × Action) := [
   ("sqs:DeleteMessage", .deleteMessage), ("sqs:GetQueueAttributes", .getQueueAttributes),
   -- https://docs.aws.amazon.com/service-authorization/latest/reference/list_lambda.html
   ("lambda:InvokeFunction", .invokeFunction), ("lambda:InvokeFunctionUrl", .invokeFunctionUrl),
+  -- https://docs.aws.amazon.com/service-authorization/latest/reference/list_amazonbedrock.html
+  ("bedrock:InvokeModel", .converse), ("bedrock:InvokeModelWithResponseStream", .converse),
   -- https://docs.aws.amazon.com/service-authorization/latest/reference/list_ssm.html
   ("ssm:GetParameter", .getParameter),
   -- https://docs.aws.amazon.com/service-authorization/latest/reference/list_logs.html
@@ -58,11 +60,16 @@ private def expand (pattern : String) : Read (List Action) := do
   requireShape (!selected.isEmpty) s!"unsupported action {repr pattern}"
   return selected.map Prod.snd
 
-private def arnRef (j : Json) : Read String := do
+private def reference (j : Json) (attr : String) : Read String := do
   fields j ["$ref"]
-  let [id, "arn"] ← strings j "$ref" | throw s!"unsupported ARN reference {j.compress}"
+  let [id, named] ← strings j "$ref" | throw s!"unsupported ARN reference {j.compress}"
+  requireShape (named == attr) s!"unsupported ARN reference {j.compress}"
   requireShape (!id.isEmpty) "empty ARN reference"
   return id
+
+private def arnRef (j : Json) : Read String := reference j "arn"
+
+private def model : String := "AWS.Bedrock.Model"
 
 -- The service determines the resource part of an ARN.
 -- https://docs.aws.amazon.com/IAM/latest/UserGuide/reference-arns.html#arns-syntax
@@ -90,8 +97,15 @@ private def literal (destination : Option String) (arn : String) : Read Target :
     -- A qualifier selects a version or alias of the same function.
     -- https://docs.aws.amazon.com/lambda/latest/dg/lambda-api-permissions-ref.html#function-resources
     | ["arn", _, "lambda", _, _, "function", name, _] => pure ("AWS.Lambda.Function", name, false)
+    -- A model's name may hold a `:`, and a profile's is the model's after a prefix.
+    -- https://docs.aws.amazon.com/service-authorization/latest/reference/list_amazonbedrock.html
+    | "arn" :: _ :: "bedrock" :: _ :: _ :: path => match (":".intercalate path).splitOn "/" with
+      | ["foundation-model", name] => pure (model, name, false)
+      | ["inference-profile", name] => pure (model, ".".intercalate ((name.splitOn ".").drop 1), false)
+      | _ => throw invalid
     | _ => throw invalid
-  requireShape (!name.isEmpty && name.toList.all fun c => c.isAlphanum || ['-', '_', '.'].contains c) invalid
+  let allowed := ['-', '_', '.'] ++ if kind == model then [':'] else []
+  requireShape (!name.isEmpty && name.toList.all fun c => c.isAlphanum || allowed.contains c) invalid
   return .physical kind name objects
 
 -- S3 object actions target object ARNs, even when a prefix restricts the keys.
@@ -122,7 +136,9 @@ def statement (s : Subject) (j : Json) : Read Statement := do
   fields j ["effect", "actions", "resources"]
   requireShape ((← string j "effect") == "Allow") "only Allow is supported"
   let allowed := (← (← strings j "actions").mapM expand).flatten
-  let targets ← (← j.getObjValAs? (List Json) "resources").mapM (resource s)
+  let targets ← match ← j.getObjVal? "resources" with
+    | .arr listed => listed.toList.mapM (resource s)
+    | every => pure [.exact (.resource (← reference every "arns"))]
   requireShape (!allowed.isEmpty && !targets.isEmpty) "empty IAM statement"
   let logs := [Action.createLogGroup, .createLogStream, .putLogEvents]
   let group : Pattern → Bool

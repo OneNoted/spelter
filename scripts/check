@@ -85,6 +85,7 @@ def key_policies():
 
 def rust_samples():
     for page, *compiled in [("README.md", "examples/links/src"),
+                            ("docs/aws.md", "crates/spelter-aws/tests"),
                             ("docs/cloudflare.md", "crates/spelter-cloudflare/tests/pass", "crates/spelter-aws/tests")]:
         sources = [path.read_text() for home in compiled for path in (ROOT / home).glob("*.rs")]
         for sample in re.findall(r"```rust\n(.*?)```", (ROOT / page).read_text(), re.S):

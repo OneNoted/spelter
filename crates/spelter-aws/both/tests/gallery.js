@@ -17,6 +17,41 @@ function list(query) {
   return new Response(`<ListBucketResult>${keys.join("")}${next}</ListBucketResult>`);
 }
 
+const frame = (event, json) => {
+  const text = (value) => [value.length >> 8, value.length & 255, ...new TextEncoder().encode(value)];
+  const header = (name, value) => [...text(name).slice(1), 7, ...text(value)];
+  const headers = [...header(":event-type", event), ...header(":message-type", "event")];
+  const body = new TextEncoder().encode(JSON.stringify(json));
+  const frame = new Uint8Array(headers.length + body.length + 16);
+  new DataView(frame.buffer).setUint32(0, frame.length);
+  new DataView(frame.buffer).setUint32(4, headers.length);
+  frame.set(headers, 12);
+  frame.set(body, 12 + headers.length);
+  return frame;
+};
+
+let goOn;
+
+function asked(path) {
+  if (path.endsWith("/converse")) {
+    const message = { role: "assistant", content: [{ text: "Hel" }, { text: "lo" }] };
+    return Response.json({ output: { message }, stopReason: "end_turn", usage: {} });
+  }
+  const said = (text) => frame("contentBlockDelta", { contentBlockIndex: 0, delta: { text } });
+  const [first, second] = [said("Hel"), said("lo")];
+  const read = new Promise((resolve) => (goOn = resolve));
+  return new Response(new ReadableStream({
+    async start(to) {
+      to.enqueue(first);
+      to.enqueue(second.slice(0, 20));
+      await read;
+      to.enqueue(second.slice(20));
+      to.enqueue(frame("messageStop", { stopReason: "end_turn" }));
+      to.close();
+    },
+  }));
+}
+
 export const aws = {
   async fetch(request) {
     const url = new URL(request.url);
@@ -32,6 +67,10 @@ export const aws = {
       return Response.json({ __type: "x#ThrottlingException", message: "no" }, { status: 400 });
     }
     const json = () => JSON.parse(new TextDecoder().decode(body));
+    if (url.host.startsWith("bedrock-runtime.")) {
+      assert.deepStrictEqual(json(), { messages: [{ role: "user", content: [{ text: "why" }] }] });
+      return asked(url.pathname);
+    }
     if (url.host.startsWith("sqs.")) return Response.json({ MessageId: JSON.parse(json().MessageBody).key });
     if (url.host.startsWith("lambda.")) {
       if (json().key !== "bad") return Response.json(42);
@@ -86,6 +125,16 @@ export default {
       const [first, second, third, ...more] = await ask(method, "kept", 200, answer);
       assert.deepStrictEqual([second, third, more], [first, first, []]);
     }
+    const bedrock = "https://bedrock-runtime.eu-north-1.amazonaws.com/model/eu.amazon.nova-micro-v1%3A0";
+    assert.deepStrictEqual(await ask("POST", "ask/why", 200, "Hello"), [`POST ${bedrock}/converse null true manual`]);
+    const streamed = await env.GALLERY.fetch("https://gallery.example/ask/why");
+    const pieces = streamed.body.pipeThrough(new TextDecoderStream()).getReader();
+    assert.strictEqual((await pieces.read()).value, "Hel");
+    goOn();
+    assert.strictEqual((await pieces.read()).value, "lo");
+    assert.strictEqual((await pieces.read()).done, true);
+    assert.deepStrictEqual(log.splice(0), [`POST ${bedrock}/converse-stream null true manual`]);
+
     busy = 3;
     const slow = "getting s3://photos/kept: SlowDown: no & no";
     assert.strictEqual((await ask("GET", "kept", 502, slow)).length, 3);

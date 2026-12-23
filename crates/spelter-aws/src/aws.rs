@@ -9,6 +9,8 @@ use tokio::sync::OnceCell;
 
 use crate::refusal::kind_of;
 
+pub(crate) mod direct;
+
 #[cfg(not(spelter_function))]
 #[derive(Clone, Debug)]
 pub(crate) struct Identity {

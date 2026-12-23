@@ -1,14 +1,13 @@
 use std::time::{Duration, SystemTime};
 
 use aws_config::SdkConfig;
-use aws_credential_types::{Credentials, provider::ProvideCredentials};
-use aws_sigv4::http_request::{SignableBody, SignableRequest, SigningSettings, sign};
-use aws_sigv4::sign::v4;
-use aws_smithy_http_client::{Connector, proxy::ProxyConfig, tls};
-use aws_smithy_runtime_api::client::{http::HttpConnector, identity::Identity};
+use aws_credential_types::provider::ProvideCredentials;
+use aws_smithy_runtime_api::client::http::HttpConnector;
 use aws_smithy_runtime_api::http::Request as HttpRequest;
 use aws_smithy_types::{body::SdkBody, byte_stream::ByteStream};
 use spelter::{Error, ErrorKind, Result};
+
+use crate::aws::direct::{connector, signed};
 
 const MAX_ATTEMPTS: usize = 5;
 const TIMEOUT: Duration = Duration::from_secs(15);
@@ -19,11 +18,7 @@ const HEADERS: [(&str, &str); 2] = [
 ];
 
 pub(super) async fn get_parameter(cfg: &SdkConfig, name: &str, version: i64) -> Result<String> {
-    let tls = tls::Provider::Rustls(tls::rustls_provider::CryptoMode::AwsLc);
-    let conn = Connector::builder()
-        .proxy_config(ProxyConfig::from_env())
-        .tls_provider(tls)
-        .build();
+    let conn = connector();
     fetch(cfg, name, version, &conn, Duration::from_millis(100)).await
 }
 
@@ -55,7 +50,8 @@ async fn fetch(
             .await
             .map_err(|e| fail(ErrorKind::Other, e))?;
         let now = cfg.time_source().map_or_else(SystemTime::now, |s| s.now());
-        let sig = sign_post(&uri, &HEADERS, &body, ("ssm", region), creds, now)?;
+        let sig = signed("POST", &uri, &HEADERS, &body, ("ssm", region), creds, now);
+        let sig = sig.map_err(|e| e.context(CTX))?;
         let mut req = HttpRequest::new(SdkBody::from(body.clone()));
         req.set_method("POST")
             .and_then(|_| req.set_uri(uri.as_str()))
@@ -126,33 +122,6 @@ fn fail(kind: ErrorKind, e: impl std::fmt::Display) -> Error {
     Error::new(kind, e.to_string()).context(CTX)
 }
 
-fn sign_post(
-    uri: &str,
-    headers: &[(&str, &str)],
-    body: &[u8],
-    (service, region): (&str, &str),
-    creds: Credentials,
-    time: SystemTime,
-) -> Result<aws_sigv4::http_request::SigningInstructions> {
-    let id: Identity = creds.into();
-    let params = v4::SigningParams::builder()
-        .identity(&id)
-        .region(region)
-        .name(service)
-        .time(time)
-        .settings(SigningSettings::default())
-        .build()
-        .map_err(|e| fail(ErrorKind::Other, e))?
-        .into();
-    let body = SignableBody::Bytes(body);
-    let req = SignableRequest::new("POST", uri, headers.iter().copied(), body)
-        .map_err(|e| fail(ErrorKind::Other, e))?;
-    Ok(sign(req, &params)
-        .map_err(|e| fail(ErrorKind::Other, e))?
-        .into_parts()
-        .0)
-}
-
 fn map_error(status: u16, payload: &[u8]) -> Error {
     let v: serde_json::Value = serde_json::from_slice(payload).unwrap_or_default();
     let code = v["__type"]
@@ -195,7 +164,7 @@ mod tests {
     use std::time::UNIX_EPOCH;
 
     use aws_config::Region;
-    use aws_credential_types::provider::SharedCredentialsProvider;
+    use aws_credential_types::{Credentials, provider::SharedCredentialsProvider};
     use aws_smithy_runtime_api::client::http::HttpConnectorFuture;
     use aws_smithy_runtime_api::http::{Response, StatusCode};
 
@@ -225,7 +194,8 @@ mod tests {
         let creds = Credentials::new("AKIDEXAMPLE", secret, Some(TOKEN.into()), None, "test");
         let ts = UNIX_EPOCH + Duration::from_secs(1_440_938_160);
         let uri = "https://example.amazonaws.com/";
-        let sig = sign_post(uri, &[], &[], ("service", "us-east-1"), creds, ts).unwrap();
+        let of = ("service", "us-east-1");
+        let sig = signed("POST", uri, &[], &[], of, creds, ts).unwrap();
         let auth = sig.headers().find(|(k, _)| *k == "authorization");
         assert_eq!(auth, Some(("authorization", AUTH)));
     }

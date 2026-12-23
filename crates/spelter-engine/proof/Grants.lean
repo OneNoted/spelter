@@ -15,7 +15,7 @@ deriving instance Lean.ToExpr for Policy
 inductive Action where
   | getObject | getObjectVersion | putObject | deleteObject | listBucket
   | sendMessage | receiveMessage | deleteMessage | getQueueAttributes
-  | invokeFunction | invokeFunctionUrl | getParameter
+  | invokeFunction | invokeFunctionUrl | converse | getParameter
   | createLogGroup | createLogStream | putLogEvents
   | deliver | mountSecret | mountConfig | verb (name : String) | bind | watchedBy
   deriving BEq, Lean.ToExpr

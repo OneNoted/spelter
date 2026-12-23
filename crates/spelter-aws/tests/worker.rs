@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use serde_json::{Value, json};
 use spelter::prelude::*;
 use spelter::{App, Bindings, MemoryState, Options, Plan, Secret};
-use spelter_aws::{Aws, lambda, s3, sqs};
+use spelter_aws::{Aws, bedrock, lambda, s3, sqs};
 use spelter_cloudflare::Cloudflare;
 use spelter_cloudflare::simulator::{self, ACCOUNT, Account};
 use spelter_cloudflare::worker::{Request, Response, Worker};
@@ -13,6 +13,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate, matchers::any};
 spelter::declare! {
     pub Photos: s3::Bucket = s3::Bucket::new("Photos").name("photos");
     pub Jobs: sqs::Queue<String> = sqs::Queue::new("Jobs");
+    pub Claude: bedrock::Model = bedrock::Model::new("Claude", "anthropic.claude-haiku-5-5");
 }
 
 #[derive(Default)]
@@ -31,9 +32,17 @@ struct Amazon {
     buckets: BTreeMap<String, String>,
     writes: Vec<String>,
     may_not_list: bool,
+    answers_in: Vec<&'static str>,
 }
 
 const TRUST: &str = "arn:aws:iam::123456789012:oidc-provider/oidc.cloudflare.com/accounts/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/federated";
+
+const PROFILE: &str =
+    "arn:aws:bedrock:eu-north-1:123456789012:inference-profile/eu.anthropic.claude-haiku-5-5";
+
+fn model(region: &str) -> String {
+    format!("arn:aws:bedrock:{region}::foundation-model/anthropic.claude-haiku-5-5")
+}
 
 fn xml(action: &str, inside: &str) -> ResponseTemplate {
     let body =
@@ -61,8 +70,34 @@ impl Amazon {
         let get = |name: &str| form.get(name).cloned().unwrap_or_default();
         match form.get("Action") {
             Some(action) => self.iam(action, &get),
+            None if request.url.path().contains("anthropic") => self.model(request.url.path()),
+            None if request.url.path() == "/inference-profiles" => self.profiles(),
             None => self.s3(request, body),
         }
+    }
+
+    fn model(&self, path: &str) -> ResponseTemplate {
+        assert!(path.ends_with("/anthropic.claude-haiku-5-5"), "{path}");
+        ResponseTemplate::new(200).set_body_json(json!({
+            "modelDetails": {
+                "modelArn": model("eu-north-1"),
+                "inferenceTypesSupported": ["INFERENCE_PROFILE"],
+            },
+            "agreementAvailability": {"status": "NOT_AVAILABLE"},
+        }))
+    }
+
+    fn profiles(&self) -> ResponseTemplate {
+        let models = self
+            .answers_in
+            .iter()
+            .map(|region| json!({"modelArn": model(region)}));
+        let models: Vec<Value> = models.collect();
+        ResponseTemplate::new(200).set_body_json(json!({"inferenceProfileSummaries": [{
+            "inferenceProfileId": PROFILE.rsplit('/').next(),
+            "inferenceProfileArn": PROFILE,
+            "models": models,
+        }]}))
     }
 
     fn iam(&mut self, action: &str, get: &dyn Fn(&str) -> String) -> ResponseTemplate {
@@ -249,6 +284,14 @@ struct Both {
     uploads: s3::PutObject<Photos>,
 }
 
+#[derive(Bindings)]
+#[allow(dead_code)]
+struct Asks {
+    photos: s3::GetObject<Photos>,
+    uploads: s3::PutObject<Photos>,
+    claude: bedrock::Converse<Claude>,
+}
+
 async fn answer<B>(_: &B, _: Request) -> Result<Response> {
     Ok(Response::ok(""))
 }
@@ -311,6 +354,15 @@ impl Project {
         self.app(|cx| async move {
             cx.add(Photos);
             cx.add(Worker::new("Api").handler(answer::<B>));
+            Ok(())
+        })
+    }
+
+    fn asking(&self) -> App {
+        self.app(|cx| async move {
+            cx.add(Photos);
+            cx.lookup(Claude);
+            cx.add(Worker::new("Api").handler(answer::<Asks>));
             Ok(())
         })
     }
@@ -446,6 +498,7 @@ async fn a_worker_may_do_exactly_what_a_function_with_the_same_fields_may() {
         list: s3::ListObjects<Photos>,
         send: sqs::Send<Jobs>,
         call: lambda::Invoke<Callee>,
+        ask: bedrock::Converse<Claude>,
     }
     async fn called(_: &(), _: String) -> Result<String> {
         Ok(String::new())
@@ -460,6 +513,7 @@ async fn a_worker_may_do_exactly_what_a_function_with_the_same_fields_may() {
     let app = project.app(|cx| async move {
         cx.add(Photos);
         cx.add(Jobs);
+        cx.lookup(Claude);
         cx.add(Callee);
         cx.add(lambda::Function::new("Function").handler(invoked));
         cx.add(Worker::new("Api").handler(answer::<Everything>));
@@ -476,7 +530,7 @@ async fn a_worker_may_do_exactly_what_a_function_with_the_same_fields_may() {
         let allow = serde_json::to_value(&find(id).given[field].allow).unwrap();
         allow.as_array().unwrap().clone()
     };
-    for field in ["get", "old", "put", "delete", "list", "send", "call"] {
+    for field in ["get", "old", "put", "delete", "list", "send", "call", "ask"] {
         let asked = allow("Function", field);
         let given = allow("Api", field);
         let after = given
@@ -616,6 +670,59 @@ async fn every_stage_shares_the_issuer_and_none_deletes_it() {
 }
 
 #[tokio::test]
+async fn a_worker_may_ask_a_model_wherever_its_profile_answers() {
+    let project = Project::new().await;
+    project.amazon().answers_in = vec!["eu-north-1", "eu-west-1"];
+    let app = project.asking();
+    let options = stage("prod");
+    let said = simulator::prebuilt::<Asks, _>(app.plan(&options)).await;
+    let said = said.unwrap().render(false);
+    assert!(said.contains("answered in eu-north-1, eu-west-1"), "{said}");
+    assert!(said.contains("nobody has accepted the terms"), "{said}");
+    let deploy = || simulator::prebuilt::<Asks, _>(app.deploy(&options));
+    deploy().await.unwrap();
+    let asks = |regions: &[&str]| {
+        let mut arns: Vec<String> = regions.iter().map(|region| model(region)).collect();
+        arns.push(PROFILE.to_owned());
+        arns.sort();
+        json!({"Version": "2012-10-17", "Statement": [{
+            "Effect": "Allow",
+            "Action": ["bedrock:InvokeModel", "bedrock:InvokeModelWithResponseStream"],
+            "Resource": arns,
+        }]})
+    };
+    let written = asks(&["eu-north-1", "eu-west-1"]);
+    assert!(
+        project.role().2.contains(&written),
+        "{:?}",
+        project.role().2
+    );
+    let script = project
+        .account()
+        .scripts
+        .values()
+        .next()
+        .unwrap()
+        .metadata
+        .clone();
+    let bindings = script["bindings"].as_array().unwrap();
+    let id = PROFILE.rsplit('/').next();
+    let wanted = json!({"type": "plain_text", "name": "CLAUDE_MODEL", "text": id});
+    assert!(bindings.contains(&wanted), "{bindings:?}");
+    let again = simulator::prebuilt::<Asks, _>(app.plan(&options)).await;
+    assert!(again.unwrap().is_noop());
+
+    project.amazon().answers_in.push("eu-west-3");
+    deploy().await.unwrap();
+    let written = asks(&["eu-north-1", "eu-west-1", "eu-west-3"]);
+    assert!(
+        project.role().2.contains(&written),
+        "{:?}",
+        project.role().2
+    );
+}
+
+#[tokio::test]
 async fn an_issuer_that_does_not_take_the_audience_is_left_alone() {
     let project = Project::new().await;
     project
@@ -643,6 +750,9 @@ theorem only_the_api_writes_photos :
 theorem nobody_deletes_photos :
     stack.holders .deleteObject (.objects "Photos") = [] := by decide
 
+theorem only_the_api_asks_claude :
+    stack.holders .converse (.resource "Claude") = ["Api"] := by decide
+
 theorem the_api_binds_only_its_role : stack.bindsExactly "Api" [.awsRole "ApiRole"] := by decide
 "#;
 
@@ -650,7 +760,7 @@ theorem the_api_binds_only_its_role : stack.bindsExactly "Api" [.awsRole "ApiRol
 #[ignore = "runs Lean. Use scripts/check proof"]
 async fn a_policy_file_holds_a_worker_to_what_is_written_to_aws() {
     let project = Project::new().await;
-    let app = project.api::<Both>();
+    let app = project.asking();
     let graph = app.graph(&stage("prod")).await.unwrap();
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("spelter.lean");

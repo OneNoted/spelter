@@ -1,10 +1,11 @@
-use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
+use percent_encoding::{AsciiSet, utf8_percent_encode};
 use spelter::{Error, Result};
 use spelter_cloudflare::worker::{Body, Request, Response, header};
 
 use super::{Read, Write, listed_key};
-use crate::refusal::kind_of;
-use crate::worker::{Client, Service, elements};
+use crate::again::SEGMENT as QUERY;
+use crate::refusal::{elements, kind_of};
+use crate::worker::{Client, Service};
 
 #[cfg(test)]
 mod tests;
@@ -46,12 +47,6 @@ pub(super) async fn keys(client: &Client, bucket: &str, prefix: &str) -> Result<
     }
 }
 
-// https://datatracker.ietf.org/doc/html/rfc3986#section-2.3
-const QUERY: &AsciiSet = &NON_ALPHANUMERIC
-    .remove(b'-')
-    .remove(b'.')
-    .remove(b'_')
-    .remove(b'~');
 const PATH: &AsciiSet = &QUERY.remove(b'/');
 
 // https://docs.aws.amazon.com/AmazonS3/latest/userguide/VirtualHosting.html

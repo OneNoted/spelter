@@ -13,6 +13,8 @@ sqs = ["dep:aws-sdk-sqs"]
 testing = ["dep:md-5"]
 
 [dependencies]
+bytes = "1"
+http = "1"
 md-5 = { version = "0.11.0", optional = true }
 serde = { version = "1.0.230", features = ["derive"] }
 percent-encoding = "2.3.2"
@@ -35,7 +37,6 @@ tokio = { version = "1.54.1", features = ["rt", "sync", "time"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 aws_lambda_events = { version = "1.2.1", default-features = false, features = ["apigw"] }
-http = "1"
 
 [target.'cfg(not(spelter_function))'.dependencies]
 async-stream = "0.3"
@@ -60,6 +61,7 @@ aws-sdk-lambda = { version = "1.165.0", optional = true }
 aws-config = { version = "1.14.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
 
 [dev-dependencies]
+aws-smithy-eventstream = "0.61.6"
 aws-smithy-types = { version = "1.10.0", features = ["test-util"] }
 aws-credential-types = { version = "1.3.2", features = ["hardcoded-credentials"] }
 spelter-aws = { workspace = true, features = ["cloudflare", "invoke", "sqs", "testing"] }
