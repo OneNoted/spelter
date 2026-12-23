@@ -668,7 +668,7 @@ impl Engine<'_> {
                 }
             }
         }
-        let (attrs, reserved) = (attrs.into_inner(), reserved.into_inner());
+        let (mut attrs, reserved) = (attrs.into_inner(), reserved.into_inner());
         let leaves = match approved {
             Some(_) => self.leaves(document, &resolver, &attrs).await,
             None => None,
@@ -701,15 +701,22 @@ impl Engine<'_> {
             decided.push(entry.1);
         }
         if problems.is_empty() {
-            let mut seen = BTreeSet::new();
-            while let Some((i, made)) = (self.tied(document, rows, &changes, &decided)?)
-                .into_iter()
-                .find(|(i, _)| seen.insert(*i))
-            {
+            let (mut seen, mut readers) = (BTreeSet::new(), BTreeSet::new());
+            loop {
+                let tied = self.tied(document, rows, &changes, &decided)?;
+                let tied = tied.into_iter().find(|(i, _)| seen.insert(*i));
+                let reader = || Some((readers.pop_first()?, Vec::new()));
+                let Some((i, made)) = tied.or_else(reader) else {
+                    break;
+                };
                 let resource = &document.resources[i];
                 if changes[i].action == Action::Noop || changes[i].conditional {
-                    let row = &rows[&resource.id];
-                    let row = spelter_core::step(Some(row), super::rewrite(row))?;
+                    let row = match rows.get(&resource.id) {
+                        Some(row) if !made.is_empty() => {
+                            spelter_core::step(Some(row), super::rewrite(row))?
+                        }
+                        row => row.cloned(),
+                    };
                     let known = self.known_inputs(resource, &attrs, &reserved);
                     let again = self.plan_resource(
                         document,
@@ -722,8 +729,12 @@ impl Engine<'_> {
                     );
                     let again = again.await.with_context(|| resource.id.clone())?;
                     (changes[i], decided[i]) = (again.change, again.decided);
+                    let before = attrs.insert(resource.id.clone(), Rc::new(again.attrs));
+                    if before != attrs.get(&resource.id).cloned() {
+                        readers.extend(&graph.downstream[i]);
+                    }
                 }
-                if changes[i].action == Action::Update {
+                if changes[i].action == Action::Update && !made.is_empty() {
                     let (are, one) = match made.len() {
                         1 => ("is", "one"),
                         _ => ("are", "ones"),
