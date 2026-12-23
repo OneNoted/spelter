@@ -13,6 +13,15 @@ pub(crate) enum Update {
     Patch,
 }
 
+/// A collection whose objects name another by its ID, at one of these pointers.
+pub(crate) struct User {
+    pub(crate) path: &'static str,
+    pub(crate) id: &'static str,
+    pub(crate) kind: &'static str,
+    pub(crate) noun: &'static str,
+    pub(crate) at: &'static [&'static str],
+}
+
 pub(crate) trait Plain: Resource<Props: Serialize> {
     const KIND: &'static str;
     const PATH: &'static str;
@@ -36,6 +45,15 @@ pub(crate) trait Plain: Resource<Props: Serialize> {
     const LISTED: &'static [(&'static str, &'static str)] = &[];
     const FIXED: &'static [&'static str] = &[];
     const KEPT: &'static [&'static str] = &[];
+    /// Cloudflare deletes the object while these use it, and says nothing.
+    const USED_BY: &'static [User] = &[];
+    /// Users nothing lists, and why.
+    const UNSEEN_USERS: Option<(&'static str, &'static str)> = None;
+
+    /// Why Cloudflare would not do what these say, though it takes them.
+    fn check(_: &Self::Props) -> Option<String> {
+        None
+    }
 
     fn absent() -> Map<String, Value> {
         Map::new()
@@ -51,8 +69,20 @@ pub(crate) trait Plain: Resource<Props: Serialize> {
 
     const IN_USE: Option<(u64, &'static str)> = None;
 
-    fn refusal(_: u64) -> Option<&'static str> {
+    /// In words, for the code and message Cloudflare answers.
+    fn refusal(_: u64, _: &str) -> Option<String> {
         None
+    }
+
+    /// What only one object may have, beside its name.
+    fn claim(_: &Self::Props) -> Option<String> {
+        None
+    }
+
+    /// Cloudflare refuses a write like this for a few seconds after it made
+    /// something the object needs.
+    fn passes(_: u64, _: &str) -> bool {
+        false
     }
 
     fn local(_: &mut Value) {}
@@ -189,6 +219,13 @@ pub(crate) fn address<R: Plain>(identity: Identity<'_>, props: &R::Props) -> Str
         .chain(std::iter::once(name))
         .collect::<Vec<_>>()
         .join("/")
+}
+
+fn checked<R: Plain>(name: &str, props: &R::Props) -> Result<()> {
+    match R::check(props) {
+        Some(why) => Err(Error::invalid(format!("{} {name}: {why}", R::TYPE))),
+        None => Ok(()),
+    }
 }
 
 fn deletes_first<R: Plain>(request: &Planning<'_, R>) -> bool {
@@ -332,6 +369,17 @@ async fn listed(
     gone: &[(u16, u64)],
     only: &[(&str, &str)],
 ) -> Result<Vec<Value>> {
+    let all = listed_unless(api, path, id, gone, only).await?;
+    Ok(all.unwrap_or_default())
+}
+
+async fn listed_unless(
+    api: &Api,
+    path: &str,
+    id: &str,
+    gone: &[(u16, u64)],
+    only: &[(&str, &str)],
+) -> Result<Option<Vec<Value>>> {
     const PER_PAGE: usize = 100;
     let mut all: Vec<Value> = Vec::new();
     for page in 1usize.. {
@@ -343,7 +391,7 @@ async fn listed(
             [] => api.send_listing(request).await?,
             gone => match api.listing_unless(request, gone).await? {
                 Some((items, info)) => (serde_json::from_value(items)?, info),
-                None => return Ok(Vec::new()),
+                None => return Ok(None),
             },
         };
         if items.is_empty() {
@@ -365,7 +413,7 @@ async fn listed(
             break;
         }
     }
-    Ok(all)
+    Ok(Some(all))
 }
 
 pub(crate) async fn find<R: Plain>(
@@ -435,17 +483,37 @@ fn wrapped<R: Plain>(mut body: Map<String, Value>, create: bool) -> Value {
     }
 }
 
+fn told(error: &Value) -> (u64, &str) {
+    let code = error["code"].as_u64().unwrap_or_default();
+    (code, error["message"].as_str().unwrap_or_default())
+}
+
 async fn sent<R: Plain>(api: &Api, request: reqwest::RequestBuilder, name: &str) -> Result<Value> {
-    match api
-        .send_unless(request, |code| R::refusal(code).is_some())
-        .await?
-    {
-        Ok(record) => Ok(record),
-        Err(code) => Err(Error::invalid(format!(
-            "Cloudflare refused {} {name}: {} (code {code})",
+    let words = |error: &Value| {
+        let (code, said) = told(error);
+        R::refusal(code, said)
+    };
+    let mut tried = 1;
+    loop {
+        let again = request.try_clone().ok_or_else(|| {
+            Error::msg("spelter bug: a request to Cloudflare cannot be sent again")
+        })?;
+        let sent = api.send_or_errors(again, |errors| words(&errors[0]).is_some());
+        let errors = match sent.await? {
+            Ok(record) => return Ok(record),
+            Err(errors) => errors,
+        };
+        let (code, said) = told(&errors[0]);
+        if R::passes(code, said) && tried < READS / 2 {
+            tried += 1;
+            tokio::time::sleep(pause()).await;
+            continue;
+        }
+        let why = words(&errors[0]).unwrap_or_default();
+        return Err(Error::invalid(format!(
+            "Cloudflare refused {} {name}: {why} (code {code})",
             R::TYPE,
-            R::refusal(code).unwrap_or_default()
-        ))),
+        )));
     }
 }
 
@@ -537,6 +605,7 @@ pub(crate) async fn create<R: Plain>(
     name: &str,
     request: &Apply<'_, R>,
 ) -> Result<R::Attrs> {
+    checked::<R>(name, request.props)?;
     let at = place::<R>(account, &json(request.props))?;
     alone::<R>(api, account, name, request.props).await?;
     let mut body = desired::<R>(name, request.props);
@@ -576,6 +645,7 @@ pub(crate) async fn update<R: Plain>(
     request: &Apply<'_, R>,
     found: PublicAttrs<R>,
 ) -> Result<R::Attrs> {
+    checked::<R>(name, request.props)?;
     let at = place::<R>(account, &json(request.props))?;
     let current = json(&found);
     let id = current[R::ID].as_str().unwrap_or_default().to_owned();
@@ -659,13 +729,30 @@ pub(crate) async fn delete<R: Plain>(
             .json(&json!({ field: cleared }));
         return api.send::<Value>(put).await.map(drop);
     }
+    let name = json(found)["name"].as_str().unwrap_or(&id).to_owned();
     let in_use = |code| R::IN_USE.is_some_and(|(busy, _)| busy == code);
+    let words = |errors: &Value| {
+        let (code, said) = told(&errors[0]);
+        R::refusal(code, said).map(|why| (code, why))
+    };
     for tried in 1.. {
         let delete = api.request(Method::DELETE, &at.one(&id));
-        match api.send_unless(delete, in_use).await {
+        let known = |errors: &Value| in_use(told(&errors[0]).0) || words(errors).is_some();
+        let errors = match api.send_or_errors(delete, known).await {
             Ok(Ok(_)) => break,
-            Ok(Err(_)) if tried < READS / 2 => tokio::time::sleep(pause()).await,
-            Ok(Err(code)) => {
+            Ok(Err(errors)) => Ok(Value::Array(errors)),
+            Err(refused) => Err(refused),
+        };
+        match errors {
+            Ok(errors) if let Some((code, why)) = words(&errors) => {
+                return Err(Error::conflict(format!(
+                    "Cloudflare does not delete {} {name}: {why} (code {code})",
+                    R::TYPE
+                )));
+            }
+            Ok(_) if tried < READS / 2 => tokio::time::sleep(pause()).await,
+            Ok(errors) => {
+                let code = told(&errors[0]).0;
                 let (_, what) = R::IN_USE.unwrap_or_default();
                 return Err(Error::conflict(format!(
                     "{} {id} is still in use after half a minute of deletes (code {code}): {what}. Remove that binding, then deploy again",
@@ -694,10 +781,36 @@ pub(crate) async fn contents<R: Plain>(
     found: &PublicAttrs<R>,
 ) -> Result<spelter::Contents> {
     let mut contents = spelter::Contents::default();
+    let (at, id) = (place::<R>(account, &json(found))?, id::<R>(found));
+    let unseen = |what: &str, why: &str| spelter::Unseen {
+        what: what.to_owned(),
+        why: why.to_owned(),
+    };
+    for user in R::USED_BY {
+        let path = format!("/accounts/{account}/{}", user.path);
+        let forbidden = [(403, 10000)];
+        let Some(all) = listed_unless(api, &path, user.id, &forbidden, &[]).await? else {
+            let what = format!("each {} that uses it", user.noun);
+            (contents.spared).push(unseen(&what, "this identity may not list them"));
+            continue;
+        };
+        let uses = |other: &&Value| {
+            (user.at.iter()).any(|at| other.pointer(at).is_some_and(|named| *named == id))
+        };
+        for other in all.iter().filter(uses) {
+            let name = other["name"].as_str().unwrap_or_default();
+            contents.waits.push(spelter::Inside {
+                kind: Some(user.noun.to_owned()),
+                ..spelter::Inside::at(format!("{account}/{}/{name}", user.kind))
+            });
+        }
+    }
+    if let Some((what, why)) = R::UNSEEN_USERS {
+        contents.spared.push(unseen(what, why));
+    }
     let Some((below, noun, kind)) = R::INSIDE else {
         return Ok(contents);
     };
-    let (at, id) = (place::<R>(account, &json(found))?, id::<R>(found));
     let below = format!("{}/{below}", at.one(&id));
     for item in listed(api, &below, "id", R::MISSING.as_slice(), &[]).await? {
         let name = item["name"].as_str().unwrap_or_default();
@@ -761,7 +874,11 @@ pub(crate) async fn drifted<R: Plain>(
     request: &Planning<'_, R>,
     name: &str,
 ) -> Result<Vec<String>> {
-    let (Some(prior), Some(props)) = (request.prior, request.props) else {
+    let (prior, Some(props)) = (request.prior, request.props) else {
+        return Ok(Vec::new());
+    };
+    checked::<R>(name, props)?;
+    let Some(prior) = prior else {
         return Ok(Vec::new());
     };
     let changes = request.changes;
@@ -791,6 +908,7 @@ pub(crate) async fn drifted<R: Plain>(
 
 pub(crate) fn local<R: Plain>(identity: Identity<'_>, props: &R::Props) -> Result<R::Attrs> {
     let name = named::<R>(props).unwrap_or_else(|| crate::local::name(identity));
+    checked::<R>(&name, props)?;
     let mut record = Value::Object(desired::<R>(&name, props));
     let fields = json(props);
     for hole in holes::<R>() {

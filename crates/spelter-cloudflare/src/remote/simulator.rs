@@ -220,6 +220,31 @@ struct Service {
 
 const SERVICES: &[Service] = &[
     Service {
+        path: "connectivity/directory/services",
+        id: "service_id",
+        created: 200,
+        gone: (404, 5104),
+        missing: (404, 5104),
+        unique: Some((400, 5101)),
+        uuid: true,
+        soft: None,
+        document: None,
+        public_origin: false,
+        put: true,
+        patch: false,
+        many: false,
+        ready: None,
+        deleted: 200,
+        made: &[],
+        write_only: &[],
+        defaults: &[],
+        holds_secrets: false,
+        one_per_account: false,
+        emptied: &[],
+        sorted: &[],
+        orphaned: (404, 5104),
+    },
+    Service {
         path: "hyperdrive/configs",
         id: "id",
         created: 200,
@@ -453,6 +478,16 @@ pub struct Account {
     pub fail_once: Option<String>,
     pub mtls_busy: u32,
     pub containers: Containers,
+    /// Something runs the connector of every tunnel.
+    pub connected: bool,
+    /// The connector runs, and a private database does not answer it.
+    pub database_down: bool,
+    /// How many configurations over a private database Cloudflare still
+    /// refuses, as it does for some seconds after it made the
+    /// service.
+    pub unreached: u32,
+    /// Lists of this collection answer 403, code 10000.
+    pub hidden: Option<&'static str>,
     next: u64,
 }
 
@@ -466,8 +501,12 @@ fn done() -> ResponseTemplate {
 }
 
 fn fail(status: u16, code: u64) -> ResponseTemplate {
+    fail_saying(status, code, "simulated")
+}
+
+fn fail_saying(status: u16, code: u64, said: &str) -> ResponseTemplate {
     ResponseTemplate::new(status).set_body_json(
-        json!({"success": false, "errors": [{"code": code, "message": "simulated"}], "messages": [], "result": null}),
+        json!({"success": false, "errors": [{"code": code, "message": said}], "messages": [], "result": null}),
     )
 }
 
@@ -654,6 +693,14 @@ impl Account {
         let reads_answer = self.reads_answer;
         let pending_reads = self.pending_reads;
         let ignores_page = self.ignores_page;
+        let (connected, database_down) = (self.connected, self.database_down);
+        let unreached = self.unreached;
+        if connected && !database_down && body["origin"]["service_id"].is_string() {
+            self.unreached = unreached.saturating_sub(1);
+        }
+        if method == "GET" && one.is_empty() && self.hidden == Some(service.path) {
+            return Some(fail(403, 10000));
+        }
         let shown = |mut item: Value, listed: bool| {
             let hidden = service
                 .write_only
@@ -703,6 +750,28 @@ impl Account {
             answer["source"] = json!("cloudflare");
             return Some(ok(answer));
         }
+        if service.path == "connectivity/directory/services" && ["POST", "PUT"].contains(&method) {
+            let place = |item: &Value| {
+                let host = &item["host"];
+                let named = ["hostname", "ipv4", "ipv6"].map(|field| host[field].clone());
+                let networks = ["network", "resolver_network"];
+                let tunnels = networks.map(|field| host[field]["tunnel_id"].clone());
+                let ports =
+                    ["http_port", "https_port", "tcp_port"].map(|field| item[field].clone());
+                (named, tunnels, ports)
+            };
+            let others = items.iter().filter(|item| item[service.id] != one.as_str());
+            let mut others = others.filter(|item| item["name"] != body["name"]);
+            if others.any(|item| place(item) == place(body)) {
+                let said = "request contained invalid parameters: Service already exists for port tcp:5432 on db.internal";
+                return Some(fail_saying(400, 5101, said));
+            }
+            let mut others = items.iter().filter(|item| item[service.id] != one.as_str());
+            if others.any(|item| item["name"] == body["name"]) {
+                let said = "request contained invalid parameters: Service name 'db' already exists";
+                return Some(fail_saying(400, 5101, said));
+            }
+        }
         let live = |item: &Value| service.soft.is_none_or(|field| item[field].is_null());
         let host = body["origin"]["host"]
             .as_str()
@@ -710,6 +779,20 @@ impl Account {
         let private = ["localhost", "127.", "10.", "192.168."];
         if service.public_origin && private.iter().any(|p| host.starts_with(p)) {
             return Some(fail(400, 2009));
+        }
+        if service.public_origin && body["origin"]["service_id"].is_string() {
+            let word = match (connected, database_down, unreached) {
+                (false, ..) => Some("destination_unavailable"),
+                (_, true, _) => Some("connection_timeout"),
+                (_, _, 1..) => Some("http_request_error"),
+                _ => None,
+            };
+            if let Some(word) = word {
+                let said = format!(
+                    "Failed to connect to the provided database: Server connection attempt failed: {word}"
+                );
+                return Some(fail_saying(400, 2015, &said));
+            }
         }
         if service.public_origin && host.starts_with("nowhere.") {
             return Some(fail(400, 2008));
@@ -847,7 +930,14 @@ impl Account {
                             if field == "origin" && item[field].is_object() =>
                         {
                             let mut merged = item[field].clone();
-                            merged.as_object_mut().unwrap().extend(fields.clone());
+                            let merging = merged.as_object_mut().unwrap();
+                            if fields.contains_key("service_id") {
+                                merging
+                                    .retain(|field, _| !["host", "port"].contains(&field.as_str()));
+                            } else if fields.contains_key("host") {
+                                merging.remove("service_id");
+                            }
+                            merging.extend(fields.clone());
                             merged
                         }
                         (false, value) => value.clone(),
@@ -864,6 +954,11 @@ impl Account {
                 ok(shown(item.clone(), false))
             }
             ("DELETE", _, Some(_)) if holding => fail(409, 1005),
+            ("DELETE", _, Some(_)) if service.path == "cfd_tunnel" && connected => fail_saying(
+                400,
+                1022,
+                "This tunnel has active connections. Please stop all cloudflared replicas, or wait a few minutes for connections to close, then try again.",
+            ),
             ("DELETE", _, Some(at)) if let Some(field) = service.soft => {
                 if items[at][field].is_null() {
                     items[at][field] = json!(now.clone());
@@ -1457,6 +1552,14 @@ impl Account {
                 let tails = metadata["tail_consumers"].as_array().into_iter().flatten();
                 if (tails.filter_map(|tail| tail["service"].as_str())).any(|tail| !self.scripts.contains_key(tail)) {
                     return fail(404, 10203);
+                }
+                let services = self.plain.get("connectivity/directory/services");
+                let services: Vec<&Value> = services.into_iter().flatten().collect();
+                let bound = metadata["bindings"].as_array().into_iter().flatten();
+                if (bound.filter(|binding| binding["type"] == "vpc_service"))
+                    .any(|binding| !services.iter().any(|s| s["service_id"] == binding["service_id"]))
+                {
+                    return fail(400, 10180);
                 }
                 let mut secrets = BTreeMap::new();
                 for binding in metadata["bindings"].as_array_mut().into_iter().flatten() {

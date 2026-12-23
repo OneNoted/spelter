@@ -709,12 +709,136 @@ different configurations are refused, and so is a host that is not a host
 name or address. A `.env` holding lines Spelter did not write is left as
 it is, and Spelter says it is in the way.
 
+A database on a private network has a section [below](#a-private-database).
+
+## Private services
+
+A Worker can reach an HTTP service on a network of your own, such as an
+office or a VPC of another cloud, without that service being on the
+internet. A [tunnel](https://developers.cloudflare.com/workers-vpc/configuration/tunnel/)
+joins the network to Cloudflare, a `private::Service` names one service
+in it, and a Worker with a `private::Client` field reaches that service and
+nothing else there:
+
+```rust
+use spelter::prelude::*;
+use spelter_cloudflare::private::{Client, Service};
+use spelter_cloudflare::tunnel::Tunnel;
+use spelter_cloudflare::worker::{Request, Response, Worker};
+
+declare! {
+    pub Office: Tunnel = Tunnel::new("Office").name("office");
+    pub Wiki: Service = |cx: &Scope| {
+        Service::http("Wiki", "wiki.internal", &cx.resolve::<Office>().id).port(8080)
+    };
+    pub Api: Worker<ApiDeps> = Worker::new("Api").handler(read);
+}
+
+#[derive(Bindings)]
+pub struct ApiDeps {
+    wiki: Client<Wiki>,
+}
+
+async fn read(deps: &ApiDeps, request: Request) -> Result<Response> {
+    let page = format!("/pages{}", request.path());
+    deps.wiki.fetch(Request::get(&page)).await
+}
+```
+
+The plan says that `Api` may send requests to `Wiki`, and a
+[policy](../crates/spelter-engine/proof/README.md) can hold it to that:
+
+```lean
+theorem only_the_api_reaches_the_wiki :
+    stack.binders (.privateService "Wiki") = ["Api"] := by decide
+```
+
+Something in the network has to run the tunnel's connector, `cloudflared`.
+After the first deploy, run this on a machine there:
+
+```sh
+wrangler tunnel run office
+```
+
+It signs in with your Wrangler login. A machine that should keep it running
+gets the tunnel's token instead, the tunnel's secret output. Tunnel names
+are unique in an account, so another stage needs another name. Until a
+connector runs, a request fails as not ready and says to start one. It
+has to be [version 2025.7.0 or later and use QUIC](https://developers.cloudflare.com/workers-vpc/configuration/tunnel/#create-and-run-tunnel-cloudflared),
+or the service's host name is not found.
+
+- `fetch` takes a path. Cloudflare sends every request to the declared
+  service, whatever host its URL names, so a URL with another host is an
+  error. A redirect comes back as the response.
+- `Service::https` checks the service's certificate. For one from an
+  authority of your own, declare it as an `mtls::Certificate` with
+  `.ca(true)` and give its ID to `.authority()`. `.verify()` checks less.
+- A changed host, port or tunnel is sent in place, and the Worker's binding
+  stays.
+- Cloudflare deletes a service that a Worker still uses, and a tunnel that
+  still has services, without a word. Spelter removes the binding first,
+  then the service, then the tunnel, and refuses to remove a tunnel that a
+  service outside the program still uses. Which Workers use a service
+  Cloudflare does not say, so the plan reminds you of those outside the
+  program.
+- Stop `cloudflared` before you remove its tunnel. Cloudflare does not delete
+  a tunnel whose connector still runs. The deploy then says so, with the
+  Worker and the services already removed, and the next one finishes.
+- In local development a request goes out from your machine and not through
+  the tunnel. Join that network, or declare another host for the local
+  stage. In a native test `Client::answering` answers.
+- An API token needs the permission Connectivity Directory Admin.
+- Cloudflare calls these [VPC services](https://developers.cloudflare.com/workers-vpc/)
+  and has them in beta. Whole networks and raw TCP from a Worker are not
+  supported here.
+
+### A private database
+
+Hyperdrive reaches a Postgres database through a tunnel in the same way. The
+database is a `private::Postgres`, and `Origin::private` takes it with the
+database's name and user:
+
+```rust
+use spelter::prelude::*;
+use spelter_cloudflare::hyperdrive::{Config, Origin};
+use spelter_cloudflare::private::Postgres;
+use spelter_cloudflare::tunnel::Tunnel;
+
+spelter::secret! {
+    pub DbPassword = "NOTES_DB_PASSWORD";
+}
+
+declare! {
+    pub Office: Tunnel = Tunnel::new("Office").name("office");
+    pub Db: Postgres = |cx: &Scope| {
+        Postgres::new("Db", "db.internal", &cx.resolve::<Office>().id)
+    };
+    pub Notes: Config = |cx: &Scope| {
+        Config::new("Notes", Origin::private(&cx.resolve::<Db>(), "notes", "app"), DbPassword)
+    };
+}
+```
+
+A Worker then has a [`hyperdrive::Postgres<Notes>`](#databases-through-hyperdrive)
+field, as with a public one.
+
+Hyperdrive connects to the database when the configuration is made, so the
+first deploy makes the tunnel and stops there, saying that nothing connects
+it. Start the connector and deploy again: that goes on from where it stopped
+and makes nothing twice. The database has to offer TLS with a certificate
+for its host. For one from an authority of your own, use `.authority()` as
+above.
+
+In local development the Worker connects to the declared host itself, as to
+any other database.
+
 ## Account configuration
 
 Some of what an account keeps is configuration:
 `secrets_store::Store`, `secrets_store::ManagedSecret`, `turnstile::Widget`,
-`mtls::Certificate`, `hyperdrive::Config`, `tunnel::Tunnel` and
-`tunnel::Ingress`. Each is a typed resource like the others.
+`mtls::Certificate`, `hyperdrive::Config`, `tunnel::Tunnel`,
+`tunnel::Ingress`, `private::Service` and `private::Postgres`. Each is a
+typed resource like the others.
 
 - Spelter knows an object by the ID Cloudflare gave it, read directly.
   After a deploy that lost Cloudflare's reply it knows one by the name it
@@ -849,6 +973,8 @@ read locally.
   [recorded calls](workers-ai.md#local-fixture-format).
 - [Browser](#browser) needs Wrangler 4.162 or later.
 - Media Transformations run only on Cloudflare. A call fails and says so.
+- A [private service](#private-services) is asked from your machine, not
+  through its tunnel.
 - Wrangler serves the Worker named after `dev`, else a public one, on the
   port. The others are reached through their service bindings.
 - No credentials, account, application `wrangler.toml` or `.dev.vars` are

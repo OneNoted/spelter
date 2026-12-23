@@ -3,7 +3,7 @@ use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
 use spelter_cloudflare::worker::{Response, Service};
-use spelter_cloudflare::{browser, d1, durable, images, kv, loader, media, queues, r2};
+use spelter_cloudflare::{browser, d1, durable, images, kv, loader, media, private, queues, r2};
 use worker_parity::{Answer, Call, CallsDeps, Delivery, Letters, echo};
 
 fn memory() -> CallsDeps {
@@ -22,6 +22,7 @@ fn memory() -> CallsDeps {
         bares: durable::Objects::answering(|_, _| async { Ok(Response::ok("")) }),
         loader: loader::Load::answering(|_, _| async { Ok(Response::ok("")) }),
         media: media::Convert::answering(|_, _| unreachable!()),
+        wiki: private::Client::answering("http://127.0.0.1", |_| async { unreachable!() }),
         images: images::Edit::answering(|_| unreachable!(), |_, _| unreachable!()),
     }
 }
@@ -431,6 +432,41 @@ fn loaded_code_is_kept_by_its_id_and_reaches_no_network() {
         "{said}"
     );
     assert!(said.contains("SyntaxError"), "{said}");
+}
+
+#[test]
+#[ignore = "scripts/check edge runs it inside local Wrangler"]
+fn a_private_service_is_asked_from_this_machine_in_local_development() {
+    let asked = || {
+        let answered = answer("/wiki", Duration::from_secs(30)).1;
+        String::from_utf8(answered).unwrap()
+    };
+    let refused = asked();
+    let sentence = "in local development this machine asks for http://127.0.0.1:47391 itself, without the tunnel, and got no answer: ";
+    assert!(
+        refused.contains(sentence)
+            && refused.ends_with("Join that network, or declare another host for the local stage"),
+        "{refused}"
+    );
+    let service = std::net::TcpListener::bind(("127.0.0.1", 47391)).unwrap();
+    let answering = std::thread::spawn(move || {
+        let (mut stream, _) = service.accept().unwrap();
+        let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+        let first = lines.next().unwrap().unwrap();
+        for line in lines.map(Result::unwrap) {
+            if line.is_empty() {
+                break;
+            }
+        }
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{first}",
+            first.len()
+        )
+        .unwrap();
+    });
+    assert_eq!(asked(), "GET /page?of=notes HTTP/1.1");
+    answering.join().unwrap();
 }
 
 #[test]

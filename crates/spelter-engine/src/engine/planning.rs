@@ -765,7 +765,7 @@ impl Engine<'_> {
             {
                 continue;
             }
-            let mut unresolved = false;
+            let mut unresolved = None;
             let after = if change.action == Action::Delete {
                 None
             } else if let Some(inputs) = decided[index].expect.as_ref() {
@@ -800,7 +800,7 @@ impl Engine<'_> {
                     &description,
                 ))
             } else {
-                unresolved = true;
+                unresolved = Some(document.resources[index].secret_inputs());
                 None
             };
             change.access = crate::AccessChange::compare(

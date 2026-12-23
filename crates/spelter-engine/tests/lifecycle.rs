@@ -1370,6 +1370,33 @@ fn capability(may: &str, action: &str) -> Value {
 }
 
 #[test]
+fn a_secret_stays_in_a_plan_whose_other_inputs_are_not_known_yet() {
+    let world = World::keyed();
+    world.secret("OLD", "hunter2");
+    world.secret("NEW", "hunter3");
+    let stack = |region: &str, secret: &str| {
+        let base = widget("Base", json!({"region": region}));
+        let props = json!({"label": reference("Base", "name"), "token": {"$secret": secret}});
+        document(json!([base, widget("Api", props)]))
+    };
+    let text = |stack: Value| world.plan(&stack).unwrap().to_string();
+    let line = |mark: char, name: &str| format!("    {mark} secret \"{name}\" → /props/token\n");
+    world.deploy(&stack("eu", "OLD")).unwrap();
+    world.cloud.state().foresees_nothing = true;
+
+    let moved = text(stack("us", "OLD"));
+    assert!(
+        moved.contains("permissions depend on unresolved inputs"),
+        "{moved}"
+    );
+    assert!(!moved.contains("secret \"OLD\""), "{moved}");
+
+    let turned = text(stack("us", "NEW"));
+    assert!(turned.contains(&line('-', "OLD")), "{turned}");
+    assert!(turned.contains(&line('+', "NEW")), "{turned}");
+}
+
+#[test]
 fn the_plan_says_what_a_function_may_do_in_words() {
     let world = World::keyed();
     world.secret("TOKEN", "hunter2");

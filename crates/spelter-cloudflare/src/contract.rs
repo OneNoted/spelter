@@ -225,6 +225,7 @@ fn matches_kind(value: &Binding, kind: &str) -> bool {
         | Binding::WorkerLoader {}
         | Binding::Images {}
         | Binding::Browser {}
+        | Binding::VpcService { .. }
         | Binding::MtlsCertificate { .. }
         | Binding::Ratelimit { .. }
         | Binding::AnalyticsEngine { .. }

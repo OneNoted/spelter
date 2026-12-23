@@ -57,6 +57,13 @@ impl crate::remote::plain::Plain for Tunnel {
     const UPDATE: crate::remote::plain::Update = crate::remote::plain::Update::Patch;
     const GONE_WHEN: Option<&'static str> = Some("deleted_at");
     const LISTED: &'static [(&'static str, &'static str)] = &[("is_deleted", "false")];
+    const USED_BY: &'static [crate::remote::plain::User] = &[crate::private::REACHED_THROUGH];
+
+    fn refusal(code: u64, _: &str) -> Option<String> {
+        (code == 1022).then(|| {
+            "its connector still runs. Stop `cloudflared` wherever it runs with this tunnel, then try again".to_owned()
+        })
+    }
     const SECRET_FROM: Option<(&'static str, &'static str)> = Some(("token", "token"));
     const FIXED: &'static [&'static str] = &["config_src"];
 

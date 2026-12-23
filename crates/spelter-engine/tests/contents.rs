@@ -580,6 +580,57 @@ fn a_deletion_that_would_wait_for_ever_is_refused() {
 }
 
 #[test]
+fn a_deletion_waits_for_an_update_that_lets_go_and_stops_if_it_did_not() {
+    let world = World::new();
+    let disk = with(widget("Disk", json!({"name": "disk"})), "destroy");
+    let claim = |size: u32| widget("Claim", json!({"name": "claim", "size": size}));
+    world
+        .deploy(&document(json!([disk.clone(), claim(1)])))
+        .unwrap();
+    let hold = || {
+        let held = ("disk".into(), vec!["claim".into()]);
+        world.cloud.state().waits.extend([held]);
+    };
+    hold();
+    let new = widget("New", json!({"name": "new"}));
+    let unknown = widget("Claim", json!({"name": {"$ref": ["New", "id"]}}));
+    let unknown = document(json!([new, unknown]));
+    assert!(world.plan(&unknown).is_ok());
+    let moved = document(json!([claim(2)]));
+    assert!(world.plan(&moved).is_ok());
+    let stopped = world.deploy(&moved).unwrap_err().to_string();
+    assert!(
+        stopped.contains("disk cannot be deleted while claim is still there. Plan again"),
+        "{stopped}"
+    );
+    assert!(world.cloud.get("disk").is_some());
+    world.cloud.state().waits.clear();
+    world.deploy(&moved).unwrap();
+    assert_eq!(world.cloud.names(), ["claim"]);
+}
+
+#[test]
+fn a_deletion_that_makes_way_cannot_wait_for_an_update() {
+    let world = World::new();
+    let disk = |region: &str| {
+        let disk = widget("Disk", json!({"name": "disk", "region": region}));
+        with(disk, "destroy")
+    };
+    let claim = |size: u32| widget("Claim", json!({"name": "claim", "size": size}));
+    world.cloud.state().delete_first = true;
+    world
+        .deploy(&document(json!([disk("eu"), claim(1)])))
+        .unwrap();
+    let held = ("disk".into(), vec!["claim".into()]);
+    world.cloud.state().waits.extend([held]);
+    let refusal = said(world.plan(&document(json!([disk("us"), claim(2)]))));
+    assert!(
+        refusal.contains("disk cannot be deleted while claim is still there"),
+        "{refusal}"
+    );
+}
+
+#[test]
 fn what_stays_unseen_is_said_and_needs_no_word() {
     let world = World::new();
     world
@@ -679,6 +730,24 @@ fn a_later_destroy_is_foretold_in_its_own_words() {
             "{partial}: {text}"
         );
     }
+}
+
+#[test]
+fn a_later_destroy_is_foretold_beside_something_new() {
+    let world = World::new();
+    let boxed = |word: &str| with(container("Box", "box"), word);
+    world.deploy(&document(json!([boxed("retain")]))).unwrap();
+    stray(&world, "box/loose", None);
+    let both = document(json!([
+        boxed("destroy"),
+        with(container("New", "new"), "destroy")
+    ]));
+    assert_eq!(
+        foretold(&world, &both, "Box"),
+        ["removing it then also deletes box/loose, not declared by this stack"]
+    );
+    assert!(foretold(&world, &both, "New").is_empty());
+    world.deploy(&both).unwrap();
 }
 
 #[test]

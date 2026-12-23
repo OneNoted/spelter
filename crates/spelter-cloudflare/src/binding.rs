@@ -46,6 +46,9 @@ pub enum Binding {
     Hyperdrive {
         id: String,
     },
+    VpcService {
+        service_id: String,
+    },
     DurableObjectNamespace {
         class_name: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]

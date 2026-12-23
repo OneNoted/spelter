@@ -72,6 +72,7 @@ pub mod kv;
 pub mod loader;
 pub mod media;
 pub mod mtls;
+pub mod private;
 pub mod queues;
 pub mod r2;
 pub mod ratelimit;
@@ -172,6 +173,8 @@ spelter::manages!(
     hyperdrive::Config,
     tunnel::Tunnel,
     tunnel::Ingress,
+    private::Service,
+    private::Postgres,
     worker::Domain,
     container::Application,
     remote::WorkerScript,

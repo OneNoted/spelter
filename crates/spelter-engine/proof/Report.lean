@@ -266,7 +266,8 @@ def named : List (String × String × String) := [
   ("d1", "database_id", "id"), ("kv_namespace", "namespace_id", "id"),
   ("r2_bucket", "bucket_name", "name"), ("queue", "queue_name", "name"),
   ("service", "service", "name"), ("hyperdrive", "id", "id"),
-  ("vectorize", "index_name", "name"), ("ai_search", "instance_name", "name")]
+  ("vectorize", "index_name", "name"), ("ai_search", "instance_name", "name"),
+  ("vpc_service", "service_id", "service_id")]
 
 private def reference (j : Json) : Option (String × String) := do
   let r ← (j.getObjVal? "$ref").toOption
@@ -296,6 +297,7 @@ private def remote (name : String) (j : Json) : Read (List Statement) := do
     | "service" => some ("service" :: if (optional j "entrypoint").isSome then ["entrypoint"] else [])
     | "secrets_store_secret" => some ["store_id", "secret_name"]
     | "mtls_certificate" => some ["certificate_id"]
+    | "vpc_service" => some ["service_id"]
     | _ => none
   -- A typed Worker's binding names its resource by `.bound`, and this literal might be any of them.
   let typed := if sourceless.contains kind then [exact kind []]
@@ -393,7 +395,8 @@ private def bound (self : String) (j : Json) : Read (List Statement) := do
     return [exact kind [← string j "namespace_id"]]
   | "plain_text" =>
     fields j ["type", "name", "text"]
-    discard <| string j "text"
+    let text ← j.getObjVal? "text"
+    if (reference text).isNone then discard text.getStr?
     return []
   | "secret_text" =>
     fields j ["type", "name", "text"]
@@ -461,7 +464,9 @@ def inert : List (String × List String) := [
   ("Cloudflare.Turnstile.Widget", ["domains", "mode", "name", "clearance_level", "region"]),
   ("Cloudflare.MtlsCertificate", ["certificates", "private_key", "ca", "name"]),
   ("Cloudflare.Hyperdrive.Config", ["origin", "password", "name", "caching", "origin_connection_limit"]),
-  ("Cloudflare.Tunnel", ["name"])]
+  ("Cloudflare.Tunnel", ["name"]),
+  ("Cloudflare.Private.Service", ["scheme", "host", "tunnel_id", "port", "verify", "authority", "name"]),
+  ("Cloudflare.Private.Postgres", ["host", "tunnel_id", "port", "verify", "authority", "name"])]
 
 /-- Kinds that deliver, route or publish, with every field they may disclose. -/
 def granting : List (String × List String) := [
@@ -561,6 +566,7 @@ def identities : List (String × String × String) := [
   ("Cloudflare.SecretsStore.Secret", "secrets_store_secret", "name"),
   ("Cloudflare.SecretsStore.ManagedSecret", "secrets_store_secret", "name"),
   ("Cloudflare.MtlsCertificate", "mtls_certificate", "name"),
+  ("Cloudflare.Private.Service", "vpc_service", "name"),
   ("Cloudflare.Worker", "service", "name"),
   ("Cloudflare.WorkerScript", "service", "name")]
 

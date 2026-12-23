@@ -11,6 +11,7 @@ use crate::container::{Image, InstanceType, Spec};
 use crate::cron::Tick;
 use crate::durable::{Object, Objects, On, State};
 use crate::hyperdrive::{Caching, Origin};
+use crate::private;
 use crate::secrets_store::{ManagedSecret, Read, SecretScope};
 use crate::tunnel::{Ingress, Rule, Tunnel};
 use crate::worker::{Calls, Entrypoint, Placement, Request, Response, Service, Worker};
@@ -141,6 +142,25 @@ spelter::declare! {
     pub Signing: mtls::Certificate = mtls::Certificate::new("Signing", "PEM")
         .private_key(Token)
         .name("signing");
+    pub Office: Tunnel = Tunnel::new("Office").name("office");
+    pub Wiki: private::Service = |cx: &Scope| {
+        private::Service::https("Wiki", "wiki.internal", &cx.resolve::<Office>().id)
+            .port(8443)
+            .verify(private::Verify::Issuer)
+            .authority("ca".to_owned())
+            .name("wiki")
+    };
+    pub Ledgers: private::Postgres = |cx: &Scope| {
+        private::Postgres::new("Ledgers", "db.internal", &cx.resolve::<Office>().id)
+            .port(6432)
+            .verify(private::Verify::Issuer)
+            .authority("ca".to_owned())
+            .name("ledgers")
+    };
+    pub Books: crate::hyperdrive::Config = |cx: &Scope| {
+        let origin = Origin::private(&cx.resolve::<Ledgers>(), "books", "app");
+        crate::hyperdrive::Config::new("Books", origin, Token)
+    };
 }
 
 #[allow(dead_code)]
@@ -251,7 +271,9 @@ async fn everything() -> spelter::Permissions {
                         .ca(true)
                         .name("origin"),
                 );
-                let office = cx.add(Tunnel::new("Office").name("office"));
+                cx.add(Wiki);
+                cx.add(Books);
+                let office = cx.resolve::<Office>();
                 cx.add(
                     Ingress::new(
                         "OfficeRoutes",
@@ -361,6 +383,12 @@ fn script_bindings() -> BTreeMap<String, Binding> {
             },
         ),
         ("DB".into(), Binding::Hyperdrive { id: "db".into() }),
+        (
+            "WIKI".into(),
+            Binding::VpcService {
+                service_id: "wiki".into(),
+            },
+        ),
         (
             "ROOMS".into(),
             Binding::DurableObjectNamespace {

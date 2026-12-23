@@ -56,15 +56,68 @@ enum Scheme {
 /// The database Hyperdrive connects to.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Origin {
-    /// A public hostname or address.
+    /// A public hostname or address. Cloudflare gives none for a private
+    /// database.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub host: String,
+    #[serde(default, skip_serializing_if = "none")]
     pub port: u16,
+    /// Of the [`private::Postgres`](crate::private::Postgres) that reaches a
+    /// private database.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_id: Option<String>,
     pub database: String,
     pub user: String,
     scheme: Scheme,
 }
 
+fn none(port: &u16) -> bool {
+    *port == 0
+}
+
 impl Origin {
+    /// A database on a private network:
+    ///
+    /// ```
+    /// use spelter::prelude::*;
+    /// use spelter_cloudflare::hyperdrive::{Config, Origin};
+    /// use spelter_cloudflare::private::Postgres;
+    /// use spelter_cloudflare::tunnel::Tunnel;
+    ///
+    /// spelter::secret! {
+    ///     pub DbPassword = "NOTES_DB_PASSWORD";
+    /// }
+    ///
+    /// declare! {
+    ///     pub Office: Tunnel = Tunnel::new("Office");
+    ///     pub Db: Postgres = |cx: &Scope| {
+    ///         Postgres::new("Db", "db.internal", &cx.resolve::<Office>().id)
+    ///     };
+    ///     pub Notes: Config = |cx: &Scope| {
+    ///         let origin = Origin::private(&cx.resolve::<Db>(), "notes", "app");
+    ///         Config::new("Notes", origin, DbPassword)
+    ///     };
+    /// }
+    /// ```
+    ///
+    /// Cloudflare connects to it when the configuration is made, so the
+    /// tunnel's connector has to run by then.
+    pub fn private(
+        database: &crate::private::PostgresAttrsOutputs,
+        name: impl Into<String>,
+        user: impl Into<String>,
+    ) -> spelter::Input<Origin> {
+        use spelter::Input;
+        Input::fields([
+            ("service_id", Input::from(&database.service_id).erase()),
+            ("host", Input::from(&database.address).erase()),
+            ("port", Input::from(&database.tcp_port).erase()),
+            ("database", Input::from(name.into()).erase()),
+            ("user", Input::from(user.into()).erase()),
+            ("scheme", Input::from(Scheme::Postgres).erase()),
+        ])
+    }
+
     /// On port 5432.
     pub fn postgres(
         host: impl Into<String>,
@@ -74,6 +127,7 @@ impl Origin {
         Origin {
             host: host.into(),
             port: 5432,
+            service_id: None,
             database: database.into(),
             user: user.into(),
             scheme: Scheme::Postgres,
@@ -173,8 +227,8 @@ impl crate::remote::plain::Plain for Config {
     }
 
     // https://developers.cloudflare.com/hyperdrive/observability/troubleshooting/
-    fn refusal(code: u64) -> Option<&'static str> {
-        Some(match code {
+    fn refusal(code: u64, said: &str) -> Option<String> {
+        let why = match code {
             2008 => "Cloudflare cannot find the database's host in public DNS",
             2009 => {
                 "the database's host is not a public address, and Hyperdrive reaches only public ones"
@@ -184,13 +238,22 @@ impl crate::remote::plain::Plain for Config {
             2012 => "the database does not offer TLS, which Hyperdrive requires",
             2013 => "the database refused the user and password",
             2014 => "the database named in the origin does not exist on that server",
+            2015 => return Some(unconnected(said)),
             2016 => "the user cannot run Hyperdrive's test query; give it read and write access",
             2017 => "another Hyperdrive configuration on the account has that name",
             _ => return None,
-        })
+        };
+        Some(why.to_owned())
+    }
+
+    fn passes(code: u64, said: &str) -> bool {
+        code == 2015 && last_word(said) == NOT_YET
     }
 
     fn read_back(body: &mut serde_json::Map<String, serde_json::Value>) {
+        if let Some(serde_json::Value::Object(origin)) = body.get_mut("origin") {
+            private(origin);
+        }
         let Some(caching) = body.get_mut("caching").and_then(|c| c.as_object_mut()) else {
             return;
         };
@@ -205,6 +268,9 @@ impl crate::remote::plain::Plain for Config {
     }
 
     fn shaped(body: &mut serde_json::Map<String, serde_json::Value>) {
+        if let Some(serde_json::Value::Object(origin)) = body.get_mut("origin") {
+            private(origin);
+        }
         if let Some(password) = body.remove("password") {
             let origin = body
                 .entry("origin")
@@ -221,11 +287,56 @@ impl crate::remote::plain::Plain for Config {
                 crate::local::forget_connection(&before.id)?;
             }
         }
-        crate::local::keep_connection(&attrs.id, &connection(&attrs.origin, password)?)
+        crate::local::keep_connection(&attrs.id, &connection(&request.props.origin, password)?)
     }
 
     fn forgotten_locally(attrs: &ConfigAttrs) -> Result<()> {
         crate::local::forget_connection(&attrs.id)
+    }
+}
+
+/// While Cloudflare does not reach a private service it just made.
+#[cfg(not(spelter_function))]
+const NOT_YET: &str = "http_request_error";
+
+/// Cloudflare ends its answer with a word for what happened, and gives no list
+/// of them.
+#[cfg(not(spelter_function))]
+fn last_word(said: &str) -> &str {
+    let word = said.rsplit(": ").next().unwrap_or_default().trim();
+    let plain = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_';
+    match word.chars().all(plain) {
+        true => word,
+        false => "",
+    }
+}
+
+#[cfg(not(spelter_function))]
+fn unconnected(said: &str) -> String {
+    let again = "Then deploy again, which goes on from here";
+    match last_word(said) {
+        "destination_unavailable" => format!(
+            "nothing connects the database's tunnel to Cloudflare. Run `wrangler tunnel run` with the tunnel's name on a machine in that network. {again}"
+        ),
+        "connection_timeout" => format!(
+            "the database does not answer at its host and port. Start it, or correct them. {again}"
+        ),
+        "dns_error" => format!(
+            "the tunnel's network does not know the database's host name. Start the database, or correct the host. {again}"
+        ),
+        NOT_YET => format!(
+            "Cloudflare did not reach the database's private service for half a minute ({NOT_YET}). One that was just made takes a few seconds. Deploy again in a moment, which goes on from here"
+        ),
+        "" => "Cloudflare could not connect to the database and does not say why".to_owned(),
+        word => format!("Cloudflare could not connect to the database, and says only {word}"),
+    }
+}
+
+/// The service knows where a private database is.
+#[cfg(not(spelter_function))]
+fn private(origin: &mut serde_json::Map<String, serde_json::Value>) {
+    if origin.get("service_id").is_some_and(|id| !id.is_null()) {
+        origin.retain(|field, _| !["host", "port"].contains(&field.as_str()));
     }
 }
 
@@ -599,9 +710,19 @@ mod tests {
     fn every_origin_refusal_has_words() {
         use crate::remote::plain::Plain;
         for code in [2008, 2009, 2010, 2011, 2012, 2013, 2014, 2016, 2017] {
-            assert!(Config::refusal(code).is_some(), "{code}");
+            assert!(Config::refusal(code, "").is_some(), "{code}");
         }
-        assert!(Config::refusal(2015).is_none());
+        let said = |word: &str| {
+            let said = format!(
+                "Failed to connect to the provided database: Server connection attempt failed: {word}"
+            );
+            Config::refusal(2015, &said).unwrap()
+        };
+        assert!(said("destination_unavailable").contains("Run `wrangler tunnel run`"));
+        assert!(said("connection_timeout").starts_with("the database does not answer"));
+        assert!(said("dns_error").starts_with("the tunnel's network does not know"));
+        assert!(said("tls_error").ends_with("and says only tls_error"));
+        assert!(said("for user App with P@ss").ends_with("does not say why"));
     }
 
     #[tokio::test]

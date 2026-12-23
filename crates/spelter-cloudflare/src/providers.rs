@@ -397,6 +397,11 @@ macro_rules! plain_provider {
                 crate::remote::plain::address::<Self>(identity, props)
             }
 
+            fn claim(identity: spelter::Identity<'_>, props: &Self::Props) -> String {
+                <Self as crate::remote::plain::Plain>::claim(props)
+                    .unwrap_or_else(|| Self::address(identity, props))
+            }
+
             fn found_name(attrs: &$attrs) -> &str {
                 &attrs.name
             }
@@ -500,6 +505,8 @@ plain_provider!(
 plain_provider!(crate::mtls::Certificate, crate::mtls::CertificateAttrs);
 plain_provider!(crate::tunnel::Tunnel, crate::tunnel::PublicTunnelAttrs);
 plain_provider!(crate::hyperdrive::Config, crate::hyperdrive::ConfigAttrs);
+plain_provider!(crate::private::Service, crate::private::ServiceAttrs);
+plain_provider!(crate::private::Postgres, crate::private::PostgresAttrs);
 plain_provider!(crate::tunnel::Ingress, crate::tunnel::IngressAttrs);
 plain_provider!(
     crate::secrets_store::ManagedSecret,

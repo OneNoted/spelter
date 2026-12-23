@@ -72,6 +72,23 @@ fn absolute(mut request: Request) -> Request {
     request
 }
 
+// A redirect the fetch followed would send what the binding adds to the host it names.
+// https://developers.cloudflare.com/workers/runtime-apis/request/
+pub(crate) async fn unredirected(
+    fetcher: &::worker::Fetcher,
+    request: Request,
+) -> spelter::Result<Response> {
+    use ::worker::worker_sys::web_sys;
+    let request = ::worker::request_to_wasm(request.into_inner())?;
+    let init = web_sys::RequestInit::new();
+    init.set_redirect(web_sys::RequestRedirect::Manual);
+    let request = crate::js(web_sys::Request::new_with_request_and_init(&request, &init))?;
+    let response = fetcher
+        .fetch_request(::worker::Request::from(request))
+        .await?;
+    Ok(Response::from(response.map(Body::stream)))
+}
+
 pub(crate) enum Target {
     Live(::worker::Fetcher),
     #[cfg(all(feature = "testing", not(spelter_function)))]

@@ -745,7 +745,10 @@ impl Change {
             }
             let empty = Default::default();
             let previous = access.before.as_ref().map_or(&empty, |a| &a.secrets);
-            let requested = access.after.as_ref().map_or(&empty, |a| &a.secrets);
+            let requested = match &access.after {
+                Some(after) => &after.secrets,
+                None => &access.secrets,
+            };
             for (mark, diff) in [
                 ("-", previous.difference(requested)),
                 ("+", requested.difference(previous)),
