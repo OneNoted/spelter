@@ -1,6 +1,6 @@
 //! The `#[durable::object]` and `#[worker::entrypoint]` attributes and `cron!` of
 //! [spelter-cloudflare](https://docs.rs/spelter-cloudflare), used as
-//! `spelter_cloudflare::durable::object`, `spelter_cloudflare::durable::cron` and
+//! `spelter_cloudflare::durable::object`, `spelter_cloudflare::cron` and
 //! `spelter_cloudflare::worker::entrypoint`.
 
 use proc_macro::TokenStream;
@@ -30,8 +30,9 @@ pub fn entrypoint(arguments: TokenStream, input: TokenStream) -> TokenStream {
     attribute(Mode::Entrypoint, arguments, input)
 }
 
-/// A `Cron` that the compiler has read: `cron!("0 9 * * MON-FRI")` in UTC, or
-/// `cron!("0 9 * * MON-FRI", "Europe/Stockholm")` in a time zone.
+/// A schedule that the compiler has read: `cron!("0 9 * * MON-FRI")` is a `Cron`,
+/// in UTC, and `cron!("0 9 * * MON-FRI", "Europe/Stockholm")` a `ZonedCron`. See
+/// `spelter_cloudflare::cron`.
 #[proc_macro]
 pub fn cron(input: TokenStream) -> TokenStream {
     let literal = |input: ParseStream<'_>| {
@@ -42,7 +43,8 @@ pub fn cron(input: TokenStream) -> TokenStream {
     };
     let read = |input: ParseStream<'_>| {
         let text = literal(input)?;
-        let mut zone = quote!(None);
+        let cron = quote_spanned!(text.span()=> ::spelter_cloudflare::cron);
+        let (mut of, mut zone) = (quote!(Cron), quote!());
         if input.parse::<Option<Token![,]>>()?.is_some() && !input.is_empty() {
             let name = literal(input)?;
             if jiff_tzdb::get(&name.value()).is_none() {
@@ -52,12 +54,11 @@ pub fn cron(input: TokenStream) -> TokenStream {
                 );
                 return Err(Error::new(name.span(), says));
             }
-            zone = quote!(Some(#name));
+            (of, zone) = (quote!(ZonedCron), quote!(.__in(#name)));
         }
         Ok(quote_spanned! {text.span()=>
             {
-                const CRON: ::spelter_cloudflare::durable::Cron =
-                    ::spelter_cloudflare::durable::Cron::__checked(#text, #zone);
+                const CRON: #cron::#of = #cron::Cron::__checked(#text) #zone;
                 CRON
             }
         })
@@ -492,8 +493,8 @@ fn handles(
 
                 /// Run it whenever this says, such as `cron!("0 9 * * MON-FRI")`, until
                 /// it is cancelled. Saying the same again changes nothing.
-                #vis fn cron(self, #cron: #module::Cron, #(#bound: #types),*) -> #private::Result<()> {
-                    self.0.cron(#cron, (#(#bound,)*))
+                #vis fn cron(self, #cron: impl Into<::spelter_cloudflare::cron::ZonedCron>, #(#bound: #types),*) -> #private::Result<()> {
+                    self.0.cron(#cron.into(), (#(#bound,)*))
                 }
 
                 /// Forget it. One that runs already is not stopped. `false` when

@@ -5,7 +5,7 @@ async fn tick(_: &(), _: cron::Tick) -> spelter::Result<()> {
 }
 
 spelter::declare! {
-    pub Tidy: Worker<()> = Worker::new("Tidy").handler(tick).cron("0 * * * *").public();
+    pub Tidy: Worker<()> = Worker::new("Tidy").handler(tick).cron(spelter_cloudflare::cron!("0 * * * *")).public();
 }
 
 fn main() {}

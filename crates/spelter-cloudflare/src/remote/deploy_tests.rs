@@ -32,6 +32,15 @@ pub(super) fn module() -> tempfile::TempDir {
     dir
 }
 
+/// One that only Cloudflare refuses.
+struct Unread(&'static str);
+
+impl crate::cron::InUtc for Unread {
+    fn text(self) -> String {
+        self.0.to_owned()
+    }
+}
+
 #[tokio::test]
 async fn several_workers_a_schedule_and_a_domain_below_the_apex() {
     let (server, account) = simulator::account().await;
@@ -48,7 +57,7 @@ async fn several_workers_a_schedule_and_a_domain_below_the_apex() {
             .provide(Cloudflare::mock(server.uri()).account(ACCOUNT))
             .state(state.clone())
             .program(move |cx| async move {
-                cx.add(Worker::new("Tidy").handler(tick).cron(schedule));
+                cx.add(Worker::new("Tidy").handler(tick).cron(Unread(schedule)));
                 let site = cx.add(
                     Worker::new("Site")
                         .handler(serve)

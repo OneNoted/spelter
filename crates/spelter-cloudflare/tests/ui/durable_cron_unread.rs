@@ -1,4 +1,4 @@
-use spelter_cloudflare::durable::cron;
+use spelter_cloudflare::cron;
 
 fn main() {
     let expression = "0 9 * * *";

@@ -11,11 +11,16 @@
 //! }
 //!
 //! declare! {
-//!     pub Tidy: Worker<()> = Worker::new("Tidy").handler(tidy).cron("0 * * * *");
+//!     pub Tidy: Worker<()> = Worker::new("Tidy").handler(tidy).cron(cron!("0 * * * *"));
 //! }
 //! ```
 
+pub(crate) use expression::civil;
+pub use expression::{Cron, InUtc, ZonedCron};
+
 use crate::worker::{Answer, Respond, Trigger, Worker, slot};
+
+mod expression;
 
 /// One run of a schedule.
 #[derive(Clone, Debug, PartialEq)]

@@ -5,10 +5,10 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use spelter::{Error, Result};
 
-use super::cron::{Cron, civil};
 use super::storage::{Alarm, milliseconds};
 use super::{Object, State};
 use crate::calls::{Outcome, finite};
+use crate::cron::{ZonedCron, civil};
 use crate::d1::Value;
 
 const TABLE: &str = "CREATE TABLE IF NOT EXISTS spelter_jobs (
@@ -51,7 +51,7 @@ impl Repeats {
         match self {
             Repeats::Every(pause) => Ok(first + pause * ((now.max(first) - first) / pause + 1)),
             Repeats::Cron(text, zone) => {
-                let cron = Cron::stored(text.clone(), zone.clone());
+                let cron = ZonedCron::stored(text.clone(), zone.clone());
                 cron.after(now as i64).map(|next| next as u64)
             }
         }
@@ -60,7 +60,7 @@ impl Repeats {
     fn shown(&self) -> String {
         match self {
             Repeats::Every(pause) => format!("every {:?}", Duration::from_millis(*pause)),
-            Repeats::Cron(text, zone) => Cron::stored(text.clone(), zone.clone()).to_string(),
+            Repeats::Cron(text, zone) => ZonedCron::stored(text.clone(), zone.clone()).to_string(),
         }
     }
 }
@@ -223,7 +223,7 @@ impl Job {
         self.repeat(repeats, arguments)
     }
 
-    pub fn cron(self, when: Cron, arguments: impl Serialize) -> Result<()> {
+    pub fn cron(self, when: ZonedCron, arguments: impl Serialize) -> Result<()> {
         let (text, zone) = when.into_parts();
         self.repeat(Repeats::Cron(text, zone), arguments)
     }
@@ -330,7 +330,7 @@ impl State {
     /// ```
     /// # use std::time::Duration;
     /// # use spelter::prelude::*;
-    /// # use spelter_cloudflare::durable::{self, State, cron};
+    /// # use spelter_cloudflare::{cron, durable::{self, State}};
     /// pub struct Shop(State);
     ///
     /// #[durable::object]
@@ -862,10 +862,10 @@ mod tests {
 
         #[call]
         async fn repeat_cron(&self, _: &(), cron: String, zone: Option<String>) -> Result<()> {
-            let cron = Cron::parse(cron)?;
+            let cron = crate::cron::Cron::parse(cron)?;
             let cron = match zone {
                 Some(zone) => cron.zone(zone),
-                None => cron,
+                None => cron.into(),
             };
             self.0
                 .jobs::<Self>()
