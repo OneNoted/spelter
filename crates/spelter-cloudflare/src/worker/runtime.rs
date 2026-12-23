@@ -222,7 +222,7 @@ mod durable_export {
     use ::worker::{FromRequest, HttpRequest, IntoResponse};
 
     use super::{Body, Env, Request, Running, ready, thrown};
-    use crate::durable::{Close, Message, Socket};
+    use crate::durable::{Alarm, Close, Message, Socket};
     use crate::refusal;
 
     /// One object of a class the Worker hosts, as JavaScript holds it.
@@ -264,9 +264,9 @@ mod durable_export {
             })
         }
 
-        pub fn alarm(&self) -> Promise {
-            let running = self.0.clone();
-            promise(async move { running.alarm().await.map(|()| JsValue::UNDEFINED) })
+        pub fn alarm(&self, info: JsValue) -> Promise {
+            let (running, alarm) = (self.0.clone(), Alarm::read(&info));
+            promise(async move { running.alarm(alarm).await.map(|()| JsValue::UNDEFINED) })
         }
 
         #[wasm_bindgen(js_name = webSocketMessage)]

@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use spelter::prelude::*;
-use spelter_cloudflare::durable::{self, Objects, State};
+use spelter_cloudflare::durable::{self, Alarm, Objects, State, Statement};
 use spelter_cloudflare::worker::{self, Calls, Method, Request, Response, Service, Worker};
 use spelter_cloudflare::workflows::{self, Event, On, Status, Step, Workflows};
 use spelter_cloudflare::{cron, d1, kv, log, queues, r2, tail};
@@ -69,42 +69,43 @@ pub struct Visits {
 #[durable::object]
 impl durable::Object for Visits {
     const CLASS: &'static str = "Visits";
+    const SCHEMA: &'static [&'static str] = &[
+        "CREATE TABLE visits (at INTEGER)",
+        "CREATE TABLE rang (at INTEGER)",
+    ];
     type Given = ApiDeps;
 
     async fn start(state: State, _: &ApiDeps) -> Result<Self> {
-        let sql = state.storage().sql();
-        sql.exec("CREATE TABLE IF NOT EXISTS visits (at INTEGER)", None)?;
-        sql.exec("CREATE TABLE IF NOT EXISTS rang (at INTEGER)", None)?;
         Ok(Visits { state })
     }
 
     async fn fetch(&self, _: &ApiDeps, request: Request) -> Result<Response> {
-        let sql = self.state.storage().sql();
+        let sql = self.state.sql();
         let table = if request.path().starts_with("/rang/") {
             "rang"
         } else {
-            sql.exec("INSERT INTO visits VALUES (1)", None)?;
-            self.state.storage().set_alarm(10).await?;
+            sql.execute("INSERT INTO visits VALUES (1)", &[])?;
+            self.state.set_alarm_in(Duration::from_millis(10))?;
             "visits"
         };
-        let count: Count = sql
-            .exec(&format!("SELECT COUNT(*) AS n FROM {table}"), None)?
-            .one()?;
-        Ok(Response::ok(count.n.to_string()))
+        let count = Statement::unchecked(format!("SELECT COUNT(*) AS n FROM {table}"));
+        let count: Option<Count> = sql.first(count, &[])?;
+        Ok(Response::ok(count.map_or(0, |count| count.n).to_string()))
     }
 
-    async fn alarm(&self, _: &ApiDeps) -> Result<()> {
-        let sql = self.state.storage().sql();
-        sql.exec("INSERT INTO rang VALUES (1)", None)?;
+    async fn alarm(&self, _: &ApiDeps, _: Alarm) -> Result<()> {
+        self.state
+            .sql()
+            .execute("INSERT INTO rang VALUES (1)", &[])?;
         Ok(())
     }
 
     /// How many visits the name has had, without counting one.
     #[call]
     pub async fn seen(&self, _: &ApiDeps) -> Result<u64> {
-        let sql = self.state.storage().sql();
-        let count: Count = sql.exec("SELECT COUNT(*) AS n FROM visits", None)?.one()?;
-        Ok(count.n)
+        let count = "SELECT COUNT(*) AS n FROM visits";
+        let count: Option<Count> = self.state.sql().first(count, &[])?;
+        Ok(count.map_or(0, |count| count.n))
     }
 }
 

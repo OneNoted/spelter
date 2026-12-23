@@ -1,0 +1,39 @@
+error[E0728]: `await` is only allowed inside `async` functions and blocks
+  --> tests/ui/durable_storage_refusals.rs:11:28
+   |
+10 |     state.transaction(|| {
+   |                       -- this is not `async`
+11 |         state.alarm_time().await?;
+   |                            ^^^^^ only allowed inside `async` functions and blocks
+
+error[E0308]: mismatched types
+  --> tests/ui/durable_storage_refusals.rs:17:26
+   |
+17 |     state.transaction(|| async { Ok(()) })
+   |                          ^^^^^^^^^^^^^^^^ expected `Result<_, Error>`, found `async` block
+   |
+   = note:       expected enum `std::result::Result<_, spelter::Error>`
+           found `async` block `{async block@$DIR/tests/ui/durable_storage_refusals.rs:17:26: 17:31}`
+help: try wrapping the expression in `Ok`
+   |
+17 |     state.transaction(|| Ok(async { Ok(()) }))
+   |                          +++                +
+
+error[E0597]: `sql` does not live long enough
+ --> tests/ui/durable_storage_refusals.rs:6:27
+  |
+5 |     let sql = format!("DELETE FROM seats WHERE who = '{name}'");
+  |         --- binding `sql` declared here
+6 |     state.sql().execute(&*sql, &[])
+  |     ----------------------^^^------
+  |     |                     |
+  |     |                     borrowed value does not live long enough
+  |     argument requires that `sql` is borrowed for `'static`
+7 | }
+  | - `sql` dropped here while still borrowed
+  |
+note: requirement that the value outlives `'static` introduced here
+ --> src/durable/storage.rs
+  |
+  |         statement: impl Into<Statement>,
+  |                         ^^^^^^^^^^^^^^^

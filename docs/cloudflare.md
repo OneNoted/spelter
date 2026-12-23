@@ -262,6 +262,95 @@ one object per ID, with calls going through the same JSON as on Cloudflare.
 A class that holds its `State` cannot be made outside Cloudflare yet, so
 test it in local Wrangler.
 
+### Storage
+
+Each object has a SQLite database of its own, an alarm, and single values by
+key. A theatre that gives up unpaid seats fifteen minutes after the last one
+was held:
+
+```rust
+use std::time::Duration;
+
+use spelter::prelude::*;
+use spelter_cloudflare::durable::{self, Alarm, State};
+
+pub struct Theatre(State);
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct Seat {
+    id: u32,
+    who: Option<String>,
+}
+
+#[durable::object]
+impl durable::Object for Theatre {
+    const CLASS: &'static str = "Theatre";
+    const SCHEMA: &'static [&'static str] = &[
+        include_str!("seats.sql"),
+        "ALTER TABLE seats ADD COLUMN paid INTEGER NOT NULL DEFAULT 0",
+    ];
+    type Given = ();
+
+    async fn start(state: State, _: &()) -> Result<Self> {
+        Ok(Theatre(state))
+    }
+
+    #[call]
+    pub async fn hold(&self, _: &(), seat: u32, who: String) -> Result<()> {
+        self.0.transaction(|| {
+            let hold = "UPDATE seats SET who = ?2 WHERE id = ?1 AND who IS NULL";
+            if self.0.sql().execute(hold, &[seat.into(), who.into()])? == 0 {
+                return Err(spelter::Error::conflict(format!("seat {seat} is taken")));
+            }
+            self.0.set_alarm_in(Duration::from_secs(900))
+        })
+    }
+
+    #[call]
+    pub async fn free(&self, _: &()) -> Result<Vec<Seat>> {
+        self.0.sql().query("SELECT id, who FROM seats WHERE who IS NULL", &[])
+    }
+
+    #[call]
+    pub async fn visit(&self, _: &()) -> Result<u64> {
+        let visits = self.0.kv().get("visits")?.unwrap_or(0) + 1;
+        self.0.kv().put("visits", &visits)?;
+        Ok(visits)
+    }
+
+    async fn alarm(&self, _: &(), _: Alarm) -> Result<()> {
+        let give_up = "UPDATE seats SET who = NULL WHERE paid = ?1";
+        self.0.sql().execute(give_up, &[false.into()]).map(drop)
+    }
+}
+```
+
+- `SCHEMA` holds the steps that make an object's tables and change them later:
+  SQL in the program, or a file with `include_str!`. Each runs once in the life
+  of an object, in order, right before the first statement that needs them. An
+  object that is never asked for SQL has no table. **Only add steps.** The plan
+  refuses a step that was edited since the last deploy, before anything is
+  uploaded, and names the class and the step. An object checks its own steps
+  too.
+- `execute` answers how many rows changed, `query` reads each row into a type
+  of yours by column name, `first` reads one, and `each` hands them over one by
+  one when they are too many for memory.
+- SQL is text of the program, so what a user sent can only be a parameter,
+  `?1`. To pick a table while the program runs, say so with
+  `Statement::unchecked`.
+- `transaction` keeps all that its closure did, or nothing when it returns an
+  error: rows, keys and the alarm. Without one, Cloudflare already keeps all
+  writes up to the next `await` or none of them.
+- An integer beyond 2^53 is an error in both directions, since Cloudflare
+  would round it. Keep it as text.
+- An object has one alarm. One that fails rings again up to six times, and
+  `Alarm` says how often it did.
+- `delete_all` deletes everything, the alarm too. Cloudflare forgets an object
+  that keeps nothing, so an object for one session or upload can clean up
+  after itself, for example when its alarm rings. The next statement runs the
+  `SCHEMA` again and finds the tables there and empty.
+- `wait_until` goes on with work after the answer is sent.
+
 ### WebSockets
 
 An object can hold the WebSockets of many clients and pass on what each

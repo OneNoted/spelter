@@ -4553,6 +4553,107 @@ mod durable_objects {
         assert!(built(program().plan(&options)).await.unwrap().is_noop());
     }
 
+    /// One class, or that class renamed, with the schema of a version.
+    pub struct Seats<const SCHEMA: char, const RENAMED: bool>;
+
+    impl<const S: char, const RENAMED: bool> Object for Seats<S, RENAMED> {
+        const CLASS: &'static str = if RENAMED { "Stalls" } else { "Seats" };
+        const SCHEMA: &'static [&'static str] = match S {
+            'a' => &["CREATE TABLE seats (id)"],
+            'b' => &["CREATE TABLE seats (id)", "ALTER TABLE seats\nADD who"],
+            'w' => &["CREATE TABLE seats (id)", "ALTER TABLE seats\r\nADD who"],
+            'c' => &["CREATE TABLE seats (id, who)", "ALTER TABLE seats ADD paid"],
+            'd' => &["CREATE TABLE seats (id)", "ALTER TABLE seats ADD paid"],
+            _ => &[],
+        };
+        type Given = ();
+        async fn start(_: State, _: &()) -> spelter::Result<Self> {
+            Ok(Seats)
+        }
+        async fn fetch(&self, _: &(), _: Request) -> spelter::Result<Response> {
+            Ok(Response::ok("seats"))
+        }
+    }
+
+    type Program = fn(Scope);
+
+    fn theatre<const S: char>(cx: Scope) {
+        let theatre = Worker::new("Theatre").handler(super::serve);
+        cx.add(theatre.hosts::<Seats<S, false>>().destroy());
+    }
+
+    fn stalls<const S: char>(cx: Scope) {
+        let theatre = Worker::new("Theatre").handler(super::serve);
+        let theatre = theatre.hosts::<Seats<S, true>>();
+        cx.add(theatre.class_renamed_from("Seats"));
+    }
+
+    #[tokio::test]
+    async fn an_edited_step_of_a_schema_is_refused_in_the_plan() {
+        let options = Options::stage("prod");
+        let (server, account) = simulator::account().await;
+        let state = MemoryState::new();
+        let plan = async |program: Program| {
+            let app = app(&server, &state, program);
+            built(app.plan(&options)).await.map(|plan| plan.to_string())
+        };
+        let deploy = async |program: Program| {
+            built(app(&server, &state, program).deploy(&options))
+                .await
+                .map(drop)
+        };
+        deploy(theatre::<'a'>).await.unwrap();
+        deploy(theatre::<'b'>).await.unwrap();
+        let writes = account.lock().unwrap().writes.len();
+        let edited = r#"the Durable Object class Seats: step 1 of the schema, "CREATE TABLE seats (id)", was changed after its objects ran it. Put it back as it was, and add another step for the change"#;
+        for refused in [
+            plan(theatre::<'c'>).await.map(drop),
+            deploy(theatre::<'c'>).await,
+        ] {
+            let refused = refused.unwrap_err().to_string();
+            assert!(refused.contains(edited), "{refused}");
+        }
+        assert_eq!(account.lock().unwrap().writes.len(), writes);
+        plan(theatre::<'w'>).await.unwrap();
+
+        let refused = plan(stalls::<'c'>).await.unwrap_err().to_string();
+        assert!(
+            refused.contains(&edited.replace("Seats:", "Stalls:")),
+            "{refused}"
+        );
+        plan(stalls::<'b'>).await.unwrap();
+
+        let fewer = plan(theatre::<'a'>).await.unwrap();
+        let note = r#"the Durable Object class Seats no longer has step 2 of the schema, "ALTER TABLE seats"; objects that ran it keep what it did. Put it back before you add another"#;
+        assert!(fewer.contains(note), "{fewer}");
+        deploy(theatre::<'a'>).await.unwrap();
+        let rolled_back = app(&server, &state, theatre::<'a'>);
+        assert_eq!(
+            built(rolled_back.drift(&options))
+                .await
+                .unwrap()
+                .exit_code(),
+            0
+        );
+        let gone =
+            r#"step 2 of the schema, "ALTER TABLE seats", was changed after its objects ran it"#;
+        for other in [theatre::<'d'>, stalls::<'d'>] {
+            let refused = plan(other).await.unwrap_err().to_string();
+            assert!(refused.contains(gone), "{refused}");
+        }
+        deploy(stalls::<'a'>).await.unwrap();
+        let refused = plan(stalls::<'d'>).await.unwrap_err().to_string();
+        assert!(refused.contains(gone), "{refused}");
+        deploy(stalls::<'b'>).await.unwrap();
+
+        deploy(|cx| {
+            cx.add(Worker::new("Theatre").handler(super::serve).destroy());
+        })
+        .await
+        .unwrap();
+        deploy(theatre::<'c'>).await.unwrap();
+    }
+
     #[tokio::test]
     async fn a_renamed_class_keeps_its_namespace() {
         let (server, account) = simulator::account().await;

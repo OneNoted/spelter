@@ -82,6 +82,7 @@ mod refusal;
 #[doc(hidden)]
 pub use refusal::message as binding_error;
 pub mod secrets_store;
+mod sql;
 mod stream;
 pub mod tail;
 pub mod tunnel;

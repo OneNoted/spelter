@@ -185,24 +185,27 @@ where
     }
 }
 
-fn statement(
-    database: &::worker::D1Database,
-    sql: &str,
-    params: &[Value],
-) -> spelter::Result<::worker::D1PreparedStatement> {
-    use ::worker::wasm_bindgen::JsValue;
-    let values: Vec<JsValue> = params
-        .iter()
-        .map(|value| match value {
+impl Value {
+    pub(crate) fn to_js(&self) -> ::worker::wasm_bindgen::JsValue {
+        use ::worker::wasm_bindgen::JsValue;
+        match self {
             Value::Null => JsValue::NULL,
-            // A D1 number is a JavaScript number.
+            // SQL gets a JavaScript number.
             // https://developers.cloudflare.com/d1/worker-api/#type-conversion
             Value::Integer(n) => JsValue::from_f64(*n as f64),
             Value::Real(n) => JsValue::from_f64(*n),
             Value::Text(text) => JsValue::from_str(text),
             Value::Blob(bytes) => ::worker::js_sys::Uint8Array::from(bytes.as_slice()).into(),
-        })
-        .collect();
+        }
+    }
+}
+
+fn statement(
+    database: &::worker::D1Database,
+    sql: &str,
+    params: &[Value],
+) -> spelter::Result<::worker::D1PreparedStatement> {
+    let values: Vec<_> = params.iter().map(Value::to_js).collect();
     database
         .prepare(sql)
         .bind(&values)

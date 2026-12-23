@@ -28,16 +28,17 @@
 //!
 //! impl durable::Object for Room {
 //!     const CLASS: &'static str = "Room";
+//!     const SCHEMA: &'static [&'static str] = &["CREATE TABLE said (line TEXT NOT NULL)"];
 //!     type Given = ChatDeps;
 //!
 //!     async fn start(state: State, _: &ChatDeps) -> Result<Self> {
-//!         state.storage().sql().exec("CREATE TABLE IF NOT EXISTS said (line TEXT)", None)?;
 //!         Ok(Room { state })
 //!     }
 //!
 //!     async fn fetch(&self, _: &ChatDeps, request: Request) -> Result<Response> {
-//!         let count = self.state.storage().sql().exec("SELECT COUNT(*) AS n FROM said", None)?;
-//!         Ok(Response::ok(format!("{:?}", count.column_names())))
+//!         let line = request.path();
+//!         let said = self.state.sql().execute("INSERT INTO said VALUES (?1)", &[line.into()])?;
+//!         Ok(Response::ok(format!("{said} more")))
 //!     }
 //! }
 //!
@@ -62,10 +63,12 @@ use spelter::futures::future::LocalBoxFuture;
 use spelter::prelude::*;
 use spelter::{Bindings, Grant, Input};
 
-pub use ::worker::durable::Storage;
-pub use ::worker::{SqlStorage, WebSocketIncomingMessage as Message};
+pub use crate::d1::Value;
+pub use crate::sql::Statement;
+pub use ::worker::WebSocketIncomingMessage as Message;
 pub use socket::{Close, Socket, State};
 pub use spelter_cloudflare_macros::object;
+pub use storage::{Alarm, Kv, List, Sql};
 
 use wasm_bindgen::JsCast;
 
@@ -74,6 +77,7 @@ use crate::calls::{Rpc, Wire, reply};
 use crate::worker::{Env, Request, Response, Target, Worker};
 
 mod socket;
+mod storage;
 
 /// A Durable Object class in Rust: what one object keeps and how it answers.
 /// Cloudflare makes an object on first use and runs one call of it at a time.
@@ -84,6 +88,15 @@ pub trait Object: Sized + 'static {
     const CLASS: &'static str;
     /// The container that runs beside each object, if any.
     const CONTAINER: Option<crate::container::Spec> = None;
+    /// SQL that makes the tables of each object, and changes them later. Each
+    /// step runs once in the life of an object, in order, and is kept whole or
+    /// not at all. A step can come from a file, with `include_str!`.
+    ///
+    /// They run before the first statement that [`State::sql`] is given, so an
+    /// object that needs no table has none. **Only add steps.** One that changed
+    /// after an object ran it is an error that names it. Steps an object ran
+    /// and this program does not have, as after a rollback, are left alone.
+    const SCHEMA: &'static [&'static str] = &[];
     /// Its Worker's capabilities.
     type Given: Bindings<Worker>;
 
@@ -98,8 +111,14 @@ pub trait Object: Sized + 'static {
         request: Request,
     ) -> impl Future<Output = spelter::Result<Response>>;
 
-    /// Runs when the alarm set with [`Storage::set_alarm`] goes off.
-    fn alarm(&self, _given: &Self::Given) -> impl Future<Output = spelter::Result<()>> {
+    /// Runs when the alarm set with [`State::set_alarm`] rings. One that fails
+    /// rings again after two seconds, then later each time, and is given up
+    /// after six more. An alarm that must not be lost sets itself again.
+    fn alarm(
+        &self,
+        _given: &Self::Given,
+        _alarm: Alarm,
+    ) -> impl Future<Output = spelter::Result<()>> {
         async { Err(missing::<Self>("alarm")) }
     }
 
@@ -145,6 +164,22 @@ pub trait Object: Sized + 'static {
     ) -> impl Future<Output = __private::Outcome> + 'a {
         async { __private::Outcome::Unknown }
     }
+}
+
+fn begins(step: &str) -> &str {
+    step.trim_start().lines().next().unwrap_or_default()
+}
+
+fn step(index: usize, begins: &str) -> String {
+    format!("step {} of the schema, {begins:?}", index + 1)
+}
+
+/// A step of a class's [`SCHEMA`](Object::SCHEMA), as the Worker declares it.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SchemaStep {
+    /// Its first line.
+    pub begins: String,
+    pub digest: String,
 }
 
 fn missing<C: Object>(handler: &str) -> spelter::Error {
@@ -435,7 +470,7 @@ impl<C> Stub<C> {
 #[cfg_attr(not(all(target_arch = "wasm32", spelter_function)), allow(dead_code))]
 pub(crate) trait Running {
     fn fetch(&self, request: Request) -> LocalBoxFuture<'_, spelter::Result<Response>>;
-    fn alarm(&self) -> LocalBoxFuture<'_, spelter::Result<()>>;
+    fn alarm(&self, alarm: Alarm) -> LocalBoxFuture<'_, spelter::Result<()>>;
     fn message(&self, socket: Socket, message: Message) -> LocalBoxFuture<'_, spelter::Result<()>>;
     fn close(&self, socket: Socket, close: Close) -> LocalBoxFuture<'_, spelter::Result<()>>;
     fn call(
@@ -457,8 +492,8 @@ impl<C: Object> Running for Live<C> {
     fn fetch(&self, request: Request) -> LocalBoxFuture<'_, spelter::Result<Response>> {
         Box::pin(self.object.fetch(&self.given, request))
     }
-    fn alarm(&self) -> LocalBoxFuture<'_, spelter::Result<()>> {
-        Box::pin(self.object.alarm(&self.given))
+    fn alarm(&self, alarm: Alarm) -> LocalBoxFuture<'_, spelter::Result<()>> {
+        Box::pin(self.object.alarm(&self.given, alarm))
     }
     fn message(&self, socket: Socket, message: Message) -> LocalBoxFuture<'_, spelter::Result<()>> {
         Box::pin(self.object.websocket_message(&self.given, socket, message))
@@ -498,7 +533,7 @@ pub(crate) fn start<C: Object>() -> Start<C::Given> {
     Arc::new(
         |given: Rc<C::Given>, (raw, online): Handed, build: Option<String>| {
             let container = crate::container::Declared::of::<C>(online.as_deref());
-            let state = State::new(raw, container);
+            let state = State::new(raw, container, C::SCHEMA);
             Box::pin(async move {
                 let object = C::start(state, &given).await?;
                 Ok(Rc::new(Live::<C> {
@@ -521,7 +556,8 @@ mod deploy {
     use serde_json::{Map, Value, json};
     use spelter::Unseen;
 
-    use crate::worker::WorkerProps;
+    use super::SchemaStep;
+    use crate::worker::{Schemas, WorkerProps};
 
     /// The module a Worker that hosts classes is uploaded with: the built
     /// module, and each class as a [named export](https://developers.cloudflare.com/durable-objects/reference/durable-objects-migrations/#omitting-a-class-from-exports).
@@ -688,6 +724,60 @@ mod deploy {
         (!exports.is_empty()).then_some(Value::Object(exports))
     }
 
+    pub(crate) fn schema(steps: &[&'static str]) -> Vec<SchemaStep> {
+        let step = |step: &&str| {
+            let text = step.replace("\r\n", "\n");
+            SchemaStep {
+                begins: super::begins(&text).to_owned(),
+                digest: spelter::Artifact::content_digest(text),
+            }
+        };
+        steps.iter().map(step).collect()
+    }
+
+    /// The steps of each class that the last deploy had too, by the name it has
+    /// now: what they were in `had`, and what they are.
+    fn schemas<'a>(
+        props: &'a WorkerProps,
+        prior: Option<(&'a WorkerProps, &'a Schemas)>,
+    ) -> impl Iterator<Item = (&'a String, &'a [SchemaStep], &'a [SchemaStep])> {
+        (props.classes.iter()).filter_map(move |class| {
+            let (prior, had) = prior?;
+            let before = match prior.classes.contains(class) {
+                true => class,
+                false => props.renamed_classes.get(class)?,
+            };
+            let now = props.schemas.get(class).map_or(&[][..], Vec::as_slice);
+            Some((class, had.get(before)?.as_slice(), now))
+        })
+    }
+
+    /// The steps of each class in the deploy that had most, once `props` is
+    /// deployed.
+    pub(crate) fn most(props: &WorkerProps, prior: Option<(&WorkerProps, &Schemas)>) -> Schemas {
+        let mut most = props.schemas.clone();
+        for (class, before, now) in schemas(props, prior) {
+            if before.len() > now.len() {
+                most.insert(class.clone(), before.to_vec());
+            }
+        }
+        most
+    }
+
+    /// Why objects that ran the steps of an earlier deploy would refuse these.
+    pub(crate) fn edited(
+        props: &WorkerProps,
+        prior: Option<(&WorkerProps, &Schemas)>,
+    ) -> Option<spelter::Error> {
+        schemas(props, prior).find_map(|(class, before, now)| {
+            let mut steps = before.iter().zip(now).enumerate();
+            let (index, (ran, _)) = steps.find(|(_, (ran, now))| ran.digest != now.digest)?;
+            let step = super::step(index, &ran.begins);
+            let step = format!("the Durable Object class {class}: {step},");
+            Some(crate::refusal::changed(&step, "its objects", "step"))
+        })
+    }
+
     pub(crate) fn notes(props: &WorkerProps, prior: Option<&WorkerProps>) -> Vec<String> {
         let had: &[String] = prior.map_or(&[], |prior| &prior.classes);
         let renamed: BTreeMap<&String, &String> = (props.renamed_classes.iter())
@@ -706,6 +796,15 @@ mod deploy {
             notes.push(format!(
                 "deletes the Durable Object class {class} and the storage of all its objects"
             ));
+        }
+        let last = prior.map(|prior| (prior, &prior.schemas));
+        for (class, before, now) in schemas(props, last) {
+            for (index, gone) in before.iter().enumerate().skip(now.len()) {
+                notes.push(format!(
+                    "the Durable Object class {class} no longer has {}; objects that ran it keep what it did. Put it back before you add another",
+                    super::step(index, &gone.begins)
+                ));
+            }
         }
         notes
     }

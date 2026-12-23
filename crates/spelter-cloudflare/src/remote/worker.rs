@@ -347,6 +347,7 @@ impl Cloudflare {
             public: script.workers_dev,
             tailed_by: crate::tail::recorded(worker.tailed_by()),
             fixtures: None,
+            schemas: Default::default(),
             name: service.name,
         };
         Ok(Some(Found::new(attrs, evidence)))
@@ -472,6 +473,7 @@ impl Cloudflare {
             public: props.public,
             tailed_by: crate::tail::recorded(consumers),
             fixtures: None,
+            schemas: Default::default(),
         })
     }
 

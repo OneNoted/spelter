@@ -65,7 +65,6 @@ pub(crate) fn worker(error: ::worker::Error) -> spelter::Error {
     }
 }
 
-#[cfg(not(spelter_function))]
 pub(crate) fn changed(step: &str, ran_by: &str, another: &str) -> spelter::Error {
     spelter::Error::conflict(format!(
         "{step} was changed after {ran_by} ran it. Put it back as it was, and add another {another} for the change"
