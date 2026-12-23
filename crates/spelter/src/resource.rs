@@ -8,7 +8,7 @@ use futures::future::LocalBoxFuture;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value as Json;
-use spelter_core::{Data, Result};
+use spelter_core::{Data, Result, Tree};
 
 use crate::binding::Given;
 #[cfg(not(spelter_function))]
@@ -62,6 +62,23 @@ impl Declaration {
 
     pub fn set<T>(&mut self, name: &str, value: impl Into<Input<T>>) {
         self.props.insert(name.to_string(), value.into().pending);
+    }
+
+    /// The text at this path of props, if the program wrote it plainly.
+    #[doc(hidden)]
+    pub fn text(&self, path: &[&str]) -> Option<&str> {
+        let (prop, inside) = path.split_first()?;
+        let mut value = self.props.get(*prop)?;
+        for &name in inside {
+            let Tree::Map(fields) = value else {
+                return None;
+            };
+            value = fields.get(name)?;
+        }
+        match value {
+            Tree::String(text) => Some(text),
+            _ => None,
+        }
     }
 
     /// The name of the resource within its scope.

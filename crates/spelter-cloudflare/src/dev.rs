@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
@@ -6,6 +7,8 @@ use spelter::{App, Dev, DevTarget, Error, LocalState, Result};
 use tokio::process::{Child, Command};
 
 use crate::Cloudflare;
+use crate::d1::Migrations;
+use crate::d1::migrations::{DIGESTS, Migration, NAMES, Ran};
 use crate::local::root as local_dir;
 use crate::worker::Worker;
 
@@ -135,10 +138,9 @@ async fn seed_flags(root: &Path, configs: &[String]) -> Result<()> {
         return Ok(());
     }
     let record = dir.join(".wrangler").join("spelter-flags.json");
-    let mut given: std::collections::BTreeMap<String, serde_json::Value> = (std::fs::read(&record)
-        .ok())
-    .and_then(|kept| serde_json::from_slice(&kept).ok())
-    .unwrap_or_default();
+    let mut given: BTreeMap<String, serde_json::Value> = (std::fs::read(&record).ok())
+        .and_then(|kept| serde_json::from_slice(&kept).ok())
+        .unwrap_or_default();
     let home = tempfile::tempdir()?;
     for app in apps {
         for flag in crate::local::kept_flags(root, &app)? {
@@ -174,6 +176,99 @@ async fn seed_flags(root: &Path, configs: &[String]) -> Result<()> {
     }
     std::fs::create_dir_all(dir.join(".wrangler"))?;
     std::fs::write(record, serde_json::to_vec(&given)?)?;
+    Ok(())
+}
+
+fn migrated(root: &Path, configs: &[String]) -> Result<Vec<(String, String, Migrations)>> {
+    let mut found = BTreeMap::new();
+    for config in configs {
+        let document: serde_json::Value = serde_json::from_slice(&std::fs::read(config)?)?;
+        for database in document["d1_databases"].as_array().into_iter().flatten() {
+            let id = database["database_id"].as_str().unwrap_or_default();
+            if let Some(migrations) = crate::local::kept_migrations(root, id)? {
+                found.insert(id.to_owned(), (config.clone(), migrations));
+            }
+        }
+    }
+    let found = found.into_iter();
+    Ok(found
+        .map(|(id, (config, files))| (config, id, files))
+        .collect())
+}
+
+async fn migrate(
+    root: &Path,
+    configs: &[String],
+    known: &mut BTreeMap<String, Migrations>,
+) -> Result<()> {
+    let first = configs
+        .first()
+        .and_then(|config| watch::worker_name(Path::new(config)));
+    let session = crate::local::worker_config(
+        &std::path::absolute(local_dir())?,
+        first.unwrap_or_default(),
+    );
+    let kept = session.with_file_name(".wrangler").join("state");
+    let scratch = tempfile::tempdir()?;
+    for (config, id, migrations) in migrated(root, configs)? {
+        if known.get(&id) == Some(&migrations) {
+            continue;
+        }
+        let run = async |sql: String| -> Result<std::result::Result<Vec<u8>, String>> {
+            let path = scratch.path().join("migrations.sql");
+            std::fs::write(&path, sql)?;
+            let done = wrangler_in(session.parent().unwrap(), scratch.path())
+                .args(["d1", "execute", &id, "--local", "--yes", "--json"])
+                .args(["--config", &config])
+                .args(["--file".as_ref(), path.as_os_str()])
+                .args(["--persist-to".as_ref(), kept.as_os_str()])
+                .stdin(Stdio::null())
+                .output()
+                .await
+                .map_err(wrangler_error)?;
+            let said = [done.stderr, done.stdout.clone()].concat();
+            let said = String::from_utf8_lossy(&said).trim().to_owned();
+            Ok(done.status.success().then_some(done.stdout).ok_or(said))
+        };
+        let unread = |said: String| {
+            Error::msg(format!(
+                "local Wrangler did not say which migrations ran: {said}"
+            ))
+        };
+        let asked =
+            "SELECT name, digest FROM d1_migrations LEFT JOIN spelter_migrations USING (name);";
+        let answer = run([NAMES, DIGESTS, asked].join("\n"))
+            .await?
+            .map_err(unread)?;
+        let answer: Vec<serde_json::Value> = serde_json::from_slice(&answer)?;
+        let rows = answer.last().and_then(|last| last["results"].as_array());
+        let rows = rows.map_or(&[][..], Vec::as_slice);
+        let ran = Ran::of(rows, rows);
+        migrations.keep(&ran).map_err(|error| {
+            let said = format!(
+                "{error}. Or delete {}, all local data of this session, to begin anew",
+                kept.display()
+            );
+            Error::invalid(said)
+        })?;
+        if let Some(taken) = migrations.take(&ran) {
+            run(taken).await?.map_err(unread)?;
+        }
+        let mut files = migrations.read()?;
+        files.retain(|file| !ran.names.contains(&file.name));
+        let all: Vec<_> = files.iter().map(Migration::recorded).collect();
+        let together = files.len() > 1 && run(all.join("\n;\n")).await?.is_ok();
+        for file in files {
+            let name = format!("{}/{}", migrations.directory, file.name);
+            if !together && let Err(said) = run(file.recorded()).await? {
+                return Err(Error::msg(format!(
+                    "{name} failed on the local database and left nothing behind: {said}"
+                )));
+            }
+            eprintln!("Ran {name} on the local database");
+        }
+        known.insert(id, migrations);
+    }
     Ok(())
 }
 
@@ -239,16 +334,19 @@ async fn serve(app: &App, dev: Dev) -> Result<()> {
                 .for_each(|line| eprintln!("{line}"));
         }
     }
+    let mut known = BTreeMap::new();
     let (program, args) = match dev.target {
         DevTarget::Prepare { .. } => {
             println!("{}", serde_json::to_string(&configs)?);
             return Ok(());
         }
         DevTarget::Stack { function, port } => {
-            return watch::serve(configs, app.name(), &dev.stage, function, port).await;
+            migrate(&local_dir(), &configs, &mut known).await?;
+            return watch::serve(configs, app.name(), &dev.stage, (function, port), known).await;
         }
         DevTarget::Command { program, args } => (program, args),
     };
+    migrate(&local_dir(), &configs, &mut known).await?;
     let home = tempfile::tempdir()?;
     let mut server = local_server(&configs, 0, home.path())?;
     let ready = relay::relay(&mut server, relay::schedules(&configs));

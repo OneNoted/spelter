@@ -6,7 +6,7 @@
 //! use spelter_cloudflare::{d1, worker::{Request, Response}};
 //!
 //! declare! {
-//!     pub Orders: d1::Database = d1::Database::new("Orders");
+//!     pub Orders: d1::Database = d1::Database::new("Orders").migrations("migrations");
 //! }
 //!
 //! #[derive(Bindings)]
@@ -24,6 +24,9 @@
 //!     Ok(Response::ok(format!("{} orders", count.map_or(0, |c| c.n))))
 //! }
 //! ```
+//!
+//! The directory `migrations` holds the database's tables, as files such as
+//! `0001_orders.sql`: see [`Database::migrations`].
 
 use std::marker::PhantomData;
 
@@ -58,6 +61,42 @@ pub struct Database {
     /// Let Cloudflare place [read replicas](https://developers.cloudflare.com/d1/best-practices/read-replication/#enable-read-replication) around the world. Off if
     /// omitted.
     pub read_replication: Option<bool>,
+    #[prop(by_hand)]
+    pub migrations: Option<Migrations>,
+}
+
+impl Database {
+    /// The directory, from the package, of the SQL files that make this
+    /// database's tables, such as `migrations/0001_orders.sql`.
+    ///
+    /// A deploy runs each file once, in the order of their numbers, before it
+    /// uploads a Worker that has the database. A file runs whole or not at
+    /// all, and one that fails stops the deploy. One that ran must stay as it
+    /// is: write the next change as the next file.
+    ///
+    /// The database keeps their names in the table `d1_migrations`, as
+    /// [Wrangler](https://developers.cloudflare.com/d1/reference/migrations/)
+    /// does, so a file that Wrangler ran does not run again. A database that is
+    /// only looked up, with `cx.lookup`, is left as it is.
+    #[cfg_attr(spelter_function, allow(unused_mut, unused_variables))]
+    pub fn migrations(mut self, directory: impl Into<String>) -> Self {
+        #[cfg(not(spelter_function))]
+        {
+            let directory = directory.into();
+            let from = directory.clone();
+            let files = spelter::Output::compute(move || {
+                let read = Migrations::of(from.clone());
+                async { Ok(read?.files) }
+            });
+            let fields = [
+                ("directory", Input::from(directory).erase()),
+                ("files", Input::from(files).erase()),
+            ];
+            self.declaration
+                .set("migrations", Input::<Migrations>::fields(fields));
+        }
+        self
+    }
 }
 
 /// The capability to run SQL against the database `D`: reads, writes and
@@ -170,8 +209,17 @@ fn statement(
         .map_err(crate::refusal::worker)
 }
 
-#[cfg(all(feature = "testing", not(spelter_function)))]
-mod memory;
+#[cfg(all(any(test, feature = "testing"), not(spelter_function)))]
+pub(crate) mod memory;
+#[cfg(not(spelter_function))]
+pub(crate) mod migrations;
+#[cfg(not(spelter_function))]
+pub use migrations::Migrations;
+
+/// The files of a database's directory of migrations.
+#[cfg(spelter_function)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Migrations {}
 
 impl<D> Sql<D> {
     /// An empty in-memory SQLite database, for a native test.
@@ -183,6 +231,33 @@ impl<D> Sql<D> {
             ))),
             declared: PhantomData,
         }
+    }
+
+    /// An in-memory SQLite database on which `D`'s [migrations](Database::migrations)
+    /// ran, for a native test.
+    #[cfg(all(feature = "testing", not(spelter_function)))]
+    pub fn migrated() -> spelter::Result<Self>
+    where
+        D: Declare<Resource = Database> + Default,
+    {
+        use spelter::Resource;
+        let stack = spelter::StackInfo {
+            name: "test".into(),
+            stage: "test".into(),
+        };
+        let database = D::default().declare(&stack);
+        let directory = database.declaration().text(&["migrations", "directory"]);
+        let directory = directory.ok_or_else(|| {
+            spelter::Error::invalid(format!("{} names no directory of migrations", D::NAME))
+        })?;
+        let sql = Self::memory();
+        if let Backend::Memory(connection) = &sql.backend {
+            memory::migrate(
+                &mut connection.lock().unwrap(),
+                &migrations::read(directory)?,
+            )?;
+        }
+        Ok(sql)
     }
 
     /// Run a statement that returns no rows, such as `INSERT` or `CREATE

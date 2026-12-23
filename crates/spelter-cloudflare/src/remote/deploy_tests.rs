@@ -20,7 +20,7 @@ fn stack_with_key() -> Stack {
     Stack::new("web").state_key(spelter::Secret::new([7; 32]))
 }
 
-fn module() -> tempfile::TempDir {
+pub(super) fn module() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     fs::write(
         dir.path().join("index.js"),

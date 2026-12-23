@@ -6,7 +6,7 @@ use spelter::{
 use crate::Cloudflare;
 use crate::ai::{SearchInstance, SearchInstanceAttrs};
 use crate::container::ImageSource;
-use crate::d1::{Database, DatabaseAttrs};
+use crate::d1::{Database, DatabaseAttrs, Migrations};
 use crate::kv::{Namespace, NamespaceAttrs};
 use crate::local::{self, LocalWorker};
 use crate::queues::{Consumer, ConsumerAttrs, Queue, QueueAttrs};
@@ -143,6 +143,14 @@ impl Standing for Database {
             read_replication: props.read_replication,
         })
     }
+
+    fn kept_locally(request: &Apply<'_, Self>, attrs: &Self::Attrs) -> Result<()> {
+        local::keep_migrations(&attrs.id, request.props.migrations.as_ref())
+    }
+
+    fn forgotten_locally(_: &Self::Props, attrs: &Self::Attrs) -> Result<()> {
+        local::keep_migrations(&attrs.id, None)
+    }
 }
 
 impl Standing for Index {
@@ -197,6 +205,13 @@ fn manages(r: &spelter::Inspection<'_>) -> spelter::Description {
                 None => description.unpinned.push(key.into()),
             }
         }
+    }
+    if let Some(Migrations { directory, files }) = (props.as_object_mut())
+        .and_then(|props| serde_json::from_value(props.remove("migrations")?).ok())
+    {
+        let files = files.into_iter();
+        let named = files.map(|(name, digest)| (format!("{directory}/{name}"), digest));
+        description.artifacts.extend(named);
     }
     description.access = Some(serde_json::json!({ "manages": props }));
     description

@@ -24,7 +24,7 @@ spelter::declare! {
     pub Receipts: kv::Namespace = kv::Namespace::new("Receipts");
     pub Changes: queues::Queue<Change> = queues::Queue::new("Changes");
     pub Archive: r2::Bucket = r2::Bucket::new("Archive");
-    pub History: d1::Database = d1::Database::new("History");
+    pub History: d1::Database = d1::Database::new("History").migrations("migrations");
     pub Api: Worker<ApiDeps> = Worker::new("Api")
         .handler(fetch)
         .handler(consume)
@@ -185,14 +185,11 @@ spelter::declare! {
     pub Gateway: Worker<GatewayDeps> = Worker::new("Gateway").handler(gateway).public();
 }
 
-const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS history (kind TEXT NOT NULL, key TEXT NOT NULL)";
-
 async fn count(history: &d1::Sql<History>, kind: &str) -> Result<u64> {
     #[derive(serde::Deserialize)]
     struct Count {
         n: u64,
     }
-    history.execute(SCHEMA, &[]).await?;
     let row: Option<Count> = history
         .first(
             "SELECT count(*) AS n FROM history WHERE kind = ?1",
@@ -256,7 +253,6 @@ async fn fetch(deps: &ApiDeps, request: Request) -> Result<Response> {
         struct Ran {
             key: String,
         }
-        deps.history.execute(SCHEMA, &[]).await?;
         let ran: Vec<Ran> = deps
             .history
             .query(
@@ -297,7 +293,6 @@ async fn fetch(deps: &ApiDeps, request: Request) -> Result<Response> {
 }
 
 async fn consume(deps: &ApiDeps, batch: queues::Batch<Changes>) -> Result<()> {
-    deps.history.execute(SCHEMA, &[]).await?;
     batch
         .process(|message| async move {
             let key = &message.body.key;
@@ -319,7 +314,6 @@ async fn consume(deps: &ApiDeps, batch: queues::Batch<Changes>) -> Result<()> {
 async fn nightly(deps: &ApiDeps, tick: cron::Tick) -> Result<()> {
     let notes = deps.notes.list("").await?.len();
     log!("{notes} notes at {}", tick.cron);
-    deps.history.execute(SCHEMA, &[]).await?;
     deps.history
         .execute(
             "INSERT INTO history (kind, key) VALUES ('nightly', ?1)",
@@ -331,7 +325,6 @@ async fn nightly(deps: &ApiDeps, tick: cron::Tick) -> Result<()> {
 
 /// Records what started each run of the API, once it has ended.
 async fn watch(deps: &WatchDeps, events: tail::Events) -> Result<()> {
-    deps.history.execute(SCHEMA, &[]).await?;
     for run in events {
         let cause = match run.cause {
             tail::Cause::Request(_) => "request",
@@ -406,7 +399,7 @@ mod tests {
             receipts: kv::Store::memory(),
             changes: queues::Send::memory(),
             archive: r2::Objects::memory(),
-            history: d1::Sql::memory(),
+            history: d1::Sql::migrated().unwrap(),
             max_note_bytes: Var::new(8),
             token: SecretValue::new("test-token"),
             visits: Objects::answering(|id, request: Request| async move {
@@ -475,7 +468,7 @@ mod tests {
     #[tokio::test]
     async fn each_run_of_the_api_is_recorded_as_it_ended() {
         let deps = WatchDeps {
-            history: d1::Sql::memory(),
+            history: d1::Sql::migrated().unwrap(),
         };
         let method = "seen".to_owned();
         let failed = tail::Invocation {

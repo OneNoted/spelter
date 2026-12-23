@@ -1,6 +1,8 @@
 use super::{local_dir, local_server, state};
+use crate::d1::Migrations;
 use crate::local::worker_config;
 use spelter::{CargoWorkspace, Error, Result, StateArchive, StateStore};
+use std::collections::BTreeMap;
 use std::env;
 use std::io::{Seek, Write};
 use std::path::{Path, PathBuf};
@@ -46,7 +48,7 @@ fn module_dir_from_configs(configs: &[String]) -> Option<PathBuf> {
         .flatten()
 }
 
-fn worker_name(path: &Path) -> Option<&std::ffi::OsStr> {
+pub(super) fn worker_name(path: &Path) -> Option<&std::ffi::OsStr> {
     path.parent().and_then(Path::file_name)
 }
 
@@ -145,8 +147,8 @@ pub(super) async fn serve(
     configs: Vec<String>,
     stack: &str,
     stage: &str,
-    function: Option<String>,
-    port: u16,
+    (function, port): (Option<String>, u16),
+    mut known: BTreeMap<String, Migrations>,
 ) -> Result<()> {
     let tool = |name: &std::ffi::OsStr| {
         let mut command = std::process::Command::new(name);
@@ -169,6 +171,9 @@ pub(super) async fn serve(
             .collect(),
     };
     let mut edits = workspace.changes_with_files(fixture_files.clone())?;
+    for migrations in known.values() {
+        edits.watch(&crate::local::package().join(&migrations.directory))?;
+    }
     for path in &mut fixture_files {
         if let Ok(abs) = std::path::absolute(&*path)
             && let Some((parent, name)) = abs.parent().zip(abs.file_name())
@@ -286,6 +291,16 @@ pub(super) async fn serve(
                             continue;
                         }
                     };
+                    let migrated = async {
+                        for (_, _, migrations) in super::migrated(&root, &next)? {
+                            edits.watch(&crate::local::package().join(migrations.directory))?;
+                        }
+                        super::migrate(&root, &next, &mut known).await
+                    };
+                    if let Err(error) = migrated.await {
+                        eprintln!("Local build failed.\n{error}");
+                        continue;
+                    }
                     if session.same_workers(&next) {
                         session.reload(&next)?;
                     } else {
