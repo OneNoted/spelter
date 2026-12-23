@@ -13,7 +13,11 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
+use spelter_image::testing::StandIn;
 use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::any};
+
+mod containers;
+pub use containers::Containers;
 
 pub const ACCOUNT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
@@ -31,6 +35,8 @@ pub struct ObjectNamespace {
     pub script: String,
     pub class: String,
     pub use_sqlite: bool,
+    /// Kept when a later upload leaves the class out of `containers`.
+    pub use_containers: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -446,6 +452,7 @@ pub struct Account {
     /// The next request whose `METHOD path` starts with this fails with a 500.
     pub fail_once: Option<String>,
     pub mtls_busy: u32,
+    pub containers: Containers,
     next: u64,
 }
 
@@ -582,6 +589,7 @@ impl Account {
                     script: script.to_owned(),
                     class: class.clone(),
                     use_sqlite: entry["storage"] == "sqlite",
+                    use_containers: false,
                 };
                 namespaces.insert(self.id(32), namespace);
             }
@@ -989,6 +997,15 @@ impl Account {
     }
 
     pub fn respond(&mut self, req: &Request) -> ResponseTemplate {
+        if req.url.path().starts_with("/v2/") {
+            if req.method.as_str() == "DELETE" {
+                self.writes.push(format!("DELETE {}", req.url.path()));
+            }
+            if self.containers.hides_images && req.url.path().ends_with("/tags/list") {
+                return fail(500, 1000);
+            }
+            return self.containers.registry.answer(req);
+        }
         if req.url.path() == "/zones" {
             let name = query(req, "name").unwrap_or_default();
             assert_eq!(query(req, "account.id").as_deref(), Some(ACCOUNT));
@@ -1051,6 +1068,30 @@ impl Account {
         let segments: Vec<&str> = path.split('/').collect();
         let refused = || fail(400, 10001);
         match (method.as_str(), segments.as_slice()) {
+            (_, ["containers", "applications", rest @ ..]) => {
+                let (id, now) = (self.id(12), self.now());
+                let namespaces = &self.namespaces;
+                let enabled = |id: &str| namespaces.get(id).is_some_and(|n| n.use_containers);
+                self.containers.respond(&method, rest, &body, enabled, id, now)
+            }
+            ("POST", ["containers", "registries", "registry.cloudflare.com", "credentials"]) => {
+                assert_eq!(body["expiration_minutes"], 15);
+                ok(json!({"username": StandIn::USERNAME, "password": StandIn::PASSWORD}))
+            }
+            ("GET", ["workers", "durable_objects", "namespaces"]) => {
+                let all = self.namespaces.iter();
+                let all = all.map(|(id, n)| {
+                    let mut item = json!({
+                        "id": id, "name": format!("{}_{}", n.script, n.class), "script": n.script,
+                        "class": n.class, "use_sqlite": n.use_sqlite,
+                    });
+                    if n.use_containers {
+                        item["use_containers"] = json!(true);
+                    }
+                    item
+                });
+                page(req, all.collect(), 20, (1, 1000)).unwrap_or_else(refused)
+            }
             ("GET", ["storage", "kv", "namespaces"]) => {
                 let items = self
                     .kv
@@ -1447,6 +1488,12 @@ impl Account {
                     .collect();
                 if let Some(refused) = self.reconcile(name, &metadata["exports"], &text) {
                     return refused;
+                }
+                for class in metadata["containers"].as_array().into_iter().flatten() {
+                    for namespace in self.namespaces.values_mut() {
+                        namespace.use_containers |=
+                            namespace.script == *name && class["class_name"] == namespace.class;
+                    }
                 }
                 let script = self.scripts.entry(name.to_string()).or_default();
                 let kept: Vec<Value> = script.metadata["bindings"]

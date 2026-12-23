@@ -1,0 +1,123 @@
+//! A registry for tests. It checks that each upload arrives whole and in
+//! order, and that an image comes after what it is made of.
+
+use std::collections::BTreeMap;
+
+use base64::Engine;
+use spelter::Artifact;
+use wiremock::{Request, ResponseTemplate};
+
+#[derive(Default)]
+pub struct StandIn {
+    /// By digest.
+    pub blobs: BTreeMap<String, Vec<u8>>,
+    /// By repository, then tag, to the digest.
+    pub tags: BTreeMap<String, BTreeMap<String, String>>,
+    pub patches: usize,
+    manifests: BTreeMap<String, Vec<String>>,
+    open: Vec<Vec<u8>>,
+}
+
+impl StandIn {
+    pub const USERNAME: &str = "v1";
+    pub const PASSWORD: &str = "canary-registry-password";
+    /// The most it takes in one request.
+    pub const CHUNK: usize = 50_000;
+
+    pub fn uploads(&self) -> usize {
+        self.open.len()
+    }
+
+    /// Whether `repository` has the image `digest`.
+    pub fn holds(&self, repository: &str, digest: &str) -> bool {
+        let held = self.manifests.get(repository);
+        held.is_some_and(|held| held.iter().any(|one| one == digest))
+    }
+
+    pub fn answer(&mut self, request: &Request) -> ResponseTemplate {
+        let signed = format!("{}:{}", Self::USERNAME, Self::PASSWORD);
+        let signed = base64::engine::general_purpose::STANDARD.encode(signed);
+        if request.headers["authorization"] != format!("Basic {signed}") {
+            return ResponseTemplate::new(401).set_body_string("who are you?");
+        }
+        let path = request.url.path().strip_prefix("/v2/").unwrap();
+        let (repository, what, rest) = ["/blobs/uploads/", "/blobs/", "/manifests/", "/tags/"]
+            .iter()
+            .find_map(|what| {
+                let (repository, rest) = path.split_once(what)?;
+                Some((repository.to_owned(), *what, rest))
+            })
+            .unwrap();
+        let session = |upload: usize, received: usize| {
+            let at = format!("/v2/{repository}/blobs/uploads/{upload}?received={received}");
+            ResponseTemplate::new(202).insert_header("location", at)
+        };
+        let query: BTreeMap<_, _> = request.url.query_pairs().into_owned().collect();
+        match (request.method.as_str(), what) {
+            ("HEAD", "/blobs/") => ResponseTemplate::new(if self.blobs.contains_key(rest) {
+                200
+            } else {
+                404
+            }),
+            ("POST", "/blobs/uploads/") => {
+                self.open.push(Vec::new());
+                session(self.open.len() - 1, 0)
+                    .insert_header("oci-chunk-max-length", Self::CHUNK.to_string())
+            }
+            ("PATCH", "/blobs/uploads/") => {
+                let upload: usize = rest.parse().unwrap();
+                let received = &mut self.open[upload];
+                let start = received.len();
+                received.extend(&request.body);
+                let range = format!("{start}-{}", received.len() - 1);
+                assert!(request.body.len() <= Self::CHUNK);
+                assert_eq!(request.headers["content-range"], range);
+                assert_eq!(query["received"], start.to_string());
+                self.patches += 1;
+                session(upload, self.open[upload].len())
+            }
+            ("PUT", "/blobs/uploads/") => {
+                let received = self.open[rest.parse::<usize>().unwrap()].clone();
+                let digest = format!("sha256:{}", Artifact::content_digest(&received));
+                assert_eq!(query["received"], received.len().to_string());
+                assert_eq!(query["digest"], digest);
+                self.blobs.insert(digest, received);
+                ResponseTemplate::new(201)
+            }
+            ("PUT", "/manifests/") => {
+                let manifest: serde_json::Value = request.body_json().unwrap();
+                assert_eq!(
+                    request.headers["content-type"],
+                    manifest["mediaType"].as_str().unwrap()
+                );
+                let layers = manifest["layers"].as_array().unwrap();
+                for blob in layers.iter().chain([&manifest["config"]]) {
+                    assert!(self.blobs.contains_key(blob["digest"].as_str().unwrap()));
+                }
+                let digest = format!("sha256:{}", Artifact::content_digest(&request.body));
+                let tags = self.tags.entry(repository.clone()).or_default();
+                tags.insert(rest.to_owned(), digest.clone());
+                self.manifests.entry(repository).or_default().push(digest);
+                ResponseTemplate::new(201)
+            }
+            ("DELETE", "/manifests/") => {
+                let held = self.manifests.entry(repository.clone()).or_default();
+                let before = held.len();
+                held.retain(|digest| digest != rest);
+                let gone = held.len() < before;
+                let tags = self.tags.entry(repository).or_default();
+                let gone = tags.remove(rest).is_some() || gone;
+                ResponseTemplate::new(if gone { 204 } else { 404 })
+            }
+            ("GET", "/tags/") => match self.tags.get(&repository) {
+                Some(tags) => {
+                    let tags: Vec<_> = tags.keys().collect();
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"name": repository, "tags": tags}))
+                }
+                None => ResponseTemplate::new(404),
+            },
+            (method, _) => panic!("unexpected {method} {path}"),
+        }
+    }
+}

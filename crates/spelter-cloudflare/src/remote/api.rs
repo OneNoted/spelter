@@ -278,6 +278,8 @@ pub(crate) struct Api {
     cache: PassCache,
     /// What this deploy wrote, by kind, address and instance, to the ID.
     wrote: Mutex<BTreeMap<String, String>>,
+    /// The rollouts this deploy waits for, by application.
+    watched: Mutex<BTreeMap<String, super::container::Watched>>,
 }
 
 pub(crate) fn written_key(kind: &str, address: &str, instance: &str) -> String {
@@ -307,6 +309,7 @@ impl Api {
             renew: None,
             cache: Mutex::default(),
             wrote: Mutex::default(),
+            watched: Mutex::default(),
         })
     }
 
@@ -318,6 +321,19 @@ impl Api {
     pub(super) fn written(&self, key: &str) -> Option<String> {
         let wrote = self.wrote.lock().unwrap_or_else(|e| e.into_inner());
         wrote.get(key).cloned()
+    }
+
+    pub(super) fn watched(&self, application: &str) -> Option<super::container::Watched> {
+        let watched = self.watched.lock().unwrap_or_else(|e| e.into_inner());
+        watched.get(application).cloned()
+    }
+
+    pub(super) fn watch(&self, application: &str, rollout: Option<super::container::Watched>) {
+        let mut watched = self.watched.lock().unwrap_or_else(|e| e.into_inner());
+        match rollout {
+            Some(rollout) => watched.insert(application.to_owned(), rollout),
+            None => watched.remove(application),
+        };
     }
 
     fn token(&self) -> String {
@@ -341,6 +357,24 @@ impl Api {
                 self.base
             ))
             .bearer_auth(jwt)
+    }
+
+    pub(super) fn registry(
+        &self,
+        host: &str,
+        username: String,
+        password: String,
+    ) -> Result<spelter_image::Registry> {
+        let http = Client::builder()
+            .user_agent(concat!("spelter-cloudflare/", env!("CARGO_PKG_VERSION")))
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(15 * 60))
+            .build()?;
+        let url = match self.base.as_str() {
+            BASE => format!("https://{host}"),
+            stand_in => stand_in.to_owned(),
+        };
+        spelter_image::Registry::new(http, &url, username, spelter::Secret::new(password))
     }
 
     pub(super) async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {

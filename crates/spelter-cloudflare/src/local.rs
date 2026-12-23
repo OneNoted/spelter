@@ -8,7 +8,7 @@ use spelter::{Artifact, Error, Found, Identity, NameOptions, Result};
 
 use crate::ai::Fixtures;
 use crate::binding::{
-    Allow, Allowed, BUILD_VAR, Binding, Delivery, QUEUES_VAR, Secrets, queue_handlers,
+    Allow, Allowed, BUILD_VAR, Binding, Delivery, ONLINE_VAR, QUEUES_VAR, Secrets, queue_handlers,
     tail_consumers,
 };
 use crate::worker::WorkerProps;
@@ -516,6 +516,9 @@ impl LocalWorker {
         if bound || !props.classes.is_empty() || !props.entrypoints.is_empty() {
             vars.insert(BUILD_VAR.to_owned(), props.module.digest.clone());
         }
+        if !props.online.is_empty() {
+            vars.insert(ONLINE_VAR.to_owned(), serde_json::to_string(&props.online)?);
+        }
         let (mut kv, mut d1, mut r2, mut producers, mut services, mut objects) =
             (vec![], vec![], vec![], vec![], vec![], vec![]);
         let mut flows: Vec<Value> = Vec::new();
@@ -724,6 +727,16 @@ impl LocalWorker {
         if let Some(exports) = crate::durable::exports(props, None) {
             document["exports"] = exports;
         }
+        if !props.containers.is_empty() {
+            let containers = props.containers.iter().map(|class| {
+                let image = container_path(&worker, class)
+                    .and_then(|path| read_if_present(&path))?
+                    .unwrap_or_default();
+                let image = String::from_utf8_lossy(&image);
+                Ok(json!({"class_name": class, "image": image}))
+            });
+            document["containers"] = json!(containers.collect::<Result<Vec<_>>>()?);
+        }
         for workflow in &props.workflows {
             let named = crate::workflows::named(&worker, workflow);
             document["exports"][workflow] = json!({"type": "workflow", "name": named});
@@ -878,7 +891,54 @@ pub(crate) fn deliver(props: &crate::queues::ConsumerProps) -> Result<()> {
     write_atomic(&config, &serde_json::to_vec_pretty(&document)?)
 }
 
+/// Holds what the class's containers run: the path of a Dockerfile, or an
+/// image in a registry.
+fn container_path(script: &str, class: &str) -> Result<PathBuf> {
+    Ok(std::path::absolute(root())?
+        .join("local")
+        .join("container-images")
+        .join(format!("{script}.{class}")))
+}
+
+pub(crate) fn forget_container(script: &str, class: &str) -> Result<()> {
+    remove(&container_path(script, class)?)
+}
+
+pub(crate) fn contain(props: &crate::container::ApplicationProps) -> Result<()> {
+    let (script, class) = (&props.script, &props.class);
+    let config = worker_config(&std::path::absolute(root())?, script);
+    let mut document: Value = match read_if_present(&config)? {
+        Some(bytes) => serde_json::from_slice(&bytes)?,
+        None => Value::Null,
+    };
+    let entry = (document["containers"].as_array_mut())
+        .and_then(|all| all.iter_mut().find(|c| c["class_name"] == class.as_str()));
+    let Some(entry) = entry else {
+        return Err(Error::invalid(format!(
+            "the Worker {script} hosts no class {class} with a container in local development. Plan again"
+        )));
+    };
+    let image = match &props.executable {
+        Some(executable) => {
+            let dockerfile = executable.path.with_file_name("Dockerfile");
+            dockerfile.to_string_lossy().into_owned()
+        }
+        None => props.image.clone(),
+    };
+    entry["image"] = json!(image);
+    let kept = container_path(script, class)?;
+    write_atomic(&kept, image.as_bytes())?;
+    write_atomic(&config, &serde_json::to_vec_pretty(&document)?)
+}
+
+/// The configuration but for what the Worker's consumers and container
+/// applications write into it.
 fn without_delivery(mut config: Value) -> Value {
+    if let Some(containers) = config["containers"].as_array_mut() {
+        for container in containers {
+            *container = json!({"class_name": container["class_name"].clone()});
+        }
+    }
     if let Some(consumers) = config["queues"]["consumers"].as_array_mut() {
         for consumer in consumers {
             *consumer = json!({"queue": consumer["queue"].clone()});
@@ -1347,6 +1407,8 @@ mod tests {
             subrequests: Some(20),
             classes: Vec::new(),
             renamed_classes: Default::default(),
+            containers: Vec::new(),
+            online: Vec::new(),
             workflows: Vec::new(),
             compatibility_flags: Vec::new(),
             entrypoints: Vec::new(),

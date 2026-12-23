@@ -421,7 +421,7 @@ def worker (s : Subject) (j : Json) : Read (List Statement) := do
   return (← (← j.getArr?).toList.mapM (bound s.id)).flatten
 
 private def additions (s : Subject) (j : Json) : Read (List Statement) := do
-  fields j ["public", "crons", "events", "classes", "workflows", "entrypoints"]
+  fields j ["public", "crons", "events", "classes", "containers", "online", "workflows", "entrypoints"]
   let mut result := []
   if let some value := optional j "public" then
     if ← value.getBool? then result := .publicUrl :: result
@@ -439,6 +439,12 @@ private def additions (s : Subject) (j : Json) : Read (List Statement) := do
     if let some value := optional j field then
       for name in ← Lean.fromJson? (α := List String) value do
         result := .exports kind name :: exact kind [s.id, name] :: result
+  if let some value := optional j "containers" then
+    for name in ← Lean.fromJson? (α := List String) value do
+      result := .container s.id name none :: result
+  if let some value := optional j "online" then
+    for name in ← Lean.fromJson? (α := List String) value do
+      result := .container s.id name (some true) :: result
   return result
 
 /-- Kinds that hold no permission and give none, with every field they may disclose. A
@@ -463,7 +469,8 @@ def granting : List (String × List String) := [
     "retry_delay", "max_concurrency", "dead_letter_queue"]),
   ("Cloudflare.Worker.Domain", ["hostname", "worker", "owner"]),
   ("Cloudflare.Tunnel.Ingress", ["tunnel_id", "rules", "otherwise"]),
-  ("Cloudflare.SecretsStore.ManagedSecret", ["store_id", "value", "name", "scopes", "comment"])]
+  ("Cloudflare.SecretsStore.ManagedSecret", ["store_id", "value", "name", "scopes", "comment"]),
+  ("Cloudflare.Container.Application", ["script", "class", "owner", "image", "instance", "max_instances", "internet"])]
 
 /-- The services a managed secret's scopes may name. `workers` reads it only through a binding. -/
 def scopes : List String := ["workers", "ai_gateway", "dex", "access", "containers", "websearch", "agents"]
@@ -492,6 +499,10 @@ private def manages (s : Subject) (props : Json) : Read (List Statement) := do
     | _, _ => throw s!"a dead-letter queue names {failed.compress}"
   | "Cloudflare.Worker.Domain" =>
     return [.route (← worker? (← props.getObjVal? "worker"))]
+  | "Cloudflare.Container.Application" =>
+    let internet ← (optional props "internet").mapM (·.getBool?)
+    return [.container (← worker? (← props.getObjVal? "script")) (← string props "class")
+      (some (internet.getD false))]
   | "Cloudflare.Tunnel.Ingress" =>
     let rules ← props.getObjValAs? (List Json) "rules"
     let published ← rules.mapM fun rule => do

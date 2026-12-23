@@ -5,9 +5,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::{io::Write, process::Stdio};
 
 #[cfg(not(spelter_function))]
-use flate2::{Compression, write::GzEncoder};
-#[cfg(not(spelter_function))]
-use serde_json::{Value, json};
+use serde_json::Value;
 #[cfg(not(spelter_function))]
 use spelter::{
     Apply, Delete, Forecast, Found, Identity, Observe, Phase, Planning, Provider, RemovalPolicy,
@@ -15,87 +13,13 @@ use spelter::{
 };
 use spelter::{Artifact, Error, Handle, Output, Result, Scope, bail};
 #[cfg(not(spelter_function))]
+use spelter_image::{Architecture, Binary, Image, Runs};
+#[cfg(not(spelter_function))]
 use tokio::process::Command;
 
 use crate::Kubernetes;
 #[cfg(not(spelter_function))]
 use crate::sha;
-
-#[cfg(not(spelter_function))]
-fn entry<W: Write>(
-    archive: &mut tar::Builder<W>,
-    name: &str,
-    data: &[u8],
-    mode: u32,
-) -> Result<()> {
-    let mut header = tar::Header::new_ustar();
-    header.set_mode(mode);
-    header.set_size(data.len() as u64);
-    header.set_cksum();
-    archive.append_data(&mut header, name, data)?;
-    Ok(())
-}
-
-#[cfg(not(spelter_function))]
-fn blob(archive: &mut tar::Builder<Vec<u8>>, media: &str, data: &[u8]) -> Result<Value> {
-    let digest = sha(data);
-    entry(archive, &format!("blobs/sha256/{digest}"), data, 0o644)?;
-    Ok(json!({"mediaType":media,"size":data.len(),"digest":format!("sha256:{digest}")}))
-}
-
-pub(crate) const EXECUTABLE: &str = "/app";
-
-#[cfg(not(spelter_function))]
-/// On Linux, [Go](https://github.com/golang/go/blob/go1.25.0/src/crypto/x509/root_linux.go#L7-L15) and [rustls-native-certs](https://docs.rs/rustls-native-certs/0.8.5/src/rustls_native_certs/unix.rs.html#3-9)
-/// via [openssl-probe](https://docs.rs/openssl-probe/0.2.2/src/openssl_probe/lib.rs.html#171) look here for system roots.
-const CA_BUNDLE: &str = "etc/ssl/certs/ca-certificates.crt";
-
-#[cfg(not(spelter_function))]
-const PASSWD: &str = "root:x:0:0:root:/root:/sbin/nologin\n\
-nobody:x:65534:65534:nobody:/nonexistent:/sbin/nologin\n\
-nonroot:x:65532:65532:nonroot:/tmp:/sbin/nologin\n";
-#[cfg(not(spelter_function))]
-const GROUP: &str = "root:x:0:\nnobody:x:65534:\nnonroot:x:65532:\n";
-
-#[cfg(not(spelter_function))]
-fn directory<W: Write>(archive: &mut tar::Builder<W>, name: &str, mode: u32) -> Result<()> {
-    let mut header = tar::Header::new_ustar();
-    header.set_entry_type(tar::EntryType::Directory);
-    header.set_mode(mode);
-    header.set_size(0);
-    header.set_cksum();
-    archive.append_data(&mut header, name, std::io::empty())?;
-    Ok(())
-}
-
-#[cfg(not(spelter_function))]
-fn ca_bundle(extra: Option<&str>) -> String {
-    static MOZILLA: OnceLock<String> = OnceLock::new();
-    let base = MOZILLA.get_or_init(|| {
-        use base64::Engine;
-        let mut pem = String::new();
-        for certificate in webpki_root_certs::TLS_SERVER_ROOT_CERTS {
-            let encoded = base64::engine::general_purpose::STANDARD.encode(certificate.as_ref());
-            pem.push_str("-----BEGIN CERTIFICATE-----\n");
-            for line in encoded.as_bytes().chunks(64) {
-                pem.push_str(std::str::from_utf8(line).unwrap());
-                pem.push('\n');
-            }
-            pem.push_str("-----END CERTIFICATE-----\n");
-        }
-        pem
-    });
-    match extra {
-        Some(extra) => {
-            let mut pem = String::with_capacity(base.len() + extra.len() + 1);
-            pem.push_str(base);
-            pem.push_str(extra.trim_end());
-            pem.push('\n');
-            pem
-        }
-        None => base.clone(),
-    }
-}
 
 #[cfg(not(spelter_function))]
 struct Archive {
@@ -127,99 +51,33 @@ fn pack(
     binary: &[u8],
     certificates: Option<&str>,
     repository: &str,
-    architecture: &str,
+    architecture: Architecture,
     kind: bool,
 ) -> Result<Archive> {
-    if !matches!(architecture, "amd64" | "arm64") {
-        bail!("unsupported OCI architecture {architecture}");
-    }
-    let mut layer = tar::Builder::new(Vec::new());
-    entry(&mut layer, &EXECUTABLE[1..], binary, 0o555)?;
-    for path in ["etc/", "etc/ssl/", "etc/ssl/certs/"] {
-        directory(&mut layer, path, 0o755)?;
-    }
-    entry(&mut layer, "etc/passwd", PASSWD.as_bytes(), 0o444)?;
-    entry(&mut layer, "etc/group", GROUP.as_bytes(), 0o444)?;
-    entry(
-        &mut layer,
-        CA_BUNDLE,
-        ca_bundle(certificates).as_bytes(),
-        0o444,
+    let image = Image::pack(
+        binary,
+        (Runs::Entrypoint, EXECUTABLE),
+        certificates,
+        architecture,
+        !kind,
     )?;
-    directory(&mut layer, "tmp/", 0o1777)?;
-    let layer = layer.into_inner()?;
-    let mut archive = tar::Builder::new(Vec::new());
-    let layer_digest = sha(&layer);
-    let config = json!({
-        "architecture":architecture, "os":"linux",
-        "config":{"Entrypoint":[EXECUTABLE],"User":"65532:65532","WorkingDir":"/"},
-        "rootfs":{"type":"layers","diff_ids":[format!("sha256:{layer_digest}")]}
-    });
-    let config = blob(
-        &mut archive,
-        "application/vnd.oci.image.config.v1+json",
-        &serde_json::to_vec(&config)?,
-    )?;
-    let layer = if kind {
-        entry(
-            &mut archive,
-            &format!("blobs/sha256/{layer_digest}"),
-            &layer,
-            0o644,
-        )?;
-        json!({
-            "mediaType": "application/vnd.oci.image.layer.v1.tar",
-            "size": layer.len(),
-            "digest": format!("sha256:{layer_digest}"),
-        })
-    } else {
-        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
-        encoder.write_all(&layer)?;
-        blob(
-            &mut archive,
-            "application/vnd.oci.image.layer.v1.tar+gzip",
-            &encoder.finish()?,
-        )?
-    };
-    let media = "application/vnd.oci.image.manifest.v1+json";
-    let manifest = json!({"schemaVersion":2,"mediaType":media,"config":config,"layers":[layer]});
-    let mut manifest = blob(&mut archive, media, &serde_json::to_vec(&manifest)?)?;
-    let digest = manifest["digest"].as_str().unwrap()[7..].to_string();
-    let tag = format!("{repository}@sha256:{digest}");
-    manifest["annotations"] =
-        json!({"io.containerd.image.name":tag,"org.opencontainers.image.ref.name":tag});
-    manifest["platform"] = json!({"os":"linux","architecture":architecture});
-    let mut manifests = vec![manifest];
+    let digest = image.digest().to_owned();
+    let mut names = vec![format!("{repository}@sha256:{digest}")];
     if kind {
         // Containerd sorts a tagged name ahead of a digest-only reference.
         // CRI opens the first reference when creating a container.
         // https://github.com/containerd/containerd/blob/v2.2.0/internal/cri/store/image/image.go#L250-L260
         // https://github.com/distribution/reference/blob/v0.6.0/sort.go#L23-L33
         // https://github.com/containerd/containerd/blob/v2.2.0/internal/cri/server/helpers.go#L166-L173
-        let mut tagged = manifests[0].clone();
-        let name = format!("{repository}:sha256-{digest}");
-        tagged["annotations"] =
-            json!({"io.containerd.image.name":name,"org.opencontainers.image.ref.name":name});
-        manifests.push(tagged);
+        names.push(format!("{repository}:sha256-{digest}"));
     }
-    let index = json!({"schemaVersion":2,"manifests":manifests});
-    entry(
-        &mut archive,
-        "index.json",
-        &serde_json::to_vec(&index)?,
-        0o644,
-    )?;
-    entry(
-        &mut archive,
-        "oci-layout",
-        br#"{"imageLayoutVersion":"1.0.0"}"#,
-        0o644,
-    )?;
     Ok(Archive {
-        bytes: archive.into_inner()?,
+        bytes: image.archive(&names)?,
         digest,
     })
 }
+
+pub(crate) const EXECUTABLE: &str = "/app";
 
 /// How this program is built into its workloads' image: compiled for Linux
 /// musl, packaged as the executable alone, and delivered through kind or an OCI
@@ -253,20 +111,20 @@ impl spelter::Computation for ImageBuild {
     type Output = Built;
 
     async fn run(&self) -> Result<Built> {
-        let (target, architecture) = choose_architecture(
+        let architecture = choose_architecture(
             self.image.architecture.as_deref(),
             &[],
             std::env::consts::ARCH,
         )?;
         self.image
-            .compile(target, architecture, &self.repository, self.local, self.dev)
+            .compile(architecture, &self.repository, self.local, self.dev)
             .await
     }
 }
 
 #[cfg(not(spelter_function))]
 fn runs_on(reference: &str, built: &str, chosen: bool, nodes: &[String]) -> Result<()> {
-    let (_, needed) = choose_architecture(chosen.then_some(built), nodes, built)?;
+    let needed = choose_architecture(chosen.then_some(built), nodes, built)?.name();
     if needed != built || !(nodes.is_empty() || nodes.iter().any(|n| n == built)) {
         bail!(
             "{reference} is built for {built}, but the cluster's nodes run {}. Build for them with RustImage::architecture({needed:?})",
@@ -276,16 +134,21 @@ fn runs_on(reference: &str, built: &str, chosen: bool, nodes: &[String]) -> Resu
     Ok(())
 }
 
+#[cfg(not(spelter_function))]
+fn supported(architecture: &str) -> Result<Architecture> {
+    Architecture::named(architecture).ok_or_else(|| {
+        Error::invalid(format!(
+            "unsupported Kubernetes container architecture {architecture}"
+        ))
+    })
+}
+
+#[cfg(not(spelter_function))]
 fn choose_architecture(
     requested: Option<&str>,
     nodes: &[String],
     host: &str,
-) -> Result<(&'static str, &'static str)> {
-    let supported = |arch: &str| match arch {
-        "x86_64" | "amd64" => Ok(("x86_64-unknown-linux-musl", "amd64")),
-        "aarch64" | "arm64" => Ok(("aarch64-unknown-linux-musl", "arm64")),
-        arch => bail!("unsupported Kubernetes container architecture {arch}"),
-    };
+) -> Result<Architecture> {
     if let Some(requested) = requested {
         return supported(requested);
     }
@@ -368,45 +231,6 @@ pub(crate) struct Built {
     executable: Artifact,
     architecture: String,
     certificates: Option<String>,
-}
-
-#[cfg(not(spelter_function))]
-const UNFLAGGED: &str = "If the program has no C dependencies of its own, `--cfg spelter_function` may not reach the compiler, and then the image would carry the deployer, which does. cargo takes compiler flags from one place only: if you set `target.<triple>.rustflags` for the image's target, add the flag there";
-
-#[cfg(not(spelter_function))]
-fn inspect_binary(bytes: &[u8], architecture: &str) -> Result<()> {
-    let field = |at: usize, len: usize| -> Option<u64> {
-        let bytes = bytes.get(at..at.checked_add(len)?)?;
-        Some(bytes.iter().rev().fold(0, |n, b| n << 8 | u64::from(*b)))
-    };
-    let elf64_lsb = bytes.starts_with(b"\x7fELF\x02\x01");
-    let machine = match architecture {
-        "amd64" => 62,
-        "arm64" => 183,
-        _ => bail!("unsupported OCI architecture {architecture}"),
-    };
-    if !elf64_lsb || field(18, 2) != Some(machine) {
-        bail!("the Rust executable does not target Linux {architecture}");
-    }
-    const PT_INTERP: u64 = 3;
-    let (phoff, size, count) = (field(32, 8), field(54, 2), field(56, 2));
-    let (Some(phoff), Some(size), Some(count)) = (phoff, size, count) else {
-        bail!("the Rust executable has no program headers");
-    };
-    let interpreted = (0..count).any(|i| {
-        let at = i
-            .checked_mul(size)
-            .and_then(|offset| offset.checked_add(phoff));
-        let at = at.and_then(|at| usize::try_from(at).ok());
-        at.and_then(|at| field(at, 4)) == Some(PT_INTERP)
-    });
-    if !matches!(field(16, 2), Some(2 | 3)) || field(24, 8).is_none_or(|e| e == 0) || interpreted {
-        bail!("the image requires a statically linked Linux executable");
-    }
-    if memchr::memmem::find(bytes, spelter::DEPLOYER.as_bytes()).is_some() {
-        bail!("the Rust executable was built with the deployer inside it. {UNFLAGGED}");
-    }
-    Ok(())
 }
 
 impl RustImage {
@@ -582,10 +406,22 @@ impl RustImage {
     }
 
     #[cfg(not(spelter_function))]
+    fn compiled(&self, architecture: Architecture) -> Binary<'_> {
+        Binary {
+            package: self.package.as_deref(),
+            release: self.release,
+            default_features: self.defaults,
+            features: &self.features,
+            linker: self.linker.as_deref(),
+            c_compiler: self.c_compiler.as_deref(),
+            ..plain(self.binary.as_deref().unwrap_or_default(), architecture)
+        }
+    }
+
+    #[cfg(not(spelter_function))]
     async fn compile(
         &self,
-        target: &str,
-        architecture: &str,
+        architecture: Architecture,
         repo: &str,
         local: bool,
         dev: bool,
@@ -593,60 +429,11 @@ impl RustImage {
         let path = if let Some(prebuilt) = self.prebuilt_dev_binary(dev) {
             prebuilt
         } else {
-            let workspace =
-                spelter::CargoWorkspace::discover(std::process::Command::new("cargo")).await?;
-            let binary = self.binary.as_deref().unwrap_or_default();
-            let package = match &self.package {
-                Some(name) => name.clone(),
-                None => workspace.package_for_binary(binary)?,
-            };
-            let mut cargo = pod_build(
-                &workspace,
-                binary,
-                &package,
-                target,
-                self.linker.as_deref(),
-                self.release,
-            );
-            let json = std::env::args_os()
-                .skip(1)
-                .take_while(|arg| arg != "--")
-                .any(|arg| arg == "--json");
-            cargo
-                .arg("--message-format=json-render-diagnostics")
-                .stderr(Stdio::piped());
-            if json {
-                cargo.arg("--quiet");
-            }
-            if std::io::IsTerminal::is_terminal(&std::io::stderr()) {
-                cargo.arg("--color=always");
-            }
-            if !self.defaults {
-                cargo.arg("--no-default-features");
-            }
-            for feature in &self.features {
-                cargo.args(["--features", feature]);
-            }
-            if let Some(compiler) = &self.c_compiler {
-                cargo.env(format!("CC_{}", target.replace('-', "_")), compiler);
-            }
-            let mut child = cargo.spawn()?;
-            let stderr = child.stderr.take().unwrap();
-            let (output, missing) = tokio::join!(child.wait_with_output(), relay(stderr));
-            let output = output?;
-            if !output.status.success() {
-                if let Some(missing) = missing? {
-                    bail!(
-                        "building {binary} for {target} needs a C toolchain for that target, and {missing}. Install one, such as a musl cross gcc, and select it with RustImage::c_compiler and RustImage::linker. {UNFLAGGED}"
-                    );
-                }
-                bail!("building {binary} for {target} failed");
-            }
-            executable_path(&output.stdout, binary)
-                .ok_or_else(|| Error::invalid("cargo did not report a Rust executable"))?
+            let settings = "RustImage::c_compiler and RustImage::linker";
+            self.compiled(architecture).build(settings).await?
         };
         let bytes = tokio::fs::read(path).await?;
-        inspect_binary(&bytes, architecture)?;
+        spelter_image::inspect(&bytes, architecture)?;
         let content = sha(&bytes);
         let location = std::env::var_os("SPELTER_DIR")
             .map(PathBuf::from)
@@ -684,7 +471,7 @@ impl RustImage {
                 executable_digest: artifact.digest.clone(),
                 certificates: certificates.clone(),
                 repository: repo.to_owned(),
-                architecture: architecture.to_owned(),
+                architecture: architecture.name().to_owned(),
                 kind: local,
             },
             archive,
@@ -692,67 +479,25 @@ impl RustImage {
         Ok(Built {
             reference,
             executable: artifact,
-            architecture: architecture.to_owned(),
+            architecture: architecture.name().to_owned(),
             certificates,
         })
     }
 }
 
 #[cfg(not(spelter_function))]
-fn pod_build(
-    workspace: &spelter::CargoWorkspace,
-    binary: &str,
-    package: &str,
-    target: &str,
-    chosen: Option<&str>,
-    release: bool,
-) -> Command {
-    let mut cargo = Command::new("cargo");
-    workspace.runtime_build(cargo.as_std_mut());
-    let dir = workspace.target_directory().join("spelter/kubernetes");
-    spelter::cargo_output_directory(cargo.as_std_mut(), &dir);
-    cargo
-        .args([
-            "build",
-            "--locked",
-            "--bin",
-            binary,
-            "--package",
-            package,
-            "--target",
-            target,
-        ])
-        .stdout(Stdio::piped())
-        .kill_on_drop(true);
-    if release {
-        cargo.arg("--release");
-    } else {
-        cargo.args([
-            "--config",
-            "profile.dev.debug=0",
-            "--config",
-            "profile.dev.strip=\"debuginfo\"",
-        ]);
+fn plain(name: &str, architecture: Architecture) -> Binary<'_> {
+    Binary {
+        name,
+        package: None,
+        architecture,
+        release: false,
+        default_features: false,
+        features: &[],
+        linker: None,
+        c_compiler: None,
+        directory: "spelter/kubernetes",
     }
-    let variable = format!(
-        "CARGO_TARGET_{}_LINKER",
-        target.to_ascii_uppercase().replace('-', "_")
-    );
-    if let Some(linker) = linker(chosen, std::env::var_os(&variable).is_some()) {
-        cargo.env(variable, linker);
-    }
-    cargo
-}
-
-#[cfg(not(spelter_function))]
-fn executable_path(output: &[u8], binary: &str) -> Option<PathBuf> {
-    output
-        .split(|byte| *byte == b'\n')
-        .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
-        .filter(|message| {
-            message["reason"] == "compiler-artifact" && message["target"]["name"] == binary
-        })
-        .find_map(|message| message["executable"].as_str().map(PathBuf::from))
 }
 
 #[cfg(not(spelter_function))]
@@ -760,65 +505,22 @@ pub(crate) async fn prebuild_dev_binary(
     workspace: &spelter::CargoWorkspace,
     binary: &str,
 ) -> Option<PathBuf> {
-    let (target, _) = choose_architecture(None, &[], std::env::consts::ARCH).ok()?;
-    let package = workspace.package_for_binary(binary).ok()?;
-    let mut cargo = pod_build(workspace, binary, &package, target, None, false);
+    let architecture = Architecture::named(std::env::consts::ARCH)?;
+    let mut cargo = plain(binary, architecture).command(workspace).ok()?;
     if let Ok(jobs) = std::env::var("CARGO_BUILD_JOBS")
         && let Ok(n) = jobs.parse::<usize>()
     {
         cargo.env("CARGO_BUILD_JOBS", (n / 2).max(2).to_string());
     }
     cargo
-        .args(["--quiet", "--no-default-features", "--message-format=json"])
+        .args(["--quiet", "--message-format=json"])
         .stdin(Stdio::null())
         .stderr(Stdio::null());
     let output = cargo.output().await.ok()?;
     if !output.status.success() {
         return None;
     }
-    executable_path(&output.stdout, binary)
-}
-
-#[cfg(not(spelter_function))]
-fn linker(chosen: Option<&str>, in_environment: bool) -> Option<&str> {
-    match chosen {
-        Some(linker) => Some(linker),
-        None if in_environment => None,
-        None => Some("rust-lld"),
-    }
-}
-
-#[cfg(not(spelter_function))]
-async fn relay(stderr: tokio::process::ChildStderr) -> Result<Option<String>> {
-    use tokio::io::AsyncBufReadExt;
-    let mut lines = tokio::io::BufReader::new(stderr).lines();
-    let mut missing = None;
-    while let Some(line) = lines.next_line().await? {
-        eprintln!("{line}");
-        if missing.is_none() {
-            missing = missing_toolchain(&line);
-        }
-    }
-    Ok(missing)
-}
-
-#[cfg(not(spelter_function))]
-fn missing_toolchain(line: &str) -> Option<String> {
-    // cc-rs reports a missing C compiler by its program name.
-    // https://docs.rs/cc/1.14.0/src/cc/command_helpers.rs.html#658
-    if let Some(rest) = line.split("failed to find tool \"").nth(1) {
-        let tool = rest.split('"').next().unwrap_or_default();
-        return Some(format!("the C compiler {tool} is not installed"));
-    }
-    // rustc quotes the missing linker in backticks.
-    // https://github.com/rust-lang/rust/blob/1.96.0/compiler/rustc_codegen_ssa/src/errors.rs#L501-L506
-    if let Some(rest) = line.split("linker `").nth(1)
-        && let Some((linker, tail)) = rest.split_once('`')
-        && tail.trim_start().starts_with("not found")
-    {
-        return Some(format!("the linker {linker} is not installed"));
-    }
-    None
+    spelter_image::executable(&output.stdout, binary)
 }
 
 fn validate_repo(repo: &str) -> Result<()> {
@@ -906,12 +608,13 @@ impl DeliveryProps {
             return Ok(archive);
         }
         let bytes = self.executable.read_file()?;
-        inspect_binary(&bytes, &self.architecture)?;
+        let architecture = supported(&self.architecture)?;
+        spelter_image::inspect(&bytes, architecture)?;
         let archive = Arc::new(pack(
             &bytes,
             self.certificates.as_deref(),
             repo,
-            &self.architecture,
+            architecture,
             self.kind,
         )?);
         if archive.digest != digest {
@@ -1159,8 +862,8 @@ mod tests {
     #[test]
     fn the_image_must_suit_the_nodes_unless_they_disagree() {
         let nodes = |list: &[&str]| list.iter().map(|n| n.to_string()).collect::<Vec<_>>();
-        let arm = ("aarch64-unknown-linux-musl", "arm64");
-        let x86 = ("x86_64-unknown-linux-musl", "amd64");
+        let arm = Architecture::Arm64;
+        let x86 = Architecture::Amd64;
         assert_eq!(
             choose_architecture(None, &nodes(&["arm64"; 3]), "x86_64").unwrap(),
             arm
@@ -1199,165 +902,5 @@ mod tests {
         assert!(runs_on(image, "amd64", false, &mixed).is_err());
         runs_on(image, "arm64", true, &mixed).unwrap();
         assert!(runs_on(image, "arm64", true, &nodes(&["amd64"])).is_err());
-    }
-    fn layer(archive: &Archive) -> Vec<(String, u32, Vec<u8>)> {
-        use std::io::Read;
-        let mut outer = tar::Archive::new(archive.bytes.as_slice());
-        for blob in outer.entries().unwrap() {
-            let mut data = Vec::new();
-            blob.unwrap().read_to_end(&mut data).unwrap();
-            let mut inner = tar::Archive::new(data.as_slice());
-            let Ok(entries) = inner.entries() else {
-                continue;
-            };
-            let entries = entries
-                .map(|e| {
-                    let mut e = e.ok()?;
-                    let mut contents = Vec::new();
-                    e.read_to_end(&mut contents).ok()?;
-                    let path = e.path().ok()?.to_string_lossy().into_owned();
-                    Some((path, e.header().mode().ok()?, contents))
-                })
-                .collect::<Option<Vec<_>>>();
-            if let Some(entries) = entries.filter(|e| e.first().is_some_and(|f| f.0 == "app")) {
-                return entries;
-            }
-        }
-        panic!("no image layer")
-    }
-
-    #[test]
-    fn the_image_has_system_roots_users_and_a_tmp_directory() {
-        let plain = pack(b"binary", None, "test/a", "amd64", true).unwrap();
-        let entries = layer(&plain);
-        let find = |entries: &[(String, u32, Vec<u8>)], path: &str| {
-            entries
-                .iter()
-                .find(|e| e.0.trim_end_matches('/') == path)
-                .cloned()
-                .unwrap()
-        };
-        let bundle = String::from_utf8(find(&entries, CA_BUNDLE).2).unwrap();
-        assert_eq!(
-            bundle.matches("-----BEGIN CERTIFICATE-----").count(),
-            webpki_root_certs::TLS_SERVER_ROOT_CERTS.len()
-        );
-        let first = bundle
-            .lines()
-            .skip(1)
-            .take_while(|l| !l.starts_with("-----"));
-        let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let sextets = first
-            .flat_map(str::bytes)
-            .filter(|c| *c != b'=')
-            .map(|c| alphabet.iter().position(|a| *a == c).unwrap() as u32)
-            .collect::<Vec<_>>();
-        let decoded = sextets
-            .chunks(4)
-            .flat_map(|chunk| {
-                let bits = chunk
-                    .iter()
-                    .enumerate()
-                    .fold(0, |b, (i, s)| b | s << (18 - 6 * i));
-                (0..chunk.len() - 1).map(move |i| (bits >> (16 - 8 * i)) as u8)
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(
-            decoded,
-            webpki_root_certs::TLS_SERVER_ROOT_CERTS[0].as_ref()
-        );
-        assert!(
-            String::from_utf8(find(&entries, "etc/passwd").2)
-                .unwrap()
-                .contains(":65532:65532:")
-        );
-        assert_eq!(find(&entries, "tmp").1, 0o1777);
-
-        let private = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n";
-        let trusted = pack(b"binary", Some(private), "test/a", "amd64", true).unwrap();
-        let again = pack(b"binary", Some(private), "test/a", "amd64", true).unwrap();
-        assert_eq!(trusted.bytes, again.bytes);
-        assert_ne!(trusted.digest, plain.digest);
-        let bundle = String::from_utf8(find(&layer(&trusted), CA_BUNDLE).2).unwrap();
-        assert!(bundle.ends_with(private));
-    }
-
-    fn executable(extra: &[u8]) -> Vec<u8> {
-        let mut elf = vec![0; 64 + 56];
-        elf[..6].copy_from_slice(b"\x7fELF\x02\x01");
-        elf[16] = 2; // an executable https://github.com/golang/go/blob/go1.25.0/src/debug/elf/elf.go#L177
-        elf[18] = 62; // x86-64 https://github.com/golang/go/blob/go1.25.0/src/debug/elf/elf.go#L247
-        elf[24] = 0x40; // its entry point https://github.com/golang/go/blob/go1.25.0/src/debug/elf/elf.go#L3497
-        elf[32] = 64; // program headers right after this header https://github.com/golang/go/blob/go1.25.0/src/debug/elf/elf.go#L3498
-        elf[54] = 56;
-        elf[56] = 1;
-        elf[64] = 1; // a loadable segment https://github.com/golang/go/blob/go1.25.0/src/debug/elf/elf.go#L758
-        elf.extend_from_slice(extra);
-        elf
-    }
-
-    #[test]
-    fn a_pod_binary_must_be_static_for_the_nodes_and_carry_no_deployer() {
-        inspect_binary(&executable(b"handlers"), "amd64").unwrap();
-        let error = inspect_binary(&executable(b"handlers"), "arm64").unwrap_err();
-        assert!(error.to_string().contains("does not target"), "{error}");
-        let mut dynamic = executable(b"");
-        dynamic[64] = 3; // an interpreter https://github.com/golang/go/blob/go1.25.0/src/debug/elf/elf.go#L760
-        let error = inspect_binary(&dynamic, "amd64").unwrap_err();
-        assert!(error.to_string().contains("statically linked"), "{error}");
-        let deployer = executable(spelter::DEPLOYER.as_bytes());
-        let error = inspect_binary(&deployer, "amd64").unwrap_err().to_string();
-        assert!(
-            error.contains("deployer inside it") && error.contains("spelter_function"),
-            "{error}"
-        );
-    }
-
-    #[test]
-    fn the_bundled_linker_is_the_default_unless_one_was_chosen() {
-        assert_eq!(linker(None, false), Some("rust-lld"));
-        assert_eq!(linker(None, true), None);
-        assert_eq!(linker(Some("cc"), true), Some("cc"));
-        assert_eq!(
-            linker(Some("x86_64-linux-musl-gcc"), false),
-            Some("x86_64-linux-musl-gcc")
-        );
-    }
-
-    #[test]
-    fn a_missing_musl_toolchain_is_named() {
-        let cc = r#"  error occurred in cc-rs: failed to find tool "x86_64-linux-musl-gcc": No such file or directory (os error 2)"#;
-        assert_eq!(
-            missing_toolchain(cc).unwrap(),
-            "the C compiler x86_64-linux-musl-gcc is not installed"
-        );
-        let linker = "error: linker `aarch64-linux-musl-gcc` not found";
-        assert_eq!(
-            missing_toolchain(linker).unwrap(),
-            "the linker aarch64-linux-musl-gcc is not installed"
-        );
-        assert_eq!(
-            missing_toolchain("error[E0425]: cannot find value `x`"),
-            None
-        );
-    }
-
-    #[test]
-    fn deterministic_and_bound_to_binary_and_platform() {
-        let a = pack(b"binary", None, "test/a", "amd64", true).unwrap();
-        let same = pack(b"binary", None, "test/a", "amd64", true).unwrap();
-        assert_eq!(a.bytes, same.bytes);
-        assert_ne!(
-            a.digest,
-            pack(b"change", None, "test/a", "amd64", true)
-                .unwrap()
-                .digest
-        );
-        assert_ne!(
-            a.digest,
-            pack(b"binary", None, "test/a", "arm64", true)
-                .unwrap()
-                .digest
-        );
     }
 }

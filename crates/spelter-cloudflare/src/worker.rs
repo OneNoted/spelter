@@ -141,6 +141,7 @@ pub struct Worker<B = NoHandler> {
     pub(crate) consumes: Vec<Consumption>,
     pub(crate) tails: Vec<crate::tail::Consumer>,
     renamed: Vec<(Option<String>, String)>,
+    containers: Vec<(&'static str, crate::container::Spec)>,
     #[cfg_attr(spelter_function, allow(dead_code))]
     compatibility_date: String,
     #[cfg_attr(spelter_function, allow(dead_code))]
@@ -226,6 +227,7 @@ impl Worker {
                 consumes: Vec::new(),
                 tails: Vec::new(),
                 renamed: Vec::new(),
+                containers: Vec::new(),
                 compatibility_date: COMPATIBILITY_DATE.to_owned(),
                 compatibility_flags: Vec::new(),
                 assets: None,
@@ -500,7 +502,9 @@ impl<B: 'static, F, Q, S, T> Draft<B, F, Q, S, T> {
 
     /// Host the Durable Object class `C`: Cloudflare runs its objects in this
     /// Worker, with what the Worker is given. The plan shows the class; see
-    /// [`durable`](crate::durable).
+    /// [`durable`](crate::durable). A class with a
+    /// [container](crate::durable::Object::CONTAINER) gets an application for
+    /// it too, made after the Worker and gone before it.
     pub fn hosts<C: crate::durable::Object<Given = B>>(mut self) -> Self {
         let start = crate::durable::start::<C>();
         self.worker
@@ -511,6 +515,19 @@ impl<B: 'static, F, Q, S, T> Draft<B, F, Q, S, T> {
         self.worker
             .declaration
             .set::<Vec<String>>("classes", classes);
+        if let Some(spec) = C::CONTAINER {
+            let containers = &mut self.worker.containers;
+            containers.push((C::CLASS, spec));
+            let named = |(class, _): &(&str, _)| (*class).to_owned();
+            let all: Vec<String> = containers.iter().map(named).collect();
+            let online = containers.iter().filter(|(_, spec)| spec.internet);
+            let online: Vec<String> = online.map(named).collect();
+            let declaration = &mut self.worker.declaration;
+            declaration.set::<Vec<String>>("containers", all);
+            if !online.is_empty() {
+                declaration.set::<Vec<String>>("online", online);
+            }
+        }
         self
     }
 
@@ -900,6 +917,12 @@ pub struct WorkerProps {
     /// Each hosted class's earlier name, by current name.
     #[serde(default)]
     pub renamed_classes: std::collections::BTreeMap<String, String>,
+    /// The hosted classes with a container beside each object.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub containers: Vec<String>,
+    /// Those whose containers may reach the internet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub online: Vec<String>,
     /// The workflows it runs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workflows: Vec<String>,
@@ -1060,6 +1083,13 @@ where
         for consumption in &self.consumes {
             consumption.declare(cx, this.id(), id, &this.name);
         }
+        #[cfg(not(spelter_function))]
+        for (class, spec) in &self.containers {
+            let renamed = self.renamed.iter();
+            let mut renamed = renamed.filter(|(now, _)| now.as_deref() == Some(*class));
+            let previous = renamed.next().map(|(_, previous)| previous.as_str());
+            cx.add(spec.application(id, (&this.name, &this.owner), class, previous));
+        }
         if cx.is_runtime() {
             let _ = self
                 .wiring
@@ -1099,6 +1129,7 @@ impl<B> Clone for Worker<B> {
             consumes: self.consumes.clone(),
             tails: self.tails.clone(),
             renamed: self.renamed.clone(),
+            containers: self.containers.clone(),
             compatibility_date: self.compatibility_date.clone(),
             compatibility_flags: self.compatibility_flags.clone(),
             placement: self.placement.clone(),

@@ -2,6 +2,7 @@ mod api;
 mod assets;
 mod build;
 mod consumer;
+mod container;
 mod d1;
 mod domain;
 mod logs;
@@ -888,6 +889,8 @@ impl Provider<WorkerScript> for Cloudflare {
 mod binding_tests;
 #[cfg(test)]
 mod conformance;
+#[cfg(test)]
+mod container_tests;
 #[cfg(test)]
 mod deploy_tests;
 #[cfg(test)]

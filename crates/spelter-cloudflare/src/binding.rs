@@ -110,9 +110,15 @@ pub enum Delivery {
     },
 }
 
+#[cfg_attr(all(spelter_function, not(target_arch = "wasm32")), allow(dead_code))]
 pub(crate) const QUEUES_VAR: &str = "SPELTER_QUEUES";
 
 pub(crate) const BUILD_VAR: &str = "SPELTER_BUILD";
+
+/// Lists the hosted classes whose containers the deploy opened the internet
+/// to.
+#[cfg_attr(all(spelter_function, not(target_arch = "wasm32")), allow(dead_code))]
+pub(crate) const ONLINE_VAR: &str = "SPELTER_ONLINE";
 
 #[cfg(not(spelter_function))]
 pub(crate) fn queue_handlers(deliveries: &[Delivery]) -> Option<String> {
@@ -168,8 +174,13 @@ impl Allow {
 }
 
 #[cfg(not(spelter_function))]
-pub(crate) const PROVIDER_NAMES: [&str; 4] =
-    ["SPELTER_FUNCTION", "SPELTER_STAGE", QUEUES_VAR, BUILD_VAR];
+pub(crate) const PROVIDER_NAMES: [&str; 5] = [
+    "SPELTER_FUNCTION",
+    "SPELTER_STAGE",
+    QUEUES_VAR,
+    BUILD_VAR,
+    ONLINE_VAR,
+];
 
 #[cfg(not(spelter_function))]
 pub(crate) fn check_names(

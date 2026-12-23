@@ -7,6 +7,7 @@ use spelter::{Artifact, Options};
 use super::simulator::ACCOUNT;
 use super::{Cloudflare, CustomDomain, WorkerScript};
 use crate::binding::{Binding, RateLimit};
+use crate::container::{Image, InstanceType, Spec};
 use crate::cron::Tick;
 use crate::durable::{Object, Objects, On, State};
 use crate::hyperdrive::{Caching, Origin};
@@ -34,6 +35,11 @@ pub struct Room;
 
 impl Object for Room {
     const CLASS: &'static str = "Room";
+    const CONTAINER: Option<Spec> = Some(
+        Spec::new(Image::registry("docker.io/library/nginx@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"))
+            .instance(InstanceType::Basic)
+            .open_internet(),
+    );
     type Given = ApiDeps;
     async fn start(_: State, _: &ApiDeps) -> spelter::Result<Self> {
         Ok(Room)
@@ -422,6 +428,9 @@ theorem nothing_is_unknown :
     stack.principals.filter (fun p => stack.grants.any fun g => g.id == p && unknown g.statement)
       = [] := by decide
 
+theorem only_the_rooms_of_the_api_run_containers_with_the_internet :
+    stack.online = some [("Api", "Room")] := by decide
+
 def disclosed (kind : String) : List String :=
   stack.report.resources.flatMap fun r =>
     match r.subject.kind == kind, r.subject.additional.map Lean.Json.parse with
@@ -433,7 +442,7 @@ def disclosed (kind : String) : List String :=
 
 #guard (Cloudflare.inert ++ Cloudflare.granting).all fun (kind, row) =>
   row.all (disclosed kind).contains
-#guard ["public", "crons", "events", "classes", "workflows", "entrypoints"].all (disclosed "Cloudflare.Worker").contains
+#guard ["public", "crons", "events", "classes", "containers", "online", "workflows", "entrypoints"].all (disclosed "Cloudflare.Worker").contains
 #guard ["resources", "logs", "workers_dev_subdomain"].all (disclosed "Cloudflare.WorkerScript").contains
 #guard ["publicHostname", "zone", "service"].all (disclosed "Cloudflare.CustomDomain").contains
 "#;

@@ -62,6 +62,7 @@ pub mod assets;
 mod binding;
 pub mod browser;
 mod calls;
+pub mod container;
 pub mod cron;
 pub mod d1;
 pub mod durable;
@@ -172,6 +173,7 @@ spelter::manages!(
     tunnel::Tunnel,
     tunnel::Ingress,
     worker::Domain,
+    container::Application,
     remote::WorkerScript,
     remote::CustomDomain
 );

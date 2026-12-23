@@ -152,6 +152,11 @@ one names nothing.
   A rule without a literal hostname, and a catch-all that does not answer
   `http_status:` and a code, publish every hostname pointed at the tunnel,
   listed as `*`.
+* `stack.online` pairs each Worker with a class it hosts whose containers
+  may reach the internet. It is `none` when a class has a container and no
+  application in the report says so. A container holds no binding and no
+  secret of its own: its Worker hands it both in code, which the report
+  cannot see, so what a Worker may bind or read, count its containers in.
 * `stack.readersOfSecret "EDGE_WRITE_TOKEN"` is `some` list without
   repeats of the resources given the secret, the Workers that may bind
   what keeps it, and the Cloudflare services its scopes name, such as
@@ -168,8 +173,8 @@ A binding, event or field that is not understood decodes as unknown, and
 so does a reference to a resource of another kind than its field expects.
 A field that gives no reach, such as a domain's zone, may hold any value.
 An addition on any Cloudflare resource that is not understood might route
-the public to any Worker: every Worker is then public and
-`stack.published` is `none`. A `--local` report discloses no Cloudflare
+the public to any Worker: every Worker is then public, and
+`stack.published` and `stack.online` are `none`. A `--local` report discloses no Cloudflare
 additions, so it leaves every Cloudflare resource unknown.
 
 ## What is trusted

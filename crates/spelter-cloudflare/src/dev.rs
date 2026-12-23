@@ -250,7 +250,7 @@ pub(crate) fn wrangler_error(error: std::io::Error) -> Error {
 
 // Wrangler takes an account, a login and its settings from the environment and from HOME.
 // https://developers.cloudflare.com/workers/wrangler/system-environment-variables/
-const ENVIRONMENT_WRANGLER_IS_GIVEN: [&str; 13] = [
+const ENVIRONMENT_WRANGLER_IS_GIVEN: [&str; 16] = [
     "PATH",
     "SYSTEMROOT",
     "TMP",
@@ -264,6 +264,9 @@ const ENVIRONMENT_WRANGLER_IS_GIVEN: [&str; 13] = [
     "no_proxy",
     "NODE_EXTRA_CA_CERTS",
     "CHROME_DEVEL_SANDBOX",
+    "DOCKER_HOST",
+    DOCKER,
+    DOCKER_SOCKET,
 ];
 
 // Wrangler starts Chrome without its sandbox where CI is set, even to false.
@@ -271,6 +274,49 @@ const ENVIRONMENT_WRANGLER_IS_GIVEN: [&str; 13] = [
 fn means_yes(ci: &std::ffi::OsStr) -> bool {
     let ci = ci.to_string_lossy().trim().to_ascii_lowercase();
     !matches!(ci.as_str(), "" | "0" | "false" | "no" | "off")
+}
+
+const DOCKER: &str = "WRANGLER_DOCKER_BIN";
+const DOCKER_SOCKET: &str = "WRANGLER_DOCKER_HOST";
+
+// It names the engine `docker context use` chose, which Wrangler asks Docker for.
+// https://docs.docker.com/engine/manage-contexts/
+fn docker_config() -> Option<std::path::PathBuf> {
+    std::env::var_os("DOCKER_CONFIG")
+        .map(std::path::PathBuf::from)
+        .or_else(|| Some(std::env::home_dir()?.join(".docker")))
+        .filter(|dir| dir.is_dir())
+}
+
+/// Asks the engine Wrangler will use, whose address of its own comes first and
+/// which is not given a context by name.
+fn info(docker: &std::ffi::OsStr, socket: Option<std::ffi::OsString>) -> std::process::Command {
+    let mut info = std::process::Command::new(docker);
+    info.arg("info").stdin(Stdio::null());
+    info.env_remove("DOCKER_CONTEXT");
+    info.envs(socket.map(|socket| ("DOCKER_HOST", socket)));
+    info
+}
+
+/// Why no container runs here, if a configuration has one and no engine
+/// answers.
+fn uncontained(configs: &[String]) -> Option<String> {
+    let contains = |config: &String| {
+        let config = std::fs::read(config).ok()?;
+        let config: serde_json::Value = serde_json::from_slice(&config).ok()?;
+        config.get("containers").map(drop)
+    };
+    configs.iter().find_map(contains)?;
+    let docker = std::env::var_os(DOCKER).unwrap_or_else(|| "docker".into());
+    let said = match info(&docker, std::env::var_os(DOCKER_SOCKET)).output() {
+        Ok(output) if output.status.success() => return None,
+        Ok(output) => String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        Err(error) => error.to_string(),
+    };
+    Some(format!(
+        "No container runs in this session, since `{} info` failed: {said}. Start Docker, or set DOCKER_HOST to the socket of another engine, and start again",
+        docker.to_string_lossy()
+    ))
 }
 
 // Wrangler keeps the Chrome of a browser binding here, and nothing of an account.
@@ -299,6 +345,7 @@ fn wrangler_in(dir: &Path, home: &Path) -> Command {
                 .map(|ci| ("CI", ci)),
         )
         .envs(cache_home().map(|dir| ("XDG_CACHE_HOME", dir)))
+        .envs(docker_config().map(|dir| ("DOCKER_CONFIG", dir)))
         .env("HOME", home)
         .current_dir(dir)
         .env("NO_COLOR", "1")
@@ -327,6 +374,10 @@ fn local_server(configs: &[String], port: u16, home: &Path) -> Result<Child> {
     ]);
     for config in configs {
         wrangler.arg("--config").arg(config);
+    }
+    if let Some(said) = uncontained(configs) {
+        eprintln!("{said}");
+        wrangler.arg("--enable-containers=false");
     }
     wrangler.spawn().map_err(wrangler_error)
 }
@@ -538,6 +589,22 @@ mod tests {
         }
         super::stop(&mut server).await.unwrap();
         assert_eq!(read.as_deref(), Some(SECRET_CANARY));
+    }
+
+    #[test]
+    fn the_engine_asked_is_the_one_wrangler_uses() {
+        let socket = |own: Option<&str>| {
+            let info = super::info("docker".as_ref(), own.map(Into::into));
+            assert!(
+                info.get_envs()
+                    .any(|set| set == ("DOCKER_CONTEXT".as_ref(), None))
+            );
+            let mut set = info.get_envs();
+            set.find_map(|(name, socket)| socket.filter(|_| name == "DOCKER_HOST").map(Into::into))
+        };
+        let own = "unix:///run/podman.sock";
+        assert_eq!(socket(Some(own)), Some(std::ffi::OsString::from(own)));
+        assert_eq!(socket(None), None);
     }
 
     #[tokio::test]

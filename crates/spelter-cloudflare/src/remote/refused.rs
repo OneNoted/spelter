@@ -748,3 +748,77 @@ mod without_a_resource {
         });
     }
 }
+
+mod contained {
+    use super::*;
+    use crate::container::{Application, Image, Spec};
+    use crate::durable::{Object, State};
+    use crate::r2::Bucket;
+
+    const NGINX: Image = Image::registry(
+        "docker.io/library/nginx@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    );
+
+    struct Shut;
+
+    struct Open;
+
+    macro_rules! class {
+        ($class:ident, $spec:expr) => {
+            impl Object for $class {
+                const CLASS: &'static str = stringify!($class);
+                const CONTAINER: Option<Spec> = Some($spec);
+                type Given = ();
+                async fn start(_: State, _: &()) -> spelter::Result<Self> {
+                    Ok($class)
+                }
+                async fn fetch(&self, _: &(), _: Request) -> spelter::Result<Response> {
+                    Ok(Response::ok(""))
+                }
+            }
+        };
+    }
+
+    class!(Shut, Spec::new(NGINX));
+    class!(Open, Spec::new(NGINX).open_internet());
+
+    async fn api(_: &(), _: Request) -> spelter::Result<Response> {
+        Ok(Response::ok(""))
+    }
+
+    #[tokio::test]
+    #[ignore = "runs Lean. Use scripts/check proof"]
+    async fn only_a_container_with_the_internet_opened_reaches_it() {
+        let app = Stack::new("edge").program(|cx| async move {
+            let api = Worker::new("Api").handler(api);
+            cx.add(api.hosts::<Shut>().hosts::<Open>());
+            Ok(())
+        });
+        let permissions = report(app, "prod").await;
+        proves(
+            &permissions,
+            "only_open_is_online",
+            r#"stack.online = some [("Api", "Open")] ∧ stack.binders (.durable "Api" "Shut") = ["Api"]"#,
+        );
+        refuses(&permissions, "nothing_is_online", "stack.online = some []");
+    }
+
+    #[tokio::test]
+    #[ignore = "runs Lean. Use scripts/check proof"]
+    async fn an_application_naming_a_bucket_might_run_any_workers_containers() {
+        let app = Stack::new("edge").program(|cx| async move {
+            cx.add(Worker::new("Api").handler(api).hosts::<Shut>());
+            let decoy = cx.add(Bucket::new("Decoy").name("api"));
+            let nginx = format!("docker.io/library/nginx@sha256:{}", "0".repeat(64));
+            cx.add(Application::new("Box", &decoy.name, "Shut", nginx).internet(true));
+            Ok(())
+        });
+        let permissions = report(app, "prod").await;
+        for (name, claim) in [
+            ("nothing_is_online", "stack.online = some []"),
+            ("something_is_known", "stack.online.isSome"),
+        ] {
+            refused(&permissions, name, claim);
+        }
+    }
+}

@@ -23,7 +23,7 @@ trait Standing: spelter::Resource {
         Ok(())
     }
 
-    fn forgotten_locally(_: &Self::Attrs) -> Result<()> {
+    fn forgotten_locally(_: &Self::Props, _: &Self::Attrs) -> Result<()> {
         Ok(())
     }
 }
@@ -58,6 +58,34 @@ impl Standing for crate::worker::Domain {
             account_id: None,
             worker: props.worker.clone(),
         })
+    }
+}
+
+impl Standing for crate::container::Application {
+    const KIND: &'static str = "containers";
+    fn local_attrs(
+        identity: spelter::Identity<'_>,
+        props: &Self::Props,
+    ) -> Result<crate::container::ApplicationAttrs> {
+        let name = local::name(identity);
+        Ok(crate::container::ApplicationAttrs {
+            id: local::id(&name),
+            name,
+            image: props.image.clone(),
+            instance: props.instance,
+            max_instances: props.max_instances,
+            internet: None,
+            namespace_id: None,
+            account_id: None,
+        })
+    }
+
+    fn kept_locally(request: &Apply<'_, Self>, _: &Self::Attrs) -> Result<()> {
+        local::contain(request.props)
+    }
+
+    fn forgotten_locally(props: &Self::Props, _: &Self::Attrs) -> Result<()> {
+        local::forget_container(&props.script, &props.class)
     }
 }
 
@@ -146,10 +174,23 @@ impl Standing for Secret {
 }
 
 fn manages(r: &spelter::Inspection<'_>) -> spelter::Description {
-    spelter::Description {
-        access: Some(serde_json::json!({ "manages": r.props })),
-        ..Default::default()
+    let mut props = r.props.clone();
+    let mut description = spelter::Description::default();
+    for (key, digest) in [("executable", "/digest"), ("image", "")] {
+        if r.props["executable"].is_null() {
+            break;
+        }
+        let made = props.as_object_mut().and_then(|props| props.remove(key));
+        match made
+            .as_ref()
+            .and_then(|made| made.pointer(digest)?.as_str())
+        {
+            Some(digest) => drop(description.artifacts.insert(key.into(), digest.into())),
+            None => description.unpinned.push(key.into()),
+        }
     }
+    description.access = Some(serde_json::json!({ "manages": props }));
+    description
 }
 
 async fn local_plan<R: Standing>(request: Planning<'_, R>) -> Result<Forecast<R>> {
@@ -256,7 +297,7 @@ macro_rules! managed_provider {
             async fn delete(&self, request: Delete<'_, $resource>) -> Result<()> {
                 if self.is_local() {
                     let attrs = <$resource as Standing>::local_attrs(request.identity, request.props)?;
-                    <$resource as Standing>::forgotten_locally(&attrs)?;
+                    <$resource as Standing>::forgotten_locally(request.props, &attrs)?;
                     return local::delete(<$resource as Standing>::KIND, request.identity);
                 }
                 self.remote_delete(request).await
@@ -271,6 +312,7 @@ managed_provider!(Bucket; None::<&str>);
 managed_provider!(Database; Some("every table and row in it"));
 managed_provider!(Index; Some("every vector in it"));
 managed_provider!(crate::worker::Domain; None::<&str>);
+managed_provider!(crate::container::Application; Some("the disk of every container it runs"));
 
 macro_rules! lookup_provider {
     ($resource:ty, $find:path) => {
@@ -438,7 +480,7 @@ macro_rules! plain_provider {
                 <Self as crate::remote::plain::Plain>::kept_locally(request, attrs)
             }
 
-            fn forgotten_locally(attrs: &Self::Attrs) -> Result<()> {
+            fn forgotten_locally(_: &Self::Props, attrs: &Self::Attrs) -> Result<()> {
                 <Self as crate::remote::plain::Plain>::forgotten_locally(attrs)
             }
         }
@@ -545,7 +587,7 @@ impl<B: Bindings<Worker>> Provider<Worker<B>> for Cloudflare {
         let mut description = crate::remote::worker_description(
             r,
             &crate::remote::disclosed!(crate::worker::WorkerProps {
-                public, crons, events, classes, workflows, entrypoints;
+                public, crons, events, classes, containers, online, workflows, entrypoints;
                 module, compatibility_date, compatibility_flags, logs, cpu_ms, subrequests,
                 renamed_classes, assets, asset_handling, placement
             }),

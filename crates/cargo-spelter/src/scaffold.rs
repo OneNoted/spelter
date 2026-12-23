@@ -37,10 +37,14 @@ pub fn new(template: Template) -> io::Result<ExitCode> {
     let (project, extra): (&Project, &[&str]) = match &template {
         Template::Worker { project, .. } => (
             project,
-            &["spelter-cloudflare", "spelter-cloudflare-macros"],
+            &[
+                "spelter-cloudflare",
+                "spelter-cloudflare-macros",
+                "spelter-image",
+            ],
         ),
         Template::Provider(project) => (project, &[]),
-        Template::Kubernetes(project) => (project, &["spelter-kubernetes"]),
+        Template::Kubernetes(project) => (project, &["spelter-image", "spelter-kubernetes"]),
     };
     let name = project.name.as_str();
     let source = project.sdk.as_deref();

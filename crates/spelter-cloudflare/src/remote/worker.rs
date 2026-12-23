@@ -11,7 +11,7 @@ use spelter::{Artifact, Error, Evidence, Found, Identity, Mark, Result};
 
 use super::{Cloudflare, Service};
 use crate::binding::{
-    Allow, BUILD_VAR, Binding, QUEUES_VAR, Secrets, queue_handlers, tail_consumers,
+    Allow, BUILD_VAR, Binding, ONLINE_VAR, QUEUES_VAR, Secrets, queue_handlers, tail_consumers,
 };
 use crate::worker::{WorkerAttrs, WorkerProps};
 
@@ -197,11 +197,13 @@ pub(crate) fn metadata(
     };
     let objects =
         !props.classes.is_empty() || !props.entrypoints.is_empty() || (all.values()).any(calls);
+    let online = serde_json::to_string(&props.online)?;
     for (name, text) in [
         ("SPELTER_FUNCTION", Some(identity.id)),
         ("SPELTER_STAGE", Some(identity.stage)),
         (QUEUES_VAR, queues.as_deref()),
         (BUILD_VAR, objects.then_some(props.module.digest.as_str())),
+        (ONLINE_VAR, (!props.online.is_empty()).then_some(&*online)),
     ] {
         let Some(text) = text else { continue };
         all.insert(
@@ -233,6 +235,10 @@ pub(crate) fn metadata(
     }
     if let Some(placement) = &props.placement {
         metadata["placement"] = placement.upload();
+    }
+    if !props.containers.is_empty() {
+        let classes = (props.containers.iter()).map(|class| json!({"class_name": class}));
+        metadata["containers"] = classes.collect();
     }
     if let Some(exports) = crate::durable::exports(props, prior) {
         metadata["exports"] = exports;

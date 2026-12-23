@@ -306,6 +306,7 @@ def proof():
         "addingGrant", "unknownAllows", "permitsMayDo",
         "bindersComplete", "boundComplete", "consumersComplete", "scheduledComplete",
         "publicComplete", "readersComplete", "bindsExactlyComplete", "publishedComplete",
+        "onlineComplete", "onlineSaid",
         "callersComplete", "watchersComplete",
     }, imports=("Approval", "Grants"))
     check_lean("spelter-cloudflare", "Worker", {
@@ -348,6 +349,7 @@ def edge():
     run("npm", "--prefix", "state-worker", "ci", "--ignore-scripts", "--no-audit", "--no-fund")
     run("npm", "--prefix", "state-worker", "test")
     run("scripts/edge-local", "--test")
+    run("python3", "scripts/test_container.py")
     parity()
     run("python3", "scripts/test_worker_reload.py")
     run("cargo", "build", "--locked", "-p", "cargo-spelter")
@@ -371,8 +373,9 @@ USES = {
     "postgres": (["spelter-postgres", "files"], []),
     "aws": (["notes", "jobs", "cargo-spelter"],
             ["scripts/aws-local", "scripts/verify-aws", "scripts/test_aws_reload.py"]),
-    "edge": (["edge-notes", "triage", "worker-parity", "cargo-spelter"],
+    "edge": (["edge-notes", "triage", "worker-parity", "worker-container", "cargo-spelter"],
              ["state-worker/", "scripts/edge-local", "scripts/test_worker_reload.py", "scripts/test_worker_ai.py",
+              "scripts/test_container.py",
               "scripts/verify-worker", "scripts/test_verify_worker.py"]),
     "proof": (["cargo-spelter", "files", "links", "notes", "jobs", "edge-notes", "spelter-cloudflare"],
               ["scripts/test_prove.py"]),

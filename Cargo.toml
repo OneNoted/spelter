@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "crates/spelter-cloudflare/parity", "crates/spelter-kubernetes/fixture", "examples/*"]
+members = ["crates/*", "crates/spelter-cloudflare/contained", "crates/spelter-cloudflare/parity", "crates/spelter-kubernetes/fixture", "examples/*"]
 
 [workspace.package]
 version = "0.1.0"
@@ -14,6 +14,7 @@ spelter = { path = "crates/spelter", version = "0.1.0" }
 spelter-cli = { path = "crates/spelter-cli", version = "0.1.0" }
 spelter-core = { path = "crates/spelter-core", version = "0.1.0" }
 spelter-engine = { path = "crates/spelter-engine", version = "0.1.0" }
+spelter-image = { path = "crates/spelter-image", version = "0.1.0" }
 spelter-macros = { path = "crates/spelter-macros", version = "0.1.0" }
 spelter-aws = { path = "crates/spelter-aws", version = "0.1.0" }
 spelter-cloudflare = { path = "crates/spelter-cloudflare", version = "0.1.0" }

@@ -127,6 +127,7 @@ jobs:
         if: matrix.suite == 'edge'
         run: |
           npm install --global wrangler@4.176.2 workerd@1.20261217.1
+          rustup target add x86_64-unknown-linux-musl
       - run: scripts/check ${{ matrix.suite }}
       - name: Deploy production Lambda packages to a private emulator
         if: matrix.suite == 'aws'

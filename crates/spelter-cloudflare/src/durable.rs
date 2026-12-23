@@ -82,6 +82,8 @@ pub trait Object: Sized + 'static {
     /// in its Worker. Changing it is a rename; see
     /// [`Draft::class_renamed_from`](crate::worker::Draft::class_renamed_from).
     const CLASS: &'static str;
+    /// The container that runs beside each object, if any.
+    const CONTAINER: Option<crate::container::Spec> = None;
     /// Its Worker's capabilities.
     type Given: Bindings<Worker>;
 
@@ -103,8 +105,8 @@ pub trait Object: Sized + 'static {
 
     /// A message on a WebSocket the object accepted with [`State::accept`].
     /// Without this, the first message closes the WebSocket with the code 1003
-    /// and a reason that names the class. An error is logged, and the
-    /// WebSocket stays open.
+    /// and a reason that names the class. An error your handler
+    /// returns is logged, and the WebSocket stays open.
     fn websocket_message(
         &self,
         _given: &Self::Given,
@@ -478,10 +480,14 @@ impl<C: Object> Running for Live<C> {
     }
 }
 
+/// The state Cloudflare hands an object, and the variable that lists the
+/// classes whose containers may reach the internet.
+pub(crate) type Handed = (::worker::worker_sys::DurableObjectState, Option<String>);
+
 pub(crate) type Start<B> = Arc<
     dyn Fn(
             Rc<B>,
-            State,
+            Handed,
             Option<String>,
         ) -> LocalBoxFuture<'static, spelter::Result<Rc<dyn Running>>>
         + Send
@@ -489,16 +495,20 @@ pub(crate) type Start<B> = Arc<
 >;
 
 pub(crate) fn start<C: Object>() -> Start<C::Given> {
-    Arc::new(|given: Rc<C::Given>, state: State, build: Option<String>| {
-        Box::pin(async move {
-            let object = C::start(state, &given).await?;
-            Ok(Rc::new(Live::<C> {
-                given,
-                object,
-                build,
-            }) as Rc<dyn Running>)
-        })
-    })
+    Arc::new(
+        |given: Rc<C::Given>, (raw, online): Handed, build: Option<String>| {
+            let container = crate::container::Declared::of::<C>(online.as_deref());
+            let state = State::new(raw, container);
+            Box::pin(async move {
+                let object = C::start(state, &given).await?;
+                Ok(Rc::new(Live::<C> {
+                    given,
+                    object,
+                    build,
+                }) as Rc<dyn Running>)
+            })
+        },
+    )
 }
 
 #[cfg(not(spelter_function))]

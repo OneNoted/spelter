@@ -32,6 +32,7 @@ fn main() -> io::Result<()> {
         "spelter-cli",
         "spelter-core",
         "spelter-engine",
+        "spelter-image",
         "spelter-macros",
         "spelter-kubernetes",
         "spelter-cloudflare",

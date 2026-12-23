@@ -25,6 +25,8 @@ set_option warningAsError true
 #print axioms readersComplete
 #print axioms bindsExactlyComplete
 #print axioms publishedComplete
+#print axioms onlineComplete
+#print axioms onlineSaid
 #print axioms callersComplete
 #print axioms watchersComplete
 
@@ -390,6 +392,25 @@ def ingress : Access := inert "Routes" "Cloudflare.Tunnel.Ingress"
   r#"{"tunnel_id":{"$ref":["Office","id"]},"rules":[{"hostname":"wiki.example.com","service":"http://localhost:8080"}],"otherwise":"http_status:404"}"#
 #guard (stackOf [ingress, inert "Office" "Cloudflare.Tunnel"]).published == some [("Routes", "wiki.example.com")]
 #guard (stackOf [ingress, inert "Thing" "Cloudflare.Unlisted"]).published == none
+
+-- A container holds nothing its Worker does not hand it, and only its application opens the internet to it.
+def contained (props : String) (classes := "[\"Visits\"]") : Stack :=
+  stackOf [entry "Api" "Cloudflare.Worker" (some ("{\"classes\":[\"Visits\"],\"containers\":" ++ classes ++ "}")),
+    inert "Box" "Cloudflare.Container.Application" ("{\"script\":{\"$ref\":[\"Api\",\"name\"]},\"class\":\"Visits\"" ++ props ++ "}")]
+#guard edge.online == some []
+#guard (contained ",\"internet\":true,\"image\":\"docker.io/library/nginx@sha256:0\"").online == some [("Api", "Visits")]
+#guard (contained ",\"internet\":false,\"max_instances\":3,\"instance\":\"lite\"").online == some []
+#guard (contained "").online == some []
+#guard (contained "").binders (.durable "Api" "Visits") == ["Api"]
+#guard (contained "").bound "Box" == some []
+#guard (contained "" "[\"Visits\",\"Other\"]").online == none
+#guard (contained ",\"internet\":{\"$call\":1}").online == none
+#guard (contained "" "[\"Visits\"],\"online\":[\"Visits\"]").online == some [("Api", "Visits")]
+#guard (contained ",\"internet\":true" "[\"Visits\"],\"online\":[\"Visits\"]").online == some [("Api", "Visits")]
+#guard (contained ",\"egress\":\"any\"").online == none
+#guard (stackOf [api, inert "Files" "Cloudflare.R2.Bucket",
+  inert "Box" "Cloudflare.Container.Application" r#"{"script":{"$ref":["Files","name"]},"class":"Visits","internet":false}"#]).online == none
+#guard (stackOf [api, inert "Box" "Cloudflare.Container.Application" r#"{"script":"other","class":"Visits","internet":true}"#]).online == none
 
 -- A WorkerScript in the same stack counts for the typed targets too.
 def website : Access := entry "Site" "Cloudflare.WorkerScript" (some r#"{"resources":{"DB":{"type":"d1","id":"0123"}}}"#)
