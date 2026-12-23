@@ -835,6 +835,10 @@ A Worker that binds it with `Calls<Accounts, On<Api>>`, bound as
   is written it answers 503, no object of it starts, and nobody reaches it by an
   address. A destroy deletes both, and keeps both as long as a Worker outside
   still uses one of them.
+- Cloudflare ties such a binding to the Worker that is there, not to its name.
+  When somebody deletes that one, the `drift --repair` or deploy that makes it
+  again also uploads each Worker of the stage that uses it once more. The plan
+  says why.
 - Calls travel as the calls of a Durable Object class do: arguments and
   answer as JSON over Workers RPC, an error with its kind and message, a
   panic as an error that names the entrypoint and the call, and during a

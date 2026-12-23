@@ -835,7 +835,16 @@ mod circle {
                     assert_eq!(plan.matches("goes up empty first").count(), empty, "{plan}");
                     prebuilt(app.deploy(&options)).await.unwrap();
                 }
-                None => drop(prebuilt(app.repair(&options)).await.unwrap()),
+                None => {
+                    let report = prebuilt(app.repair(&options)).await.unwrap();
+                    for (id, name) in [("Api", "-api-"), ("Billing", "-billing-")] {
+                        let is = match gone.contains(&name) {
+                            true => spelter::Drift::Repaired,
+                            false => spelter::Drift::Rewritten,
+                        };
+                        assert_eq!(report.resources[id], is, "{gone:?}");
+                    }
+                }
             }
             {
                 let account = account.lock().unwrap();
@@ -845,9 +854,105 @@ mod circle {
                     let upload = format!("PUT workers/scripts/{name}");
                     account.writes.contains(&upload)
                 };
-                let changed = limits == Some((20, 20));
-                assert!(kept.iter().all(|name| uploaded(name) == changed), "{case}");
+                assert!(kept.iter().all(uploaded), "{case}");
+                assert_eq!(account.stranded(), [""; 0], "{case}");
             }
+            assert!(prebuilt(app.plan(&options)).await.unwrap().is_noop());
+        }
+    }
+
+    thread_local! {
+        static LIMIT: std::cell::Cell<u32> = const { std::cell::Cell::new(10) };
+    }
+
+    spelter::declare! {
+        pub Back: Worker<()> = Worker::new("Back").handler(serve).cpu_ms(LIMIT.get());
+        pub Front: Worker<Service<Back>> = Worker::new("Front").handler(front);
+    }
+
+    async fn front(_: &Service<Back>, _: Request) -> spelter::Result<Response> {
+        Ok(Response::ok(""))
+    }
+
+    fn line(cx: &Scope) {
+        cx.add(Front);
+        cx.add(Back);
+    }
+
+    /// Somebody deletes the Worker that another one calls.
+    async fn without_back(
+        limit: u32,
+    ) -> (
+        wiremock::MockServer,
+        std::sync::Arc<std::sync::Mutex<simulator::Account>>,
+        spelter::App,
+        Options,
+    ) {
+        LIMIT.set(10);
+        let (server, account) = simulator::account().await;
+        let app = app(&server, &MemoryState::new(), line);
+        let options = Options::stage("prod");
+        prebuilt(app.deploy(&options)).await.unwrap();
+        (account.lock().unwrap().scripts).retain(|name, _| !name.contains("-back-"));
+        LIMIT.set(limit);
+        (server, account, app, options)
+    }
+
+    #[tokio::test]
+    async fn who_uses_a_worker_that_is_made_again_is_written_again() {
+        let says =
+            "is written again, since Back is made again and it is still tied to the one before";
+        let (_server, account, app, options) = without_back(20).await;
+        let plan = prebuilt(app.plan(&options)).await.unwrap().to_string();
+        assert!(plan.contains(says), "{plan}");
+        let alone = prebuilt(app.deploy(&options.clone().include("Back"))).await;
+        let alone = alone.unwrap_err().to_string();
+        assert!(
+            alone.contains("cannot make Back again while Front, which has to be written again with it, is outside the selection"),
+            "{alone}"
+        );
+        prebuilt(app.deploy(&options)).await.unwrap();
+        assert_eq!(account.lock().unwrap().stranded(), [""; 0]);
+        assert!(prebuilt(app.plan(&options)).await.unwrap().is_noop());
+
+        let (_server, account, app, options) = without_back(10).await;
+        let report = prebuilt(app.repair(&options)).await.unwrap();
+        assert_eq!(report.resources["Back"], spelter::Drift::Repaired);
+        assert_eq!(report.resources["Front"], spelter::Drift::Rewritten);
+        assert_eq!(account.lock().unwrap().stranded(), [""; 0]);
+        assert!(prebuilt(app.plan(&options)).await.unwrap().is_noop());
+    }
+
+    #[tokio::test]
+    async fn a_stop_between_a_worker_made_again_and_its_user_is_made_up_for() {
+        for (by, limit) in [("deploy", 20), ("repair", 10), ("a saved plan", 20)] {
+            let (_server, account, app, options) = without_back(limit).await;
+            let (_, saved) = prebuilt(app.save_plan(&options)).await.unwrap();
+            account.lock().unwrap().uploads_left = Some(1);
+            match by {
+                "deploy" => drop(prebuilt(app.deploy(&options)).await.unwrap_err()),
+                "repair" => drop(prebuilt(app.repair(&options)).await.unwrap_err()),
+                _ => {
+                    let applied = prebuilt(app.apply_saved(&saved, saved.digest(), false)).await;
+                    applied.unwrap_err();
+                }
+            }
+            assert_eq!(account.lock().unwrap().stranded().len(), 1, "{by}");
+            account.lock().unwrap().uploads_left = None;
+            let drift = prebuilt(app.drift(&options)).await.unwrap();
+            assert_eq!(
+                drift.resources["Front"],
+                spelter::Drift::Interrupted,
+                "{by}"
+            );
+            match by {
+                "a saved plan" => {
+                    let applied = prebuilt(app.apply_saved(&saved, saved.digest(), false)).await;
+                    applied.unwrap();
+                }
+                _ => drop(prebuilt(app.deploy(&options)).await.unwrap()),
+            }
+            assert_eq!(account.lock().unwrap().stranded(), [""; 0], "{by}");
             assert!(prebuilt(app.plan(&options)).await.unwrap().is_noop());
         }
     }
@@ -2103,6 +2208,7 @@ mod consumers {
         let error = provider
             .consumer_apply(spelter::Apply {
                 adopting: false,
+                unfinished: false,
                 protected: false,
                 identity: spelter::Identity {
                     stack: "web",
@@ -2154,6 +2260,7 @@ mod consumers {
             .account(ACCOUNT)
             .consumer_apply(spelter::Apply {
                 adopting: false,
+                unfinished: false,
                 protected: false,
                 identity: spelter::Identity {
                     stack: "web",
@@ -2598,6 +2705,7 @@ mod consumers {
                 .account(ACCOUNT)
                 .consumer_apply(spelter::Apply {
                     adopting,
+                    unfinished: false,
                     protected: false,
                     identity: spelter::Identity {
                         stack: "web",

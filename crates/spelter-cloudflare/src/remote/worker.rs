@@ -338,6 +338,14 @@ fn with_secrets(mut metadata: Value, secrets: &Secrets) -> Value {
     metadata
 }
 
+/// Whether a binding is tied to another Worker. Cloudflare then keeps the one that
+/// was there at the upload, also when it is made again.
+fn names_another(metadata: &Value) -> bool {
+    let bindings = metadata["bindings"].as_array();
+    (bindings.into_iter().flatten())
+        .any(|b| b.get("service").is_some() || b.get("script_name").is_some())
+}
+
 /// The last finished deploy, and the digest it left.
 type Last<'a> = Option<(&'a WorkerProps, &'a str)>;
 
@@ -412,7 +420,7 @@ impl Cloudflare {
         (props, last): (&WorkerProps, Last<'_>),
         allow: Vec<Allow>,
         secrets: &Secrets,
-        given_changed: bool,
+        (given_changed, unfinished): (bool, bool),
         may_write: impl Fn(&Evidence) -> bool,
     ) -> Result<WorkerAttrs> {
         self.require_general_deploy()?;
@@ -473,6 +481,7 @@ impl Cloudflare {
             .as_ref()
             .is_none_or(|a| a.digest.as_ref() != Some(&digest))
             || tails_differ
+            || (unfinished && (!consumers.is_empty() || names_another(&metadata)))
             || (given_changed && !secrets.is_empty());
         self.delete_undeclared(&service.name, &props.workflows)
             .await?;

@@ -101,6 +101,8 @@ pub struct Script {
     pub schedules: Vec<String>,
     /// The manifest of the last asset upload session.
     pub assets: Value,
+    /// The ID of each Worker it names, as of its upload: it stays tied to that one.
+    pub tied: BTreeMap<String, String>,
 }
 
 impl Script {
@@ -130,6 +132,12 @@ impl Script {
 
     fn hosts(&self) -> impl Iterator<Item = &str> {
         self.bound("durable_object_namespace", "script_name")
+    }
+
+    fn names(&self) -> Vec<String> {
+        let flows = self.bound("workflow", "script_name");
+        let all = self.tails().chain(self.calls()).chain(self.hosts());
+        all.chain(flows).map(str::to_owned).collect()
     }
 
     fn bound(&self, kind: &'static str, field: &'static str) -> impl Iterator<Item = &str> {
@@ -655,6 +663,20 @@ impl Account {
     /// a tombstone without its type is refused with 100404; a provisioned
     /// class the upload leaves out, a live class not in its code, or a
     /// deleted class another script binds, with 100402.
+    /// Which Workers still reach one that was deleted since, though its name is taken again.
+    pub fn stranded(&self) -> Vec<&str> {
+        let mut stranded = Vec::new();
+        for (name, script) in &self.scripts {
+            let gone = |(name, id): (&String, &String)| {
+                (self.scripts.get(name)).is_none_or(|there| there.id != *id)
+            };
+            if script.tied.iter().any(gone) {
+                stranded.push(name.as_str());
+            }
+        }
+        stranded
+    }
+
     /// What Cloudflare says of a binding to a Worker that is not there, has no code
     /// or does not export the class.
     fn unbound(&self, script: &str, bindings: &Value) -> Option<ResponseTemplate> {
@@ -2008,6 +2030,11 @@ impl Account {
                 }
                 script.metadata = metadata;
                 script.modules = modules;
+                let names = script.names();
+                let there = |name: String| Some((name.clone(), self.scripts.get(&name)?.id.clone()));
+                let tied = names.into_iter().filter_map(there).collect();
+                let script = self.scripts.get_mut(*name).unwrap();
+                script.tied = tied;
                 if text.contains("this Worker is being deployed") {
                     assert_eq!(script.metadata["bindings"], json!([]));
                     self.empty += 1;

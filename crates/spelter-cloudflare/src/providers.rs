@@ -674,7 +674,7 @@ impl<B: Bindings<Worker>> Provider<Worker<B>> for Cloudflare {
         Ok(format!("{}/workers/{name}", self.account_id()?))
     }
 
-    fn named_only_there(&self, by: &str) -> bool {
+    fn ties(&self, by: &str) -> bool {
         !self.is_local() && by == <Worker<()> as spelter::Resource>::TYPE
     }
 
@@ -856,7 +856,7 @@ impl<B: Bindings<Worker>> Provider<Worker<B>> for Cloudflare {
                     ),
                     allow,
                     &secrets,
-                    request.changes.given(),
+                    (request.changes.given(), request.unfinished),
                     |evidence| request.may_write(evidence),
                 )
                 .await;

@@ -163,7 +163,7 @@ impl Provider for Node {
     fn stable_identity(&self, id: Identity<'_>) -> Option<Value> {
         Some(json!({"name": id.physical_name()}))
     }
-    fn named_only_there(&self, by: &str) -> bool {
+    fn ties(&self, by: &str) -> bool {
         self.ties && by == "Test.Node"
     }
     fn stand_in<'a>(
@@ -1085,4 +1085,67 @@ fn a_ring_beside_something_that_cannot_be_planned_says_only_that() {
     world.deploy(&doc("eu", Vec::new())).unwrap();
     let refused = world.plan(&doc("west", ring(&["A", "B"], 1))).unwrap_err();
     assert!(refused.to_string().contains("Kept"), "{refused}");
+}
+
+#[test]
+fn what_is_tied_to_one_that_somebody_deleted_is_written_again_after_it() {
+    let world = tied();
+    let doc = |size| document(json!(ring(&["A", "B", "C"], size)));
+    let first = world.deploy(&doc(1)).unwrap();
+    let b = first.resources["B"]["name"].as_str().unwrap().to_owned();
+    let gone = || drop(world.cloud.state().widgets.remove(&b));
+
+    gone();
+    world.cloud.clear_log();
+    let approve = &spelter_engine::ApprovePlanned;
+    let report = block_on(world.engine().repair("test", "unit", approve)).unwrap();
+    assert_eq!(world.cloud.log(), ["create B", "observe A"]);
+    assert_eq!(report.resources["B"], Drift::Repaired);
+    assert_eq!(report.resources["A"], Drift::Rewritten);
+    assert_eq!(report.resources["C"], Drift::Unchanged);
+
+    gone();
+    world.cloud.clear_log();
+    world.deploy(&doc(2)).unwrap();
+    assert_eq!(world.cloud.log(), ["create B", "observe A"]);
+    assert!(world.plan(&doc(2)).unwrap().is_noop());
+
+    let a = first.resources["A"]["name"].as_str().unwrap().to_owned();
+    gone();
+    world.cloud.state().widgets.remove(&a);
+    world.cloud.clear_log();
+    let plan = world.plan(&doc(3)).unwrap().to_string();
+    let says = "is written again, since A is made again and it is still tied to the one before";
+    assert!(plan.contains(says), "{plan}");
+    world.deploy(&doc(3)).unwrap();
+    assert_eq!(world.cloud.log(), ["create B", "create A", "observe C"]);
+}
+
+#[test]
+fn what_others_are_tied_to_is_not_made_again_by_a_plan_that_did_not_know() {
+    let world = tied();
+    let doc = |name: &str| {
+        let mut all = ring(&["A", "B"], 1);
+        all[1] =
+            json!({"id": "B", "type": "Test.Node", "props": {"label": reference("P", "name")}});
+        all.push(widget("P", json!({"name": name, "unknown": true})));
+        document(json!(all))
+    };
+    let first = world.deploy(&doc("one")).unwrap();
+    let b = first.resources["B"]["name"].as_str().unwrap().to_owned();
+    let gone = Meanwhile(
+        |_: &Plan| drop(world.cloud.state().widgets.remove(&b)),
+        true,
+    );
+    let late = world
+        .deploy_with(&doc("two"), &gone)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        late.contains("it was deleted after planning, and what uses it has to be written again as well. Plan again"),
+        "{late}"
+    );
+    world.cloud.clear_log();
+    world.deploy(&doc("two")).unwrap();
+    assert_eq!(world.cloud.log()[..2], ["create B", "observe A"]);
 }

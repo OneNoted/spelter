@@ -309,14 +309,7 @@ impl Rows<'_> {
                 }) && let Some(row) = self.get(consumer)
                     && row.status() == spelter_core::Status::Live
                 {
-                    self.save(
-                        consumer,
-                        Transition::Update {
-                            upstream: row.current().upstream().to_vec(),
-                            protect: row.protect(),
-                        },
-                    )
-                    .await?;
+                    self.save(consumer, super::rewrite(&row)).await?;
                 }
             }
         }
@@ -702,6 +695,15 @@ impl Engine<'_> {
             reserved: &work.reserved,
             approver,
         };
+        for (i, _) in self.tied(document, &initial, &planned, &work.decided)? {
+            let row = &initial[&document.resources[i].id];
+            if row.status() == spelter_core::Status::Live
+                && let Some(row) = step(Some(row), super::rewrite(row))?
+            {
+                initial.insert(row.id().to_owned(), row);
+                checkpoint = true;
+            }
+        }
         for (i, resource) in document.resources.iter().enumerate() {
             if !work.reserved.contains_key(&resource.id) || deferred.contains(&graph.group(i)[0]) {
                 continue;

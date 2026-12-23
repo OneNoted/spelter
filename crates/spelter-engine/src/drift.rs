@@ -30,6 +30,8 @@ pub enum Drift {
     Interrupted,
     Skipped,
     Repaired,
+    /// Unchanged itself, and written again because one that it uses was.
+    Rewritten,
 }
 
 /// Holds no props or observed values.
@@ -314,7 +316,11 @@ impl Engine<'_> {
         let deployment = engine.run_plan(writer, plan, approver).await?;
         for (id, action) in deployment.changes {
             if action != Action::Noop {
-                report.resources.insert(id, Drift::Repaired);
+                let done = match report.resources.get(&id) {
+                    Some(Drift::Unchanged) => Drift::Rewritten,
+                    _ => Drift::Repaired,
+                };
+                report.resources.insert(id, done);
             }
         }
         Ok(report)

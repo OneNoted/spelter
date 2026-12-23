@@ -186,6 +186,14 @@ enum Visit {
     Skipped,
 }
 
+/// Has it written again, also by a later deploy when this one stops.
+fn rewrite(row: &Row) -> spelter_core::Transition {
+    spelter_core::Transition::Update {
+        upstream: row.current().upstream().to_vec(),
+        protect: row.protect(),
+    }
+}
+
 async fn walk<'a>(
     graph: &Graph,
     limit: usize,
