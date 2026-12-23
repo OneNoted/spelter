@@ -568,6 +568,15 @@ impl Cloudflare {
         let going: BTreeSet<String> = circle.iter().map(|gone| script_name(*gone)).collect();
         for gone in circle {
             let member = service(*gone, &account);
+            let Some(worker) = member.worker(api).await? else {
+                continue;
+            };
+            if !carries(&member.owner, &owner_mark(&worker.tags)) {
+                return Err(Error::conflict(format!(
+                    "the Worker {} of {} has another owner by now, so {name} stays with it",
+                    member.name, gone.id
+                )));
+            }
             let mut users = member.users(api).await?;
             users.retain(|user| !going.contains(user));
             if !self

@@ -716,6 +716,75 @@ mod circle {
     }
 
     #[tokio::test]
+    async fn after_a_refused_destroy_the_same_program_deploys_again() {
+        let (server, account) = simulator::account().await;
+        let state = MemoryState::new();
+        let options = Options::stage("prod");
+        for program in [apart, together] {
+            let app = app(&server, &state, program);
+            prebuilt(app.deploy(&options)).await.unwrap();
+        }
+        {
+            let mut account = account.lock().unwrap();
+            let mut names = account.scripts.keys();
+            let used = names.find(|name| name.contains("-api-")).unwrap().clone();
+            let mut other = simulator::Script::default();
+            other.metadata["bindings"] =
+                serde_json::json!([{"type": "service", "name": "O", "service": used}]);
+            account.scripts.insert("somebody-else".into(), other);
+        }
+        let app = app(&server, &state, together);
+        prebuilt(app.destroy(&options)).await.unwrap_err();
+        prebuilt(app.deploy(&options)).await.unwrap();
+        let rows = app.resources(&options).await.unwrap();
+        assert!(
+            rows.iter()
+                .all(|row| row.status() == spelter_core::Status::Live)
+        );
+        assert!(prebuilt(app.plan(&options)).await.unwrap().is_noop());
+        assert_eq!(account.lock().unwrap().scripts.len(), 3);
+    }
+
+    /// Somebody takes one of the Workers once the first delete has begun.
+    struct Taken(
+        std::sync::Arc<std::sync::Mutex<simulator::Account>>,
+        &'static str,
+    );
+
+    impl spelter::Reporter for Taken {
+        fn event(&self, event: spelter::Event<'_>) {
+            if let spelter::Event::Started { .. } = event {
+                let mut account = self.0.lock().unwrap();
+                let mut scripts = account.scripts.iter_mut();
+                let (_, script) = scripts.find(|(name, _)| name.contains(self.1)).unwrap();
+                script.metadata["tags"] = serde_json::json!(["spelter-owner-somebody"]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_circle_stays_while_one_of_it_has_another_owner() {
+        for taken in ["-api-", "-billing-"] {
+            let (server, account) = simulator::account().await;
+            let state = MemoryState::new();
+            let options = Options::stage("prod");
+            for program in [apart, together] {
+                let app = app(&server, &state, program);
+                prebuilt(app.deploy(&options)).await.unwrap();
+            }
+            let app = app(&server, &state, together);
+            let takes = Taken(account.clone(), taken);
+            let destroy = app.destroy_with(&options, &takes, &spelter::ApproveAll);
+            let refused = prebuilt(destroy).await.unwrap_err().to_string();
+            assert!(
+                refused.contains(" has another owner by now, so "),
+                "{refused}"
+            );
+            assert_eq!(account.lock().unwrap().scripts.len(), 2, "{taken}");
+        }
+    }
+
+    #[tokio::test]
     async fn a_worker_goes_once_the_one_that_kept_it_has_gone() {
         let (server, account) = simulator::account().await;
         let app = app(&server, &MemoryState::new(), |cx| {

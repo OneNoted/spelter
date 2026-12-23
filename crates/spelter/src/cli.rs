@@ -493,7 +493,7 @@ async fn execute(app: &mut App, cli: Cli, color: bool) -> Result<ExitCode> {
             let reporter: &dyn Reporter = if json { &Silent } else { &console };
             let applied = app.apply_saved_with(&saved, &expect, proof, reporter).await;
             if applied.is_err() {
-                console.tell()?;
+                let _ = console.tell();
             }
             let (deployment, record) = applied?;
             if let Some(recording) = recording {
@@ -637,7 +637,7 @@ async fn execute(app: &mut App, cli: Cli, color: bool) -> Result<ExitCode> {
             let result = app.deploy_with(&options, reporter, &terminal).await;
             interrupt.abort();
             if result.is_err() {
-                console.tell()?;
+                let _ = console.tell();
             }
             let Some(deployment) = cancelled(&terminal, result)? else {
                 return Ok(ExitCode::FAILURE);

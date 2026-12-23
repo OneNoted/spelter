@@ -829,6 +829,9 @@ pub(crate) struct Decided {
     pub(crate) expect: Option<Inputs<Seal>>,
     #[serde(skip)]
     pub(crate) takes: spelter_core::Contents,
+    /// The object is there already, such as after a delete that was refused.
+    #[serde(skip)]
+    pub(crate) there: bool,
 }
 
 pub(crate) struct Work {
