@@ -52,7 +52,7 @@ flate2 = "1"
 chrono = { version = "0.4", default-features = false }
 rusqlite = { version = "0.44", features = ["bundled", "limits"] }
 saffron = "0.1"
-spelter-image = { workspace = true, features = ["testing"] }
+spelter-cloudflare = { workspace = true, features = ["testing"] }
 tokio = { version = "1", features = ["macros", "rt"] }
 trybuild = "1.0.127"
 wasm-encoder = { version = "0.245", default-features = false }
