@@ -632,6 +632,9 @@ impl Engine<'_> {
         };
         let mut checkpoint = work.migration.is_some();
         let mut initial = work.migration.map_or(work.rows, |m| m.rows);
+        let built: BTreeMap<_, _> = (initial.iter())
+            .map(|(id, row)| (id.clone(), row.links().to_vec()))
+            .collect();
         if Claims::collect(self, document, &initial, &work.decided).await? != work.claims {
             return Err(Error::conflict(
                 "physical targets changed since planning. Plan again before applying",
@@ -844,9 +847,10 @@ impl Engine<'_> {
                     upstream.extend(row.current().upstream().iter().cloned());
                 }
                 upstream.remove(id);
+                let links = built.get(id).map_or(row.links(), Vec::as_slice);
                 doomed.push(Doomed {
                     row: row.clone(),
-                    early: self.early(row, &upstream, &rows.rows.borrow()),
+                    early: self.early(links, &upstream, &rows.rows.borrow()),
                     orphan,
                     upstream,
                 });

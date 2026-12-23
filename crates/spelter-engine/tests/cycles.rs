@@ -830,6 +830,26 @@ fn replacing_the_member_others_know_by_name_replaces_the_circle_in_order() {
 }
 
 #[test]
+fn a_replaced_circle_is_deleted_in_the_order_it_was_built_for() {
+    let circle = |region: &str, of_b: &str, of_a: &str| {
+        let mut nodes = [peer("A", "B", of_b, false), peer("B", "A", of_a, false)];
+        for node in &mut nodes {
+            node["type"] = json!("Test.Node");
+            node["props"] = json!({"region": region});
+        }
+        document(json!(nodes))
+    };
+    let world = unforeseen();
+    world.deploy(&circle("eu", "arn", "name")).unwrap();
+    world.cloud.clear_log();
+    world.deploy(&circle("west", "name", "arn")).unwrap();
+    assert_eq!(
+        world.cloud.log(),
+        ["create A", "create B", "delete A", "delete B"]
+    );
+}
+
+#[test]
 fn a_saved_plan_writes_a_circle_in_the_same_order() {
     let mut world = nodes();
     world.options.concurrency = 8;

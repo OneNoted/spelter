@@ -3,8 +3,8 @@ use super::{Doomed, Rows};
 use crate::plan::Action;
 use futures_util::future::join_all;
 use spelter_core::{
-    Delete, DeleteReason, Error, ErrorKind, Identity, Observe, Result, Retired, Row, Transition,
-    Verdict,
+    Delete, DeleteReason, Error, ErrorKind, Identity, InputLink, Observe, Result, Retired, Row,
+    Transition, Verdict,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
@@ -224,7 +224,7 @@ impl Engine<'_> {
 
     pub(super) fn early(
         &self,
-        row: &Row,
+        links: &[InputLink],
         upstream: &BTreeSet<String>,
         rows: &BTreeMap<String, Row>,
     ) -> BTreeSet<String> {
@@ -234,9 +234,8 @@ impl Engine<'_> {
             };
             let config = peer.current().provider();
             let stable = crate::graph::foreknown(self.providers, peer.kind(), config);
-            let mut links = (row.links().iter()).filter(|link| link.source.resource == **id);
-            let foretold =
-                |link: &spelter_core::InputLink| crate::graph::foretold(&stable, &link.source.path);
+            let mut links = (links.iter()).filter(|link| link.source.resource == **id);
+            let foretold = |link: &InputLink| crate::graph::foretold(&stable, &link.source.path);
             links.next().is_some_and(foretold) && links.all(foretold)
         });
         early.cloned().collect()
