@@ -177,9 +177,13 @@ def worker (s : Subject) (j : Json) : Read (List Statement) := do
     return [.trusts (← named j "subject" "subject")]
   fields j ["role", "statements"]
   let role ← named j "role" "name"
-  let statements ← j.getObjValAs? (List Json) "statements"
-  requireShape (!statements.isEmpty) "empty policy"
-  statements.mapM (lent s role)
+  let read : Read (List Statement) := do
+    let statements ← j.getObjValAs? (List Json) "statements"
+    requireShape (!statements.isEmpty) "empty policy"
+    statements.mapM (lent s role)
+  match read with
+  | .ok statements => return statements
+  | .error why => return [.obscure role why]
 
 def additional (s : Subject) (j : Json) : Read (List Statement) := do
   if s.kind == "AWS.Lambda.EventSourceMapping" then

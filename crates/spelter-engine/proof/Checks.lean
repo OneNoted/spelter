@@ -18,6 +18,9 @@ set_option warningAsError true
 #print axioms unknownAllows
 #print axioms permitsMayDo
 #print axioms roleComplete
+#print axioms roleUnderstood
+#print axioms unreadPolicy
+#print axioms obscurePolicy
 #print axioms bindersComplete
 #print axioms boundComplete
 #print axioms consumersComplete
@@ -436,6 +439,41 @@ def literalRole : Access := entry "Api" "Cloudflare.Worker" (some "{}") [⟨"pho
   r#"[{"name":"AWS","provider":"aws","region":"r","role_arn":"arn:aws:iam::123456789012:role/other","type":"federated_credential"}]"#⟩]
 #guard anything (stackOf (literalRole :: mine.drop 1)) "Api"
 #guard anything (stackOf (takes "Api" "Photos" :: mine.drop 1)) "Api"
+
+def only (id : String) (access : Access) : List Access := access :: mine.filter (·.subject.id != id)
+def twoActions : Access := entry "ApiReads" "AWS.Worker.Policy" (some
+  r#"{"role":{"$ref":["ApiRole","name"]},"statements":[{"actions":["s3:PutObject"],"effect":"Allow","resources":[{"$concat":[{"$ref":["Photos","arn"]},"/*"]}]},{"actions":["iam:PassRole"],"effect":"Allow","resources":["*"]}]}"#)
+def passRole := policy "Second" "iam:PassRole"
+def elsewhere (role : String) : Access := policy "Second" "iam:PassRole" s!"\{\"$ref\":[\"{role}\",\"name\"]}"
+def broken (id kind : String) : List (Option String) → List Access := List.map fun text => entry id kind text
+def badTexts : List (Option String) := [none, some "null", some "[]", some "{}", some "{\"other\":1}", some "not JSON"]
+
+#guard anything (stackOf (only "ApiReads" twoActions)) "Api"
+#guard anything (stackOf (passRole :: mine)) "Api"
+#guard anything (stackOf (policy "Second" "s3:PutObject" "\"a-role\"" :: mine)) "Api"
+#guard anything (stackOf (policy "Second" "s3:PutObject" "{\"$ref\":[\"ApiRole\",\"arn\"]}" :: mine)) "Api"
+#guard anything (stackOf (policy "Second" "s3:PutObject" (effect := "Deny") :: mine)) "Api"
+#guard (broken "Second" "AWS.Worker.Policy" badTexts).all fun bad => anything (stackOf (bad :: mine)) "Api"
+#guard (broken "ApiRole" "AWS.Worker.Role" badTexts).all fun bad => anything (stackOf (only "ApiRole" bad)) "Api"
+#guard (broken "ApiIdentity" "Cloudflare.Worker.Identity" badTexts).all fun bad =>
+  anything (stackOf (only "ApiIdentity" bad)) "Api"
+#guard anything (stackOf ({passRole with bindings := [⟨"x", "[]"⟩]} :: mine)) "Api"
+
+def aScript : Access := entry "Script" "Cloudflare.WorkerScript" (some
+  r#"{"resources":{"AWS":{"type":"federated_credential","provider":"aws","role_arn":"arn:aws:iam::123456789012:role/other","region":"r"}}}"#)
+#guard anything (stackOf (aScript :: mine)) "Script"
+#guard (stackOf (aScript :: mine)).bound "Script" == none
+def whole : Decoder := fun s b => if s.id == "Whole" then .ok [.allow [.bind] [.ofKind "federated_credential"]] else decode s b
+def wholeKind : Policy := (stackOf (entry "Whole" "Test.Host" (some "{}") :: mine)).report
+#guard anything (wholeKind.interpret whole) "Whole"
+
+def bystanders : List Access := [identity "Copy", role "Copy", takes "Copy" "CopyRole", elsewhere "CopyRole",
+  entry "Odd" "Other.Thing" none, entry "Queue" "AWS.SQS.Queue" (some "not JSON"), aScript]
+#guard anything (stackOf (bystanders ++ mine)) "Copy"
+#guard !((stackOf (bystanders ++ mine)).mayWrite "Api" "Photos")
+#guard (stackOf (bystanders ++ mine)).mayRead "Api" "Photos"
+#guard !((stackOf (bystanders ++ mine)).mayDo "Api" .getObject (.objects "Other"))
+#guard (stackOf (bystanders ++ mine)).bindsExactly "Api" [.awsRole "ApiRole"]
 
 -- A container holds nothing its Worker does not hand it, and only its application opens the internet to it.
 def contained (props : String) (classes := "[\"Visits\"]") : Stack :=

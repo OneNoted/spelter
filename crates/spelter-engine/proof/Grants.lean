@@ -62,6 +62,8 @@ inductive Statement where
   | container (worker name : String) (internet : Option Bool)
   /-- The subject, a policy, allows whoever takes `role` these actions. -/
   | lends (role : String) (actions : List Action) (resources : List Pattern)
+  /-- The subject, a policy, allows whoever takes `role` something that is not understood. -/
+  | obscure (role reason : String)
   /-- The subject, a role, may be taken only by the Worker `identity` identifies. -/
   | trusts (identity : String)
   | identifies (worker : String)
@@ -104,7 +106,7 @@ def Statement.allows (st : Statement) (a : Action) (t : Target) : Bool :=
     | .key name k => action == a && source == name && (key.isNone || key == some k)
     | _ => false
   | .publicUrl | .scheduled | .route _ | .publishes _ | .routesAny | .object .. | .exports .. | .forwards .. | .shares _
-  | .container .. | .lends .. | .trusts _ | .identifies _ =>
+  | .container .. | .lends .. | .obscure .. | .trusts _ | .identifies _ =>
     false -- checked separately
 
 -- A public Lambda function URL allows callers outside the stack to invoke the function.
@@ -151,7 +153,7 @@ def Stack.confined (s : Stack) (who : String) (a : Action) (own : Option String)
       | .exact _ | .ofKind _ => true
     | .unknown .. => false
     | .publicUrl | .rule .. | .mount .. | .scheduled | .route _ | .publishes _ | .routesAny
-    | .object .. | .exports .. | .forwards .. | .shares _ | .container .. | .lends .. | .trusts _ | .identifies _ => true
+    | .object .. | .exports .. | .forwards .. | .shares _ | .container .. | .lends .. | .obscure .. | .trusts _ | .identifies _ => true
 
 private theorem physicalLogGroup {r : Subject} {group : String} {t : Target}
     (h : r.physical (.logGroup group) = some t) :
@@ -184,7 +186,7 @@ private theorem confinedGrant {s : Stack} {who : String} {a : Action} {own : Opt
         | .exact _ | .ofKind _ => true
       | .unknown .. => false
       | .publicUrl | .rule .. | .mount .. | .scheduled | .route _ | .publishes _ | .routesAny
-      | .object .. | .exports .. | .forwards .. | .shares _ | .container .. | .lends .. | .trusts _ | .identifies _ => true) = true)
+      | .object .. | .exports .. | .forwards .. | .shares _ | .container .. | .lends .. | .obscure .. | .trusts _ | .identifies _ => true) = true)
     {t : Target} (allowed : g.allows who a t = true)
     (shape : (∃ group, t = .logGroup group) ∨ ∃ kind name, t = .physical kind name false) :
     (∀ group, t = .logGroup group → own = some group) ∧
@@ -221,7 +223,7 @@ private theorem confinedGrant {s : Stack} {who : String} {a : Action} {own : Opt
         simpa [phys] using each
   | unknown field why => exact absurd checked Bool.false_ne_true
   | publicUrl | scheduled | route _ | publishes _ | routesAny | object _ _ _ | exports _ _ | forwards _ _ | shares _
-  | container _ _ _ | lends _ _ _ | trusts _ | identifies _ =>
+  | container _ _ _ | lends _ _ _ | obscure _ _ | trusts _ | identifies _ =>
     exact absurd allowed Bool.false_ne_true
   | rule verbs groups resources names =>
     rcases shape with ⟨_, rfl⟩ | ⟨_, _, rfl⟩ <;> cases a <;> exact absurd allowed Bool.false_ne_true
@@ -390,21 +392,45 @@ private def trusted (gs : List Grant) (role worker : String) : Bool :=
 private def takers (gs : List Grant) (role : String) : List String :=
   (gs.filter fun g => g.statement.roles.contains role && trusted gs role g.id).map (·.id)
 
-private def Grant.joined (resolved : Bool) (gs : List Grant) (g : Grant) : List Grant :=
+/-- Whether a policy that is not understood may belong to `role`. One whose role is not
+understood either may belong to any. -/
+private def Policy.obscures (p : Policy) (gs : List Grant) (role : String) : Bool :=
+  gs.any fun g => match g.statement with
+    | .obscure r _ => r == role
+    | .unknown .. => p.resources.any fun r => r.subject.id == g.id && r.subject.kind == "AWS.Worker.Policy"
+    | _ => false
+
+/-- Everything about `role` is understood: the report is not resolved, the role trusts
+`worker`, and every policy that may belong to it was read. -/
+def Policy.understands (p : Policy) (gs : List Grant) (worker role : String) : Bool :=
+  !p.resolved && trusted gs role worker && !p.obscures gs role
+
+/-- The subject may take some role that the statement does not name. -/
+private def Statement.vague : Statement → Bool
+  | .allow actions resources => actions.contains .bind && resources.any fun
+    | .any => true
+    | .ofKind kind => kind == "federated_credential"
+    | .exact _ => false
+  | _ => false
+
+private def doubt (g : Grant) : Grant :=
+  ⟨g.id, .unknown (some "federated_credential") (if g.statement.vague
+    then "it may take a role that is not named"
+    else s!"{", ".intercalate g.statement.roles} or a policy of it is not understood, or does not trust it")⟩
+
+private def Policy.joined (p : Policy) (gs : List Grant) (g : Grant) : List Grant :=
   match g.statement with
   | .lends role actions resources =>
-    if resolved then [⟨g.id, .unknown none "a resolved report does not say who takes its role"⟩]
+    if p.resolved then [⟨g.id, .unknown none "a resolved report does not say who takes its role"⟩]
     else if (takers gs role).isEmpty then
       [⟨g.id, .unknown none s!"no Worker takes {role} and is trusted by it"⟩]
     else (takers gs role).map (⟨·, .allow actions resources⟩)
+  | .obscure _ why => [⟨g.id, .unknown none why⟩]
   | st =>
-    if st.roles.any (fun role => resolved || !trusted gs role g.id) then
-      [⟨g.id, .unknown (some "federated_credential")
-        s!"it is not shown that {", ".intercalate st.roles} trusts it"⟩]
-    else []
+    if st.vague || st.roles.any (fun role => !p.understands gs g.id role) then [doubt g] else []
 
 def Policy.join (p : Policy) (gs : List Grant) : List Grant :=
-  gs ++ gs.flatMap (·.joined p.resolved gs)
+  gs ++ gs.flatMap (p.joined gs)
 
 def Policy.interpret (p : Policy) (decode : Decoder) : Stack :=
   ⟨p, p.resolve (p.join (p.resources.flatMap (·.grants decode)))⟩
@@ -627,7 +653,7 @@ private theorem joinId {p : Policy} {gs : List Grant} {g : Grant} (h : g ∈ p.j
   rcases List.mem_append.mp h with direct | more
   · exact ⟨g, direct, rfl⟩
   · obtain ⟨g₀, h₀, made⟩ := List.mem_flatMap.mp more
-    unfold Grant.joined at made
+    unfold Policy.joined at made
     split at made
     · split at made
       · rw [List.mem_singleton.mp made]; exact ⟨g₀, h₀, rfl⟩
@@ -636,14 +662,15 @@ private theorem joinId {p : Policy} {gs : List Grant} {g : Grant} (h : g ∈ p.j
         · obtain ⟨w, hw, rfl⟩ := List.mem_map.mp made
           obtain ⟨g₁, h₁, rfl⟩ := List.mem_map.mp hw
           exact ⟨g₁, (List.mem_filter.mp h₁).1, rfl⟩
+    · rw [List.mem_singleton.mp made]; exact ⟨g₀, h₀, rfl⟩
     · split at made
       · rw [List.mem_singleton.mp made]; exact ⟨g₀, h₀, rfl⟩
       · exact absurd made List.not_mem_nil
 
-private theorem joinedResolved {gs gs' : List Grant} {g : Grant} :
-    g.joined true gs = g.joined true gs' := by
-  unfold Grant.joined
-  split <;> simp only [↓reduceIte, Bool.true_or]
+private theorem joinedResolved {p p' : Policy} (h : p.resolved = true) (h' : p'.resolved = true)
+    {gs gs' : List Grant} {g : Grant} : p.joined gs g = p'.joined gs' g := by
+  unfold Policy.joined Policy.understands
+  split <;> simp only [h, h', ↓reduceIte, Bool.not_true, Bool.false_and, Bool.not_false]
 
 private theorem resolveKeeps {p : Policy} {gs : List Grant} {g : Grant} (h : g ∈ gs) :
     ∃ g' ∈ p.resolve gs, g'.covers g := by
@@ -653,42 +680,128 @@ private theorem resolveKeeps {p : Policy} {gs : List Grant} {g : Grant} (h : g �
   · exact ⟨g, List.mem_append_left _ (List.mem_flatMap.mpr
       ⟨g, h, by rw [checkClean hw]; exact List.mem_singleton_self _⟩), fun _ _ _ yes => yes⟩
 
-/-- Whoever takes a role may do all that a policy of the role allows. -/
+private theorem mayDoOf {p : Policy} {d : Decoder} {g : Grant} {who : String} {a : Action}
+    {t : Target} (h : g ∈ p.join (p.resources.flatMap (·.grants d)))
+    (yes : g.allows who a t = true) : (p.interpret d).mayDo who a t := by
+  obtain ⟨g', mem, covers⟩ := resolveKeeps (p := p) h
+  exact List.any_eq_true.mpr ⟨g', mem, Bool.or_eq_true_iff.mpr (.inl (covers _ _ _ yes))⟩
+
+private theorem doubtful {p : Policy} {d : Decoder} {w : Grant}
+    (worker : w ∈ p.resources.flatMap (·.grants d))
+    (cause : (w.statement.vague || w.statement.roles.any fun role =>
+      !p.understands (p.resources.flatMap (·.grants d)) w.id role) = true)
+    (a : Action) (t : Target) : (p.interpret d).mayDo w.id a t := by
+  refine mayDoOf (g := doubt w) (List.mem_append_right _ (List.mem_flatMap.mpr ⟨w, worker, ?_⟩)) ?_
+  · unfold Policy.joined
+    split
+    · next e => rw [e] at cause; exact absurd cause (by simp [Statement.vague, Statement.roles])
+    · next e => rw [e] at cause; exact absurd cause (by simp [Statement.vague, Statement.roles])
+    · rw [ite_eq_left cause]; exact List.mem_singleton_self _
+  · simp only [doubt, Grant.allows, Statement.allows, decide_true, Bool.true_and, Bool.true_or]
+
+/-- Whoever may take a role, by naming it or not, may do anything, or takes exactly that role
+and everything about it is understood. -/
+theorem roleUnderstood {p : Policy} {d : Decoder} {w : Grant}
+    (worker : w ∈ p.resources.flatMap (·.grants d)) {role : String}
+    (takes : w.statement.allows .bind (.bound "federated_credential" [role]) = true) :
+    (∀ a t, (p.interpret d).mayDo w.id a t) ∨
+    (role ∈ w.statement.roles ∧ p.understands (p.resources.flatMap (·.grants d)) w.id role) := by
+  cases sure : (w.statement.vague || w.statement.roles.any fun role =>
+      !p.understands (p.resources.flatMap (·.grants d)) w.id role)
+  · obtain ⟨clear, roles⟩ := Bool.or_eq_false_iff.mp sure
+    cases hs : w.statement with
+    | unknown field why =>
+      exact .inl fun a t => mayDoOf (List.mem_append_left _ worker) (by
+        simp only [Grant.allows, hs, Statement.allows, decide_true, Bool.true_and, Bool.true_or])
+    | allow actions resources =>
+      rw [hs] at takes clear
+      simp only [Statement.allows, Bool.and_eq_true, List.any_eq_true] at takes
+      obtain ⟨binds, pattern, mem, hit⟩ := takes
+      simp only [Statement.vague, binds, Bool.true_and] at clear
+      have named := List.any_eq_false.mp clear
+      cases pattern with
+      | any => exact absurd rfl (named _ mem)
+      | ofKind kind =>
+        have same : "federated_credential" = kind := of_decide_eq_true hit
+        subst same
+        exact absurd (decide_eq_true rfl) (named _ mem)
+      | exact target =>
+        simp only [Pattern.matches, beq_iff_eq] at hit
+        have taken : role ∈ w.statement.roles := by
+          rw [hs]
+          simp only [Statement.roles, binds, ↓reduceIte]
+          exact List.mem_filterMap.mpr ⟨_, mem, by rw [hit]; rfl⟩
+        refine .inr ⟨hs ▸ taken, ?_⟩
+        cases known : p.understands (p.resources.flatMap (·.grants d)) w.id role with
+        | true => rfl
+        | false => exact absurd (by rw [known]; rfl) (List.any_eq_false.mp roles role taken)
+    | rule => simp [hs, Statement.allows] at takes
+    | mount => simp [hs, Statement.allows] at takes
+    | publicUrl | scheduled | route _ | publishes _ | routesAny | object _ _ _ | exports _ _
+    | forwards _ _ | shares _ | container _ _ _ | lends _ _ _ | obscure _ _ | trusts _
+    | identifies _ => simp [hs, Statement.allows] at takes
+  · exact .inl (doubtful worker sure)
+
+/-- Whoever may take a role may do anything when some policy cannot be decoded: nothing says
+whose it is. -/
+theorem unreadPolicy {p : Policy} {d : Decoder} {r : Access} {b : Option Binding} {why : String}
+    (member : r ∈ p.resources) (policy : r.subject.kind = "AWS.Worker.Policy")
+    (asked : b ∈ r.requests) (failure : d r.subject b = .error why) {w : Grant}
+    (worker : w ∈ p.resources.flatMap (·.grants d)) {role : String}
+    (takes : w.statement.allows .bind (.bound "federated_credential" [role]) = true)
+    (a : Action) (t : Target) : (p.interpret d).mayDo w.id a t := by
+  rcases roleUnderstood worker takes with anything | ⟨_, sure⟩
+  · exact anything a t
+  · have unread : (⟨r.subject.id, .unknown (b.map (·.field)) why⟩ : Grant) ∈
+        p.resources.flatMap (·.grants d) := by
+      refine List.mem_flatMap.mpr ⟨r, member, List.mem_flatMap.mpr ⟨b, asked, ?_⟩⟩
+      rw [decodeGrants, failure]
+      exact List.mem_cons_self
+    have obscured : p.obscures (p.resources.flatMap (·.grants d)) role = true :=
+      List.any_eq_true.mpr ⟨_, unread, List.any_eq_true.mpr ⟨r, member,
+        Bool.and_eq_true_iff.mpr ⟨decide_eq_true rfl, decide_eq_true policy⟩⟩⟩
+    obtain ⟨_, clear⟩ := Bool.and_eq_true_iff.mp sure
+    rw [obscured] at clear
+    exact absurd clear Bool.false_ne_true
+
+/-- Whoever may take a role may do anything when a policy of the role is not understood. -/
+theorem obscurePolicy {p : Policy} {d : Decoder} {g w : Grant} {role why : String}
+    (policy : g ∈ p.resources.flatMap (·.grants d)) (unclear : g.statement = .obscure role why)
+    (worker : w ∈ p.resources.flatMap (·.grants d))
+    (takes : w.statement.allows .bind (.bound "federated_credential" [role]) = true)
+    (a : Action) (t : Target) : (p.interpret d).mayDo w.id a t := by
+  rcases roleUnderstood worker takes with anything | ⟨_, sure⟩
+  · exact anything a t
+  · have obscured : p.obscures (p.resources.flatMap (·.grants d)) role = true :=
+      List.any_eq_true.mpr ⟨_, policy, by rw [unclear]; exact decide_eq_true rfl⟩
+    obtain ⟨_, clear⟩ := Bool.and_eq_true_iff.mp sure
+    rw [obscured] at clear
+    exact absurd clear Bool.false_ne_true
+
+/-- Whoever may take a role may do all that a policy of the role allows. -/
 theorem roleComplete {p : Policy} {d : Decoder} {g w : Grant}
     (policy : g ∈ p.resources.flatMap (·.grants d)) (worker : w ∈ p.resources.flatMap (·.grants d))
     {role : String} {actions : List Action} {resources : List Pattern}
-    (lent : g.statement = .lends role actions resources) (takes : role ∈ w.statement.roles)
+    (lent : g.statement = .lends role actions resources)
+    (takes : w.statement.allows .bind (.bound "federated_credential" [role]) = true)
     {a : Action} {t : Target} (allowed : (Statement.allow actions resources).allows a t = true) :
     (p.interpret d).mayDo w.id a t := by
-  let gs := p.resources.flatMap (·.grants d)
-  have found : ∃ h ∈ p.join gs, h.allows w.id a t = true := by
-    cases sure : (p.resolved || !trusted gs role w.id)
-    · obtain ⟨open_, trust⟩ := Bool.or_eq_false_iff.mp sure
-      have trust : trusted gs role w.id = true := by simpa using trust
-      have taker : w.id ∈ takers gs role :=
-        List.mem_map.mpr ⟨w, List.mem_filter.mpr
-          ⟨worker, Bool.and_eq_true_iff.mpr ⟨elemOfMem takes, trust⟩⟩, rfl⟩
-      refine ⟨⟨w.id, .allow actions resources⟩, List.mem_append_right _
-        (List.mem_flatMap.mpr ⟨g, policy, ?_⟩), ?_⟩
-      · unfold Grant.joined
-        rw [lent, open_]
-        cases none : (takers gs role).isEmpty
-        · simp only [Bool.false_eq_true, ↓reduceIte, none]
-          exact List.mem_map.mpr ⟨w.id, taker, rfl⟩
-        · rw [List.isEmpty_iff.mp none] at taker; exact absurd taker List.not_mem_nil
-      · simp only [Grant.allows, decide_true, Bool.true_and, allowed, Bool.true_or]
-    · refine ⟨⟨w.id, .unknown (some "federated_credential")
-        s!"it is not shown that {", ".intercalate w.statement.roles} trusts it"⟩,
-        List.mem_append_right _ (List.mem_flatMap.mpr ⟨w, worker, ?_⟩), ?_⟩
-      · unfold Grant.joined
-        split
-        · next e => rw [e] at takes; exact absurd takes List.not_mem_nil
-        · rw [ite_eq_left (List.any_eq_true.mpr ⟨role, takes, sure⟩)]
-          exact List.mem_singleton_self _
-      · simp only [Grant.allows, Statement.allows, decide_true, Bool.true_and, Bool.true_or]
-  obtain ⟨h, mem, yes⟩ := found
-  obtain ⟨h', mem', covers⟩ := resolveKeeps (p := p) mem
-  exact List.any_eq_true.mpr ⟨h', mem', Bool.or_eq_true_iff.mpr (.inl (covers _ _ _ yes))⟩
+  rcases roleUnderstood worker takes with anything | ⟨named, sure⟩
+  · exact anything a t
+  · simp only [Policy.understands, Bool.and_eq_true, Bool.not_eq_true'] at sure
+    obtain ⟨⟨unresolved, trust⟩, _⟩ := sure
+    have taker : w.id ∈ takers (p.resources.flatMap (·.grants d)) role :=
+      List.mem_map.mpr ⟨w, List.mem_filter.mpr
+        ⟨worker, Bool.and_eq_true_iff.mpr ⟨elemOfMem named, trust⟩⟩, rfl⟩
+    refine mayDoOf (g := ⟨w.id, .allow actions resources⟩)
+      (List.mem_append_right _ (List.mem_flatMap.mpr ⟨g, policy, ?_⟩)) ?_
+    · unfold Policy.joined
+      rw [lent]
+      cases none : (takers (p.resources.flatMap (·.grants d)) role).isEmpty
+      · simp only [unresolved, Bool.false_eq_true, ↓reduceIte, none]
+        exact List.mem_map.mpr ⟨w.id, taker, rfl⟩
+      · rw [List.isEmpty_iff.mp none] at taker; exact absurd taker List.not_mem_nil
+    · simp only [Grant.allows, decide_true, Bool.true_and, allowed, Bool.true_or]
 
 theorem permitsMayDo {c : Comparison} (ok : permits c) (d : Decoder) {p a t}
     (h : (c.requested.interpret d).mayDo p a t) :
@@ -713,8 +826,8 @@ theorem permitsMayDo {c : Comparison} (ok : permits c) (d : Decoder) {p a t}
     rcases List.mem_append.mp hg with direct | more
     · exact List.mem_append_left _ (transfer g direct)
     · obtain ⟨g₀, h₀, made⟩ := List.mem_flatMap.mp more
-      rw [asked, joinedResolved (gs' := c.permitted.resources.flatMap (·.grants d))] at made
-      exact List.mem_append_right _ (List.mem_flatMap.mpr ⟨g₀, transfer g₀ h₀, by rw [resolved]; exact made⟩)
+      rw [joinedResolved asked resolved (gs' := c.permitted.resources.flatMap (·.grants d))] at made
+      exact List.mem_append_right _ (List.mem_flatMap.mpr ⟨g₀, transfer g₀ h₀, made⟩)
   obtain ⟨g, hg, yes⟩ := List.any_eq_true.mp h
   obtain ⟨g', hg', covers⟩ := resolveCovers ok transfer hg
   refine List.any_eq_true.mpr ⟨g', hg', ?_⟩
@@ -805,7 +918,7 @@ private def Statement.boundExactly : Statement → Option (List Target)
     else some []
   | .mount action _ _ => if action == .bind then none else some []
   | .rule .. | .publicUrl | .scheduled | .route _ | .publishes _ | .routesAny | .object ..
-  | .exports .. | .forwards .. | .shares _ | .container .. | .lends .. | .trusts _ | .identifies _ =>
+  | .exports .. | .forwards .. | .shares _ | .container .. | .lends .. | .obscure .. | .trusts _ | .identifies _ =>
     some []
 
 private def dedup {α : Type} [BEq α] : List α → List α
@@ -1072,7 +1185,7 @@ private theorem reachesOf {st : Statement} {k w : String} {ws : List String}
   | rule => simp [Statement.allows] at allowed
   | mount action source key => simp [Statement.allows] at allowed
   | publicUrl | scheduled | route _ | publishes _ | routesAny | object _ _ _ | exports _ _ | forwards _ _ | shares _
-  | container _ _ _ | lends _ _ _ | trusts _ | identifies _ =>
+  | container _ _ _ | lends _ _ _ | obscure _ _ | trusts _ | identifies _ =>
     simp [Statement.allows] at allowed
 
 private theorem physicalBound {r : Subject} {k : String} {ws : List String} :
@@ -1164,7 +1277,7 @@ private theorem boundExactlyComplete {st : Statement} {ts : List Target} {t : Ta
     · exact absurd allowed Bool.false_ne_true
   | rule => simp [Statement.allows] at allowed
   | publicUrl | scheduled | route _ | publishes _ | routesAny | object _ _ _ | exports _ _ | forwards _ _ | shares _
-  | container _ _ _ | lends _ _ _ | trusts _ | identifies _ =>
+  | container _ _ _ | lends _ _ _ | obscure _ _ | trusts _ | identifies _ =>
     simp [Statement.allows] at allowed
 
 private theorem memDedup {α : Type} [BEq α] [LawfulBEq α] {t : α} :

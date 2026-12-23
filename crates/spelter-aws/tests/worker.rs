@@ -633,6 +633,15 @@ async fn a_policy_file_holds_a_worker_to_what_is_written_to_aws() {
     let refused = check(&permissions).unwrap_err().to_string();
     assert!(refused.contains("nobody_deletes_photos"), "{refused}");
     assert!(!refused.contains("only_the_api_writes_photos"), "{refused}");
+
+    let written = permissions.resources.get_mut("ApiGetObjectPhotos").unwrap();
+    let access = &mut written.access.additional.as_mut().unwrap()["statements"];
+    access[0]["actions"] = json!(["s3:GetObject", "iam:PassRole"]);
+    let written = permissions.resources.get_mut("ApiPutObjectPhotos").unwrap();
+    let access = &mut written.access.additional.as_mut().unwrap()["statements"];
+    access[0]["actions"] = json!(["s3:PutObject"]);
+    let refused = check(&permissions).unwrap_err().to_string();
+    assert!(refused.contains("nobody_deletes_photos"), "{refused}");
 }
 
 #[tokio::test]

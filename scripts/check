@@ -307,6 +307,7 @@ def proof():
         "noReplay", "resumedAuthorization",
         "exactCoverage", "exactPolicy", "authorizedSecret", "authorizedBinding",
         "addingGrant", "unknownAllows", "permitsMayDo", "roleComplete",
+        "roleUnderstood", "unreadPolicy", "obscurePolicy",
         "bindersComplete", "boundComplete", "consumersComplete", "scheduledComplete",
         "publicComplete", "readersComplete", "bindsExactlyComplete", "publishedComplete",
         "onlineComplete", "onlineSaid",
