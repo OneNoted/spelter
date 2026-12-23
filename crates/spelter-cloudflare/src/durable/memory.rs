@@ -265,8 +265,8 @@ impl Kept {
         database.ours(|sqlite| sqlite.execute_batch("SAVEPOINT spelter_transaction"))?;
         let undo = Undo(&database);
         let done = writes()?;
-        std::mem::forget(undo);
         database.ours(|sqlite| sqlite.execute_batch("RELEASE spelter_transaction"))?;
+        std::mem::forget(undo);
         Ok(done)
     }
 
@@ -684,6 +684,20 @@ mod tests {
         }
 
         #[call]
+        async fn orphan(&self, _: &()) -> spelter::Result<(String, u64, usize)> {
+            let sql = self.state.sql();
+            sql.execute("CREATE TABLE halls (id INTEGER PRIMARY KEY)", &[])?;
+            let shows =
+                "CREATE TABLE shows (hall INTEGER REFERENCES halls DEFERRABLE INITIALLY DEFERRED)";
+            sql.execute(shows, &[])?;
+            let add = |text: &'static str| self.state.transaction(|| sql.execute(text, &[]));
+            let orphan = add("INSERT INTO shows VALUES (1)").unwrap_err();
+            let next = add("INSERT INTO halls VALUES (2)")?;
+            let left = sql.query::<serde_json::Value>("SELECT hall FROM shows", &[])?;
+            Ok((orphan.to_string(), next, left.len()))
+        }
+
+        #[call]
         async fn refused(&self, _: &()) -> spelter::Result<Vec<String>> {
             let begin = self.state.sql().execute("BEGIN", &[]).map(drop);
             let big = self.state.kv().put("big", &u64::MAX);
@@ -832,6 +846,17 @@ mod tests {
             requested.to_string(),
             "the class Clock answers only calls, not requests"
         );
+    }
+
+    #[tokio::test]
+    async fn a_transaction_that_fails_at_its_end_is_undone_too() {
+        let one = Objects::<Clock>::running(()).named("one").unwrap();
+        let (orphan, next, left) = one.orphan().await.unwrap();
+        assert!(
+            orphan.starts_with("FOREIGN KEY constraint failed"),
+            "{orphan}"
+        );
+        assert_eq!((next, left), (1, 0));
     }
 
     #[tokio::test]

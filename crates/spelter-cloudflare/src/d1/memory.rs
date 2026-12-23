@@ -176,9 +176,21 @@ impl<'de> de::Deserializer<'de> for Js {
         visitor.visit_newtype_struct(self)
     }
 
+    fn deserialize_enum<V: Visitor<'de>>(
+        self,
+        _: &'static str,
+        _: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Error> {
+        match self {
+            Js::String(variant) => visitor.visit_enum(variant.into_deserializer()),
+            other => Err(other.unexpected(&visitor)),
+        }
+    }
+
     serde::forward_to_deserialize_any! {
         i128 u128 char bytes byte_buf unit unit_struct seq tuple
-        tuple_struct map struct enum identifier ignored_any
+        tuple_struct map struct identifier ignored_any
     }
 }
 

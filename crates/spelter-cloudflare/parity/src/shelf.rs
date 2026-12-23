@@ -221,11 +221,20 @@ impl durable::Object for Shelf {
         #[derive(Debug, serde::Deserialize)]
         struct Id(#[allow(dead_code)] u64);
         #[derive(Debug, serde::Deserialize)]
-        struct Typed {
-            #[allow(dead_code)]
-            id: Id,
+        #[serde(rename_all = "lowercase")]
+        enum Status {
+            Ready,
         }
-        say(format!("{:?}", sql.first::<Typed>("SELECT 7 AS id", &[])?));
+        #[derive(Debug, serde::Deserialize)]
+        #[allow(dead_code)]
+        struct Typed {
+            id: Id,
+            status: Status,
+        }
+        let typed = "SELECT 7 AS id, 'ready' AS status";
+        say(format!("{:?}", sql.first::<Typed>(typed, &[])?));
+        let unknown = "SELECT 7 AS id, 'lost' AS status";
+        say(format!("{}", sql.first::<Typed>(unknown, &[]).is_err()));
         // What is left of a statement that is not read to its end.
         // https://sqlite.org/lang_returning.html
         let (four, one) = (
