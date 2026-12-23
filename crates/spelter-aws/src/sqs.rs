@@ -49,6 +49,8 @@ use spelter_cloudflare::worker::Worker;
 mod deploy;
 #[cfg(not(target_arch = "wasm32"))]
 mod live;
+#[cfg(feature = "cloudflare")]
+mod signed;
 
 #[spelter::attrs]
 pub struct QueueAttrs {
@@ -169,6 +171,11 @@ enum Sink {
     },
     #[cfg(all(feature = "testing", not(spelter_function)))]
     Memory(Arc<Mutex<Vec<serde_json::Value>>>),
+    #[cfg(feature = "cloudflare")]
+    Signed {
+        client: crate::worker::Client,
+        url: String,
+    },
 }
 
 fn send<H, Q, T>(cx: &Scope) -> Result<Grant<H, String>>
@@ -180,7 +187,7 @@ where
     let queue = cx.resolve::<Q>();
     let capability = "AWS.SQS.SendMessage";
     let needs = [Needs::new(["sqs:SendMessage"], [&queue.arn])];
-    let grant = Grant::new(capability, &queue.url).may("send to", &queue);
+    let grant = H::wired::<Q>(capability, "QUEUE", &queue.url).may("send to", &queue);
     H::reach::<Q, _>(cx, capability, &needs, grant)
 }
 
@@ -224,8 +231,12 @@ where
         send::<_, Q, T>(cx)
     }
 
-    async fn connect(_: String, _: &spelter_cloudflare::worker::Env) -> Result<Self> {
-        Err(crate::worker::unfinished())
+    async fn connect(wired: String, env: &spelter_cloudflare::worker::Env) -> Result<Self> {
+        let (client, url) = crate::worker::Client::connect(env, &wired)?;
+        Ok(Self {
+            sink: Sink::Signed { client, url },
+            queue: PhantomData,
+        })
     }
 }
 
@@ -272,6 +283,11 @@ where
                 sent.push(serde_json::to_value(message)?);
                 Ok(format!("00000000-0000-4000-8000-{:012x}", sent.len()))
             }
+            #[cfg(feature = "cloudflare")]
+            Sink::Signed {
+                ref client,
+                ref url,
+            } => signed::send(client, url, &serde_json::to_string(message)?).await,
         }
     }
 
@@ -283,6 +299,8 @@ where
     {
         match &self.sink {
             Sink::Live { .. } => Vec::new(),
+            #[cfg(feature = "cloudflare")]
+            Sink::Signed { .. } => Vec::new(),
             Sink::Memory(sent) => sent
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())

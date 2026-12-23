@@ -1,6 +1,6 @@
 use aws_sdk_lambda::{Client, primitives::Blob};
 
-use super::{Answered, InvokeError, cannot_start};
+use super::{Answered, InvokeError, refusal};
 
 pub(super) async fn call(
     client: &Client,
@@ -19,17 +19,5 @@ fn refused<E>(
 where
     E: aws_sdk_lambda::error::ProvideErrorMetadata + std::error::Error + 'static,
 {
-    let described = crate::aws::describe(error);
-    let message = described.message().to_owned();
-    match crate::aws::code(error) {
-        Some("TooManyRequestsException") => InvokeError::Throttled { message },
-        Some("RequestTooLargeException" | "SerializedRequestEntityTooLargeException") => {
-            InvokeError::RequestTooLarge { message }
-        }
-        Some(code) if cannot_start(code) => InvokeError::CouldNotRun {
-            kind: code.to_owned(),
-            message,
-        },
-        _ => InvokeError::Other(described),
-    }
+    refusal(crate::aws::code(error), crate::aws::describe(error))
 }

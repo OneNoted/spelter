@@ -386,6 +386,14 @@ async fn a_worker_gets_a_role_that_only_it_can_take_before_its_code() {
     let arn = format!("arn:aws:iam::123456789012:role/{name}");
     let binding = json!({"type": "federated_credential", "name": "AWS", "provider": "aws", "role_arn": arn, "region": "eu-north-1"});
     assert_eq!(project.worker(), (id, vec![binding]));
+    for (name, text) in [("AWS_REGION", "eu-north-1"), ("PHOTOS_BUCKET", "photos")] {
+        let account = project.account();
+        let script = account.scripts.values().next().unwrap();
+        let bindings = script.metadata["bindings"].as_array().unwrap();
+        let found = bindings.iter().find(|binding| binding["name"] == name);
+        let wanted = json!({"type": "plain_text", "name": name, "text": text});
+        assert_eq!(found, Some(&wanted));
+    }
     assert_eq!(project.role().0, name);
     let again = project.plan::<Both>().await;
     assert!(again.is_noop(), "{}", again.render(false));
@@ -436,11 +444,10 @@ async fn a_worker_may_do_exactly_what_a_function_with_the_same_fields_may() {
     for field in ["get", "old", "put", "delete", "list", "send", "call"] {
         let asked = allow("Function", field);
         let given = allow("Api", field);
-        assert_eq!(
-            (given.len(), &given[0]["type"]),
-            (2, &json!("federated_credential"))
-        );
-        let policy = given[1]["after"]["$ref"][0].as_str().unwrap();
+        let after = given
+            .iter()
+            .find_map(|allow| allow["after"]["$ref"][0].as_str());
+        let policy = after.unwrap();
         let policy = serde_json::to_value(&find(policy).props).unwrap();
         assert_eq!(policy["statements"], json!(asked), "{field}");
     }

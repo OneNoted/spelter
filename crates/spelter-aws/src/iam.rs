@@ -4,7 +4,7 @@
 //! statements they need to the function's role, so you rarely write these.
 
 use serde::{Deserialize, Serialize};
-use spelter::{Grant, Host, Input, Result, Scope};
+use spelter::{Declare, Grant, Host, Input, Output, Result, Scope};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Effect {
@@ -71,7 +71,13 @@ impl Needs {
 }
 
 pub(crate) trait Reaches: Host + Sized {
-    fn reach<D, W>(
+    fn wired<D: Declare>(
+        capability: &str,
+        what: &str,
+        value: &Output<String>,
+    ) -> Grant<Self, String>;
+
+    fn reach<D: Declare, W>(
         cx: &Scope,
         capability: &str,
         needs: &[Needs],
@@ -80,7 +86,11 @@ pub(crate) trait Reaches: Host + Sized {
 }
 
 impl Reaches for crate::lambda::Function {
-    fn reach<D, W>(
+    fn wired<D: Declare>(capability: &str, _: &str, value: &Output<String>) -> Grant<Self, String> {
+        Grant::new(capability, value)
+    }
+
+    fn reach<D: Declare, W>(
         _: &Scope,
         _: &str,
         needs: &[Needs],

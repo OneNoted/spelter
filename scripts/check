@@ -84,12 +84,12 @@ def key_policies():
 
 
 def rust_samples():
-    for page, compiled in [("README.md", "examples/links/src"),
-                           ("docs/cloudflare.md", "crates/spelter-cloudflare/tests/pass")]:
-        sources = [path.read_text() for path in (ROOT / compiled).glob("*.rs")]
+    for page, *compiled in [("README.md", "examples/links/src"),
+                            ("docs/cloudflare.md", "crates/spelter-cloudflare/tests/pass", "crates/spelter-aws/tests")]:
+        sources = [path.read_text() for home in compiled for path in (ROOT / home).glob("*.rs")]
         for sample in re.findall(r"```rust\n(.*?)```", (ROOT / page).read_text(), re.S):
             if not any(sample in source for source in sources):
-                raise SystemExit(f"{page} shows Rust that {compiled} does not have:\n{sample}")
+                raise SystemExit(f"{page} shows Rust that {' and '.join(compiled)} does not have:\n{sample}")
 
 
 def docs():
@@ -327,6 +327,7 @@ def kubernetes():
 
 def edge():
     run("workerd", "--version")
+    run("cargo", "test", "--locked", "-p", "both-clouds", "--test", "gallery", "--", "--ignored")
     run("python3", "scripts/test_verify_worker.py")
     run("cargo", "test", "--locked", "-p", "edge-notes", "--test", "simulated", "--", "--ignored")
     run("cargo", "test", "--locked", "-p", "spelter-cloudflare", "--lib",
@@ -379,7 +380,7 @@ USES = {
     "postgres": (["spelter-postgres", "files"], []),
     "aws": (["notes", "jobs", "cargo-spelter"],
             ["scripts/aws-local", "scripts/verify-aws", "scripts/test_aws_reload.py"]),
-    "edge": (["edge-notes", "triage", "worker-parity", "worker-container", "cargo-spelter"],
+    "edge": (["both-clouds", "edge-notes", "triage", "worker-parity", "worker-container", "cargo-spelter"],
              ["state-worker/", "scripts/edge-local", "scripts/test_worker_reload.py", "scripts/test_worker_ai.py",
               "scripts/test_container.py",
               "scripts/verify-worker", "scripts/test_verify_worker.py"]),

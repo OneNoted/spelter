@@ -1235,6 +1235,77 @@ above.
 In local development the Worker connects to the declared host itself, as to
 any other database.
 
+## AWS from a Worker
+
+A Worker can hold the same S3, SQS and Lambda fields as a
+[Lambda function](aws.md), without a key. Enable the feature `cloudflare` on
+`spelter-aws`:
+
+```rust
+use spelter::prelude::*;
+use spelter_aws::{s3, sqs};
+use spelter_cloudflare::worker::{Request, Response, Worker};
+
+declare! {
+    pub Photos: s3::Bucket = s3::Bucket::new("Photos");
+    pub Uploaded: sqs::Queue<String> = sqs::Queue::new("Uploaded");
+    pub Api: Worker<ApiDeps> = Worker::new("Api").handler(save);
+}
+
+#[derive(Bindings)]
+pub struct ApiDeps {
+    photos: s3::PutObject<Photos>,
+    uploaded: sqs::Send<Uploaded>,
+}
+
+async fn save(deps: &ApiDeps, request: Request) -> Result<Response> {
+    let key = request.path().trim_start_matches('/').to_owned();
+    let photo = request.into_inner().into_body().bytes().await?;
+    deps.photos.put(&key, photo.to_vec()).await?;
+    deps.uploaded.send(&key).await?;
+    Ok(Response::ok("saved"))
+}
+```
+
+Cloudflare signs each request [as the Worker itself](https://developers.cloudflare.com/workers/configuration/federated-credentials/),
+and AWS lets it take a role that no other Worker can. The deploy makes, beside
+`Api` and before its code:
+
+- `ApiIdentity`: the Worker without code, for its ID.
+- `ApiIssuer`: Cloudflare as an identity provider in the AWS account. Every
+  stage and stack shares it, so it stays when a stage is destroyed, and the
+  plan that makes it says how to remove it by hand.
+- `ApiRole`: the role, which trusts that one ID. A Worker made again has
+  another ID and gets another role.
+- One policy per field, such as `ApiPutObjectPhotos`, with what a Lambda
+  function's role gets for the same field. A changed field has its new policy
+  before the new code runs and loses the old one after.
+
+A [policy file](../crates/spelter-engine/proof/README.md) reads those policies
+and can hold the Worker to them:
+
+```lean
+theorem only_the_api_writes_photos :
+    stack.holders .putObject (.objects "Photos") = ["Api"] := by decide
+```
+
+- The first deploy of a Worker with such a field cannot be a saved plan,
+  because the role waits for the Worker's ID. Deploy once without `--out`.
+- Local development refuses the field, because Cloudflare signs only for a
+  deployed Worker. In a native test each field has its form in memory, such
+  as `s3::PutObject::memory`.
+- A key with a part that is only `.` or `..` between slashes is refused. A URL
+  drops such a part, and the request would reach another object.
+- A request is sent once. On Lambda, Amazon's SDK tries again when AWS is
+  busy; here that is an error of the kind `NotReady`.
+- Cloudflare unpacks an object that is stored with a `Content-Encoding` it
+  knows, such as `gzip`. On Lambda the bytes arrive as they are stored.
+- Cloudflare does not sign for AWS in China or for GovCloud.
+- The variables `AWS_REGION` and one per field, such as `PHOTOS_BUCKET`, tell
+  the code where to go. They are public.
+- IAM allows a role 10,240 characters of policies in all. A deploy that needs
+  more stops before the upload and says what to do.
+
 ## Account configuration
 
 Some of what an account keeps is configuration:

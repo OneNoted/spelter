@@ -67,7 +67,7 @@ pub use ::worker::js_sys;
 pub use rpc::__private;
 pub use rpc::{Calls, Entrypoint, entrypoint};
 pub use service::{SERVICE_ORIGIN, Service};
-pub(crate) use service::{Target, unredirected};
+pub(crate) use service::{Target, uncached, unredirected};
 
 use crate::binding::Allow;
 use crate::cron::Tick;
@@ -1029,6 +1029,11 @@ where
             }
             let known = handler.known_allow();
             crate::binding::check_known(&known)?;
+            if !self.beside.lock().unwrap().is_empty()
+                && let Some(refusal) = crate::identity::too_early(date, flags)
+            {
+                return Err(spelter::Error::invalid(refusal));
+            }
             let classes = self.classes();
             if let Some(refusal) = crate::durable::invalid(&classes, &self.renamed) {
                 return Err(spelter::Error::invalid(refusal));

@@ -11,7 +11,7 @@ default-run = "both-clouds"
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }
 spelter.workspace = true
-spelter-aws = { workspace = true, features = ["invoke", "sqs"] }
+spelter-aws = { workspace = true, features = ["cloudflare", "invoke", "sqs"] }
 spelter-cloudflare.workspace = true
 
 [dev-dependencies]

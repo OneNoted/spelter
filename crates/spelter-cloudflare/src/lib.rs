@@ -94,7 +94,9 @@ pub mod version;
 pub mod worker;
 pub mod workflows;
 
-pub use binding::{After, Allow, Allowed, Binding, Delivery, RateLimit};
+pub use binding::{
+    After, Allow, Allowed, Binding, Delivery, RateLimit, binding_name_of, declared_name,
+};
 
 #[cfg(not(spelter_function))]
 mod build;

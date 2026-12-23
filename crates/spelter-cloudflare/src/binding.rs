@@ -415,11 +415,14 @@ pub(crate) fn binding_name(name: &str) -> String {
     spelter::host_name(name)
 }
 
-pub(crate) fn binding_name_of<D: spelter::Declare>() -> String {
+/// The name a binding for the declaration `D` starts with: `BIG_PHOTOS` for
+/// `BigPhotos`.
+pub fn binding_name_of<D: spelter::Declare>() -> String {
     binding_name(declared_name::<D>())
 }
 
-pub(crate) fn declared_name<D: spelter::Declare>() -> &'static str {
+/// The name of the declaration `D`, such as `BigPhotos`.
+pub fn declared_name<D: spelter::Declare>() -> &'static str {
     if D::NAME.is_empty() {
         base_name(std::any::type_name::<D>())
     } else {

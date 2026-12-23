@@ -12,6 +12,8 @@ use std::cell::RefCell;
 
 use spelter::{Handle, Resource, Scope};
 
+use crate::worker::{Request, Response};
+
 #[spelter::attrs]
 pub struct IdentityAttrs {
     /// Cloudflare's own, 32 hexadecimal digits. A Worker that is deleted and
@@ -67,6 +69,57 @@ pub(crate) struct Declared {
     id: String,
     written: String,
     pub(crate) declare: Box<dyn FnOnce(&Scope) + Send>,
+}
+
+/// Sends requests that Cloudflare signs as this Worker, through a binding of
+/// the type `federated_credential`.
+#[derive(Clone)]
+pub struct Signer(std::sync::Arc<::worker::Fetcher>);
+
+impl Signer {
+    /// The binding `name` of the Worker.
+    pub fn connect(env: &crate::worker::Env, name: &str) -> spelter::Result<Self> {
+        use wasm_bindgen::JsCast;
+        let fetcher = crate::binding::object(env, name, "a federated credential")?;
+        let fetcher: ::worker::worker_sys::Fetcher = fetcher.unchecked_into();
+        Ok(Signer(std::sync::Arc::new(fetcher.into())))
+    }
+
+    /// Send `request`, never from a cache. A redirect comes back as the
+    /// response, and so does a refusal of the other cloud. It is an error when
+    /// Cloudflare could not sign or send it.
+    pub async fn fetch(&self, request: Request) -> spelter::Result<Response> {
+        let answered = crate::worker::uncached(&self.0, request);
+        ::worker::send::SendFuture::new(answered)
+            .await
+            .map_err(unsigned)
+    }
+}
+
+// https://developers.cloudflare.com/workers/configuration/federated-credentials/oidc-identity/#handle-errors
+fn unsigned(error: spelter::Error) -> spelter::Error {
+    let said = error.to_string();
+    let said = said.strip_prefix("Error: ").unwrap_or(&said);
+    let code = said.split(':').next().unwrap_or_default();
+    if code.ends_with("_unavailable") || code.starts_with("Internal error") {
+        return spelter::Error::not_ready(said.to_owned());
+    }
+    if code.ends_with("_assume_role_denied") {
+        return spelter::Error::msg(format!(
+            "the other cloud did not let this Worker take its role: {said}"
+        ));
+    }
+    spelter::Error::msg(said.to_owned())
+}
+
+// https://developers.cloudflare.com/workers/configuration/compatibility-flags/#enable-cache-no-store-http-standard-api
+#[cfg(not(spelter_function))]
+pub(crate) fn too_early(date: &str, flags: &[String]) -> Option<String> {
+    let set = |name: &str| flags.iter().any(|flag| flag == name);
+    let on = set("cache_option_enabled") || date >= "2024-11-11" && !set("cache_option_disabled");
+    (!on).then(|| {
+        "a Worker that reaches another cloud reads past Cloudflare's cache, which needs the compatibility date 2024-11-11 or later, or the flag cache_option_enabled".to_owned()
+    })
 }
 
 struct Asking {
@@ -162,4 +215,41 @@ pub(crate) fn asked_by<T>(worker: &str, given: impl FnOnce() -> T) -> T {
     let given = given();
     ASKING.replace(before);
     given
+}
+
+#[cfg(all(test, not(spelter_function)))]
+mod tests {
+    use super::*;
+    use spelter::ErrorKind;
+
+    #[test]
+    fn a_signed_read_needs_a_runtime_that_can_pass_the_cache_by() {
+        let flag = |name: &str| vec![name.to_owned()];
+        assert!(too_early("2024-11-10", &[]).is_some());
+        assert!(too_early("2024-11-10", &flag("cache_option_enabled")).is_none());
+        assert!(too_early("2024-11-11", &[]).is_none());
+        assert!(too_early("2026-10-01", &flag("cache_option_disabled")).is_some());
+    }
+
+    #[test]
+    fn a_request_that_was_not_signed_says_whether_to_try_again() {
+        let kind = |said: &str| unsigned(spelter::Error::msg(said.to_owned()));
+        for busy in [
+            "aws_unavailable: 503",
+            "Error: aws_unavailable: 503",
+            "Internal error (reference: a1)",
+        ] {
+            assert_eq!(kind(busy).kind(), ErrorKind::NotReady, "{busy}");
+        }
+        let denied = kind("aws_assume_role_denied: AccessDenied");
+        assert_eq!(denied.kind(), ErrorKind::Other);
+        assert_eq!(
+            denied.to_string(),
+            "the other cloud did not let this Worker take its role: aws_assume_role_denied: AccessDenied"
+        );
+        assert_eq!(
+            kind("aws_host_not_allowed: x").to_string(),
+            "aws_host_not_allowed: x"
+        );
+    }
 }
