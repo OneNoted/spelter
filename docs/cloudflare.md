@@ -395,7 +395,9 @@ error and the Worker's log name the way back as well. Steps of the `SCHEMA` that
 are newer than the moment run again.
 
 A handler that ends with `restart` or `restore` needs no answer after it,
-whatever it returns: both come back only with an error.
+whatever it returns: both come back only with an error. Await `restore`, and
+never drop it halfway: the object would run on, and lose what it stores from
+then on at its next start.
 
 Local Wrangler has no bookmarks. Test `restore` in a native test.
 

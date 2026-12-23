@@ -321,6 +321,10 @@ impl State {
     /// `keep` fails, nothing is taken back. The caller's error names the way back
     /// too, and so does the Worker's log.
     ///
+    /// **Await it, and never drop it halfway**, as a `select` or `now_or_never`
+    /// can. The object would run on, and what it stores from then on would be gone
+    /// at its next start. A caller that hangs up does not stop it.
+    ///
     /// No other event runs from before `keep` until the end, so no write is
     /// missing from the way back. The steps of the class's
     /// [`SCHEMA`](super::Object::SCHEMA) that the moment `to` did not have run
