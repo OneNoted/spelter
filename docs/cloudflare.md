@@ -331,7 +331,8 @@ impl durable::Object for Theatre {
   object that is never asked for SQL has no table. **Only add steps.** The plan
   refuses a step that was edited since the last deploy, before anything is
   uploaded, and names the class and the step. An object checks its own steps
-  too.
+  too. A class that made its tables in `start` before begins its steps with
+  `CREATE TABLE IF NOT EXISTS`, since its objects have them already.
 - `execute` answers how many rows changed, `query` reads each row into a type
   of yours by column name, `first` reads one, and `each` hands them over one by
   one when they are too many for memory.
@@ -341,8 +342,8 @@ impl durable::Object for Theatre {
 - `transaction` keeps all that its closure did, or nothing when it returns an
   error: rows, keys and the alarm. Without one, Cloudflare already keeps all
   writes up to the next `await` or none of them.
-- An integer beyond 2^53 is an error in both directions, since Cloudflare
-  would round it. Keep it as text.
+- An integer beyond 2^53 − 1 is an error in both directions, since Cloudflare
+  keeps one exactly only up to there. Keep it as text.
 - An object has one alarm. One that fails rings again up to six times, and
   `Alarm` says how often it did.
 - `delete_all` deletes everything, the alarm too. Cloudflare forgets an object

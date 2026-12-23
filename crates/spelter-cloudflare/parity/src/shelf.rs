@@ -172,11 +172,46 @@ impl durable::Object for Shelf {
             #[serde(rename = "n")]
             _n: i64,
         }
+        for (big, exact) in [
+            (1i64 << 53, false),
+            ((1 << 53) - 1, true),
+            (1 - (1 << 53), true),
+        ] {
+            let there = sql.execute("INSERT INTO more VALUES (?1)", &[big.into()]);
+            let again = sql.query::<Big>("SELECT n FROM more", &[]);
+            assert_eq!((there.is_ok(), again.is_ok()), (exact, true));
+            sql.execute("DELETE FROM more", &[])?;
+        }
         say(format!(
             "{}",
             sql.query::<Big>("SELECT 9223372036854775807 AS n", &[])
                 .is_err()
         ));
+
+        // What is left of a statement that is not read to its end.
+        // https://sqlite.org/lang_returning.html
+        let (four, one) = (
+            "INSERT INTO more VALUES (1), (2), (3), (4) RETURNING n",
+            "SELECT n FROM more ORDER BY n",
+        );
+        let taken = (sql.first::<Big>(four, &[])?, sql.first::<Big>(one, &[])?);
+        let again = sql.first::<Big>(one, &[])?;
+        let stopped = sql.each(one, &[], |_: Big| Err(spelter::Error::msg("enough")));
+        let undone = state.transaction(|| {
+            sql.first::<Big>(one, &[])?;
+            sql.execute("DELETE FROM more", &[])?;
+            Err::<(), _>(spelter::Error::msg("undone"))
+        });
+        say(format!(
+            "{taken:?} {again:?} {} {} {}",
+            refused(stopped.err()),
+            refused(undone.err()),
+            sql.query::<Big>(one, &[])?.len()
+        ));
+        sql.first::<Big>(one, &[])?;
+        sql.execute("ALTER TABLE more ADD COLUMN m", &[])?;
+        sql.first::<Big>(one, &[])?;
+        say(format!("{}", sql.execute("DROP TABLE more", &[])?));
 
         let card = Card {
             name: "ada".into(),
