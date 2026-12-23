@@ -855,8 +855,8 @@ const NOTED: [&str; 8] = [
     "alarm 0 true",
     "second",
     "third",
-    "fail 1 Some((1, Some(\"the object stopped before it was done\")))",
     "the next",
+    "fail 1 Some((1, Some(\"the object stopped before it was done\")))",
     "alarm 1 true",
     "fail 2 Some((2, Some(\"the object stopped before it was done\")))",
 ];

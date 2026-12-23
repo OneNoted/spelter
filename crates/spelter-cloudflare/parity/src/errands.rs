@@ -114,7 +114,7 @@ impl durable::Object for Errands {
         jobs.errand("c")
             .after(TICK, "cancelled".to_owned(), false)?;
         jobs.errand("c").cancel()?;
-        jobs.fail("x").after(TICK * 4)?;
+        jobs.fail("x").after(TICK * 5)?;
         self.0.set_alarm_in(TICK)?;
         let undone = self.0.transaction(|| {
             jobs.errand("d").after(TICK, "undone".to_owned(), false)?;
