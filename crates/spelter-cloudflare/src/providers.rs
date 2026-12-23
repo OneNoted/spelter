@@ -626,7 +626,7 @@ impl<B: Bindings<Worker>> Provider<Worker<B>> for Cloudflare {
             &crate::remote::disclosed!(crate::worker::WorkerProps {
                 public, crons, events, classes, containers, online, workflows, entrypoints;
                 module, compatibility_date, compatibility_flags, logs, cpu_ms, subrequests,
-                renamed_classes, schemas, assets, asset_handling, placement
+                renamed_classes, schemas, object_updates, assets, asset_handling, placement
             }),
             "module",
             Some("assets"),
@@ -712,6 +712,10 @@ impl<B: Bindings<Worker>> Provider<Worker<B>> for Cloudflare {
                 }
                 let (flows, objects) = self.workflow_changes(&name, &props.workflows).await?;
                 for note in crate::durable::notes(props, prior).into_iter().chain(flows) {
+                    forecast = forecast.note(note);
+                }
+                let given = request.changes.given();
+                if let Some(note) = crate::durable::update_note(props, prior, given) {
                     forecast = forecast.note(note);
                 }
                 let removed = crate::durable::removed(props, prior);

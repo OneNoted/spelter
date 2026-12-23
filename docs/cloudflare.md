@@ -248,9 +248,17 @@ deleted.
   deletes nothing.
 - Moving a class from one Worker to another is not supported yet and is
   refused.
-- After a deploy, an object in use can go on with the old code for [up to
+- After an upload, an object in use can go on with the old code for [up to
   five minutes](https://developers.cloudflare.com/durable-objects/deployments/durable-objects-code-updates/),
-  on the same storage. It takes the new code when it starts again.
+  on the same storage. Then it starts again with the new code, and loses
+  what it held only in memory. The plan says so.
+- `.object_updates(durable::Updates::Within(Duration::from_secs(60)))` on the
+  Worker sets another wait, at most 24 hours, and `durable::Updates::AtOnce`
+  none. It is for every class the Worker hosts and counts for each upload
+  from the next on: changed alone, it uploads nothing. A request that still
+  runs when its object starts again goes on with the old code beside it. It
+  can read, and each write is an error, so old code never writes over what
+  new code did.
 
 Local Wrangler gets the live classes and no renames or deletions, so a
 class renamed in local development starts empty.

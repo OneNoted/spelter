@@ -1509,6 +1509,7 @@ mod tests {
             subrequests: Some(20),
             classes: Vec::new(),
             renamed_classes: Default::default(),
+            object_updates: None,
             containers: Vec::new(),
             online: Vec::new(),
             workflows: Vec::new(),

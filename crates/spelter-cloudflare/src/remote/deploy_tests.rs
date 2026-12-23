@@ -4655,6 +4655,90 @@ mod durable_objects {
     }
 
     #[tokio::test]
+    async fn new_code_reaches_objects_in_use_when_the_program_says() {
+        use crate::durable::Updates;
+        use std::time::Duration;
+        let (server, account) = simulator::account().await;
+        let state = MemoryState::new();
+        let options = Options::stage("prod");
+        let program = |cpu: u32, updates: Option<Updates>| {
+            app(&server, &state, move |cx| {
+                let chat = Worker::new("Chat").handler(chat).hosts::<Room>();
+                let chat = chat.cpu_ms(cpu);
+                cx.add(match updates {
+                    Some(updates) => chat.object_updates(updates),
+                    None => chat,
+                });
+            })
+        };
+        let first = built(program(1, None).plan(&options)).await.unwrap();
+        assert!(!first.to_string().contains("objects in use"), "{first}");
+        built(program(1, None).deploy(&options)).await.unwrap();
+
+        let soon = Some(Updates::Within(Duration::from_secs(60)));
+        let split = Some(Updates::Within(Duration::from_millis(1500)));
+        let now = Some(Updates::AtOnce);
+        let up_to = |time: &str| {
+            format!(
+                "objects in use can go on with the old code for up to {time}, and then start again with the new"
+            )
+        };
+        let alone =
+            "a change of .object_updates() counts from the next upload, and alone uploads nothing";
+        let null = serde_json::Value::Null;
+        let minute = serde_json::json!({"mode": "deferred", "max_delay": 60});
+        for (cpu, updates, note, sent) in [
+            (2, None, up_to("5 minutes"), null.clone()),
+            (2, soon, alone.to_owned(), null),
+            (3, soon, up_to("1 minute"), minute.clone()),
+            (3, now, alone.to_owned(), minute),
+            (
+                4,
+                now,
+                "objects in use start again with the new code within seconds; a request already running goes on with the old, and can no longer write".to_owned(),
+                serde_json::json!({"mode": "immediate"}),
+            ),
+            (
+                5,
+                split,
+                up_to("1.5 seconds"),
+                serde_json::json!({"mode": "deferred", "max_delay": 1.5}),
+            ),
+        ] {
+            let writes = account.lock().unwrap().writes.len();
+            let plan = built(program(cpu, updates).plan(&options)).await.unwrap();
+            assert!(plan.to_string().contains(&note), "{plan}");
+            built(program(cpu, updates).deploy(&options)).await.unwrap();
+            let wrote = account.lock().unwrap().writes.len() > writes;
+            assert_eq!(wrote, note != alone, "{note}");
+            assert_eq!(
+                uploaded(&account, "web-chat-prod-")["code_update_strategy"],
+                sent
+            );
+            let again = built(program(cpu, updates).plan(&options)).await.unwrap();
+            assert!(again.is_noop(), "{again}");
+        }
+
+        let days = Some(Updates::Within(Duration::from_secs(172_800)));
+        let refused = built(program(5, days).plan(&options)).await.unwrap_err();
+        assert!(
+            refused.to_string().contains("Cloudflare holds a code update of a Durable Object back for at most 24 hours, and .object_updates() asks for 48 hours"),
+            "{refused}"
+        );
+        let alone = app(&server, &state, |cx| {
+            let chat = Worker::new("Plain").handler(super::serve);
+            cx.add(chat.object_updates(Updates::AtOnce));
+        });
+        let refused = built(alone.plan(&options)).await.unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .contains("this Worker hosts no class: host one with .hosts(), or drop it"),
+            "{refused}"
+        );
+    }
+
+    #[tokio::test]
     async fn a_renamed_class_keeps_its_namespace() {
         let (server, account) = simulator::account().await;
         let state = MemoryState::new();

@@ -378,6 +378,9 @@ impl Cloudflare {
         metadata["annotations"] = json!({"workers/message": format!("spelter:{digest}")});
         let upload = async |create: bool| {
             let mut metadata = with_secrets(metadata.clone(), secrets);
+            if let Some(updates) = &props.object_updates {
+                metadata["code_update_strategy"] = json!(updates);
+            }
             let form = modules(&props.module, props)?;
             let assets = props.assets.as_ref().map(super::assets::Assets::read);
             if let Some(assets) = assets.transpose()? {

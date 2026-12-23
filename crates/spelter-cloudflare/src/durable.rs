@@ -58,7 +58,9 @@ use std::future::Future;
 use std::marker::PhantomData;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
 use spelter::futures::future::LocalBoxFuture;
 use spelter::prelude::*;
 use spelter::{Bindings, Grant, Input};
@@ -78,6 +80,61 @@ use crate::worker::{Env, Request, Response, Target, Worker};
 
 mod socket;
 mod storage;
+
+/// When objects in use take the code of an upload, as Cloudflare's
+/// [code update strategy](https://developers.cloudflare.com/durable-objects/deployments/durable-objects-code-updates/).
+/// Without one it is `Within` five minutes. Set it with
+/// [`Draft::object_updates`](crate::worker::Draft::object_updates).
+///
+/// An object that takes new code starts again, and loses what it holds only in
+/// memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(from = "Strategy", into = "Strategy")]
+pub enum Updates {
+    /// Within seconds.
+    AtOnce,
+    /// When it has hibernated, or once this has passed since the upload: at
+    /// most 24 hours. Cloudflare can end the wait earlier.
+    Within(Duration),
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+enum Strategy {
+    Immediate,
+    Deferred { max_delay: serde_json::Number },
+}
+
+impl From<Strategy> for Updates {
+    fn from(strategy: Strategy) -> Self {
+        match strategy {
+            Strategy::Immediate => Updates::AtOnce,
+            Strategy::Deferred { max_delay } => {
+                let seconds = max_delay.as_f64().unwrap_or_default();
+                Updates::Within(Duration::try_from_secs_f64(seconds).unwrap_or_default())
+            }
+        }
+    }
+}
+
+impl From<Updates> for Strategy {
+    fn from(updates: Updates) -> Self {
+        match updates {
+            Updates::AtOnce => Strategy::Immediate,
+            Updates::Within(longest) => Strategy::Deferred {
+                max_delay: seconds(longest),
+            },
+        }
+    }
+}
+
+fn seconds(time: Duration) -> serde_json::Number {
+    match time.subsec_millis() {
+        0 => time.as_secs().into(),
+        millis => serde_json::Number::from_f64(time.as_secs() as f64 + f64::from(millis) / 1000.0)
+            .unwrap_or_else(|| time.as_secs().into()),
+    }
+}
 
 /// A Durable Object class in Rust: what one object keeps and how it answers.
 /// Cloudflare makes an object on first use and runs one call of it at a time.
@@ -556,7 +613,7 @@ mod deploy {
     use serde_json::{Map, Value, json};
     use spelter::Unseen;
 
-    use super::SchemaStep;
+    use super::{Duration, SchemaStep, Updates};
     use crate::worker::{Schemas, WorkerProps};
 
     /// The module a Worker that hosts classes is uploaded with: the built
@@ -807,6 +864,78 @@ mod deploy {
             }
         }
         notes
+    }
+
+    impl Updates {
+        pub(crate) fn refusal(&self, classes: &[String]) -> Option<String> {
+            if classes.is_empty() {
+                return Some(".object_updates() is for the Durable Objects of a Worker, and this Worker hosts no class: host one with .hosts(), or drop it".to_owned());
+            }
+            match self {
+                Updates::Within(longest) if *longest > Duration::from_secs(86_400) => {
+                    Some(format!(
+                        "Cloudflare holds a code update of a Durable Object back for at most 24 hours, and .object_updates() asks for {}",
+                        spoken(*longest)
+                    ))
+                }
+                _ => None,
+            }
+        }
+    }
+
+    fn spoken(time: Duration) -> String {
+        let millis = time.as_millis();
+        for (unit, size) in [("hour", 3_600_000), ("minute", 60_000), ("second", 1000)] {
+            if millis >= size && millis.is_multiple_of(size) {
+                let count = millis / size;
+                let s = if count == 1 { "" } else { "s" };
+                return format!("{count} {unit}{s}");
+            }
+        }
+        format!("{} seconds", super::seconds(time))
+    }
+
+    /// What a deploy means for the objects in use.
+    pub(crate) fn update_note(
+        props: &WorkerProps,
+        prior: Option<&WorkerProps>,
+        given_changed: bool,
+    ) -> Option<String> {
+        let prior = prior?;
+        let stays = |class: &String| {
+            let previous = props.renamed_classes.get(class);
+            prior.classes.contains(class) || previous.is_some_and(|p| prior.classes.contains(p))
+        };
+        if !props.classes.iter().any(stays) {
+            return None;
+        }
+        let uploaded = |props: &WorkerProps| {
+            let mut props = props.clone();
+            props.public = false;
+            props.object_updates = None;
+            props.module.path.clear();
+            if let Some(assets) = &mut props.assets {
+                assets.path.clear();
+            }
+            json!(props)
+        };
+        if !given_changed && uploaded(props) == uploaded(prior) {
+            return (props.object_updates != prior.object_updates).then(|| {
+                "a change of .object_updates() counts from the next upload, and alone uploads nothing".to_owned()
+            });
+        }
+        let longest = match props.object_updates {
+            Some(Updates::AtOnce) => Duration::ZERO,
+            Some(Updates::Within(longest)) => longest,
+            None => Duration::from_secs(300),
+        };
+        Some(match longest.is_zero() {
+            true => "objects in use start again with the new code within seconds; a request already running goes on with the old, and can no longer write".to_owned(),
+            false => format!(
+                "objects in use can go on with the old code for up to {}, and then start again with the new",
+                spoken(longest)
+            ),
+        })
     }
 
     pub(crate) fn removed<'a>(
