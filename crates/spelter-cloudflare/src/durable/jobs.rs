@@ -573,6 +573,9 @@ mod tests {
 
         #[job]
         async fn errand(&self, _: &(), what: String) -> Result<()> {
+            for _ in what.chars() {
+                tokio::task::yield_now().await;
+            }
             self.note(&what)
         }
 
@@ -973,6 +976,21 @@ mod tests {
         assert_eq!(one().noted().await.unwrap().len(), 7);
         errands.advance(SECOND * 10_000).await.unwrap();
         assert_eq!(one().noted().await.unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn two_that_let_time_pass_at_once_each_tell_what_failed_for_them() {
+        let errands = errands();
+        let (one, two) = (errands.unique().unwrap(), errands.unique().unwrap());
+        one.plan_wait("w".into(), 100).await.unwrap();
+        for id in ["slow", "b", "c"] {
+            two.plan(id.into(), id.into(), 1).await.unwrap();
+        }
+        let (first, second) = (errands.advance(SECOND), errands.advance(Duration::ZERO));
+        let (first, second) = spelter::futures::future::join(first, second).await;
+        assert!(first.unwrap_err().to_string().ends_with("too early"));
+        second.unwrap();
+        assert_eq!(two.noted().await.unwrap(), ["slow", "b", "c"]);
     }
 
     #[tokio::test]
