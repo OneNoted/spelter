@@ -1674,3 +1674,30 @@ fn a_saved_apply_started_inside_a_plan_checks_what_goes_with_a_fresh_read() {
         }
     }
 }
+
+#[test]
+fn what_an_update_takes_only_with_another_is_still_named_for_a_later_removal() {
+    let world = World::new();
+    let app = |retain: bool, size: u32| {
+        let mut boxed = container("Box", "box");
+        boxed["retain"] = json!(retain);
+        let set = widget("Set", json!({"name": "set", "size": size}));
+        document(json!([boxed, set]))
+    };
+    world.deploy(&app(true, 3)).unwrap();
+    stray(&world, "box/claim", None);
+    let takes = ("set".to_owned(), vec!["box/claim".to_owned()]);
+    world.cloud.state().takes.extend([takes]);
+    let later = "removing it then also deletes box/claim";
+    for (needs, stays) in [(vec!["box".to_owned()], true), (Vec::new(), false)] {
+        world
+            .cloud
+            .state()
+            .widgets
+            .get_mut("box/claim")
+            .unwrap()
+            .with = needs;
+        let plan = said(world.plan(&app(false, 1)));
+        assert_eq!(plan.contains(later), stays, "{plan}");
+    }
+}
