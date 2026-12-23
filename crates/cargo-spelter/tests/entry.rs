@@ -27,11 +27,27 @@ fn run(dir: &Path, args: &[&str]) -> Output {
     cli(dir).args(args).output().unwrap()
 }
 
+// Writes a program that can be started at once. A shell writes it, since a file
+// this process has open for writing is also open in what another thread starts
+// meanwhile, and Linux then [refuses to run it](https://man7.org/linux/man-pages/man2/execve.2.html).
+#[cfg(unix)]
+fn program(path: &std::path::Path, text: &str) {
+    use std::io::Write;
+    let mut shell = std::process::Command::new("/bin/sh")
+        .args(["-c", "cat > \"$0\" && chmod 755 \"$0\""])
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = shell.stdin.take().unwrap();
+    input.write_all(text.as_bytes()).unwrap();
+    drop(input);
+    assert!(shell.wait().unwrap().success());
+}
+
 #[cfg(unix)]
 #[test]
 fn a_package_whose_main_is_the_stack_builds_only_its_host_binary() {
-    use std::os::unix::fs::PermissionsExt;
-
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     fs::create_dir(root.join("src")).unwrap();
@@ -61,8 +77,7 @@ esac"#,
         ),
     ] {
         let path = root.join(name);
-        fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        program(&path, &format!("#!/bin/sh\n{script}\n"));
     }
     let launch = |args: &[&str], success: bool, builds: &[&str]| {
         fs::write(root.join("builds"), "").unwrap();
@@ -296,16 +311,15 @@ fn doctor_explains_missing_tools_before_trying_to_build_a_broken_project() {
 #[cfg(unix)]
 #[test]
 fn doctor_flags_aws_cli_v1_before_lambda_packaging() {
-    use std::os::unix::fs::PermissionsExt;
-
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     for (version, ok) in [("1.46.1", false), ("2.43.7", true)] {
-        let aws = root.join("aws");
-        fs::write(&aws, format!(
-            "#!/bin/sh\ntest \"$1\" = --version || exit 1\necho aws-cli/{version} Python/3.14.10 private\n"
-        )).unwrap();
-        fs::set_permissions(aws, fs::Permissions::from_mode(0o755)).unwrap();
+        program(
+            &root.join("aws"),
+            &format!(
+                "#!/bin/sh\ntest \"$1\" = --version || exit 1\necho aws-cli/{version} Python/3.14.10 private\n"
+            ),
+        );
         let output = cli(root)
             .env("PATH", root)
             .env_remove("AWS_EMULATOR_BIN")
@@ -332,8 +346,6 @@ fn doctor_flags_aws_cli_v1_before_lambda_packaging() {
 #[cfg(unix)]
 #[test]
 fn doctor_reports_only_versions() {
-    use std::os::unix::fs::PermissionsExt;
-
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let src = root.join("src");
@@ -341,9 +353,9 @@ fn doctor_reports_only_versions() {
     fs::write(src.join("libstd-test.rlib"), "").unwrap();
     let install = |tool: &str, version: &str| {
         let path = root.join(tool);
-        fs::write(
+        program(
             &path,
-            format!(
+            &format!(
                 r#"#!/bin/sh
 test -z "$CLOUDFLARE_API_TOKEN$KUBECONFIG$MY_ARBITRARY_APPLICATION_SECRET" || exit 1
 case "$1" in
@@ -353,9 +365,7 @@ case "$1" in
 esac
 "#,
             ),
-        )
-        .unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        );
     };
     for (name, version) in [
         ("rustc", "1.100.1"),

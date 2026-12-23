@@ -132,11 +132,27 @@ impl StandIn {
 /// `seen`.
 #[cfg(feature = "dockerfile")]
 pub fn engine(dir: &std::path::Path) -> std::ffi::OsString {
-    use std::os::unix::fs::PermissionsExt;
-    let program = dir.join("docker");
-    std::fs::write(&program, ENGINE).unwrap();
-    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-    program.into()
+    let docker = dir.join("docker");
+    program(&docker, ENGINE);
+    docker.into()
+}
+
+/// Writes a program that can be started at once. A shell writes it, since a file
+/// this process has open for writing is also open in what another thread starts
+/// meanwhile, and Linux then [refuses to run it](https://man7.org/linux/man-pages/man2/execve.2.html).
+#[cfg(unix)]
+pub fn program(path: &std::path::Path, text: &str) {
+    use std::io::Write;
+    let mut shell = std::process::Command::new("/bin/sh")
+        .args(["-c", "cat > \"$0\" && chmod 755 \"$0\""])
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = shell.stdin.take().unwrap();
+    input.write_all(text.as_bytes()).unwrap();
+    drop(input);
+    assert!(shell.wait().unwrap().success());
 }
 
 #[cfg(feature = "dockerfile")]

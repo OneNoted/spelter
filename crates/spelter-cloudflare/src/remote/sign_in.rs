@@ -225,7 +225,6 @@ fn notice(line: String) {
 mod tests {
     use super::*;
     use spelter::ErrorKind;
-    use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
 
     const TOKEN: &str = "CLOUDFLARE_API_TOKEN";
@@ -238,8 +237,7 @@ mod tests {
         let script = dir.join("wrangler");
         let runs = dir.join("runs");
         let body = format!("#!/bin/sh\necho \"$@\" >> '{}'\n{then}\n", runs.display());
-        std::fs::write(&script, body).unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        spelter_image::testing::program(&script, &body);
         let mut asked = wrangler();
         asked.command.env("PATH", dir);
         asked
