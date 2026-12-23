@@ -97,6 +97,7 @@ impl Whose {
 
 /// The code of Cloudflare's refusal of a Worker's [exports](https://developers.cloudflare.com/durable-objects/reference/durable-objects-migrations/).
 const UNRECONCILED: u64 = 100402;
+const WRONG_SCHEDULE: u64 = 10100;
 
 fn refused_flags(errors: &Value, flags: &[String]) -> Option<Error> {
     let words = |message: &str| -> Vec<String> {
@@ -497,9 +498,14 @@ impl Cloudflare {
                 .iter()
                 .map(|cron| json!({"cron": cron}))
                 .collect();
-            let _: Value = api
-                .send(api.request(Method::PUT, &schedules).json(&body))
-                .await?;
+            let request = api.request(Method::PUT, &schedules).json(&body);
+            let wrong = |errors: &Value| errors[0]["code"] == WRONG_SCHEDULE;
+            if let Err(errors) = api.send_or_errors(request, wrong).await? {
+                let said = errors[0]["message"].as_str().unwrap_or("no reason given");
+                return Err(Error::invalid(format!(
+                    "Cloudflare refused the schedules of this Worker: {said}. Its code is live, and its schedules stay as they were. Correct .cron(), such as \"0 5 * * *\" for 05:00 UTC each day, and deploy again"
+                )));
+            }
         }
         Ok(WorkerAttrs {
             url: self.worker_url(&service.name, props.public).await?,

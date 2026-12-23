@@ -108,6 +108,16 @@ async fn several_workers_a_schedule_and_a_domain_below_the_apex() {
             .unwrap();
         assert_eq!(tidy.schedules, ["*/5 * * * *"]);
     }
+    let refused = crate::build::PREBUILT
+        .scope(prebuilt.clone(), app("5 * * *").deploy(&options))
+        .await
+        .map(drop)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refused.contains("Cloudflare refused the schedules of this Worker: invalid cron string: 5 * * *. Its code is live, and its schedules stay as they were."),
+        "{refused}"
+    );
     crate::build::PREBUILT
         .scope(prebuilt.clone(), app("*/5 * * * *").destroy(&options))
         .await

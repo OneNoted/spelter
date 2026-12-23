@@ -1933,12 +1933,13 @@ impl Account {
                 let Some(script) = self.scripts.get_mut(*name) else {
                     return fail(404, 10007);
                 };
-                script.schedules = body
-                    .as_array()
-                    .unwrap()
-                    .iter()
+                let crons: Vec<String> = (body.as_array().unwrap().iter())
                     .map(|s| s["cron"].as_str().unwrap().to_owned())
                     .collect();
+                if let Some(wrong) = crons.iter().find(|c| c.split(' ').count() != 5) {
+                    return fail_saying(400, 10100, &format!("invalid cron string: {wrong}"));
+                }
+                script.schedules = crons;
                 ok(json!({"schedules": body}))
             }
             ("DELETE", ["workers", "workers", name]) => {
